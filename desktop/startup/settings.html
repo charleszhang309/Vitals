@@ -48,5 +48,20 @@
     <button id="kb-toggle" type="button" disabled>Turn on keyboard control</button>
     <p id="kb-revoke" class="keyboard-note">To revoke, turn this off and remove Vitals from System &amp; App Protection Override. Each key sent is logged to ~/Library/Logs/vitals-input.log (text is logged by length only).</p>
   </section>
+  <section id="screen" class="keyboard" aria-labelledby="screen-heading" hidden>
+    <h2 id="screen-heading">Screen recording</h2>
+    <p id="screen-summary">Lets Screen Peek on your hub take a screenshot of this Mac.</p>
+    <dl class="keyboard-status">
+      <div><dt id="sc-permission-label">macOS permission</dt><dd id="sc-permission" data-state="off">Not allowed</dd></div>
+    </dl>
+    <ol id="sc-steps" class="keyboard-steps" hidden>
+      <li id="sc-step-1">Choose Request permission below.</li>
+      <li id="sc-step-2">In System Settings, turn on Vitals under Screen &amp; System Audio Recording.</li>
+      <li id="sc-step-3">Quit Vitals from the menu bar and open it again.</li>
+    </ol>
+    <p id="sc-feedback" class="feedback" role="alert"></p>
+    <button id="sc-request" type="button" hidden>Request permission</button>
+    <p id="sc-note" class="keyboard-note">If Vitals is already on in that list but screenshots still fail, macOS is holding a permission from an earlier Vitals build. Quit Vitals, run <code>tccutil reset ScreenCapture org.vitals.desktop</code> in Terminal, then request permission again.</p>
+  </section>
 </main>
 </html>

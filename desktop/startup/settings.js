@@ -38,6 +38,15 @@ if (chinese) {
     'kb-step-3': '回到这个窗口，状态会自动更新。',
     'kb-revoke': '如需撤销，请关闭此开关，并在「System & App Protection Override」中移除 Vitals。每次按键都会记录在 ~/Library/Logs/vitals-input.log（文本只记录长度）。',
   };
+  Object.assign(keyboardLabels, {
+    'screen-heading': '屏幕录制',
+    'screen-summary': '允许主机上的「看一眼屏幕」截取这台 Mac 的画面。',
+    'sc-permission-label': 'macOS 权限',
+    'sc-step-1': '点击下方的「申请权限」。',
+    'sc-step-2': '在「系统设置」的「屏幕与系统音频录制」中打开 Vitals。',
+    'sc-step-3': '从菜单栏退出 Vitals，再重新打开。',
+    'sc-request': '申请权限',
+  });
   for (const [id, label] of Object.entries(keyboardLabels)) {
     document.getElementById(id).textContent = label;
   }
@@ -173,3 +182,53 @@ keyboard.toggle.addEventListener('click', async () => {
 });
 window.addEventListener('focus', loadKeyboard);
 loadKeyboard();
+
+// Screen recording: macOS ties ad-hoc grants to one build, so updates may need a reset and a fresh request.
+const screen = {
+  section: document.getElementById('screen'),
+  permission: document.getElementById('sc-permission'),
+  steps: document.getElementById('sc-steps'),
+  feedback: document.getElementById('sc-feedback'),
+  request: document.getElementById('sc-request'),
+  note: document.getElementById('sc-note'),
+};
+if (chinese) {
+  screen.note.innerHTML = '';
+  screen.note.append('如果列表里 Vitals 已经打开但仍无法截图，说明 macOS 还保留着旧版 Vitals 的授权。请退出 Vitals，在「终端」中运行 ',
+    Object.assign(document.createElement('code'), { textContent: 'tccutil reset ScreenCapture org.vitals.desktop' }),
+    '，然后重新申请权限。');
+}
+const screenText = chinese ? { allowed: '已允许', denied: '未允许', error: '无法申请录屏权限。' }
+  : { allowed: 'Allowed', denied: 'Not allowed', error: 'Could not request screen recording permission.' };
+
+function renderScreen(allowed) {
+  screen.section.hidden = false;
+  screen.permission.textContent = allowed ? screenText.allowed : screenText.denied;
+  screen.permission.dataset.state = allowed ? 'on' : 'off';
+  screen.steps.hidden = allowed;
+  screen.request.hidden = allowed;
+}
+
+async function loadScreen() {
+  try {
+    const status = await window.__TAURI__.core.invoke('screen_capture_status');
+    if (typeof status?.allowed === 'boolean') renderScreen(status.allowed);
+  } catch {
+    // Only macOS builds that expose the screen capture commands show this section.
+  }
+}
+
+screen.request.addEventListener('click', async () => {
+  screen.request.disabled = true;
+  screen.feedback.textContent = '';
+  try {
+    const status = await window.__TAURI__.core.invoke('request_screen_capture');
+    if (typeof status?.allowed === 'boolean') renderScreen(status.allowed);
+  } catch (error) {
+    screen.feedback.textContent = typeof error === 'string' ? error : screenText.error;
+  } finally {
+    screen.request.disabled = false;
+  }
+});
+window.addEventListener('focus', loadScreen);
+loadScreen();

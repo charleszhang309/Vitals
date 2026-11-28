@@ -45,3 +45,6 @@ h2 { margin: 0 0 .35rem; font-size: 1.2rem; }
   .keyboard-status dd[data-state="on"] { color: #5fd68f; }
   .keyboard-status dd[data-state="off"] { color: #ffb454; }
 }
+.keyboard + .keyboard { margin-top: 1.25rem; }
+.keyboard-note code { font-size: .8rem; padding: .1rem .3rem; border-radius: 6px; background: color-mix(in srgb, CanvasText 8%, Canvas); overflow-wrap: anywhere; }
+#sc-request[hidden], #screen[hidden] { display: none; }
