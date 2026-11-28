@@ -318,6 +318,7 @@ export default {
   '没有可切换的音频输出设备': 'No other audio output to switch to.',
   '找不到该设备的 Deck 布局': 'No Deck layout found for this device.',
   '无法删除主机的 Deck 布局': 'The hub Deck layout cannot be deleted.',
+  'Mac 尚未允许 Vitals 发送按键，请在这台 Mac 的 Vitals 中授予键盘控制权限后重试': "This Mac hasn't allowed Vitals to send keystrokes. Grant keyboard control in Vitals on that Mac, then try again.",
 };
 
 const messagePatterns = [

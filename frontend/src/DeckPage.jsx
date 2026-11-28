@@ -14,7 +14,7 @@ import { freshTile, SceneEditor, TileEditor } from './DeckEditor.jsx';
 import { KeyIcon, labelFor, LiveReadout, tileState } from './deckTiles.jsx';
 import DeckProfiles from './DeckProfiles.jsx';
 import { deckActionTile, deckSlots, fitsDeckGrid, grids } from './deckLayout.js';
-import { deckTarget, HUB_DEVICE_ID } from './controlDevice.js';
+import { deckTarget, HUB_DEVICE_ID, keyboardBlocked, usesKeyboard } from './controlDevice.js';
 import DeckPlugins from './DeckPlugins.jsx';
 import DeckTouchStrip, { useDeckFaders } from './DeckTouchStrip.jsx';
 import ScreenshotControl from './ScreenshotControl.jsx';
@@ -23,6 +23,7 @@ import './deck.css';
 
 const root = '/api/deck';
 const canceledAction = '目标或布局已更改，操作已取消。请重新选择按键。';
+const keyboardPermissionMessage = 'Mac 尚未允许 Vitals 发送按键，请在这台 Mac 的 Vitals 中授予键盘控制权限后重试';
 
 function selectedScene(layout, id) {
   return layout?.scenes.find((item) => item.id === id) ?? layout?.scenes.find((item) => !item.folder);
@@ -76,6 +77,7 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
   const profilesSupported = typeof saved?.device === 'string';
   const layoutReady = !profilesSupported || saved.device === target.device_id;
   const canRun = !target.statusUnknown && layoutReady;
+  const keysBlocked = keyboardBlocked(target);
   const [announcedRevision, setAnnouncedRevision] = useState(-1);
   const [draft, setDraft] = useState(null);
   const [entry, setEntry] = useState(null);
@@ -589,6 +591,8 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
         <input ref={fileInput} type="file" accept=".json,application/json" hidden onChange={(event) => importLayout(event.target.files[0])} />
       </header>}
       {target.statusUnknown && <p className="feedback" role="status">{t('暂时无法确认 {p1} 的状态，设备操作已暂停。', { p1: target.name })}</p>}
+      {keysBlocked && !(zen && !editing) && <p className="feedback deck-permission-notice" role="status" data-tone="warm">
+        {t('{p1} 尚未授予键盘控制权限，快捷键类按键暂不可用。', { p1: target.name })}</p>}
       {scene ? <>
         {draft && <SceneEditor scene={scene} set={updateScene} add={addScene} remove={removeScene}
           canAdd={draft.scenes.length < 16} canRemove={scene.folder || draft.scenes.filter((item) => !item.folder).length > 1}
@@ -614,8 +618,11 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
                   const classes = 'deck-key';
                   const rich = Boolean(state.readings) || undefined;
                   const hasLed = tile && (tile.kind === 'toggle' || Boolean(tile.feedback));
+                  const blocked = !editing && keysBlocked && usesKeyboard(tile);
+                  const title = blocked ? `${label} · ${t(keyboardPermissionMessage)}` : label;
                   const content = <>
-                    {hasLed && <span className="deck-key-led" data-active={Boolean(state.active)} aria-hidden="true" />}
+                    {blocked ? <span className="deck-key-led" data-tone="warm" data-permission="blocked" aria-hidden="true" />
+                      : hasLed && <span className="deck-key-led" data-active={Boolean(state.active)} aria-hidden="true" />}
                     {state.readings ? <LiveReadout tile={tile} title={label} readings={state.readings} /> : state.value ? <>
                       <div className="deck-key-metric-top"><KeyIcon tile={tile} state={state} /></div>
                       <div className="deck-key-reading"><strong className="deck-key-value numeric">{state.value}</strong>
@@ -628,7 +635,7 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
                   const hasCover = CUSTOM_ICON_RE.test(tile?.icon || '') || undefined;
                   return <div key={index} data-deck-slot={index} className="deck-slot" data-span={tile?.span ?? 1}
                     data-selected={editing && entry === index}>
-                    {isButton ? <button type="button" className={classes} title={label}
+                    {isButton ? <button type="button" className={classes} title={title}
                       data-deck-color={tile?.color || 'slate'} data-kind={tile?.kind} data-active={Boolean(state.active)} data-selected={editing && entry === index}
                       data-empty={!tile} data-has-cover={hasCover} data-rich={rich} disabled={!editing && (busy || !canRun)} aria-pressed={tile?.kind === 'toggle' ? Boolean(state.active) : undefined}
                       onClick={() => pressTile(index, tile)}>{content}</button>

@@ -541,6 +541,9 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .settings-row:has(> .segments) { flex-wrap: wrap; }
 .settings-row .segment { font-size: 13px; }
 .settings-row > select { border: 1px solid var(--field-border); border-radius: 10px; background: var(--surface); min-height: 36px; padding: 5px 9px; }
+.input-permission-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px 12px; min-width: 0; }
+.input-permission-state { color: var(--muted); font-size: 13px; white-space: nowrap; }
+.input-permission-state[data-granted="false"] { color: var(--amber-text); }
 .settings-wallpaper { border-top: 1px solid var(--border); padding-top: 14px; }
 .settings-wallpaper p { font-size: 12px; line-height: 1.5; margin: 7px 0 9px; }
 .range-setting { display: grid; gap: 7px; }
@@ -1105,6 +1108,10 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .remote-disks .hardware-label { flex-wrap: wrap; gap: 3px 8px; }
 .remote-processes li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
 .remote-quick { margin-block: 14px; }
+.remote-permissions { margin-top: 14px; }
+.remote-permissions .detail-values { margin-bottom: 0; }
+.remote-permission[data-granted="false"] { color: var(--amber-text); }
+.remote-permissions .panel-note { margin: 6px 0 0; }
 .reminder-preview { display: flex; align-items: center; gap: 4px; }
 .reminder-source { display: inline-block; flex: 0 0 auto; margin-inline-start: 4px; color: var(--muted); white-space: nowrap; font-size: .8em; }
 .monitor-dialog {

@@ -34,3 +34,21 @@ test('unresolved agents stay selected and only a confirmed offline Deck target f
   assert.equal(deckTarget('hub', hub, devices), hub);
   assert.equal(controlDevice('hub', devices), null);
 });
+
+test('keyboard control blocks only an explicit macOS post_event denial', async () => {
+  const { keyboardBlocked, usesKeyboard } = await import('../src/controlDevice.js');
+  const agent = (permissions, os = 'macos') => ({ device_id: 'mac', os, snapshot: { permissions } });
+  assert.equal(keyboardBlocked(agent({ post_event: false })), true);
+  assert.equal(keyboardBlocked(agent({ post_event: true })), false);
+  assert.equal(keyboardBlocked(agent(undefined)), false);
+  assert.equal(keyboardBlocked(agent({ screen_recording: false })), false);
+  assert.equal(keyboardBlocked({ device_id: 'mac', os: 'macos' }), false);
+  assert.equal(keyboardBlocked(agent({ post_event: false }, 'windows')), false);
+  assert.equal(keyboardBlocked(hub), false);
+  assert.equal(keyboardBlocked(null), false);
+  const step = (id) => ({ steps: [{ action: { id, params: {} } }] });
+  for (const id of ['hotkey', 'preset', 'text']) assert.equal(usesKeyboard(step(id)), true);
+  assert.equal(usesKeyboard(step('desktop')), false);
+  assert.equal(usesKeyboard({ kind: 'folder', steps: [] }), false);
+  assert.equal(usesKeyboard(null), false);
+});
