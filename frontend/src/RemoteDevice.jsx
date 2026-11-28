@@ -11,17 +11,20 @@ import { reportedPermissions } from './controlDevice.js';
 
 export { HUB_DEVICE_ID } from './controlDevice.js';
 const compactPicker = '(max-width: 640px)';
-const permissionLabels = { post_event: '键盘控制', screen_recording: '屏幕录制' };
+const permissionLabels = { keyboard_control_enabled: 'Deck 键盘控制', post_event: '按键权限', screen_recording: '屏幕录制' };
+const permissionValues = { keyboard_control_enabled: ['已开启', '已关闭'] };
 
 /** macOS privacy permissions the agent reports; rows with unknown values are hidden. */
 export function MacPermissions({ device }) {
   const permissions = reportedPermissions(device);
   if (!permissions.length) return null;
-  const keyboardDenied = permissions.some(([key, granted]) => key === 'post_event' && !granted);
+  const denied = (name) => permissions.some(([key, granted]) => key === name && !granted);
+  const hint = denied('keyboard_control_enabled') ? '在这台 Mac 的 Vitals 菜单中开启「Deck 键盘控制」'
+    : denied('post_event') ? '在这台 Mac 的 Vitals 桌面设置中查看授权步骤' : null;
   return <div className="remote-permissions" role="group" aria-label={t('系统权限')}>
     <DetailValues items={permissions.map(([key, granted]) => [t(permissionLabels[key]), <span key={key}
-      className="remote-permission" data-granted={granted}>{t(granted ? '已允许' : '未允许')}</span>])} />
-    {keyboardDenied && <p className="panel-note muted">{t('请在这台 Mac 的 Vitals 菜单中选择「授予键盘控制权限…」')}</p>}
+      className="remote-permission" data-granted={granted}>{t((permissionValues[key] ?? ['已允许', '未允许'])[granted ? 0 : 1])}</span>])} />
+    {hint && <p className="panel-note muted">{t(hint)}</p>}
   </div>;
 }
 

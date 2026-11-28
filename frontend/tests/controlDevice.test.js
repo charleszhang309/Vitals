@@ -46,6 +46,8 @@ test('keyboard control blocks only an explicit macOS post_event denial', async (
   assert.equal(keyboardBlocked(agent({ post_event: false }, 'windows')), false);
   assert.equal(keyboardBlocked(hub), false);
   assert.equal(keyboardBlocked(null), false);
+  assert.equal(keyboardBlocked(agent({ keyboard_control_enabled: false, post_event: true })), true);
+  assert.equal(keyboardBlocked(agent({ keyboard_control_enabled: true, post_event: true })), false);
   const step = (id) => ({ steps: [{ action: { id, params: {} } }] });
   for (const id of ['hotkey', 'preset', 'text']) assert.equal(usesKeyboard(step(id)), true);
   assert.equal(usesKeyboard(step('desktop')), false);

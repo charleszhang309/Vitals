@@ -23,6 +23,24 @@ if (chinese) {
     document.getElementById(id).textContent = label;
   }
   remote.setAttribute('aria-label', '远程主机连接');
+  const keyboardLabels = {
+    'keyboard-heading': 'Deck 键盘控制',
+    'keyboard-summary': '允许主机上的 Vitals Deck 在这台 Mac 上按键：Spotlight、显示桌面、自定义快捷键和文本。',
+    'kb-switch-label': '这台 Mac',
+    'kb-permission-label': 'macOS 权限',
+    'kb-warning-title': '开启前请阅读',
+    'kb-risk-grant': 'macOS 只能通过「System & App Protection Override」授予此权限。授权后，Vitals 可以读取、修改和导出你的全部数据，以你的身份浏览网页，看到你输入的所有内容，并控制这台 Mac。',
+    'kb-risk-remote': 'Vitals 会执行主机发来的按键。如果你网络中的某台设备被入侵，它可能借此控制这台 Mac。',
+    'kb-risk-network': '请只使用 Tailscale Serve，不要开启 Funnel；将 Tailscale 访问限制在你自己的设备，并且不要分享配对令牌。',
+    'kb-consent-label': '我了解以上风险，并决定开启',
+    'kb-step-1': '打开「系统设置」，进入「隐私与安全性」中的「System & App Protection Override」。',
+    'kb-step-2': '添加或选中 Vitals，逐项确认后选择「Allow」。',
+    'kb-step-3': '回到这个窗口，状态会自动更新。',
+    'kb-revoke': '如需撤销，请关闭此开关，并在「System & App Protection Override」中移除 Vitals。每次按键都会记录在 ~/Library/Logs/vitals-input.log（文本只记录长度）。',
+  };
+  for (const [id, label] of Object.entries(keyboardLabels)) {
+    document.getElementById(id).textContent = label;
+  }
 }
 
 const messages = chinese ? {
@@ -89,3 +107,69 @@ async function load() {
 }
 
 load();
+
+const keyboard = {
+  section: document.getElementById('keyboard'),
+  switchState: document.getElementById('kb-switch'),
+  permission: document.getElementById('kb-permission'),
+  warning: document.getElementById('kb-warning'),
+  consent: document.getElementById('kb-consent'),
+  steps: document.getElementById('kb-steps'),
+  feedback: document.getElementById('kb-feedback'),
+  toggle: document.getElementById('kb-toggle'),
+};
+const keyboardText = chinese ? {
+  on: '已开启', off: '已关闭', allowed: '已允许', denied: '未允许',
+  turnOn: '开启键盘控制', turnOff: '关闭键盘控制', error: '无法保存键盘控制设置。',
+} : {
+  on: 'On', off: 'Off', allowed: 'Allowed', denied: 'Not allowed',
+  turnOn: 'Turn on keyboard control', turnOff: 'Turn off keyboard control', error: 'Could not save keyboard control.',
+};
+let keyboardStatus = null;
+let keyboardBusy = false;
+
+function renderKeyboard() {
+  if (!keyboardStatus) return;
+  const { enabled, post_event: allowed } = keyboardStatus;
+  keyboard.section.hidden = false;
+  keyboard.switchState.textContent = enabled ? keyboardText.on : keyboardText.off;
+  keyboard.switchState.dataset.state = enabled ? 'on' : 'off';
+  keyboard.permission.textContent = allowed ? keyboardText.allowed : keyboardText.denied;
+  keyboard.permission.dataset.state = allowed ? 'on' : 'off';
+  // While off, the risk warning and consent gate the switch; once on, only setup and revoke guidance remain.
+  keyboard.warning.hidden = enabled;
+  keyboard.steps.hidden = !enabled || allowed;
+  keyboard.toggle.textContent = enabled ? keyboardText.turnOff : keyboardText.turnOn;
+  keyboard.toggle.classList.toggle('secondary', enabled);
+  keyboard.toggle.disabled = keyboardBusy || (!enabled && !keyboard.consent.checked);
+}
+
+async function loadKeyboard() {
+  try {
+    keyboardStatus = await window.__TAURI__.core.invoke('keyboard_control_status');
+    renderKeyboard();
+  } catch {
+    // Only macOS builds with keyboard control expose this command.
+  }
+}
+
+keyboard.consent.addEventListener('change', renderKeyboard);
+keyboard.toggle.addEventListener('click', async () => {
+  if (!keyboardStatus) return;
+  const enabled = !keyboardStatus.enabled;
+  if (enabled && !keyboard.consent.checked) return;
+  keyboardBusy = true;
+  keyboard.feedback.textContent = '';
+  renderKeyboard();
+  try {
+    keyboardStatus = await window.__TAURI__.core.invoke('set_keyboard_control', { enabled });
+    if (!keyboardStatus.enabled) keyboard.consent.checked = false;
+  } catch (error) {
+    keyboard.feedback.textContent = typeof error === 'string' ? error : keyboardText.error;
+  } finally {
+    keyboardBusy = false;
+    renderKeyboard();
+  }
+});
+window.addEventListener('focus', loadKeyboard);
+loadKeyboard();

@@ -27,14 +27,25 @@ export function usesKeyboard(tile) {
   return Boolean(tile?.steps?.some((step) => KEYBOARD_ACTIONS.has(step?.action?.id)));
 }
 
-/** True only when a macOS agent reports post_event === false; a missing field means unknown and never blocks. */
+/**
+ * Why a macOS target can't receive Deck keystrokes: 'disabled' (Mac-local switch off) or
+ * 'permission' (macOS hasn't granted PostEvent). Missing fields mean unknown and never block.
+ */
+export function keyboardBlockReason(target) {
+  if (target?.os !== 'macos') return null;
+  const permissions = target.snapshot?.permissions;
+  if (permissions?.keyboard_control_enabled === false) return 'disabled';
+  if (permissions?.post_event === false) return 'permission';
+  return null;
+}
+
 export function keyboardBlocked(target) {
-  return target?.os === 'macos' && target.snapshot?.permissions?.post_event === false;
+  return keyboardBlockReason(target) !== null;
 }
 
 /** Reported macOS privacy permissions as [key, granted] pairs, skipping unknown values. */
 export function reportedPermissions(device) {
   const permissions = device?.os === 'macos' ? device.snapshot?.permissions : null;
-  return ['post_event', 'screen_recording'].filter((key) => typeof permissions?.[key] === 'boolean')
+  return ['keyboard_control_enabled', 'post_event', 'screen_recording'].filter((key) => typeof permissions?.[key] === 'boolean')
     .map((key) => [key, permissions[key]]);
 }

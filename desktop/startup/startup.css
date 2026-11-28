@@ -20,3 +20,28 @@ input[type="radio"] { accent-color: #0065d1; }
 .connection input { margin-bottom: .5rem; box-sizing: border-box; width: 100%; border: 1px solid GrayText; border-radius: 8px; padding: 10px; background: Canvas; color: CanvasText; font: inherit; }
 .feedback { margin: .75rem 0; color: #b53c3c; }
 @media (prefers-color-scheme: dark) { .feedback { color: #ff9999; } }
+body:has(.keyboard:not([hidden])) { place-items: start center; }
+.keyboard { margin-top: 1.5rem; padding-top: 1.25rem; border-top: 1px solid color-mix(in srgb, CanvasText 15%, Canvas); }
+h2 { margin: 0 0 .35rem; font-size: 1.2rem; }
+.keyboard > p { margin: 0 0 .75rem; }
+.keyboard-status { display: grid; gap: .35rem; margin: 0 0 1rem; }
+.keyboard-status div { display: flex; justify-content: space-between; gap: 1rem; }
+.keyboard-status dt { color: GrayText; }
+.keyboard-status dd { margin: 0; font-weight: 650; }
+.keyboard-status dd[data-state="on"] { color: #1f8a4c; }
+.keyboard-status dd[data-state="off"] { color: #a85b00; }
+.keyboard-warning { margin: 0 0 1rem; padding: .85rem 1rem; border-radius: 12px; border: 1px solid color-mix(in srgb, #d97706 45%, Canvas);
+  background: color-mix(in srgb, #f59e0b 10%, Canvas); }
+.keyboard-warning[hidden], .keyboard-steps[hidden] { display: none; }
+.keyboard-warning strong { display: block; margin-bottom: .4rem; }
+.keyboard-warning ul, .keyboard-steps { margin: 0; padding-left: 1.2rem; line-height: 1.55; }
+.keyboard-warning li + li, .keyboard-steps li + li { margin-top: .35rem; }
+.keyboard-consent { display: flex; align-items: flex-start; gap: .5rem; margin-top: .8rem; font-weight: 650; cursor: pointer; }
+.keyboard-consent input { margin-top: .25rem; accent-color: #0065d1; }
+.keyboard-steps { margin-bottom: 1rem; }
+.keyboard .feedback:empty { display: none; }
+.keyboard-note { margin-top: .9rem; font-size: .85rem; }
+@media (prefers-color-scheme: dark) {
+  .keyboard-status dd[data-state="on"] { color: #5fd68f; }
+  .keyboard-status dd[data-state="off"] { color: #ffb454; }
+}

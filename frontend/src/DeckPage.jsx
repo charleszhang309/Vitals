@@ -14,7 +14,7 @@ import { freshTile, SceneEditor, TileEditor } from './DeckEditor.jsx';
 import { KeyIcon, labelFor, LiveReadout, tileState } from './deckTiles.jsx';
 import DeckProfiles from './DeckProfiles.jsx';
 import { deckActionTile, deckSlots, fitsDeckGrid, grids } from './deckLayout.js';
-import { deckTarget, HUB_DEVICE_ID, keyboardBlocked, usesKeyboard } from './controlDevice.js';
+import { deckTarget, HUB_DEVICE_ID, keyboardBlockReason, usesKeyboard } from './controlDevice.js';
 import DeckPlugins from './DeckPlugins.jsx';
 import DeckTouchStrip, { useDeckFaders } from './DeckTouchStrip.jsx';
 import ScreenshotControl from './ScreenshotControl.jsx';
@@ -23,7 +23,14 @@ import './deck.css';
 
 const root = '/api/deck';
 const canceledAction = '目标或布局已更改，操作已取消。请重新选择按键。';
-const keyboardPermissionMessage = 'Mac 尚未允许 Vitals 发送按键，请在这台 Mac 的 Vitals 中授予键盘控制权限后重试';
+const keyboardMessages = {
+  disabled: '这台 Mac 未开启 Deck 键盘控制，请在这台 Mac 的 Vitals 中开启',
+  permission: 'Mac 尚未允许 Vitals 发送按键，请在这台 Mac 的 Vitals 中授予键盘控制权限后重试',
+};
+const keyboardNotices = {
+  disabled: '{p1} 未开启 Deck 键盘控制，快捷键类按键暂不可用。',
+  permission: '{p1} 尚未授予键盘控制权限，快捷键类按键暂不可用。',
+};
 
 function selectedScene(layout, id) {
   return layout?.scenes.find((item) => item.id === id) ?? layout?.scenes.find((item) => !item.folder);
@@ -77,7 +84,8 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
   const profilesSupported = typeof saved?.device === 'string';
   const layoutReady = !profilesSupported || saved.device === target.device_id;
   const canRun = !target.statusUnknown && layoutReady;
-  const keysBlocked = keyboardBlocked(target);
+  const blockReason = keyboardBlockReason(target);
+  const keysBlocked = blockReason !== null;
   const [announcedRevision, setAnnouncedRevision] = useState(-1);
   const [draft, setDraft] = useState(null);
   const [entry, setEntry] = useState(null);
@@ -592,7 +600,7 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
       </header>}
       {target.statusUnknown && <p className="feedback" role="status">{t('暂时无法确认 {p1} 的状态，设备操作已暂停。', { p1: target.name })}</p>}
       {keysBlocked && !(zen && !editing) && <p className="feedback deck-permission-notice" role="status" data-tone="warm">
-        {t('{p1} 尚未授予键盘控制权限，快捷键类按键暂不可用。', { p1: target.name })}</p>}
+        {t(keyboardNotices[blockReason], { p1: target.name })}</p>}
       {scene ? <>
         {draft && <SceneEditor scene={scene} set={updateScene} add={addScene} remove={removeScene}
           canAdd={draft.scenes.length < 16} canRemove={scene.folder || draft.scenes.filter((item) => !item.folder).length > 1}
@@ -619,7 +627,7 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
                   const rich = Boolean(state.readings) || undefined;
                   const hasLed = tile && (tile.kind === 'toggle' || Boolean(tile.feedback));
                   const blocked = !editing && keysBlocked && usesKeyboard(tile);
-                  const title = blocked ? `${label} · ${t(keyboardPermissionMessage)}` : label;
+                  const title = blocked ? `${label} · ${t(keyboardMessages[blockReason])}` : label;
                   const content = <>
                     {blocked ? <span className="deck-key-led" data-tone="warm" data-permission="blocked" aria-hidden="true" />
                       : hasLed && <span className="deck-key-led" data-active={Boolean(state.active)} aria-hidden="true" />}

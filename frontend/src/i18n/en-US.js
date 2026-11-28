@@ -945,7 +945,10 @@ export default {
   "已允许": "Allowed",
   "未允许": "Not allowed",
   "系统权限": "System permissions",
-  "请在这台 Mac 的 Vitals 菜单中选择「授予键盘控制权限…」": "On that Mac, choose \"Allow Keyboard Control…\" from the Vitals menu.",
-  "授予键盘控制权限…": "Allow Keyboard Control…",
-  "无法打开键盘控制授权。": "Couldn't open the keyboard control prompt.",
+  "Deck 键盘控制": "Deck keyboard control",
+  "按键权限": "Keystroke permission",
+  "已开启": "On",
+  "已关闭": "Off",
+  "在这台 Mac 的 Vitals 菜单中开启「Deck 键盘控制」": "On that Mac, turn on \"Deck Keyboard Control\" in the Vitals menu.",
+  "在这台 Mac 的 Vitals 桌面设置中查看授权步骤": "On that Mac, open Vitals desktop settings for the permission steps.",
 };

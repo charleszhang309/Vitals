@@ -23,5 +23,30 @@
     <p id="feedback" class="feedback" role="alert"></p>
     <button id="save" type="submit" disabled>Save and apply</button>
   </form>
+  <section id="keyboard" class="keyboard" aria-labelledby="keyboard-heading" hidden>
+    <h2 id="keyboard-heading">Deck keyboard control</h2>
+    <p id="keyboard-summary">Let Vitals Deck on your hub press keys on this Mac: Spotlight, Show Desktop, custom hotkeys and text.</p>
+    <dl class="keyboard-status">
+      <div><dt id="kb-switch-label">On this Mac</dt><dd id="kb-switch" data-state="off">Off</dd></div>
+      <div><dt id="kb-permission-label">macOS permission</dt><dd id="kb-permission" data-state="off">Not allowed</dd></div>
+    </dl>
+    <div id="kb-warning" class="keyboard-warning" role="note">
+      <strong id="kb-warning-title">Read this before turning it on</strong>
+      <ul>
+        <li id="kb-risk-grant">macOS only allows this through System &amp; App Protection Override. That grant lets Vitals read, change and export all your data, browse as you, see everything you type and control your Mac.</li>
+        <li id="kb-risk-remote">Vitals presses keys sent from your hub. A compromised device on your network could use this to control this Mac.</li>
+        <li id="kb-risk-network">Use Tailscale Serve, never Funnel. Limit Tailscale access to your own devices and never share the pairing token.</li>
+      </ul>
+      <label class="keyboard-consent"><input id="kb-consent" type="checkbox"> <span id="kb-consent-label">I understand the risks and want to turn this on</span></label>
+    </div>
+    <ol id="kb-steps" class="keyboard-steps" hidden>
+      <li id="kb-step-1">Open System Settings, then Privacy &amp; Security, then System &amp; App Protection Override.</li>
+      <li id="kb-step-2">Add or select Vitals, review every item, then choose Allow.</li>
+      <li id="kb-step-3">Come back to this window. The status updates automatically.</li>
+    </ol>
+    <p id="kb-feedback" class="feedback" role="alert"></p>
+    <button id="kb-toggle" type="button" disabled>Turn on keyboard control</button>
+    <p id="kb-revoke" class="keyboard-note">To revoke, turn this off and remove Vitals from System &amp; App Protection Override. Each key sent is logged to ~/Library/Logs/vitals-input.log (text is logged by length only).</p>
+  </section>
 </main>
 </html>

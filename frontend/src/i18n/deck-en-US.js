@@ -180,5 +180,6 @@ export default {
   '当前目标主机不支持此预设': "The current target host doesn't support this preset.",
   '{p1}（需要更新服务）': '{p1} (service update required)',
   '系统概览建议使用宽键 2×1': 'System Overview works best as a 2×1 wide key.',
+  '{p1} 未开启 Deck 键盘控制，快捷键类按键暂不可用。': "{p1} has Deck keyboard control turned off, so shortcut keys won't work.",
   '{p1} 尚未授予键盘控制权限，快捷键类按键暂不可用。': "{p1} hasn't granted keyboard control yet, so shortcut keys won't work.",
 };
