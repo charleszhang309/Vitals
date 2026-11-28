@@ -2,8 +2,10 @@
 
 import ctypes
 from io import BytesIO
+import json
 from pathlib import Path
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 
 from PIL import Image, features
@@ -37,14 +39,37 @@ def compress_screen(image):
     raise RuntimeError("截图超过大小限制")
 
 
-def screen_recording_allowed():
+def _screen_capture_function(name):
     graphics = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
-    preflight = getattr(graphics, "CGPreflightScreenCaptureAccess", None)
+    function = getattr(graphics, name, None)
+    if function is not None:
+        function.argtypes = ()
+        function.restype = ctypes.c_bool
+    return function
+
+
+def screen_recording_allowed():
+    preflight = _screen_capture_function("CGPreflightScreenCaptureAccess")
     if preflight is None:
         return True
-    preflight.argtypes = ()
-    preflight.restype = ctypes.c_bool
     return preflight()
+
+
+def request_screen_capture_access():
+    if screen_recording_allowed():
+        return True
+    request = _screen_capture_function("CGRequestScreenCaptureAccess")
+    return request is not None and request()
+
+
+def permission_main():
+    if sys.argv[1:] == ["--screen-capture-status"]:
+        allowed = screen_recording_allowed()
+    elif sys.argv[1:] == ["--request-screen-capture"]:
+        allowed = request_screen_capture_access()
+    else:
+        raise SystemExit("Expected a screen capture permission operation")
+    print(json.dumps({"allowed": allowed}))
 
 
 def capture_mac():
@@ -63,3 +88,7 @@ def capture_mac():
             path.unlink()
             with Image.open(source, formats=["JPEG"]) as image:
                 return compress_screen(image)
+
+
+if __name__ == "__main__":
+    permission_main()

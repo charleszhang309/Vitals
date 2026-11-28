@@ -4,6 +4,8 @@
 
 Mac-local keyboard consent and redacted dispatch auditing. The Hub now validates its own MagicDNS name and rate-limits Deck runs and agent queues.
 
+macOS desktop settings can check and request Screen Recording access. Ad-hoc builds need a fresh grant after each update. If an old grant still appears enabled, quit Vitals, run `tccutil reset ScreenCapture org.vitals.desktop`, and request access in desktop settings after reopening Vitals.
+
 ### macOS keyboard control (advanced, opt-in)
 
 Deck keyboard control starts **off** on each Mac. Only that Mac's Vitals tray or bundled desktop settings can change it. The switch controls Deck shortcuts, presets and text snippets. Opening URLs, keeping the Mac awake and copying to the clipboard work independently.

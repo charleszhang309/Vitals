@@ -111,6 +111,12 @@ pub struct Hub {
     starting: Option<(String, Instant)>,
 }
 
+#[cfg(target_os = "macos")]
+#[derive(serde::Deserialize, serde::Serialize)]
+pub struct ScreenCaptureStatus {
+    allowed: bool,
+}
+
 impl Hub {
     pub fn new(app: &AppHandle) -> Result<Self, Box<dyn std::error::Error>> {
         let parent = std::env::current_exe()?.parent().unwrap().to_owned();
@@ -229,6 +235,33 @@ impl Hub {
             .stderr(Stdio::from(log))
             .env("PYTHONUTF8", "1");
         Ok(command)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn screen_capture_permission(&self, request: bool) -> io::Result<ScreenCaptureStatus> {
+        let operation = if request {
+            "--request-screen-capture"
+        } else {
+            "--screen-capture-status"
+        };
+        // Use the same executable and launch path as the agent that takes screenshots.
+        let output = self
+            .command(
+                &self.home,
+                "desktop-screen-permission.log",
+                "mac_agent.screenshot",
+                &[],
+            )?
+            .arg(operation)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .output()?;
+        if !output.status.success() {
+            return Err(io::Error::other(
+                "Vitals sidecar could not read screen capture access",
+            ));
+        }
+        serde_json::from_slice(&output.stdout).map_err(Into::into)
     }
 
     fn spawn(&self, instance: &str) -> io::Result<Child> {

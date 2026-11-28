@@ -134,6 +134,43 @@ fn set_keyboard_control(
     apply_keyboard(window.app_handle(), enabled)
 }
 
+#[cfg(target_os = "macos")]
+async fn desktop_screen_capture_permission(
+    window: WebviewWindow,
+    request: bool,
+) -> Result<service::ScreenCaptureStatus, &'static str> {
+    require_bundled_page(&window, SETTINGS_WINDOW, "/settings.html")?;
+    let app = window.app_handle().clone();
+    let error = desktop_language(&app).choose(
+        "Could not check screen recording permission.",
+        "无法检查录屏权限。",
+    );
+    tauri::async_runtime::spawn_blocking(move || {
+        Hub::new(&app)
+            .map_err(|_| error)?
+            .screen_capture_permission(request)
+            .map_err(|_| error)
+    })
+    .await
+    .map_err(|_| error)?
+}
+
+#[cfg(target_os = "macos")]
+#[tauri::command]
+async fn screen_capture_status(
+    window: WebviewWindow,
+) -> Result<service::ScreenCaptureStatus, &'static str> {
+    desktop_screen_capture_permission(window, false).await
+}
+
+#[cfg(target_os = "macos")]
+#[tauri::command]
+async fn request_screen_capture(
+    window: WebviewWindow,
+) -> Result<service::ScreenCaptureStatus, &'static str> {
+    desktop_screen_capture_permission(window, true).await
+}
+
 #[tauri::command]
 fn read_desktop_settings(
     window: WebviewWindow,
@@ -1101,6 +1138,10 @@ fn main() {
             keyboard_control_status,
             #[cfg(target_os = "macos")]
             set_keyboard_control,
+            #[cfg(target_os = "macos")]
+            screen_capture_status,
+            #[cfg(target_os = "macos")]
+            request_screen_capture,
             read_desktop_settings,
             save_desktop_settings,
             desktop_window_action,
@@ -1155,7 +1196,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn keyboard_commands_are_only_granted_to_the_bundled_settings_window() {
+    fn mac_permission_commands_are_only_granted_to_the_bundled_settings_window() {
         let cap: serde_json::Value =
             serde_json::from_str(include_str!("../capabilities/desktop-settings.json")).unwrap();
         assert_eq!(cap["local"], true);
@@ -1163,7 +1204,12 @@ mod tests {
         assert_eq!(cap["windows"], serde_json::json!(["desktop-settings"]));
         let desktop = include_str!("../permissions/startup.toml");
         let dashboard = include_str!("../permissions/desktop-preferences.toml");
-        for command in ["keyboard_control_status", "set_keyboard_control"] {
+        for command in [
+            "keyboard_control_status",
+            "set_keyboard_control",
+            "screen_capture_status",
+            "request_screen_capture",
+        ] {
             assert!(desktop
                 .split("allow-manage-desktop-settings")
                 .last()
