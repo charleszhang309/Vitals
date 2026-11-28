@@ -266,19 +266,20 @@ def tailscale_candidates():
     return (found,) if found else ()
 
 
-def run_tailscale(exe, *args):
+def run_tailscale(exe, *args, timeout=None):
     macos = sys.platform == "darwin"
     # Finder launches the sidecar without shell indicators. The bundled CLI
     # otherwise starts the GUI and may return an error as stdout with exit 0.
     env = {**os.environ, "TAILSCALE_BE_CLI": "1"} if macos else None
     read_only = args in {("status", "--json"), ("serve", "status", "--json")}
     return subprocess.run([exe, *args], capture_output=True, stdin=subprocess.DEVNULL,
-                          text=True, encoding="utf-8", errors="replace", env=env, timeout=5 if macos and read_only else 15,
+                          text=True, encoding="utf-8", errors="replace", env=env,
+                          timeout=timeout if timeout is not None else (5 if macos and read_only else 15),
                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
 
-def tailscale_json(exe, *args):
-    result = run_tailscale(exe, *args)
+def tailscale_json(exe, *args, **options):
+    result = run_tailscale(exe, *args, **options)
     if result.returncode != 0:
         raise OSError("Tailscale command failed")
     document = json.loads(result.stdout)

@@ -99,17 +99,30 @@ def http_origin(value: str) -> tuple[str, str, int] | None:
 
 
 def tailnet_dnsname():
-    for exe in tailscale_candidates():
+    deadline = monotonic() + 3
+    reason = "Tailscale CLI not found"
+    try:
+        candidates = tailscale_candidates()
+    except OSError as error:
+        raise RuntimeError(f"Tailscale CLI discovery failed ({type(error).__name__})") from None
+    for exe in candidates:
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise RuntimeError("Tailscale status timed out")
         try:
-            status = tailscale_json(exe, "status", "--json")
+            status = tailscale_json(exe, "status", "--json", timeout=min(3, remaining))
+            if status.get("BackendState") != "Running":
+                reason = "Tailscale is not running"
+                continue
             name = (status.get("Self") or {}).get("DNSName")
-            if status.get("BackendState") == "Running" and isinstance(name, str):
+            if isinstance(name, str):
                 name = name.lower().rstrip(".")
                 if re.fullmatch(r"[a-z0-9-]+\.[a-z0-9-]+\.ts\.net", name):
                     return name
-        except (AttributeError, *TAILSCALE_ERRORS):
-            continue
-    return ""
+            reason = "Tailscale status has no valid MagicDNS name"
+        except (AttributeError, *TAILSCALE_ERRORS) as error:
+            reason = f"Tailscale status failed ({type(error).__name__})"
+    raise RuntimeError(reason)
 
 
 def trusted_host(value: str, dnsname: str = "") -> bool:
@@ -136,7 +149,30 @@ class PrivateNetwork:
         self.app = app
         self.dnsname = ""
         self.dns_expires = 0
-        self.dns_lock = asyncio.Lock()
+        self.dns_task = None
+        self.dns_error = None
+
+    async def refresh_dns(self):
+        try:
+            name = await asyncio.to_thread(tailnet_dnsname)
+            if not name:
+                raise RuntimeError("Tailscale returned no MagicDNS name")
+        except RuntimeError as error:
+            reason = str(error)
+            if reason != self.dns_error:
+                logger.warning("MagicDNS lookup: %s", reason)
+            self.dns_error = reason
+            self.dns_expires = monotonic() + 15
+        else:
+            if self.dns_error is not None:
+                logger.info("MagicDNS lookup recovered")
+            self.dns_error = None
+            self.dnsname = name
+            self.dns_expires = monotonic() + 60
+
+    def schedule_dns_refresh(self):
+        if monotonic() >= self.dns_expires and (self.dns_task is None or self.dns_task.done()):
+            self.dns_task = asyncio.create_task(self.refresh_dns(), name="magicdns")
 
     async def accepts_host(self, host):
         if trusted_host(host):
@@ -144,14 +180,19 @@ class PrivateNetwork:
         origin = http_origin("http://" + host)
         if not origin or not re.fullmatch(r"[a-z0-9-]+(?:\.[a-z0-9-]+\.ts\.net)?\.?", origin[1]):
             return False
-        async with self.dns_lock:
-            if monotonic() >= self.dns_expires:
-                self.dnsname = await asyncio.to_thread(tailnet_dnsname)
-                self.dns_expires = monotonic() + (60 if self.dnsname else 15)
+        self.schedule_dns_refresh()
         return trusted_host(host, self.dnsname)
 
     async def __call__(self, scope, receive, send):
         scope_type = scope["type"]
+        if scope_type == "lifespan":
+            self.schedule_dns_refresh()
+            try:
+                await self.app(scope, receive, send)
+            finally:
+                self.dns_task.cancel()
+                await asyncio.gather(self.dns_task, return_exceptions=True)
+            return
         if scope_type not in {"http", "websocket"}:
             await self.app(scope, receive, send)
             return
@@ -177,6 +218,14 @@ class PrivateNetwork:
             secure = scope.get("scheme") in {"https", "wss"}
             if ipaddress.ip_address(peer[0]).is_loopback and headers.get("x-forwarded-proto") == "https":
                 secure = True
+                # Serve supplies the peer in X-Forwarded-For. Only use it for
+                # quota accounting on the locally verified Serve hostname.
+                if self.dnsname and http_origin(f"https://{host}")[1].rstrip(".") == self.dnsname:
+                    forwarded = headers.getlist("x-forwarded-for")
+                    if forwarded:
+                        address = forwarded[-1].rsplit(",", 1)[-1].strip()
+                        if local_address(address):
+                            scope["vitals.client_ip"] = str(ipaddress.ip_address(address))
             scheme = "https" if secure else "http"
             origins = headers.getlist("origin")
             allowed = headers.get("sec-fetch-site") != "cross-site" and (

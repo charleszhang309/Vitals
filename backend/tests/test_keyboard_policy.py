@@ -1,6 +1,7 @@
 import asyncio
 from datetime import datetime, timezone
 import json
+from threading import Event
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -65,7 +66,7 @@ def test_hub_rejects_before_enqueue(permissions, reason):
         assert registry.enqueue("mac", command)["status"] == "queued"
 
 
-def test_burst_limits_include_completed_agent_commands_and_deck(monkeypatch):
+def test_burst_limit_includes_completed_agent_commands(monkeypatch):
     now = [100.]
     monkeypatch.setattr(agents, "monotonic", lambda: now[0])
     registry = agents.AgentRegistry()
@@ -79,22 +80,50 @@ def test_burst_limits_include_completed_agent_commands_and_deck(monkeypatch):
     assert exc.value.status_code == 429
     now[0] += 1
     registry.enqueue("mac", cmd)
+
+
+def test_deck_limits_macro_starts_per_ip_and_target(monkeypatch):
+    now = [100.]
     monkeypatch.setattr(deck, "monotonic", lambda: now[0])
     app = FastAPI()
     app.state.media_client = None
     store, actions = Mock(), Mock()
     store.read.return_value = {"revision": 0, "layout": deck.Layout.model_validate(
-        {"scenes": [{"id": "test", "title": "Test", "tiles": [{"steps": [{"action": {"id": "mute"}}]}]}]})}
+        {"scenes": [{"id": "test", "title": "Test", "tiles": [{"steps": [{"action": {"id": "mute"}}] * 8}]}]})}
     actions.invoke = AsyncMock(return_value={})
     app.include_router(deck.deck_router(store, actions))
-    client = TestClient(app)
-    def run():
-        return client.post("/api/deck/run", json={"revision": 0, "scene": "test", "slot": 0})
-    for _ in range(30):
+    first = TestClient(app, client=("127.0.0.1", 101))
+    other = TestClient(app, client=("127.0.0.2", 102))
+    def run(client=first, **fields):
+        return client.post("/api/deck/run", json={"revision": 0, "scene": "test", "slot": 0, **fields})
+    for _ in range(56):
         assert run().is_success
-    assert run().status_code == 429
+    for _ in range(4):
+        for step in range(8):
+            assert run(step=step).is_success
+    assert run(step=0).status_code == run(step=7).status_code == 429
+    assert run(other).is_success
+    assert run(target="mac").is_success
     now[0] += 1
     assert run().is_success
+
+    assert run(step=0).is_success
+    for _ in range(58):
+        assert run(step=7).is_success  # Orphaned steps consume admission.
+    assert run(step=2).status_code == 429
+    now[0] += 76
+    for _ in range(60):
+        assert run(step=7).is_success
+    assert run(step=1).status_code == 429  # Expired continuation.
+
+    now[0] += 1
+    for _ in range(58):
+        assert run().is_success
+    # Two tabs on the same device can start the same tile independently.
+    for step in range(8):
+        assert run(step=step).is_success
+        assert run(step=step).is_success
+    assert run(step=1).status_code == 429
 
 
 def test_host_origin_and_cors_guard(monkeypatch):
@@ -102,6 +131,7 @@ def test_host_origin_and_cors_guard(monkeypatch):
     async def check():
         downstream = AsyncMock()
         guard = main.PrivateNetwork(downstream)
+        await guard.refresh_dns()
         for host, origin, extras, accepts in [
             ("hub.fixture.ts.net", "https://hub.fixture.ts.net", [], True),
             ("random.other.ts.net", "https://random.other.ts.net", [], False),
@@ -122,3 +152,88 @@ def test_host_origin_and_cors_guard(monkeypatch):
                 if not accepts and protocol == "http":
                     assert not any(k == b"access-control-allow-origin" for k,v in send.await_args_list[0].args[0]["headers"])
     asyncio.run(check())
+
+
+def test_magicdns_refresh_is_single_nonblocking_and_keeps_good_name(monkeypatch, caplog):
+    now = [100.]
+    release = Event()
+    name = "hub.fixture.ts.net"
+    def delayed_lookup():
+        assert release.wait(timeout=2)
+        return name
+    lookup = Mock(side_effect=delayed_lookup)
+    monkeypatch.setattr(main, "monotonic", lambda: now[0])
+    monkeypatch.setattr(main, "tailnet_dnsname", lookup)
+    caplog.set_level("INFO", logger="backend.main")
+
+    async def check():
+        guard = main.PrivateNetwork(AsyncMock())
+        try:
+            accepted = await asyncio.wait_for(asyncio.gather(*(
+                guard.accepts_host(host) for host in [name, "foreign.fixture.ts.net"] * 8
+            )), 1)
+            assert not any(accepted)
+        finally:
+            release.set()
+        await guard.dns_task
+        assert lookup.call_count == 1 and await guard.accepts_host(name)
+
+        lookup.side_effect = RuntimeError("Tailscale CLI not found")
+        for now[0] in (160, 175):
+            assert await guard.accepts_host(name)
+            await guard.dns_task
+            assert guard.dnsname == name
+        assert lookup.call_count == 3
+        assert caplog.text.count("Tailscale CLI not found") == 1
+        now[0] = 189
+        assert not await guard.accepts_host("foreign.fixture.ts.net")
+        assert lookup.call_count == 3
+        now[0] = 190
+        lookup.side_effect = None
+        lookup.return_value = "renamed.fixture.ts.net"
+        assert await guard.accepts_host(name)
+        await guard.dns_task
+        assert not await guard.accepts_host(name)
+        assert await guard.accepts_host(lookup.return_value)
+        assert caplog.text.count("lookup recovered") == 1
+    asyncio.run(check())
+
+
+def test_magicdns_cli_timeout_budget(monkeypatch):
+    clock = iter([0, 0, 2.5])
+    query = Mock(side_effect=[OSError(), {"Self": {"DNSName": "hub.fixture.ts.net."}, "BackendState": "Running"}])
+    monkeypatch.setattr(main, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(main, "tailscale_candidates", lambda: ["first", "second"])
+    monkeypatch.setattr(main, "tailscale_json", query)
+    assert main.tailnet_dnsname() == "hub.fixture.ts.net"
+    assert [call.kwargs["timeout"] for call in query.call_args_list] == [3, .5]
+
+
+def test_serve_rate_identity_uses_last_peer_only_on_verified_local_proxy(monkeypatch):
+    name = "hub.fixture.ts.net"
+    monkeypatch.setattr(main, "tailnet_dnsname", lambda: name)
+    async def check():
+        downstream = AsyncMock()
+        guard = main.PrivateNetwork(downstream)
+        await guard.refresh_dns()
+        for peer, host, identity in [("127.0.0.1", name, "100.64.0.2"),
+                                     ("100.64.0.1", name, None), ("127.0.0.1", "localhost", None)]:
+            scope = {"type": "http", "path": "/api/deck/run", "client": (peer, 123),
+                     "headers": [(b"host", host.encode()), (b"x-forwarded-proto", b"https"),
+                                 (b"x-forwarded-for", b"100.64.0.1, 100.64.0.2")]}
+            await guard(scope, AsyncMock(), AsyncMock())
+            assert scope.get("vitals.client_ip") == identity
+        assert downstream.await_count == 3
+    asyncio.run(check())
+
+
+def test_admitted_deck_command_waits_for_agent_capacity_without_double_dispatch(monkeypatch):
+    from backend.deck_actions import DeckActions
+
+    actions = Mock()
+    actions.agents.enqueue.side_effect = [HTTPException(429, headers={"Retry-After": "1"}), {"id": "sent"}]
+    delay = AsyncMock()
+    monkeypatch.setattr(asyncio, "sleep", delay)
+    asyncio.run(DeckActions.remote(actions, "mac", object(), wait=False))
+    delay.assert_awaited_once_with(1)
+    assert actions.agents.enqueue.call_count == 2

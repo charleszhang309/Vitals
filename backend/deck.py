@@ -1,6 +1,7 @@
 """Device Deck profiles, their global revision, and runtime API."""
 
 import asyncio
+from collections import deque
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, HTTPException, Request, Response
@@ -284,7 +285,36 @@ class DeckStore:
 def deck_router(store: DeckStore, actions: DeckActions):
     router = APIRouter(prefix="/api/deck", tags=["deck"])
     executing = set()
-    run_rate = BurstLimit(30)
+    # All mutations happen on the router's event loop, without intervening awaits.
+    run_rates = {}
+    continuations = {}
+    next_sweep = 0
+
+    def admit(payload, client_ip):
+        nonlocal next_sweep
+        now = monotonic()
+        if now >= next_sweep:
+            for key, rate in list(run_rates.items()):
+                if not rate.timestamps or rate.timestamps[-1] <= now - 1:
+                    del run_rates[key]
+            for key, deadlines in list(continuations.items()):
+                while deadlines and deadlines[0] <= now:
+                    deadlines.popleft()
+                if not deadlines:
+                    del continuations[key]
+            next_sweep = now + 1
+        client = (client_ip, payload.target)
+        key = (*client, payload.scene, payload.slot, payload.revision)
+        if deadlines := continuations.get((*key, payload.step)):
+            while deadlines:
+                if deadlines.popleft() > now:
+                    return key, True
+        if client not in run_rates:
+            run_rates[client] = BurstLimit(60)
+        run_rates[client].take(now)
+        # A standalone indexed step stays compatible, but cannot grant further
+        # exemptions. Only a successful start or ordered continuation may do so.
+        return key, payload.step == 0
 
     def current(revision, device):
         loaded = store.read(device)
@@ -339,9 +369,10 @@ def deck_router(store: DeckStore, actions: DeckActions):
     @router.post("/run")
     async def run(payload: Run, request: Request):
         actions.target(payload.target)
-        run_rate.take(monotonic())
         if payload.target in executing:
             raise HTTPException(409, "该设备正在执行 Deck 动作")
+        client_ip = request.scope.get("vitals.client_ip") or (request.client.host if request.client else "local")
+        key, admitted_macro = admit(payload, client_ip)
         executing.add(payload.target)
         try:
             loaded = await asyncio.to_thread(current, payload.revision, payload.target)
@@ -362,6 +393,10 @@ def deck_router(store: DeckStore, actions: DeckActions):
                 result = await execute_macro(steps, invoke)
             except (ValueError, OSError, RuntimeError) as error:
                 raise HTTPException(409, str(error) if type(error) in {ValueError, RuntimeError} else "Deck 动作执行失败") from None
+            if admitted_macro and payload.step + 1 < len(tile.steps):
+                # The client can wait for a UI effect (e.g. Screen Peek) before
+                # sending the next step. Match its 75-second request deadline.
+                continuations.setdefault((*key, payload.step + 1), deque()).append(monotonic() + 75)
             return {"results": result}
         finally:
             executing.discard(payload.target)

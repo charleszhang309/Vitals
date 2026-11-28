@@ -102,6 +102,8 @@ tailscale serve --bg 3993
 tailscale serve status
 ```
 
+Open the full HTTPS address printed by Serve, such as `https://<host>.<tailnet>.ts.net/`. Tailscale issues its TLS certificate for the full name. The short MagicDNS name works with plain HTTP, for example `http://<host>:3993/` when the Hub listens on the tailnet interface. [Tailscale HTTPS certificates](https://tailscale.com/docs/how-to/set-up-https-certificates)
+
 </details>
 
 ---

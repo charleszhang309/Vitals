@@ -102,6 +102,8 @@ tailscale serve --bg 3993
 tailscale serve status
 ```
 
+请打开 Serve 输出的完整 HTTPS 地址，例如 `https://<host>.<tailnet>.ts.net/`。Tailscale 的 TLS 证书覆盖完整域名。MagicDNS 短名仅适用于 HTTP，例如主中心监听 Tailscale 网卡时可用 `http://<host>:3993/`。[Tailscale HTTPS 证书说明](https://tailscale.com/docs/how-to/set-up-https-certificates)
+
 </details>
 
 ---

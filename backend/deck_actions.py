@@ -203,10 +203,23 @@ class DeckActions:
             prefix = "input_" if key.startswith("input_") else ""
             command = (VolumeCommand(action=prefix + "volume_set", payload={"percent": value})
                        if key.endswith("percent") else MuteCommand(action=prefix + "volume_mute", payload={"muted": value}))
-            await self.remote(target, command)
+            await self.remote(target, command, pace=False)
 
-    async def remote(self, target, command, *, wait=True):
-        receipt = self.agents.enqueue(target, command)
+    async def remote(self, target, command, *, wait=True, pace=True):
+        # Only retry admission. After enqueue succeeds the command may already
+        # be executing, so retrying its dispatch could perform it twice.
+        try:
+            async with asyncio.timeout(6):
+                while True:
+                    try:
+                        receipt = self.agents.enqueue(target, command)
+                        break
+                    except HTTPException as error:
+                        if error.status_code != 429 or not pace:
+                            raise
+                        await asyncio.sleep(float((error.headers or {}).get("Retry-After", 0.1)))
+        except TimeoutError:
+            raise HTTPException(504, "未收到设备的执行确认") from None
         if not wait:
             return
         identifier = UUID(receipt["id"])

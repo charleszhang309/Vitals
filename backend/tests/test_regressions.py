@@ -275,7 +275,9 @@ class NetworkTests(unittest.IsolatedAsyncioTestCase):
                     else:
                         scope.update(scheme="ws")
                     with patch("backend.main.tailnet_dnsname", return_value=host):
-                        await PrivateNetwork(app)(scope, AsyncMock(), send)
+                        guard = PrivateNetwork(app)
+                        await guard.refresh_dns()
+                        await guard(scope, AsyncMock(), send)
                     if allowed:
                         app.assert_awaited_once()
                         send.assert_not_awaited()
