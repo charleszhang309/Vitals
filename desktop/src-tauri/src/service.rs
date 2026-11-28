@@ -261,7 +261,20 @@ impl Hub {
                 "Vitals sidecar could not read screen capture access",
             ));
         }
-        serde_json::from_slice(&output.stdout).map_err(Into::into)
+        let status: ScreenCaptureStatus = serde_json::from_slice(&output.stdout)?;
+        if request && !status.allowed {
+            // On macOS versions that do not prompt, let the user grant access in System Settings.
+            let open = |url| {
+                Command::new("/usr/bin/open")
+                    .arg(url)
+                    .status()
+                    .is_ok_and(|status| status.success())
+            };
+            if !open("x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_ScreenCapture") {
+                open("x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension");
+            }
+        }
+        Ok(status)
     }
 
     fn spawn(&self, instance: &str) -> io::Result<Child> {

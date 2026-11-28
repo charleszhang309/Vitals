@@ -13,7 +13,7 @@
 
 ## macOS 截图权限
 
-在 Vitals 桌面设置的「屏幕录制」中申请权限，再到「系统设置 → 隐私与安全性 → 屏幕与系统音频录制」允许 Vitals 并重新打开应用。控制页的截图只检查权限。
+在 Vitals 桌面设置的「屏幕录制」中申请权限，再到「系统设置 → 隐私与安全性 → 屏幕与系统音频录制」允许 Vitals 并重新打开应用。若系统没有弹出授权提示，申请按钮会打开该设置页。列表中没有 Vitals 时，可用添加按钮选择 `/Applications/Vitals.app`。控制页的截图只检查权限。
 
 每次更新 ad-hoc 签名版后都需重新授权。如果旧条目显示已开启但截图仍失败，先完全退出 Vitals，运行 `tccutil reset ScreenCapture org.vitals.desktop`，再重新打开 Vitals，从桌面设置申请授权。
 
