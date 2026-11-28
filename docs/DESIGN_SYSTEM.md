@@ -9,7 +9,7 @@ Source of truth for values: `frontend/src/styles.css` (`:root` and `:root[data-t
 Vitals is a calm, instrument-grade control surface. Two materials carry the whole app:
 
 - **Frosted glass** for the everyday app (Overview, Control, Scratchpad, Settings, dialogs). Surfaces are translucent panels with a bright top rim, a soft bottom rim, and a diffuse shadow. Content sits on top of an ambient tinted background or the user's wallpaper.
-- **Studio Glass** for Vitals Deck. The console uses the current light, dark, or wallpaper glass surface, with a recessed key well, tactile keycaps, and a separate Touch Strip for audio and playback.
+- **Acrylic Deck** for Vitals Deck. The Deck is a standalone piece of hardware and does **not** use the app's frosted glass or `--glass-sheen`. It has an aluminium or graphite chassis, a recessed key well, thick translucent acrylic keycaps with real press travel, and a Touch Strip for audio and playback.
 
 Core principles:
 
@@ -32,7 +32,7 @@ Kept, because it already worked well:
 Rebuilt or tightened:
 
 - **Tokens** cover spacing, radius, motion, type scale, accent fills, and focus rings. Shared rules reference these values.
-- **Deck console** uses the shared glass tokens, a sunken well, and a soft rim. The eight key colors apply to glyphs, active fills, and live outlines.
+- **Deck console** uses its own `--deck-*` and `--cap-*` tokens (see "Acrylic Deck"), never `.surface` or `--glass-sheen`. The eight key colors tint the printed glyph, the light bleeding through the acrylic, and the lit fill.
 - **Bento cards:** larger 24px radius, muted small-caps-style titles, a hairline ring on the icon tile, and a little more breathing room.
 - **Reduced motion:** a global `prefers-reduced-motion: reduce` guard now neutralizes every animation and transition, including those in feature CSS files that previously had no guard.
 - **Numerals:** tabular figures are applied by default to every reading class, not only to elements that remembered to add `.numeric`.
@@ -100,13 +100,41 @@ Use the `.surface` class rather than copying this.
 - Every `.surface` and `.app-header` keeps a backdrop blur, and falls back to 88% opacity when `backdrop-filter` is unsupported.
 - Free-floating text that is not on a surface (page headings, `.source-note`) gets its own small glass chip. Any new free-floating text must do the same, or it will be unreadable on a busy image.
 
-### Deck Studio Glass
+### Acrylic Deck (standalone)
 
-| Token | Value | Use |
-|---|---|---|
-| `--surface-rgb`, `--glass-alpha`, `--glass-sheen` | current appearance | The board and Touch Strip use `.surface` |
-| `--deck-accent` | set by `[data-deck-color]` | Key hue, active fill, and live glow |
-| `--shadow-thumb`, `--shadow-accent` | shared shadows | Key and fader relief, active-key glow |
+The Deck has its own visual language and never matches the app's glass cards. Light mode is frosted white acrylic on a pale aluminium chassis (think Stream Deck Neo). Dark mode is smoked translucent acrylic on graphite. **No diagonal sheen anywhere:** every highlight is vertical (lit from above).
+
+All tokens are declared on `.deck-view`, with dark values under `:root[data-theme="dark"] .deck-view`:
+
+| Token | Use |
+|---|---|
+| `--deck-room` | Full-screen background behind the console |
+| `--deck-chassis`, `--deck-chassis-border`, `--deck-chassis-shadow` | Toolbar, board, Touch Strip, and Zen corner |
+| `--deck-well`, `--deck-well-shadow` | Recessed key well and Touch Strip modules |
+| `--deck-control`, `--deck-control-hover` | Toolbar buttons, target picker, and scene track |
+| `--deck-pill`, `--deck-pill-shadow` | Raised scene pill and folder crumb |
+| `--deck-text`, `--deck-muted` | Deck chrome text |
+| `--cap-top`, `--cap-bottom`, `--cap-glow` | Keycap body gradient and top light |
+| `--cap-rim`, `--cap-refract`, `--cap-edge` | Top bevel, inner refraction hairline, and outer edge |
+| `--cap-skirt`, `--cap-depth`, `--cap-drop` | Keycap thickness (hard-offset shadow), travel distance, and drop shadow |
+| `--cap-tint` | How much `--deck-accent` bleeds up through the acrylic (higher on live keys) |
+| `--cap-label`, `--cap-print`, `--cap-meter-track` | Key labels, glyph print filter, and meter track |
+| `--deck-accent` / `--deck-ink` | Key hue from `[data-deck-color]` and the glyph ink derived from it |
+
+**Keycap anatomy.** The background stacks a vertical top light, an accent glow from below, and the body gradient. `::before` draws the inner refraction rim, a masked gradient hairline inset 3px. `::after` adds a short caustic line along the lower inner edge. The box shadow adds a top bevel, a hard-offset `--cap-skirt` that reads as acrylic thickness, and a soft drop. Pressing sets `--press` to `--cap-depth - 1px`, so the cap sinks onto its skirt. Hover lifts it 1px on `(hover: hover)` devices only.
+
+**Lit keys** (`data-active="true"`) glow with the accent like an LED under the acrylic. They use white ink, a brighter top bevel, an accent skirt, and an outer halo sized from `--unit`.
+
+**Sizing.** Every `.deck-slot` is an inline-size container. `.deck-key` sets `--unit: 100cqi` (a wide key uses half its width minus the gap), and all sizes inside a key derive from `--unit`. Glyphs use 40% (46% on wide keys), labels `clamp(10.5px, 10.5%, 15px)`, and the radius 20%. Never size key content with `vw` or `vmin`.
+
+**Icons.** Keys use bold strokes (`strokeWidth` 2.1) and the two-tone custom icons in `deckIcons.js`: a faint filled plane plus a stroke. Examples are `desktop-left/right`, `display-off`, `screen-peek`, `snap-left/right`, `task-view`, `volume-up/down`, `open-url`, `launch-app`, and `system`. Legacy text glyphs stored by older layouts (`← → ◉ ▣ ⏮ ⏯ ⏭ − +` and the old emoji set) count as placeholders, and the key derives its icon from the action (`deckTiles.jsx` → `autoIcon`). Map new presets in `PRESET_ICONS`.
+
+**Live instrument keys** (`data-rich`) for `cpu`, `gpu`, `ai`, and `system`:
+- A head row holds the icon, title, and a thermal chip (`°C`, tones `cool < 70`, `warm < 85`, `hot`).
+- The large value is a percentage with a small unit.
+- A `.deck-meter` bar takes `--meter` as its width and colors itself from `data-tone` or the accent.
+- AI quota keys show the remaining percentage, a reserve tone (`hot ≤ 15`, `warm ≤ 35`), and a hint for the 5-hour or 7-day window.
+- `system` is a 2×2 grid on 1×1 keys and four columns on 2×1 keys (CPU, GPU, memory, network ↓). The editor recommends 2×1.
 
 Deck palette (`data-deck-color`): `slate #8290a6`, `blue #3b8ef5`, `teal #22b8c7`, `green #2ec273`, `amber #f0972c`, `pink #ec68a5`, `purple #9b6ef3`, `red #ef5868`. Add new colors here and in `deck.css` together.
 
@@ -141,7 +169,7 @@ Weights: 650 for buttons and labels, 700–745 for titles, 760–780 for reading
 | `--duration-modal` | 180ms | Dialog enter and exit (matches `modalDuration` in `ui.jsx`) |
 | `--duration-page` | 220ms | Page and tab transitions |
 
-Press feedback is `scale: 0.97` (Framer `whileTap` on `Button` and `IconButton`). Cards lift `translate: 0 -3px` on hover only on `(hover: hover)` devices. Deck keys hover up 2px and press to `scale(.95)`.
+Press feedback is `scale: 0.97` (Framer `whileTap` on `Button` and `IconButton`). Cards lift `translate: 0 -3px` on hover only on `(hover: hover)` devices. Deck keys lift 1px on hover and travel down onto their acrylic skirt (`--press`) when pressed. They never scale.
 
 **Reduced motion:** a global rule in `styles.css` collapses all animation and transition durations when `prefers-reduced-motion: reduce` is set. JS-driven motion must also check `useReducedMotion()` (as `Modal` and `Segmented` do).
 
@@ -191,11 +219,14 @@ Rules:
 
 ### Deck board, keys, and Touch Strip
 
-- `.deck-board` is centered, capped at `min(92vw, 1120px)`, and uses a 12px-inset `::before` for the well. Grid heights stay consistent, including rows that contain only wide keys.
-- Idle keys have tinted glyphs and muted labels. Active keys use a full accent fill with a light top sheen and white content. Live keys use a tinted border and tabular readings. Cover images fill their key and use a dark lower scrim behind white labels. Empty slots are recessed and gain a dashed border and plus in edit mode.
+- `.deck-board` is a chassis, centered and capped at `min(92vw, 1120px)`, with a 10px-inset `::before` well. Grid heights stay consistent, including rows that contain only wide keys.
+- Idle keys show an accent-tinted glyph printed beneath frosted or smoked acrylic, with muted labels. Lit keys glow with their accent. Cover images fill the cap and use a dark lower scrim behind white labels. Empty slots are recessed and gain a dashed border and plus in edit mode.
 - The layout retains indexed `tiles` slots. A `span: 2` key occupies its index and the empty slot immediately to the right on that scene row. The occupied right slot remains `null` or omitted in JSON. At 440px and below, CSS reflows the visual grid to two columns while actions and edits still address the stored indices.
-- `.deck-touch-strip` follows the board and remains reachable in fullscreen. It uses three columns above 720px, two through tablet widths, and one at 440px and below. The speaker and microphone faders coalesce rapid changes and display them immediately. The playback module follows the same target host.
-- The tile editor is a bottom sheet below 1024px and a right-hand panel at wider widths. A fixed scrim softens the background, unselected keys dim to 50%, and the selected key gets the blue focus ring. Fullscreen parks the toolbar after three idle seconds. Horizontal board swipes over 60px switch scenes without firing a key.
+- **Scene switcher** (`SceneRail` in `DeckPage.jsx`): a recessed `--deck-control` track with a raised `--deck-pill` highlight. The highlight is positioned from the active pill's container-local `offsetLeft/offsetWidth`, the same technique as `Segmented`. Never use Framer `layoutId` here.
+- `.deck-touch-strip` follows the board on the same chassis. It uses three columns above 720px, two through tablet widths, and one at 440px and below. The speaker and microphone faders coalesce rapid changes and display them immediately. The playback module follows the same target host.
+- **Zen mode** replaces the old fullscreen button because iOS Safari has no element fullscreen. It is pure layout, so it behaves the same in the iPad PWA, the browser, and the desktop shells. `data-zen="true"` on `.deck-view` removes the toolbar, enlarges the board (`--deck-cell` up to 240px), and shows scene dots under the board. A small `.deck-zen-corner` restore button sits top-right and fades to 32% after three idle seconds. The state persists in `localStorage` (`vitals.deck.zen`). Escape, the restore button, and entering edit mode all exit Zen.
+- **Per-device profiles:** each target host has its own layout. Switching the target reloads `GET /api/deck?device=<id>`, and keys stay disabled until the shown layout matches the target. The **Device Layouts** dialog (`DeckProfiles.jsx`, toolbar Layers button) holds Export JSON, Import JSON, Copy From Another Device, and Restore Shared Layout. Import and Copy open the result in the editor as a draft and never save directly. On services older than v3.2 (no `device` in the response), the dialog says all devices share one layout and disables copying.
+- The tile editor is a bottom sheet below 1024px and a right-hand panel at wider widths. A fixed scrim softens the background, unselected keys dim to 50%, and the selected key gets the blue focus ring. Actions are grouped (Common / Desktop & Windows / Audio & Media / System & Automation / plugins). Platform-specific presets group by OS and warn when the target doesn't support them. URL fields validate `http(s)`. Horizontal board swipes over 60px switch scenes without firing a key.
 
 ### Where styles live
 
@@ -260,7 +291,7 @@ Bilingual rules:
 - [ ] Add `min-width: 0` to grid and flex children that contain text.
 - [ ] Give icon-only buttons a `label`.
 - [ ] Respect `prefers-reduced-motion` in any JS animation (`useReducedMotion`).
-- [ ] Use the active theme’s glass surface and keep Deck state colors readable in both themes.
+- [ ] Use the active theme’s glass surface for app UI. Deck chrome uses only `--deck-*` and `--cap-*` tokens, and its state colors stay readable in both themes.
 - [ ] Run `npm --prefix frontend run build` before finishing.
 
 **Don't**
@@ -272,5 +303,6 @@ Bilingual rules:
 - [ ] Don't place free-floating text over a wallpaper without a glass chip.
 - [ ] Don't use `100vh` or ignore safe-area insets on fullscreen views.
 - [ ] Don't use the accent palette for non-Deck form actions or animate the glass blur.
+- [ ] Don't put `.surface`, `--glass-sheen`, or any diagonal gradient on Deck keys or the Deck chassis.
 - [ ] Don't add web fonts or icon sets other than `lucide-react` (Deck icons come from `deckIcons.js`).
 - [ ] Don't change API paths, SSE/WebSocket payload handling, or the telemetry sampling hooks from the UI layer.

@@ -5,10 +5,22 @@ import { httpUrl, request } from './api.js';
 import { getLocale, t } from './i18n/messages.js';
 import { CUSTOM_ICON_RE, DECK_ICON_KEYS, DECK_ICONS } from './deckIcons.js';
 import { fitsDeckGrid, grids } from './deckLayout.js';
+import { liveLabels } from './deckTiles.jsx';
+
+export { liveLabels };
 
 export const palettes = ['slate', 'blue', 'teal', 'green', 'amber', 'pink', 'purple', 'red'];
-export const liveLabels = { cpu: 'CPU 温度', gpu: 'GPU 温度', focus: '专注计时', ai: 'AI 余量' };
 const typeLabels = { action: '触发键', toggle: '开关键', live: '实时信息键', folder: '文件夹 / 切页' };
+const actionGroups = [
+  ['常用', ['open_url', 'launcher', 'hotkey', 'text']],
+  ['桌面与窗口', ['preset', 'desktop', 'screenshot', 'keep_awake', 'clipboard']],
+  ['音频与媒体', ['mute', 'volume', 'audio_device', 'audio_cycle', 'media']],
+  ['系统与自动化', ['power', 'focus', 'webhook']],
+];
+const platformNames = { windows: 'Windows', macos: 'macOS' };
+const isWebUrl = (value) => {
+  try { return ['http:', 'https:'].includes(new URL(value).protocol); } catch { return false; }
+};
 const plainAction = () => ({ id: 'mute', params: { direction: 'output' } });
 export const freshTile = () => ({ kind: 'action', title: '', icon: '', color: 'slate', span: 1, steps: [{ action: plainAction(), delay_ms: 0 }] });
 
@@ -28,7 +40,7 @@ function options(catalog, key, values, audio) {
   return null;
 }
 
-function Params({ fields, value, set, catalog, audio }) {
+function Params({ fields, value, set, catalog, audio, platform }) {
   return fields?.map((field) => {
     const actual = value[field.id] ?? field.default ?? '';
     const update = (next) => {
@@ -42,11 +54,28 @@ function Params({ fields, value, set, catalog, audio }) {
       ?? field.choices?.map((item) => ({ value: item, label: String(item) }))
       ?? options(catalog, field.type, value, audio);
     const current = choices?.findIndex((item) => Object.is(item.value, actual));
+    const byPlatform = choices?.some((item) => Array.isArray(item.platforms));
+    const unsupported = byPlatform && platform && current >= 0 && !choices[current].platforms?.includes(platform);
+    const option = (item, index) => <option key={index} value={index}>{item.label}</option>;
+    if (field.type === 'url') {
+      const invalid = actual !== '' && !isWebUrl(actual);
+      return <label key={field.id} className="deck-field"><span>{name(field.name)}</span>
+        <input type="url" inputMode="url" maxLength={2048} autoCapitalize="none" autoCorrect="off" spellCheck={false}
+          placeholder="https://" value={actual} aria-invalid={invalid || undefined}
+          onChange={(event) => update(event.target.value.trim())} />
+        <small className={invalid ? 'deck-field-error' : undefined}>
+          {invalid ? t('请输入以 http:// 或 https:// 开头的网址') : t('在目标主机的默认浏览器中打开')}
+        </small>
+      </label>;
+    }
     return <label key={field.id} className="deck-field"><span>{name(field.name)}</span>
       {choices ? <select value={current < 0 ? '' : current} onChange={(event) =>
         update(event.target.value === '' ? undefined : choices[Number(event.target.value)].value)}>
         <option value="">{actual !== '' && current < 0 ? String(actual) : t('请选择')}</option>
-        {choices.map((item, index) => <option key={index} value={index}>{item.label}</option>)}
+        {byPlatform ? Object.entries(platformNames).map(([key, label]) => {
+          const items = choices.map((item, index) => [item, index]).filter(([item]) => item.platforms?.includes(key));
+          return items.length > 0 && <optgroup key={key} label={label}>{items.map(([item, index]) => option(item, index))}</optgroup>;
+        }) : choices.map(option)}
       </select> : field.type === 'boolean' ? <select value={typeof actual === 'boolean' ? String(actual) : ''}
         onChange={(event) => update(event.target.value === '' ? undefined : event.target.value === 'true')}>
         <option value="">{t('请选择')}</option><option value="true">{t('开启')}</option><option value="false">{t('关闭')}</option>
@@ -56,6 +85,7 @@ function Params({ fields, value, set, catalog, audio }) {
           min={field.minimum} max={field.maximum} value={actual} onChange={(event) =>
             update(event.target.value === '' ? undefined : event.target.valueAsNumber)} />
           : <input type="text" maxLength={500} autoCapitalize="none" value={actual} onChange={(event) => update(event.target.value)} />}
+      {unsupported && <small className="deck-field-error">{t('当前目标主机不支持此预设')}</small>}
     </label>;
   });
 }
@@ -64,7 +94,7 @@ function defaults(fields = []) {
   return Object.fromEntries(fields.filter((field) => field.default != null).map((field) => [field.id, field.default]));
 }
 
-function ActionFields({ action, catalog, audio, set }) {
+function ActionFields({ action, catalog, audio, set, platform }) {
   const builtins = catalog?.actions ?? [];
   const plugins = (catalog?.plugins ?? []).filter((plugin) => plugin.enabled);
   const plugin = plugins.find((item) => item.id === action.params.plugin_id);
@@ -80,14 +110,23 @@ function ActionFields({ action, catalog, audio, set }) {
       set({ id, params: id === 'plugin' ? { plugin_id: pluginId, action_id: actionId, args: defaults(parameters) } : defaults(parameters) });
     }}>
       {!spec && <option value={selected}>{t('动作暂不可用')}</option>}
-      {builtins.map((item) => <option key={item.id} value={item.id}>{name(item.name)}</option>)}
+      {actionGroups.map(([group, ids]) => {
+        const items = ids.map((id) => builtins.find((item) => item.id === id)).filter(Boolean);
+        return items.length > 0 && <optgroup key={group} label={t(group)}>
+          {items.map((item) => <option key={item.id} value={item.id}>{name(item.name)}</option>)}
+        </optgroup>;
+      })}
+      {builtins.some((item) => !actionGroups.some(([, ids]) => ids.includes(item.id))) && <optgroup label={t('其他')}>
+        {builtins.filter((item) => !actionGroups.some(([, ids]) => ids.includes(item.id)))
+          .map((item) => <option key={item.id} value={item.id}>{name(item.name)}</option>)}
+      </optgroup>}
       {plugins.filter((item) => item.actions.length).map((item) => <optgroup key={item.id} label={name(item.name)}>
         {item.actions.map((definition) => <option key={definition.id} value={`plugin:${item.id}:${definition.id}`}>{name(definition.name)}</option>)}
       </optgroup>)}
     </select></label>
     <Params fields={spec?.parameters} value={action.id === 'plugin' ? action.params.args ?? {} : action.params}
       set={(params) => set({ ...action, params: action.id === 'plugin' ? { ...action.params, args: params } : params })}
-      catalog={catalog} audio={audio} />
+      catalog={catalog} audio={audio} platform={platform} />
   </>;
 }
 
@@ -107,7 +146,12 @@ function FeedbackFields({ tile, catalog, set, audio }) {
         feedback: kind ? { plugin_id: source, [kind]: id, args: kind === 'feedback_id' ? defaults(match?.parameters) : {} } : null });
     }}>
       {tile.kind === 'toggle' && <option value="">{t('使用动作状态')}</option>}
-      {tile.kind === 'live' && Object.entries(liveLabels).map(([key, label]) => <option key={key} value={key}>{t(label)}</option>)}
+      {tile.kind === 'live' && Object.entries(liveLabels).map(([key, label]) => {
+        const pending = key === 'system' && !catalog?.live_sources?.includes('system');
+        return <option key={key} value={key} disabled={pending && tile.live !== key}>
+          {pending ? t('{p1}（需要更新服务）', { p1: t(label) }) : t(label)}
+        </option>;
+      })}
       {!hasSpec && <option value={selected}>{t('插件暂不可用')}</option>}
       {plugins.map((plugin) => <optgroup key={plugin.id} label={name(plugin.name)}>
         {plugin.feedbacks.map((entry) => <option key={entry.id} value={`${plugin.id}:feedback_id:${entry.id}`}>{name(entry.name)}</option>)}
@@ -116,10 +160,11 @@ function FeedbackFields({ tile, catalog, set, audio }) {
     </select></label>
     <Params fields={field?.parameters} value={spec?.args ?? {}} set={(args) => set({ ...tile, feedback: { ...spec, args } })}
       catalog={catalog} audio={audio} />
+    {tile.live === 'system' && (tile.span ?? 1) === 1 && <small className="deck-field-hint">{t('系统概览建议使用宽键 2×1')}</small>}
   </>;
 }
 
-export function TileEditor({ tile, set, onClose, onRemove, scenes, scene, ensureFolder, catalog, audio, canExpand }) {
+export function TileEditor({ tile, set, onClose, onRemove, scenes, scene, ensureFolder, catalog, audio, canExpand, platform }) {
   const [pickerOpen, setPickerOpen] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState('');
@@ -202,7 +247,7 @@ export function TileEditor({ tile, set, onClose, onRemove, scenes, scene, ensure
             const value = `lucide:${key}`;
             return <button type="button" key={key} className="deck-icon-choice" aria-pressed={tile.icon === value}
               title={key} onClick={() => { set({ ...tile, icon: value }); setPickerOpen(false); }}>
-              <Icon size={18} />
+              <Icon size={20} strokeWidth={2} />
             </button>;
           })}
         </div>
@@ -227,7 +272,7 @@ export function TileEditor({ tile, set, onClose, onRemove, scenes, scene, ensure
         <IconButton label={t('下移')} disabled={index === tile.steps.length - 1} onClick={() => shift(index, 1)}><ArrowDown size={15} /></IconButton>
         <IconButton label={t('删除步骤')} onClick={() => set({ ...tile, steps: tile.steps.filter((_, i) => i !== index) })}><Trash2 size={15} /></IconButton>
       </div>}
-      <ActionFields action={step.action} catalog={catalog} audio={audio} set={(action) => setStep(index, { ...step, action })} />
+      <ActionFields action={step.action} catalog={catalog} audio={audio} platform={platform} set={(action) => setStep(index, { ...step, action })} />
       {(tile.steps.length > 1 || step.delay_ms > 0) && <label className="deck-field"><span>{t('步骤前延迟（毫秒）')}</span>
         <input type="number" min="0" max="3000" step="1" value={step.delay_ms}
           onChange={(event) => setStep(index, { ...step, delay_ms: Math.max(0, Math.min(3000, Number.parseInt(event.target.value, 10) || 0)) })} />

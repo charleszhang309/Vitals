@@ -136,7 +136,7 @@ export default function DeckTouchStrip({ deviceId, track, faders, onMediaChange,
     }
   }
 
-  return <div className="surface deck-touch-strip" role="group" aria-label={t('触控条')}>
+  return <div className="deck-touch-strip" role="group" aria-label={t('触控条')}>
     <Fader audio={faders} disabled={disabled} />
     <Fader audio={faders} input disabled={disabled} />
     <div className="deck-strip-module deck-strip-media">

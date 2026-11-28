@@ -1,17 +1,18 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import {
-  ArrowLeft, Check, ChevronLeft, ChevronRight, Download, FolderOpen,
-  Grip, Maximize, Minimize, Pencil, Plug, Plus, Upload, X,
+  ArrowLeft, Check, ChevronLeft, ChevronRight, FolderOpen,
+  Grip, Layers, Maximize2, Minimize2, Pencil, Plug, X,
 } from 'lucide-react';
 import { AnimatePresence } from 'framer-motion';
-import { CUSTOM_ICON_RE, DECK_ICONS } from './deckIcons.js';
+import { CUSTOM_ICON_RE } from './deckIcons.js';
 import { Button, IconButton, Modal } from './ui.jsx';
 import { httpUrl, request, sendJson } from './api.js';
 import useResource from './useOverviewResource.js';
 import { useMedia } from './useMedia.js';
-import { focusClock } from './useFocusTimer.js';
-import { getLocale, t } from './i18n/messages.js';
-import { freshTile, liveLabels, SceneEditor, TileEditor } from './DeckEditor.jsx';
+import { t } from './i18n/messages.js';
+import { freshTile, SceneEditor, TileEditor } from './DeckEditor.jsx';
+import { KeyIcon, labelFor, LiveReadout, tileState } from './deckTiles.jsx';
+import DeckProfiles from './DeckProfiles.jsx';
 import { deckActionTile, deckSlots, fitsDeckGrid, grids } from './deckLayout.js';
 import { deckTarget, HUB_DEVICE_ID } from './controlDevice.js';
 import DeckPlugins from './DeckPlugins.jsx';
@@ -27,115 +28,53 @@ function selectedScene(layout, id) {
   return layout?.scenes.find((item) => item.id === id) ?? layout?.scenes.find((item) => !item.folder);
 }
 
-function pluginLabel(names, fallback) {
-  return names?.[getLocale()] ?? names?.[getLocale().slice(0, 2)] ?? names?.['en-US'] ?? names?.en ?? t(fallback);
-}
+const zenKey = 'vitals.deck.zen';
+const readZen = () => { try { return localStorage.getItem(zenKey) === '1'; } catch { return false; } };
+const profileUrl = (device) => `${root}?device=${encodeURIComponent(device)}`;
+const fileSlug = (name) => String(name).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'device';
 
-function labelFor(tile, layout, catalog) {
-  if (tile.title) return tile.title;
-  if (tile.page) return t(layout.scenes.find((scene) => scene.id === tile.page)?.title ?? '文件夹');
-  if (tile.live) return t(liveLabels[tile.live]);
-  if (tile.feedback && !tile.steps.length) {
-    const { plugin_id, feedback_id, variable_id } = tile.feedback;
-    const plugin = catalog?.plugins.find((item) => item.id === plugin_id);
-    const spec = variable_id ? plugin?.variables.find((item) => item.id === variable_id)
-      : plugin?.feedbacks.find((item) => item.id === feedback_id);
-    return pluginLabel(spec?.name, '插件状态');
-  }
-  if (tile.steps.length > 1) return t('多动作');
-  const action = tile.steps[0]?.action;
-  if (action?.id === 'plugin') {
-    const plugin = catalog?.plugins.find((item) => item.id === action.params.plugin_id);
-    return pluginLabel(plugin?.actions.find((item) => item.id === action.params.action_id)?.name, '插件动作');
-  }
-  if (action?.id === 'preset') {
-    const labels = catalog?.actions.find((item) => item.id === 'preset')?.parameters[0]?.options;
-    return t(labels?.find((item) => item.value === action.params.preset)?.label ?? '桌面预设');
-  }
-  if (action?.id === 'media') return t(({ toggle: '播放 / 暂停', next: '下一首', previous: '上一首' })[action.params.action]);
-  if (action?.id === 'volume') return t(action.params.step < 0 ? '音量 −' : '音量 +');
-  if (action?.id === 'desktop') return t(action.params.action === 'lock' ? '锁屏' : '关闭显示器');
-  return t(catalog?.actions.find((item) => item.id === action?.id)?.name ?? '动作');
-}
-
-const defaultIconMap = {
-  '🔈': 'mute', '🔇': 'mute', '🔊': 'volume', '⏱': 'focus', '⏱️': 'focus',
-  '⏹': 'screenshot', '📷': 'screenshot', '🌡': 'cpu', '🌡️': 'cpu',
-  '✦': 'ai', '✨': 'ai', '▦': 'folder', '📁': 'folder',
-};
-
-function KeyIcon({ tile, state }) {
-  if (!tile) return <span className="deck-key-empty-plus"><Plus size={26} strokeWidth={1.8} /></span>;
-  if (CUSTOM_ICON_RE.test(tile.icon)) {
-    return <img className="deck-key-cover" src={httpUrl(tile.icon).href} alt="" decoding="async" draggable={false} />;
-  }
-  if (tile.icon?.startsWith('lucide:')) {
-    const name = tile.icon.slice(7);
-    const Icon = Object.hasOwn(DECK_ICONS, name) ? DECK_ICONS[name] : DECK_ICONS.zap;
-    return <span className="deck-key-glyph" aria-hidden="true"><Icon size={36} strokeWidth={1.9} /></span>;
-  }
-  const action = tile.steps?.[0]?.action;
-  const actionId = action?.id;
-  const mapped = tile.icon ? defaultIconMap[tile.icon.trim()] : null;
-
-  if (tile.icon && !mapped) {
-    return <span className="deck-key-glyph deck-key-emoji" aria-hidden="true">{tile.icon}</span>;
-  }
-
-  let key = 'zap';
-  if (tile.kind === 'folder' || mapped === 'folder') key = 'folder-open';
-  else if (tile.live === 'cpu' || mapped === 'cpu') key = 'thermometer';
-  else if (tile.live === 'gpu') key = 'cpu';
-  else if (tile.live === 'focus' || mapped === 'focus') key = 'timer';
-  else if (tile.live === 'ai' || mapped === 'ai') key = 'sparkles';
-  else if (actionId === 'mute' || mapped === 'mute') key = state.active ? 'volume-x' : 'volume-2';
-  else if (actionId === 'volume' || mapped === 'volume') key = action?.params?.step < 0 ? 'volume-1' : 'volume-2';
-  else if (actionId === 'media') {
-    key = action?.params?.action === 'next' ? 'skip-forward'
-      : action?.params?.action === 'previous' ? 'skip-back'
-      : state.active ? 'pause' : 'play';
-  }
-  else if (actionId === 'screenshot' || mapped === 'screenshot') key = 'camera';
-  else if (actionId === 'focus') key = 'timer';
-  else if (actionId === 'desktop') key = action?.params?.action === 'lock' ? 'lock' : 'monitor-off';
-  else if (actionId === 'hotkey' || actionId === 'preset' || actionId === 'text') key = 'keyboard';
-  else if (actionId === 'webhook') key = 'globe';
-  else if (actionId === 'power' || actionId === 'audio_device') key = 'sliders';
-  else if (actionId === 'plugin') key = 'plug';
-  else if (tile.steps?.length > 1) key = 'layers';
-
-  const Icon = DECK_ICONS[key] ?? DECK_ICONS.zap;
-  return <span className="deck-key-glyph" aria-hidden="true"><Icon size={36} strokeWidth={1.9} /></span>;
-}
-
-function tileState(tile, { sample, audio, media, focus, ai, feedback }) {
-  if (!tile) return {};
-  const params = tile.steps[0]?.action.params;
-  const action = tile.steps[0]?.action.id;
-  if (tile.feedback) {
-    const scalar = typeof feedback === 'object' && feedback !== null ? feedback.value ?? feedback.active : feedback;
-    const active = typeof feedback === 'object' && feedback !== null ? feedback.active ?? scalar === true : scalar === true;
-    return { value: typeof scalar === 'boolean' ? t(scalar ? '开启' : '关闭') :
-      typeof scalar === 'string' || typeof scalar === 'number' ? String(scalar) : '—', active };
-  }
-  if (tile.kind === 'live') {
-    if (tile.live === 'focus') return { value: focusClock(focus.remaining), active: focus.running };
-    if (tile.live === 'ai') return { value: ai == null ? '—' : `${ai}%` };
-    const temperature = tile.live === 'cpu' ? sample?.cpu?.temperature_c : sample?.gpus?.[0]?.temperature_c;
-    return { value: temperature == null ? '—' : `${Math.round(temperature)}°` };
-  }
-  if (tile.kind !== 'toggle') return {};
-  if (action === 'mute') return { active: audio?.[params.direction === 'input' ? 'input_muted' : 'muted'] };
-  if (action === 'media') return { active: media?.status === 'playing' };
-  if (action === 'focus') return { active: focus.running, value: focus.running ? focusClock(focus.remaining) : null };
-  return {};
+/** Scene switcher with a container-local sliding highlight (same technique as Segmented). */
+function SceneRail({ list, scene, trail, onSelect }) {
+  const railRef = useRef(null);
+  const highlightRef = useRef(null);
+  const measured = useRef(false);
+  useLayoutEffect(() => {
+    const rail = railRef.current;
+    const highlight = highlightRef.current;
+    if (!rail || !highlight) return undefined;
+    function sync(animate) {
+      const active = rail.querySelector('[aria-pressed="true"]');
+      if (!active) { highlight.style.opacity = '0'; return; }
+      highlight.dataset.animated = animate ? 'true' : 'false';
+      highlight.style.opacity = '1';
+      highlight.style.width = `${active.offsetWidth}px`;
+      highlight.style.height = `${active.offsetHeight}px`;
+      highlight.style.transform = `translate3d(${active.offsetLeft}px, ${active.offsetTop}px, 0)`;
+    }
+    sync(measured.current);
+    measured.current = true;
+    if (typeof ResizeObserver === 'undefined') return undefined;
+    const observer = new ResizeObserver(() => sync(false));
+    observer.observe(rail);
+    return () => observer.disconnect();
+  }, [scene?.id, list, trail.length]);
+  return <div className="deck-scene-list" ref={railRef} aria-label={t('场景')}>
+    {!trail.length && <span className="deck-scene-highlight" ref={highlightRef} aria-hidden="true" />}
+    {trail.length ? <strong className="deck-folder-crumb"><FolderOpen size={13} aria-hidden="true" />{t(scene.title)}</strong> : list.map((item) =>
+      <button type="button" key={item.id} className="deck-scene-pill" aria-pressed={item.id === scene.id} onClick={() => onSelect(item.id)}>
+        {item.folder && <FolderOpen size={13} aria-hidden="true" />}{t(item.title)}
+      </button>)}
+  </div>;
 }
 
 export default function DeckPage({ close, hub, devices, defaultDevice, sample, focus, refreshDevices }) {
   const [selection, setSelection] = useState(defaultDevice);
   const target = deckTarget(selection, hub, devices);
-  const canRun = !target.statusUnknown;
   const [saved, setSaved] = useState(null);
+  // Services from v3.2 return `device` and keep one layout per target host.
+  const profilesSupported = typeof saved?.device === 'string';
+  const layoutReady = !profilesSupported || saved.device === target.device_id;
+  const canRun = !target.statusUnknown && layoutReady;
   const [announcedRevision, setAnnouncedRevision] = useState(-1);
   const [draft, setDraft] = useState(null);
   const [entry, setEntry] = useState(null);
@@ -148,8 +87,9 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
   const [managementKey, setManagementKey] = useState('');
   const [message, setMessage] = useState(null);
   const [syncConflict, setSyncConflict] = useState(false);
-  const [fullscreen, setFullscreen] = useState(false);
-  const [toolbarHidden, setToolbarHidden] = useState(false);
+  const [zen, setZenState] = useState(readZen);
+  const [zenIdle, setZenIdle] = useState(false);
+  const [profilesOpen, setProfilesOpen] = useState(false);
   const [feedback, setFeedback] = useState({});
   const fileInput = useRef(null);
   const region = useRef(null);
@@ -162,6 +102,9 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
   const alive = useRef(true);
   const revision = useRef(-1);
   const draftRef = useRef(null);
+  const profileRef = useRef(target.device_id);
+  const savedDevice = useRef(null);
+  const loader = useRef(null);
   const confirmationId = useId();
   const layout = draft ?? saved?.layout;
   const scene = selectedScene(layout, sceneId);
@@ -173,6 +116,7 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
   const currentTarget = useRef(audioTarget);
   currentTarget.current = canRun ? audioTarget : null;
   const localTarget = audioTarget === HUB_DEVICE_ID;
+  const profileDevice = profilesSupported ? audioTarget : null;
   const media = useMedia(localTarget);
   const targetTrack = localTarget ? media.current : target.snapshot?.media && { ...target.snapshot.media, agent_id: audioTarget };
   const reportError = (text) => setMessage({ text, error: true });
@@ -180,7 +124,9 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
   const audio = faders.values;
   const { data: aiData } = useResource('/api/ai/usage', 60_000, Boolean(scene?.tiles.some((tile) => tile?.live === 'ai')));
   const quota = aiData?.sources?.find((item) => item.id === 'codex' || item.source === 'codex')?.quota;
-  const ai = quota?.five_hour?.remaining_percent ?? quota?.seven_day?.remaining_percent;
+  const aiWindow = Number.isFinite(quota?.five_hour?.remaining_percent) ? 'five_hour'
+    : Number.isFinite(quota?.seven_day?.remaining_percent) ? 'seven_day' : null;
+  const ai = aiWindow ? { percent: quota[aiWindow].remaining_percent, window: aiWindow } : null;
   const activeSceneId = scene?.id;
   const feedbackKey = scene?.tiles.flatMap((tile, index) => tile?.feedback ? [index] : []).join(',');
   const savedRevision = saved?.revision;
@@ -195,8 +141,9 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
   }, [confirm, confirmedTile]);
 
   function install(document) {
-    if (document.revision < revision.current) return;
+    if (document.revision < revision.current && (document.device ?? null) === savedDevice.current) return;
     revision.current = document.revision;
+    savedDevice.current = document.device ?? null;
     setSaved(document);
   }
 
@@ -210,15 +157,18 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
         setSyncConflict(true);
         return;
       }
+      const device = profileRef.current;
       try {
-        const value = await request(root, { signal: connection.signal });
-        if (connection.signal.aborted || value.revision < revision.current) return;
+        const value = await request(profileUrl(device), { signal: connection.signal });
+        if (connection.signal.aborted || device !== profileRef.current) return;
+        if (value.revision < revision.current && (value.device ?? null) === savedDevice.current) return;
         if (draftRef.current) setSyncConflict(value.revision > revision.current);
         else { install(value); setMessage((current) => current?.loadError ? null : current); }
       } catch (error) {
         if (!connection.signal.aborted) setMessage({ text: error.message, error: true, loadError: true });
       }
     }
+    loader.current = load;
     load(Infinity);
     const stream = new EventSource(httpUrl(`${root}/events`));
     stream.onmessage = (event) => {
@@ -238,6 +188,17 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
     };
   }, []);
 
+  // Each target host has its own layout: reload it whenever the target changes.
+  useEffect(() => {
+    if (profileRef.current === audioTarget) return;
+    profileRef.current = audioTarget;
+    setScene(null);
+    setTrail([]);
+    setEntry(null);
+    revision.current = -1;
+    loader.current?.(Infinity);
+  }, [audioTarget]);
+
   useEffect(() => {
     setFeedback({});
     if (!activeSceneId || !feedbackKey || savedRevision == null || editing) return undefined;
@@ -249,7 +210,8 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
       try {
         const result = await request(`${root}/feedback`, { method: 'POST', signal: controller.signal, timeoutMs: 4500,
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ revision: savedRevision, scene: activeSceneId, slots: feedbackKey.split(',').map(Number) }) });
+          body: JSON.stringify({ revision: savedRevision, scene: activeSceneId, slots: feedbackKey.split(',').map(Number),
+            ...(profileDevice ? { target: profileDevice } : {}) }) });
         if (!controller.signal.aborted) setFeedback(result.values);
       } catch {
         if (!controller.signal.aborted) setFeedback({});
@@ -260,31 +222,31 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
     poll();
     const timer = setInterval(poll, 2500);
     return () => { controller.abort(); clearInterval(timer); };
-  }, [activeSceneId, feedbackKey, savedRevision, editing]);
+  }, [activeSceneId, feedbackKey, savedRevision, editing, profileDevice]);
 
-  useEffect(() => {
-    const update = () => setFullscreen(document.fullscreenElement === region.current);
-    document.addEventListener('fullscreenchange', update);
-    return () => document.removeEventListener('fullscreenchange', update);
-  }, []);
+  function setZen(value) {
+    setZenState(value);
+    try { localStorage.setItem(zenKey, value ? '1' : '0'); } catch { /* storage unavailable */ }
+  }
 
+  // Zen fades its restore button after a few idle seconds; any touch brings it back.
   useEffect(() => {
-    setToolbarHidden(false);
-    if (!fullscreen || editing || pluginsOpen || confirm !== null) return undefined;
+    setZenIdle(false);
+    if (!zen || editing) return undefined;
     let timer;
-    const events = ['pointermove', 'pointerdown', 'keydown', 'focusin'];
-    function reveal() {
-      setToolbarHidden(false);
+    const events = ['pointerdown', 'pointermove', 'keydown', 'focusin'];
+    function wake() {
+      setZenIdle(false);
       clearTimeout(timer);
-      timer = setTimeout(() => setToolbarHidden(true), 3000);
+      timer = setTimeout(() => setZenIdle(true), 3000);
     }
-    reveal();
-    for (const event of events) document.addEventListener(event, reveal);
+    wake();
+    for (const event of events) document.addEventListener(event, wake, { passive: true });
     return () => {
       clearTimeout(timer);
-      for (const event of events) document.removeEventListener(event, reveal);
+      for (const event of events) document.removeEventListener(event, wake);
     };
-  }, [fullscreen, editing, pluginsOpen, confirm]);
+  }, [zen, editing]);
 
   useEffect(() => {
     if (!message || message.error || message.link) return undefined;
@@ -293,18 +255,7 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
   }, [message]);
 
   function leave() {
-    if (document.fullscreenElement === region.current) document.exitFullscreen?.().catch(() => {});
     close();
-  }
-  async function toggleFullscreen() {
-    if (fullscreen && document.fullscreenElement === region.current) {
-      await document.exitFullscreen().catch(() => {});
-    } else if (!fullscreen && region.current?.requestFullscreen) {
-      try { await region.current.requestFullscreen(); }
-      catch { setFullscreen(true); }
-    } else {
-      setFullscreen(!fullscreen);
-    }
   }
   function back() {
     if (!trail.length) return;
@@ -319,11 +270,11 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
     setMoveFrom(null);
   }
   function handleKeys(event) {
-    if (pluginsOpen || event.defaultPrevented || event.target.closest('input, select, textarea, dialog, [role="dialog"]')) return;
+    if (pluginsOpen || profilesOpen || event.defaultPrevented || event.target.closest('input, select, textarea, dialog, [role="dialog"]')) return;
     if (event.key === 'Escape' && confirm === null) {
       if (editing && entry !== null) setEntry(null);
       else if (editing) return;
-      else if (fullscreen) toggleFullscreen();
+      else if (zen) setZen(false);
       else if (trail.length) back();
       else leave();
     }
@@ -390,7 +341,7 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
   }
 
   async function loadLatest() {
-    const value = await request(root);
+    const value = await request(profileUrl(profileRef.current));
     install(value);
     setSyncConflict(false);
   }
@@ -405,7 +356,7 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
     setBusy(true);
     setMessage(null);
     try {
-      const value = await sendJson('PUT', root, { revision: saved.revision, layout: draft });
+      const value = await sendJson('PUT', profileUrl(profileRef.current), { revision: saved.revision, layout: draft });
       install(value);
       setSyncConflict(false);
       setEditor(null);
@@ -419,7 +370,7 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
     const url = URL.createObjectURL(new Blob([JSON.stringify(layout, null, 2)], { type: 'application/json' }));
     const link = document.createElement('a');
     link.href = url;
-    link.download = 'vitals-deck.json';
+    link.download = `vitals-deck-${fileSlug(target.name)}.json`;
     link.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
@@ -430,10 +381,46 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
       const layout = JSON.parse(await file.text());
       setEditor(await sendJson('POST', `${root}/validate`, layout));
       changePage(null);
+      setProfilesOpen(false);
+      setZen(false);
       setMessage(null);
     } catch {
       setMessage({ text: t('无法导入此 Deck 布局。'), error: true });
     } finally { fileInput.current.value = ''; }
+  }
+
+  async function cloneFrom(device) {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const value = await request(profileUrl(device));
+      setEditor(structuredClone(value.layout));
+      changePage(null);
+      setProfilesOpen(false);
+      setZen(false);
+      setMessage({ text: t('已复制到编辑器，保存后生效') });
+    } catch (error) {
+      setMessage({ text: error.message, error: true });
+    } finally { setBusy(false); }
+  }
+  async function resetProfile() {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await request(`${root}/profiles/${encodeURIComponent(profileRef.current)}?revision=${saved.revision}`, { method: 'DELETE' });
+      revision.current = -1;
+      await loadLatest();
+      changePage(null);
+      setProfilesOpen(false);
+      setMessage({ text: t('已恢复共享布局') });
+    } catch (error) {
+      setMessage({ text: error.message, error: true });
+    } finally { setBusy(false); }
+  }
+  function startEditing() {
+    setMessage(null);
+    setZen(false);
+    setEditor(structuredClone(saved.layout));
   }
 
   function pressTile(index, tile) {
@@ -456,6 +443,12 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
     const action = { target: audioTarget, revision: savedRevision, scene: scene.id, slot: index };
     if (tile.steps.some((step) => step.action.id === 'desktop' && step.action.params.action === 'lock')) {
       setConfirm({ action, name: target.name });
+      return;
+    }
+    if (tile.steps.some((step) => step.action.id === 'clipboard')) {
+      // Read during the tap so iOS keeps the user-gesture permission.
+      const pending = navigator.clipboard?.readText?.().catch(() => null) ?? Promise.resolve(null);
+      run({ ...action, clipboard: pending });
       return;
     }
     if (tile.steps.length) run(action);
@@ -481,11 +474,14 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
         window.open(url, '_blank', 'noopener,noreferrer');
         return;
       }
+      const { clipboard: clipboardRead, ...payload } = action;
+      const clipboard = clipboardRead ? await clipboardRead : undefined;
+      if (clipboardRead && typeof clipboard !== 'string') throw new Error(t('无法读取剪贴板，请允许访问后重试。'));
       async function call(step) {
         if (currentTarget.current !== action.target) throw new Error(t(canceledAction));
         const result = await request(`${root}/run`, { method: 'POST', timeoutMs: 75_000, signal: controller.signal,
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ ...action, step }) });
+          body: JSON.stringify({ ...payload, step, ...(clipboard !== undefined ? { clipboard } : {}) }) });
         for (const effect of result.results) {
           if (effect.effect === 'focus') focus.control(effect.action, effect.minutes);
           if (effect.effect === 'screenshot' && (currentTarget.current !== audioTarget || !(await screenshot.current?.open()))) {
@@ -493,6 +489,7 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
             return false;
           }
           if (effect.effect === 'link') setMessage({ text: t('打开启动链接'), link: effect.id });
+          if (effect.effect === 'opened') setMessage({ text: t('已在 {p1} 上打开', { p1: target.name }) });
         }
         return true;
       }
@@ -541,10 +538,18 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
     adjacent(dx < 0 ? 1 : -1);
   }
 
+  const otherDevices = [hub, ...devices].filter((device) => device.device_id !== audioTarget)
+    .map((device) => ({ device_id: device.device_id, name: device.name }));
+  const profileStatus = { inherited: profilesSupported && saved.source && saved.source !== saved.device, source: saved?.source };
+
   return <section className="deck-view" ref={region} tabIndex={-1} autoFocus
-    aria-label="Vitals Deck" onKeyDown={handleKeys} data-desktop={desktopPlatform} data-immersive={fullscreen}>
+    aria-label="Vitals Deck" onKeyDown={handleKeys} data-desktop={desktopPlatform} data-zen={zen && !editing}>
     <div className="deck-body" style={{ '--deck-cols': columns, '--deck-rows': rows }}>
-      <header className="deck-toolbar surface" data-hidden={fullscreen && toolbarHidden}>
+      {zen && !editing ? <div className="deck-zen-corner" data-idle={zenIdle}>
+        {scene && list.length > 1 && !trail.length && <span className="deck-zen-scene">{t(scene.title)}</span>}
+        {trail.length > 0 && <IconButton label={t('返回上一级')} onClick={back}><ArrowLeft size={17} /></IconButton>}
+        <IconButton label={t('退出沉浸模式')} onClick={() => setZen(false)}><Minimize2 size={17} /></IconButton>
+      </div> : <header className="deck-toolbar">
         <div className="deck-brand">
           <span className="deck-brand-mark" aria-hidden="true"><Grip size={18} /></span>
           <h1>Vitals Deck</h1>
@@ -552,46 +557,36 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
         {scene && <div className="deck-scenes">
           {trail.length > 0 && <IconButton label={t('返回上一级')} onClick={back}><ArrowLeft size={16} /></IconButton>}
           {!trail.length && list.length > 1 && <IconButton label={t('上一场景')} onClick={() => adjacent(-1)}><ChevronLeft size={16} /></IconButton>}
-          <div className="deck-scene-list" aria-label={t('场景')}>
-            {trail.length ? <strong className="deck-folder-crumb">{t(scene.title)}</strong> : list.map((item) =>
-              <button type="button" key={item.id} className="deck-scene-pill" aria-pressed={item.id === scene.id} onClick={() => changePage(item.id)}>
-                {item.folder && <FolderOpen size={13} />}{t(item.title)}
-              </button>)}
-          </div>
+          <SceneRail list={list} scene={scene} trail={trail} onSelect={changePage} />
           {!trail.length && list.length > 1 && <IconButton label={t('下一场景')} onClick={() => adjacent(1)}><ChevronRight size={16} /></IconButton>}
         </div>}
         <div className="deck-toolbar-right">
           <label className="deck-target">
-            <span className="deck-target-dot" aria-hidden="true" />
+            <span className="deck-target-dot" data-ready={canRun} aria-hidden="true" />
             <span className="deck-target-label">{t('目标主机')}</span>
             <select aria-label={t('目标主机')} value={audioTarget}
-              disabled={busy} onChange={(event) => setSelection(event.target.value)}>
+              disabled={busy || editing} onChange={(event) => setSelection(event.target.value)}>
               {[hub, ...devices.filter((device) => device.online), ...(target.statusUnknown ? [target] : [])].map((device) =>
                 <option key={device.device_id} value={device.device_id}>{device.name}</option>)}
             </select>
           </label>
           <div className="deck-toolbar-actions">
+            <IconButton label={t('设备布局')} aria-haspopup="dialog" disabled={!saved} onClick={() => setProfilesOpen(true)}>
+              <Layers size={17} aria-hidden="true" />
+            </IconButton>
             <IconButton label={t('Deck 插件')} aria-haspopup="dialog" onClick={() => setPluginsOpen(true)}>
               <Plug size={17} aria-hidden="true" />
             </IconButton>
-            {draft && <>
-              <IconButton label={t('导入布局')} onClick={() => fileInput.current?.click()}><Upload size={16} /></IconButton>
-              <IconButton label={t('导出布局')} onClick={exportLayout}><Download size={16} /></IconButton>
-              <input ref={fileInput} type="file" accept=".json,application/json" hidden onChange={(event) => importLayout(event.target.files[0])} />
-            </>}
             {saved && (draft ? <>
               <Button className="primary-button" disabled={busy || syncConflict} onClick={save}><Check size={16} />{t('保存')}</Button>
               <Button disabled={busy} onClick={cancelEdit}>{t('取消')}</Button>
-            </> : <IconButton label={t('编辑 Deck')} disabled={busy} onClick={() => {
-              setMessage(null); setEditor(structuredClone(saved.layout));
-            }}><Pencil size={17} /></IconButton>)}
-            <IconButton label={t(fullscreen ? '退出全屏' : '全屏')} aria-pressed={fullscreen} onClick={toggleFullscreen}>
-              {fullscreen ? <Minimize size={17} /> : <Maximize size={17} />}
-            </IconButton>
+            </> : <IconButton label={t('编辑 Deck')} disabled={busy || !layoutReady} onClick={startEditing}><Pencil size={17} /></IconButton>)}
+            {!draft && <IconButton label={t('沉浸模式')} onClick={() => setZen(true)}><Maximize2 size={17} /></IconButton>}
             <IconButton label={t('退出 Deck')} onClick={leave}><X size={19} /></IconButton>
           </div>
         </div>
-      </header>
+        <input ref={fileInput} type="file" accept=".json,application/json" hidden onChange={(event) => importLayout(event.target.files[0])} />
+      </header>}
       {target.statusUnknown && <p className="feedback" role="status">{t('暂时无法确认 {p1} 的状态，设备操作已暂停。', { p1: target.name })}</p>}
       {scene ? <>
         {draft && <SceneEditor scene={scene} set={updateScene} add={addScene} remove={removeScene}
@@ -601,7 +596,7 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
           <Button onClick={cancelEdit}>{t('重新载入')}</Button></p>}
         <div className="deck-layout" data-editing={editing} data-has-editor={editing && entry !== null}>
           <div className="deck-stage">
-            <div className="surface deck-board">
+            <div className="deck-board">
               <div className="deck-grid" onPointerDown={startSwipe} onPointerUp={endSwipe}
                 onPointerCancel={() => { swipe.current = null; }} onClickCapture={(event) => {
                   if (event.detail && performance.now() < skipSwipeClick.current) {
@@ -616,10 +611,11 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
                   const label = tile ? labelFor(tile, layout, catalog) : t('添加按键');
                   const isButton = editing || tile?.kind === 'folder' || Boolean(tile?.steps.length);
                   const classes = 'deck-key';
+                  const rich = Boolean(state.readings) || undefined;
                   const hasLed = tile && (tile.kind === 'toggle' || Boolean(tile.feedback));
                   const content = <>
                     {hasLed && <span className="deck-key-led" data-active={Boolean(state.active)} aria-hidden="true" />}
-                    {state.value ? <>
+                    {state.readings ? <LiveReadout tile={tile} title={label} readings={state.readings} /> : state.value ? <>
                       <div className="deck-key-metric-top"><KeyIcon tile={tile} state={state} /></div>
                       <div className="deck-key-reading"><strong className="deck-key-value numeric">{state.value}</strong>
                         <span className="deck-key-name">{label}</span></div>
@@ -633,9 +629,9 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
                     data-selected={editing && entry === index}>
                     {isButton ? <button type="button" className={classes} title={label}
                       data-deck-color={tile?.color || 'slate'} data-kind={tile?.kind} data-active={Boolean(state.active)} data-selected={editing && entry === index}
-                      data-empty={!tile} data-has-cover={hasCover} disabled={!editing && (busy || !canRun)} aria-pressed={tile?.kind === 'toggle' ? Boolean(state.active) : undefined}
+                      data-empty={!tile} data-has-cover={hasCover} data-rich={rich} disabled={!editing && (busy || !canRun)} aria-pressed={tile?.kind === 'toggle' ? Boolean(state.active) : undefined}
                       onClick={() => pressTile(index, tile)}>{content}</button>
-                      : <div className={classes} data-empty={!tile} data-has-cover={hasCover} data-kind={tile?.kind} data-deck-color={tile?.color || 'slate'} data-active={Boolean(state.active)}>{content}</div>}
+                      : <div className={classes} data-empty={!tile} data-has-cover={hasCover} data-rich={rich} data-kind={tile?.kind} data-deck-color={tile?.color || 'slate'} data-active={Boolean(state.active)}>{content}</div>}
                     {editing && tile && <button className="deck-grip" type="button" aria-label={t('移动按键')} aria-pressed={moveFrom === index}
                       onClick={() => {
                         if (!skipDragClick.current) setMoveFrom(moveFrom === index ? null : index);
@@ -659,12 +655,16 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
                 })}
               </div>
             </div>
+            {zen && !editing && !trail.length && list.length > 1 && <div className="deck-zen-dots" role="group" aria-label={t('场景')}>
+              {list.map((item) => <button type="button" key={item.id} aria-label={t(item.title)} aria-pressed={item.id === scene.id}
+                onClick={() => changePage(item.id)}><span /></button>)}
+            </div>}
           </div>
           {editing && entry !== null && scene.tiles[entry] && <>
             <div className="deck-editor-scrim" aria-hidden="true" />
             <TileEditor key={`${scene.id}:${entry}`} tile={scene.tiles[entry]} scene={scene} scenes={draft.scenes}
               set={(tile) => editTile(scene.id, entry, tile)} ensureFolder={addFolder} catalog={catalog} audio={audio}
-              canExpand={entry % columns < columns - 1 && !scene.tiles[entry + 1]}
+              canExpand={entry % columns < columns - 1 && !scene.tiles[entry + 1]} platform={target.platform ?? target.os}
               onClose={() => setEntry(null)} onRemove={() => { updateScene(changeTile(entry, null)); setEntry(null); }} />
           </>}
         </div>
@@ -680,6 +680,9 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
         <ScreenshotControl key={audioTarget} deviceId={localTarget ? null : audioTarget} deviceName={target.name} controlRef={screenshot} disabled={!canRun} />
       </div>
       <AnimatePresence>
+        {profilesOpen && <DeckProfiles key="profiles" close={() => setProfilesOpen(false)} device={target}
+          sources={otherDevices} status={profileStatus} supported={profilesSupported} busy={busy}
+          onExport={exportLayout} onImport={() => fileInput.current?.click()} onClone={cloneFrom} onReset={resetProfile} />}
         {pluginsOpen && <DeckPlugins key="plugins" close={() => setPluginsOpen(false)} initialKey={managementKey}
           rememberKey={setManagementKey} onChange={refreshCatalog} />}
         {confirmedTile && <Modal key="lock" id={confirmationId} title={t('确认锁屏')} onClose={() => setConfirm(null)}>
