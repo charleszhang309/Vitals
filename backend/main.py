@@ -250,6 +250,7 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
                     for worker in workers:
                         worker.cancel()
                     await asyncio.gather(*workers, return_exceptions=True)
+                    await deck_actions.close()
                     await ai_tools.close()
                     await power.close()
                     await asyncio.to_thread(agents.flush_profiles)

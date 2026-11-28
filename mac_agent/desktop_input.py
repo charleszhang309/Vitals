@@ -15,6 +15,12 @@ PRESETS = {
     "task_view": {"windows": "win+tab"},
     "mission_control": {"macos": "ctrl+up"},
     "switch_app": {"macos": "cmd+tab"},
+    "task_manager": {"windows": "ctrl+shift+escape"},
+    "snipping_tool": {"windows": "win+shift+s"},
+    "show_desktop": {"windows": "win+d", "macos": "cmd+f3"},
+    "maximize_window": {"windows": "win+up"},
+    "spotlight": {"macos": "cmd+space"},
+    "screenshot_area": {"macos": "cmd+shift+4"},
 }
 WIN_MOD = {"ctrl": 0xA2, "alt": 0xA4, "shift": 0xA0, "win": 0x5B, "cmd": 0x5B}
 MAC_MOD = {"ctrl": 1 << 18, "alt": 1 << 19, "shift": 1 << 17, "cmd": 1 << 20, "win": 1 << 20}

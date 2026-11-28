@@ -1,4 +1,4 @@
-"""The hub-owned Deck layout, optimistic revisions, and runtime API."""
+"""Device Deck profiles, their global revision, and runtime API."""
 
 import asyncio
 from typing import Annotated, Literal
@@ -16,6 +16,9 @@ GRIDS = {"3x2": 6, "4x3": 12, "5x3": 15, "6x3": 18}
 PALETTES = ("slate", "blue", "teal", "green", "amber", "pink", "purple", "red")
 Key = Annotated[str, StringConstraints(pattern=r"^[a-zA-Z0-9_-]{1,48}$")]
 DeviceKey = Annotated[str, StringConstraints(pattern=DEVICE_PATTERN)]
+REVISION_CONFLICT = "Deck 已在另一台设备修改，请重新载入后再保存"
+MAX_PROFILES = 32
+MAX_LAYOUT_BYTES = 256 * 1024
 
 
 class Model(BaseModel):
@@ -58,7 +61,7 @@ class Tile(Model):
     span: Literal[1, 2] = 1
     steps: list[Step] = Field(default_factory=list, max_length=8)
     page: Key | None = None
-    live: Literal["cpu", "gpu", "focus", "ai"] | None = None
+    live: Literal["cpu", "gpu", "focus", "ai", "system"] | None = None
     feedback: Feedback | None = None
 
     @field_validator("icon")
@@ -169,12 +172,14 @@ class Selection(Model):
 class Run(Selection):
     target: DeviceKey = "hub"
     step: int | None = Field(default=None, ge=0, lt=8)
+    clipboard: str | None = Field(default=None, max_length=20000)
 
 
 class FeedbackRequest(Model):
     revision: int = Field(ge=0)
     scene: Key
     slots: list[Annotated[int, Field(ge=0, lt=18)]] = Field(max_length=18)
+    target: DeviceKey = "hub"
 
 
 class FaderChange(Model):
@@ -190,6 +195,12 @@ class FaderChange(Model):
         return self
 
 
+def seed_deck_profiles(db):
+    db.execute("INSERT OR IGNORE INTO deck_layout VALUES (1, 0, ?)", (default_layout().model_dump_json(),))
+    db.execute("""INSERT OR IGNORE INTO deck_profiles (device_id, document)
+                  SELECT 'hub', document FROM deck_layout WHERE id=1""")
+
+
 class DeckStore:
     def __init__(self, connect):
         self.connect = connect
@@ -201,23 +212,53 @@ class DeckStore:
             db.execute("""CREATE TABLE IF NOT EXISTS deck_layout (
                 id INTEGER PRIMARY KEY CHECK (id = 1), revision INTEGER NOT NULL, document TEXT NOT NULL
             )""")
-            db.execute("INSERT OR IGNORE INTO deck_layout VALUES (1, 0, ?)", (default_layout().model_dump_json(),))
+            db.execute("""CREATE TABLE IF NOT EXISTS deck_profiles (
+                device_id TEXT PRIMARY KEY NOT NULL, document TEXT NOT NULL
+            )""")
+            seed_deck_profiles(db)
 
-    def read(self):
+    def resolved(self, db, device):
+        revision, source, document = db.execute("""
+            SELECT l.revision, p.device_id, p.document FROM deck_layout l CROSS JOIN deck_profiles p
+            WHERE l.id=1 AND p.device_id IN ('hub', ?) ORDER BY p.device_id=? DESC LIMIT 1
+        """, (device, device)).fetchone()
+        profiles = [row[0] for row in db.execute(
+            "SELECT device_id FROM deck_profiles ORDER BY device_id='hub' DESC, device_id")]
+        return {"revision": revision, "device": device, "source": source, "profiles": profiles,
+                "layout": Layout.model_validate_json(document)}
+
+    def read(self, device="hub"):
         with self.connect() as db:
-            revision, document = db.execute("SELECT revision, document FROM deck_layout WHERE id=1").fetchone()
-        return {"revision": revision, "layout": Layout.model_validate_json(document)}
+            db.execute("BEGIN")
+            return self.resolved(db, device)
 
-    def write(self, payload):
+    def advance_revision(self, db, revision):
+        if not db.execute("UPDATE deck_layout SET revision=revision+1 WHERE id=1 AND revision=?", (revision,)).rowcount:
+            raise HTTPException(409, REVISION_CONFLICT)
+
+    def write(self, payload, device="hub"):
         document = payload.layout.model_dump_json()
-        if len(document.encode()) > 256 * 1024:
+        if len(document.encode()) > MAX_LAYOUT_BYTES:
             raise HTTPException(413, "Deck 布局超过大小限制")
         with self.connect() as db:
-            changed = db.execute("UPDATE deck_layout SET revision=revision+1, document=? WHERE id=1 AND revision=?",
-                                 (document, payload.revision)).rowcount
-        if not changed:
-            raise HTTPException(409, "Deck 已在另一台设备修改，请重新载入后再保存")
-        return {"revision": payload.revision + 1, "layout": payload.layout}
+            self.advance_revision(db, payload.revision)
+            other_profiles = db.execute("SELECT count(*) FROM deck_profiles WHERE device_id<>?", (device,)).fetchone()[0]
+            if other_profiles >= MAX_PROFILES:
+                raise HTTPException(413, "Deck 布局超过大小限制")
+            db.execute("""INSERT INTO deck_profiles (device_id, document) VALUES (?, ?)
+                          ON CONFLICT(device_id) DO UPDATE SET document=excluded.document""", (device, document))
+            if device == "hub":
+                db.execute("UPDATE deck_layout SET document=? WHERE id=1", (document,))
+            return self.resolved(db, device)
+
+    def delete(self, device, revision):
+        with self.connect() as db:
+            self.advance_revision(db, revision)
+            if device == "hub":
+                raise HTTPException(422, "无法删除主机的 Deck 布局")
+            if not db.execute("DELETE FROM deck_profiles WHERE device_id=?", (device,)).rowcount:
+                raise HTTPException(404, "找不到该设备的 Deck 布局")
+            return self.resolved(db, device)
 
     async def publish(self, revision):
         async with self.condition:
@@ -241,26 +282,32 @@ def deck_router(store: DeckStore, actions: DeckActions):
     router = APIRouter(prefix="/api/deck", tags=["deck"])
     executing = set()
 
-    def current(revision):
-        loaded = store.read()
+    def current(revision, device):
+        loaded = store.read(device)
         if loaded["revision"] != revision:
-            raise HTTPException(409, "Deck 已在另一台设备修改，请重新载入后再保存")
+            raise HTTPException(409, REVISION_CONFLICT)
         return loaded["layout"]
 
     @router.get("")
-    def layout(response: Response):
+    def layout(response: Response, device: DeviceKey = "hub"):
         response.headers["Cache-Control"] = "no-store"
-        return store.read()
+        return store.read(device)
 
     @router.put("")
-    async def save(payload: WriteLayout):
-        result = await asyncio.to_thread(store.write, payload)
+    async def save(payload: WriteLayout, device: DeviceKey = "hub"):
+        result = await asyncio.to_thread(store.write, payload, device)
+        await store.publish(result["revision"])
+        return result
+
+    @router.delete("/profiles/{device}")
+    async def remove_profile(device: DeviceKey, revision: Annotated[int, Field(ge=0)]):
+        result = await asyncio.to_thread(store.delete, device, revision)
         await store.publish(result["revision"])
         return result
 
     @router.post("/validate")
     def validate(document: Layout):
-        if len(document.model_dump_json().encode()) > 256 * 1024:
+        if len(document.model_dump_json().encode()) > MAX_LAYOUT_BYTES:
             raise HTTPException(413, "Deck 布局超过大小限制")
         return document
 
@@ -292,7 +339,7 @@ def deck_router(store: DeckStore, actions: DeckActions):
             raise HTTPException(409, "该设备正在执行 Deck 动作")
         executing.add(payload.target)
         try:
-            loaded = await asyncio.to_thread(current, payload.revision)
+            loaded = await asyncio.to_thread(current, payload.revision, payload.target)
             tile = loaded.tile(payload.scene, payload.slot)
             steps = tile.steps
             if not steps or (payload.step is not None and payload.step >= len(steps)):
@@ -300,8 +347,14 @@ def deck_router(store: DeckStore, actions: DeckActions):
             if payload.step is not None:
                 steps = [steps[payload.step]]
             client = request.app.state.media_client
+
+            def invoke(action):
+                if action.id == "clipboard":
+                    return actions.invoke(action, payload.target, client, clipboard=payload.clipboard)
+                return actions.invoke(action, payload.target, client)
+
             try:
-                result = await execute_macro(steps, lambda action: actions.invoke(action, payload.target, client))
+                result = await execute_macro(steps, invoke)
             except (ValueError, OSError, RuntimeError) as error:
                 raise HTTPException(409, str(error) if type(error) in {ValueError, RuntimeError} else "Deck 动作执行失败") from None
             return {"results": result}
@@ -311,7 +364,7 @@ def deck_router(store: DeckStore, actions: DeckActions):
     @router.post("/feedback")
     async def feedback(payload: FeedbackRequest, response: Response):
         response.headers["Cache-Control"] = "no-store"
-        loaded = await asyncio.to_thread(current, payload.revision)
+        loaded = await asyncio.to_thread(current, payload.revision, payload.target)
         values, variables = {}, {}
         for slot in dict.fromkeys(payload.slots):
             spec = loaded.tile(payload.scene, slot).feedback

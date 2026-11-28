@@ -56,6 +56,8 @@ def test_city_search_handles_no_matches_and_timeout(tmp_path):
     ("linux", None),
 ])
 def test_update_checks_semver_selects_platform_asset_and_caches(tmp_path, monkeypatch, platform, asset):
+    current = "3.1.9"
+    monkeypatch.setattr("backend.updates.APP_VERSION", current)
     calls = []
     page = f"{REPO}/releases/tag/v3.1.10"
     base = f"{REPO}/releases/download/v3.1.10"
@@ -72,10 +74,10 @@ def test_update_checks_semver_selects_platform_asset_and_caches(tmp_path, monkey
     monkeypatch.setattr("backend.main.host_identity", lambda: {"platform": platform, "name": "test"})
     monkeypatch.setattr("platform.machine", lambda: "AMD64")
     client = mock_client(tmp_path, release)
-    assert client.get("/api/system/version").json() == {"version": APP_VERSION, "build_id": None, "platform": platform, "desktop": False}
+    assert client.get("/api/system/version").json() == {"version": current, "build_id": None, "platform": platform, "desktop": False}
     for _ in range(2):
         assert client.get("/api/system/update/check").json() == {
-            "current_version": APP_VERSION, "latest_version": "3.1.10", "has_update": True,
+            "current_version": current, "latest_version": "3.1.10", "has_update": True,
             "release_url": page, "notes": "Update notes", "download_url": f"{base}/{asset}" if asset else page,
         }
     assert calls == ["https://api.github.com/repos/charleszhang309/Vitals/releases/latest"]

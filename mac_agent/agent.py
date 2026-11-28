@@ -41,9 +41,10 @@ STREAM_KEEPALIVE_SECONDS = 20
 COMMAND_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 RECEIPT_TTL = 48 * 3600
 REFRESH_ACTIONS = {"volume_set", "volume_mute", "audio_device_set", "input_volume_set", "input_volume_mute",
-                   "input_audio_device_set", "media_play_pause", "media_next", "media_previous", "caffeinate_toggle"}
+                   "input_audio_device_set", "media_play_pause", "media_next", "media_previous", "caffeinate_toggle",
+                   "keep_awake"}
 FAILURES = (httpx.HTTPError, OSError, RuntimeError, ValueError, TypeError, KeyError, psutil.Error,
-            subprocess.TimeoutExpired)
+            subprocess.SubprocessError)
 logger = logging.getLogger(__name__)
 
 
@@ -72,7 +73,7 @@ class SnapshotPublisher:
         response = self.client.post(self.path + "/heartbeat", json={
             "name": self.device_name, "os": "macos",
             "timestamp": datetime.now(timezone.utc).isoformat(), **self.snapshot,
-            "capabilities": ["screenshot", "deck_keyboard"],
+            "capabilities": ["screenshot", "deck_keyboard", "open_url", "keep_awake", "clipboard_set"],
         })
         response.raise_for_status()
         reply = response.json()
@@ -256,6 +257,8 @@ def process_commands(client, config, commands, directory, caffeinate, quick, pub
                 update = execute_command(action, params, caffeinate=caffeinate, clipboard_push=send_clipboard)
             logger.debug("指令 %s %s 本机执行耗时 %.1f ms", command_id, action, 1000 * (monotonic() - started))
             receipt["result"] = {"ok": True, "message": "已完成"}
+            if action == "keep_awake":
+                receipt["result"]["value"] = update["caffeinate"]
         except FAILURES as exc:
             receipt["result"] = {"ok": False, "message": str(exc)[:500]}
         save_state(path, receipts)

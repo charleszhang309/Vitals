@@ -8,7 +8,7 @@ from fastapi import HTTPException
 
 from .ai_usage import UsageLedger
 from .config import FinanceConfig, HealthConfig
-from .deck import DeckStore
+from .deck import DeckStore, MAX_LAYOUT_BYTES, MAX_PROFILES, seed_deck_profiles
 from .deck_plugin_manager import initialize_plugin_tables
 from .expenses import ExpenseStore
 from .health import HealthStore
@@ -42,6 +42,7 @@ PORTABLE_COLUMNS = {
     "rate_pins": "id pairs",
     "rate_snapshots": "base target hour rate",
     "deck_layout": "id revision document",
+    "deck_profiles": "device_id document",
 }
 REQUIRED_COLUMNS = {
     "scratchpad": set("id kind text filename size_bytes mime_type storage_key created_at".split()),
@@ -106,6 +107,12 @@ def copy_portable_database(source, directory, *, exporting=False):
                 if not columns:
                     raise ValueError("SQLite 文件缺少 Vitals 字段")
                 db.execute(f"INSERT INTO main.{table} ({columns}) SELECT {columns} FROM incoming.{table} NOT INDEXED")
+            # A v3.1 backup only carries the hub layout in deck_layout.
+            seed_deck_profiles(db)
+            count, largest = db.execute("SELECT count(*), max(length(CAST(document AS BLOB))) FROM deck_profiles").fetchone()
+            if count > MAX_PROFILES or largest > MAX_LAYOUT_BYTES:
+                raise ValueError("Deck 布局超过大小限制")
+            db.execute("UPDATE deck_layout SET document=(SELECT document FROM deck_profiles WHERE device_id='hub') WHERE id=1")
             if "sqlite_sequence" in tables:
                 for table in AUTOINCREMENT_TABLES:
                     row = db.execute("SELECT seq FROM incoming.sqlite_sequence WHERE name=?", (table,)).fetchone()

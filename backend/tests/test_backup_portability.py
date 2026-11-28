@@ -13,6 +13,7 @@ from PIL import Image
 import pytest
 
 from backend.backup import Backups
+from backend.deck import DeckStore, MAX_PROFILES, WriteLayout
 from backend.deck_plugin_manager import initialize_plugin_tables
 from backend.scratchpad import Scratchpad
 
@@ -99,6 +100,58 @@ def test_legacy_restore_preserves_destination_plugin_state_at_restart(tmp_path):
             assert tuple(db.execute("SELECT enabled,settings FROM deck_plugin_settings").fetchone()) == (
                 0, '{"password":"destination-only"}',
             )
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_deck_profiles_and_global_revision_survive_restore(tmp_path, legacy):
+    source = fixture_hub(tmp_path / "source")
+    deck = DeckStore(source.store.connect)
+    deck.initialize()
+    layout = deck.read()["layout"]
+    layout.scenes[0].title = "Main display"
+    deck.write(WriteLayout(revision=0, layout=layout))
+    target = fixture_hub(tmp_path / "target")
+    if legacy:
+        with source.store.connect() as db:
+            db.execute("DROP TABLE deck_profiles")
+        target.stage(archive_bytes(source.store.database))
+    else:
+        layout.scenes[0].title = "Laptop"
+        deck.write(WriteLayout(revision=1, layout=layout), "mac")
+        with source.store.connect() as db:
+            db.execute("UPDATE deck_layout SET document='stale mirror' WHERE id=1")
+        response = source.export()
+        try:
+            with Path(response.path).open("rb") as stream:
+                target.stage(stream)
+        finally:
+            response.directory.cleanup()
+    with target.restore_on_startup():
+        restored = DeckStore(target.store.connect)
+        assert restored.read()["layout"].scenes[0].title == "Main display"
+        view = restored.read("mac")
+        assert view["revision"] == (1 if legacy else 2)
+        assert view["profiles"] == (["hub"] if legacy else ["hub", "mac"])
+        assert view["source"] == ("hub" if legacy else "mac")
+        assert view["layout"].scenes[0].title == ("Main display" if legacy else "Laptop")
+        with target.store.connect() as db:
+            assert db.execute("""SELECT l.document=p.document FROM deck_layout l CROSS JOIN deck_profiles p
+                                 WHERE l.id=1 AND p.device_id='hub'""").fetchone()[0]
+
+
+@pytest.mark.parametrize("limit", ["count", "bytes"])
+def test_restore_enforces_profile_limits(tmp_path, limit):
+    source = fixture_hub(tmp_path / "source")
+    deck = DeckStore(source.store.connect)
+    deck.initialize()
+    with source.store.connect() as db:
+        if limit == "count":
+            db.executemany("INSERT INTO deck_profiles SELECT ?, document FROM deck_layout",
+                           [(f"agent-{i}",) for i in range(MAX_PROFILES)])
+        else:
+            db.execute("UPDATE deck_profiles SET document=?", ("界" * 90000,))
+    with pytest.raises(ValueError, match="Deck 布局超过大小限制"):
+        source.stage(archive_bytes(source.store.database))
 
 
 @pytest.mark.parametrize("kind,key", [("text", "a" * 32), ("file", "../outside"), ("file", None), ("unknown", None)])

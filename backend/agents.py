@@ -17,10 +17,11 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from PIL import Image
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, IPvAnyAddress, StrictBool, StringConstraints, ValidationError
+from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field, IPvAnyAddress, StrictBool, StringConstraints, ValidationError
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import StreamingResponse
 
+from mac_agent.deck_url import validate_url
 from .lyrics import metadata_track_id
 
 
@@ -35,6 +36,11 @@ DEVICE_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
 HASH_PATTERN = r"^[a-f0-9]{64}$"
 MAX_ARTWORK = 512 * 1024
 HUB_DEVICE_ID = "hub"
+DECK_CAPABILITY_ERRORS = {
+    "open_url": "此设备不支持打开网址",
+    "keep_awake": "此设备不支持保持唤醒",
+    "clipboard_set": "此设备不支持剪贴板写入",
+}
 DeviceId = Annotated[str, Path(pattern=DEVICE_PATTERN)]
 Digest = Annotated[str, StringConstraints(pattern=HASH_PATTERN)]
 DeviceUID = Annotated[str, StringConstraints(min_length=1, max_length=256)]
@@ -217,12 +223,41 @@ class DeckKeyboardCommand(EmptyPayload):
     payload: DeckKeyboardPayload
 
 
+class OpenUrl(EmptyPayload):
+    url: Annotated[str, Field(strict=True, min_length=1, max_length=2048), AfterValidator(validate_url)]
+
+
+class OpenUrlCommand(EmptyPayload):
+    action: Literal["open_url"] = "open_url"
+    payload: OpenUrl
+
+
+class KeepAwake(EmptyPayload):
+    action: Literal["toggle", "on", "off"] = "toggle"
+    minutes: int = Field(default=0, strict=True, ge=0, le=720)
+
+
+class KeepAwakeCommand(EmptyPayload):
+    action: Literal["keep_awake"] = "keep_awake"
+    payload: KeepAwake
+
+
+class ClipboardSet(EmptyPayload):
+    text: str = Field(strict=True, min_length=1, max_length=20000)
+
+
+class ClipboardSetCommand(EmptyPayload):
+    action: Literal["clipboard_set"] = "clipboard_set"
+    payload: ClipboardSet
+
+
 Command = Annotated[VolumeCommand | MuteCommand | AudioDeviceCommand | ButtonCommand, Field(discriminator="action")]
 
 
 class CommandResult(EmptyPayload):
     ok: StrictBool
     message: str = Field(default="", max_length=500)
+    value: StrictBool | None = None
 
 
 class AliasChange(EmptyPayload):
@@ -434,7 +469,7 @@ class AgentRegistry:
                 {"device_id": device_id, "name": self._aliases.get(device_id, device.snapshot["name"]), "os": device.snapshot["os"],
                  "snapshot": self.public_snapshot(device), "last_seen": device.last_seen.isoformat(), "online": device.online(now),
                  "commands": [{"id": str(identifier), "action": command.action, "status": command.status(now),
-                               **(command.result.model_dump() if command.result else {}),
+                               **(command.result.model_dump(exclude_none=True) if command.result else {}),
                                **({"completed_at": command.completed_at.isoformat()} if command.completed_at else {})}
                               for identifier, command in device.commands.items() if command.action != "screenshot"]}
                 for device_id, device in self.devices.items()
@@ -454,6 +489,8 @@ class AgentRegistry:
                 raise HTTPException(409, "设备已休眠或离线")
             volume = device.snapshot["volume"] or {}
             for payload in payloads:
+                if payload.action in DECK_CAPABILITY_ERRORS and payload.action not in device.snapshot["capabilities"]:
+                    raise HTTPException(409, DECK_CAPABILITY_ERRORS[payload.action])
                 if payload.action == "deck_keyboard" and (
                     device.snapshot["os"] != "macos" or "deck_keyboard" not in device.snapshot["capabilities"]
                 ):

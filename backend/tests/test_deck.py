@@ -34,17 +34,125 @@ def test_layout_revisions_and_change_stream(deck):
         assert await anext(stream) == "data: 0\n\n"
         original = deck.read()
         original["layout"].scenes[0].title = "Shared"
-        saved = deck.write(WriteLayout(**original))
+        payload = WriteLayout(revision=original["revision"], layout=original["layout"])
+        saved = deck.write(payload)
         assert saved["revision"] == 1
         await deck.publish(saved["revision"])
         assert await asyncio.wait_for(anext(stream), 0.3) == "data: 1\n\n"
         assert DeckStore(deck.connect).read()["layout"].scenes[0].title == "Shared"
         with pytest.raises(HTTPException) as error:
-            deck.write(WriteLayout(**original))
+            deck.write(payload)
         assert error.value.status_code == 409
         await stream.aclose()
 
     asyncio.run(workflow())
+
+
+def test_legacy_hub_migration_and_mirroring(deck):
+    layout = deck.read()["layout"]
+    layout.scenes[0].title = "Legacy"
+    document = layout.model_dump_json()
+    with deck.connect() as db:
+        db.execute("DROP TABLE deck_profiles")
+        db.execute("UPDATE deck_layout SET revision=7, document=?", (document,))
+    deck.initialize()
+    deck.initialize()
+    assert deck.read("mac") == {"device": "mac", "source": "hub", "profiles": ["hub"],
+                                "revision": 7, "layout": layout}
+    with deck.connect() as db:
+        assert db.execute("SELECT document FROM deck_profiles WHERE device_id='hub'").fetchone()[0] == document
+    layout.scenes[0].title = "Mac"
+    deck.write(WriteLayout(revision=7, layout=layout), "mac")
+    with deck.connect() as db:
+        assert db.execute("SELECT document FROM deck_layout").fetchone()[0] == document
+    layout.scenes[0].title = "Updated hub"
+    deck.write(WriteLayout(revision=8, layout=layout))
+    with deck.connect() as db:
+        assert db.execute("SELECT document FROM deck_layout").fetchone()[0] == layout.model_dump_json()
+    assert deck.read("mac")["layout"].scenes[0].title == "Mac"
+
+
+def test_profile_api_uses_global_revision_and_inherits_after_delete(deck):
+    app = FastAPI()
+    app.include_router(deck_router(deck, None))
+    client = TestClient(app)
+    hub = client.get("/api/deck").json()
+    url = "/api/deck?device=mac"
+    existing = client.get(url)
+    assert existing.headers["Cache-Control"] == "no-store"
+    assert existing.json() == {**hub, "device": "mac", "source": "hub", "profiles": ["hub"]}
+    layout = {"scenes": [{"id": "info", "title": "Info", "tiles": [{"kind": "live", "live": "system"}]}]}
+    saved = client.put(url, json={"revision": 0, "layout": layout}).json()
+    assert saved == {**client.get(url).json(), "device": "mac", "source": "mac",
+                     "profiles": ["hub", "mac"], "revision": 1}
+    assert saved["layout"]["scenes"][0]["tiles"][0]["live"] == "system"
+    assert client.put("/api/deck", json={"revision": 0, "layout": layout}).status_code == 409
+    assert client.delete("/api/deck/profiles/mac?revision=0").status_code == 409
+    assert client.delete("/api/deck/profiles/hub?revision=1").status_code == 422
+    missing = client.delete("/api/deck/profiles/missing?revision=1")
+    assert missing.status_code == 404 and missing.json()["detail"] == "找不到该设备的 Deck 布局"
+    assert client.delete("/api/deck/profiles/mac?revision=1").json() == {
+        **hub, "source": "hub", "device": "mac", "revision": 2,
+    }
+    assert deck.notified_revision == 2
+
+
+def test_profile_cap_allows_existing_profiles_to_change(deck):
+    layout = deck.read()["layout"]
+    for i in range(31):
+        deck.write(WriteLayout(revision=i, layout=layout), f"agent-{i}")
+    with pytest.raises(HTTPException) as error:
+        deck.write(WriteLayout(revision=31, layout=layout), "overflow")
+    assert error.value.status_code == 413
+    assert deck.write(WriteLayout(revision=31, layout=layout), "agent-0")["revision"] == 32
+
+
+def test_run_and_feedback_resolve_target_profile(deck):
+    async def invoke(action, target, client):
+        return {"action": action.id, "target": target}
+
+    async def plugin_call(method, *args):
+        return method(*args)
+
+    actions = SimpleNamespace(target=lambda device: None, invoke=invoke, plugin_call=plugin_call,
+                              plugins=SimpleNamespace(get_state=lambda plugin, state, args: state))
+    app = FastAPI()
+    app.state.media_client = None
+    app.include_router(deck_router(deck, actions))
+    client = TestClient(app)
+    for revision, target, action in [(0, "hub", "mute"), (1, "mac", "screenshot")]:
+        tile = {"kind": "toggle", "steps": [{"action": {"id": action}}],
+                "feedback": {"plugin_id": "fixture", "feedback_id": target}}
+        layout = {"scenes": [{"id": "test", "title": "Test", "tiles": [tile]}]}
+        assert client.put(f"/api/deck?device={target}", json={"revision": revision, "layout": layout}).is_success
+    for target, source, action in [("mac", "mac", "screenshot"), ("other", "hub", "mute"), ("hub", "hub", "mute")]:
+        payload = {"revision": 2, "scene": "test", "target": target}
+        assert client.post("/api/deck/run", json={**payload, "slot": 0}).json() == {
+            "results": [{"action": action, "target": target}],
+        }
+        assert client.post("/api/deck/feedback", json={**payload, "slots": [0]}).json() == {"values": {"0": source}}
+    assert client.post("/api/deck/feedback", json={**payload, "revision": 1, "slots": [0]}).status_code == 409
+
+
+def test_clipboard_is_only_forwarded_to_clipboard_steps(deck):
+    calls = []
+
+    async def invoke(action, target, client, **kwargs):
+        calls.append((action.id, kwargs))
+        return {}
+
+    actions = SimpleNamespace(target=lambda target: None, invoke=invoke)
+    app = FastAPI()
+    app.state.media_client = None
+    app.include_router(deck_router(deck, actions))
+    client = TestClient(app)
+    tile = {"steps": [{"action": {"id": "mute"}}, {"action": {"id": "clipboard"}}]}
+    layout = {"scenes": [{"id": "daily", "title": "Daily", "tiles": [tile]}]}
+    assert client.put("/api/deck", json={"revision": 0, "layout": layout}).is_success
+    selection = {"revision": 1, "scene": "daily", "slot": 0}
+    assert client.post("/api/deck/run", json={**selection, "clipboard": "Sample"}).is_success
+    assert client.post("/api/deck/run", json={**selection, "clipboard": "x" * 20001}).status_code == 422
+    assert calls == [("mute", {}), ("clipboard", {"clipboard": "Sample"})]
 
 
 def test_catalog_config_and_example_plugin_round_trip(deck):
@@ -70,10 +178,11 @@ def test_catalog_config_and_example_plugin_round_trip(deck):
     layout["scenes"][0]["tiles"][1] = {"kind": "live", "feedback": {"plugin_id": "_example", "variable_id": "count"}}
     assert client.post("/api/deck/validate", json=layout).status_code == 200
     assert client.get("/api/deck").json()["revision"] == 0
-    saved = client.put("/api/deck", json=document)
+    update = {"revision": document["revision"], "layout": layout}
+    saved = client.put("/api/deck", json=update)
     assert saved.status_code == 200
     assert saved.json()["revision"] == 1
-    assert client.put("/api/deck", json=document).status_code == 409
+    assert client.put("/api/deck", json=update).status_code == 409
     selection = {"revision": 1, "scene": "daily", "slot": 0}
     assert client.post("/api/deck/run", json=selection).json() == {"results": [{"value": {"count": 5}}]}
     assert client.post("/api/deck/run", json={**selection, "revision": 0}).status_code == 409

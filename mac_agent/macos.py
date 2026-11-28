@@ -15,6 +15,7 @@ from time import monotonic
 import psutil
 
 from .core_audio import CoreAudio
+from .deck_url import validate_url
 from .desktop_input import dispatch_input
 from .native import apple, javascript, native
 from .playback import MEDIA_ACTIONS, MEDIA_SCRIPT, Playback
@@ -153,19 +154,45 @@ class Caffeinate:
                 self.process.wait()
         self.process = None
 
+    def _start(self, *flags):
+        self.process = subprocess.Popen(
+            ["/usr/bin/caffeinate", *flags],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+
+    def set(self, action="toggle", minutes=0):
+        if action not in ("toggle", "on", "off") or type(minutes) is not int or not 0 <= minutes <= 720:
+            raise ValueError("Deck 动作参数无效")
+        with self.lock:
+            active = self.process is not None and self.process.poll() is None
+            self._stop()
+            if action == "off" or (action == "toggle" and active):
+                return False
+            duration = ["-t", str(minutes * 60)] if minutes else []
+            self._start("-di", *duration)
+            return True
+
     def toggle(self):
         with self.lock:
             if self.process is not None and self.process.poll() is None:
                 self._stop()
             else:
-                self.process = subprocess.Popen(
-                    ["/usr/bin/caffeinate", "-dimsu", "-w", str(os.getpid())],
-                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                )
+                self._start("-dimsu", "-w", str(os.getpid()))
 
     def close(self):
         with self.lock:
             self._stop()
+
+
+def open_url(url):
+    subprocess.run(["open", validate_url(url)], check=True, timeout=10)
+
+
+def set_clipboard(text):
+    if not isinstance(text, str) or not 1 <= len(text) <= 20000:
+        raise ValueError("剪贴板内容为空或过长")
+    subprocess.run(["pbcopy"], input=text.encode("utf-8"), check=True, timeout=10,
+                   env={**os.environ, "LC_ALL": "en_US.UTF-8"})
 
 
 def execute_command(action: str, params: dict, *, caffeinate=None, clipboard_push=None, quick=None):
@@ -173,6 +200,18 @@ def execute_command(action: str, params: dict, *, caffeinate=None, clipboard_pus
         raise ValueError("params 必须是对象")
     if action == "deck_keyboard":
         dispatch_input("macos", **params)
+    elif action == "open_url":
+        if params.keys() != {"url"}:
+            raise ValueError("Deck 网址无效")
+        open_url(params["url"])
+    elif action == "clipboard_set":
+        if params.keys() != {"text"}:
+            raise ValueError("Deck 动作参数无效")
+        set_clipboard(params["text"])
+    elif action == "keep_awake" and caffeinate is not None:
+        if not params.keys() <= {"action", "minutes"}:
+            raise ValueError("Deck 动作参数无效")
+        return {"caffeinate": caffeinate.set(**params)}
     elif action == "volume_set":
         percent = params.get("percent")
         if params.keys() != {"percent"} or type(percent) is not int or not 0 <= percent <= 100:

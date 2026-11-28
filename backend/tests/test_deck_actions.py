@@ -1,0 +1,193 @@
+import asyncio
+import ctypes
+from datetime import datetime, timezone
+from threading import Event, get_ident
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+from uuid import UUID
+
+from fastapi import HTTPException
+import pytest
+
+from backend import deck_windows
+from backend.agents import AgentRegistry, CommandResult, Heartbeat
+from backend.config import Settings
+from backend.deck import Action
+from backend.deck_actions import DeckActions, parameters
+from mac_agent.desktop_input import PRESETS
+
+
+def engine(platform="windows", *, agents=None, media=None, power=None):
+    return DeckActions(Settings(), None, platform, agents or AgentRegistry(), power, media,
+                       SimpleNamespace(catalog=lambda: []))
+
+
+def test_catalog_advertises_platforms_live_sources_and_url_field():
+    catalog = asyncio.run(engine().catalog())
+    assert catalog["live_sources"] == ["cpu", "gpu", "system", "focus", "ai"]
+    fields = {action["id"]: action["parameters"] for action in catalog["actions"]}
+    assert fields["open_url"] == [{"id": "url", "name": "网址", "type": "url"}]
+    assert fields["clipboard"] == []
+    options = {option["value"]: option for option in fields["preset"][0]["options"]}
+    assert set(options) == set(PRESETS)
+    assert {key: option["platforms"] for key, option in options.items()} == {
+        key: list(shortcuts) for key, shortcuts in PRESETS.items()
+    }
+    assert options["task_manager"]["label"] == "任务管理器"
+    assert options["spotlight"]["platforms"] == ["macos"]
+    assert options["show_desktop"]["platforms"] == ["windows", "macos"]
+
+
+@pytest.mark.parametrize("action,params", [
+    ("open_url", {"url": "file:///etc/test"}), ("open_url", {"url": "https:///missing"}),
+    ("open_url", {"url": "https://example.invalid/\x7f"}), ("open_url", {"url": " https://example.invalid"}),
+    ("open_url", {"url": "https://a/" + "a" * 2048}), ("open_url", {"url": 7}),
+    ("keep_awake", {"minutes": True}), ("keep_awake", {"minutes": 721}),
+    ("keep_awake", {"action": "enable"}), ("keep_awake", {"extra": 1}),
+    ("clipboard", {"text": "stored"}), ("audio_cycle", {"direction": "any"}),
+])
+def test_invalid_layout_action_arguments(action, params):
+    with pytest.raises(ValueError, match="Deck 动作参数无效"):
+        parameters(action, params)
+
+
+def test_invalid_runtime_url_does_not_open(monkeypatch):
+    opener = Mock()
+    monkeypatch.setattr("os.startfile", opener, raising=False)
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(engine().invoke(SimpleNamespace(id="open_url", params={"url": "https://bad\nhost"}), "hub", None))
+    assert (error.value.status_code, error.value.detail) == (422, "Deck 网址无效")
+    opener.assert_not_called()
+
+
+@pytest.mark.parametrize("platform,opener", [
+    ("windows", "os.startfile"), ("macos", "mac_agent.macos.open_url"), ("linux", "webbrowser.open"),
+])
+def test_url_opens_on_target_hub(monkeypatch, platform, opener):
+    open_url = Mock(return_value=True)
+    monkeypatch.setattr(opener, open_url, raising=False)
+    url = "https://example.invalid/search?q=a&sort=b"
+    result = asyncio.run(engine(platform).invoke(Action(id="open_url", params={"url": url}), "hub", None))
+    assert result == {"effect": "opened"}
+    open_url.assert_called_once_with(url)
+
+
+@pytest.mark.parametrize("platform,setter", [
+    ("windows", "backend.deck_windows.set_clipboard"), ("macos", "mac_agent.macos.set_clipboard"),
+])
+def test_hub_clipboard_receives_only_run_text(monkeypatch, platform, setter):
+    write = Mock()
+    monkeypatch.setattr(setter, write)
+    actions = engine(platform)
+    action = Action(id="clipboard")
+    for invalid in [None, "", "a" * 20001]:
+        with pytest.raises(HTTPException) as error:
+            asyncio.run(actions.invoke(action, "hub", None, invalid))
+        assert (error.value.status_code, error.value.detail) == (422, "剪贴板内容为空或过长")
+    assert asyncio.run(actions.invoke(action, "hub", None, "汉字\n🍊")) == {}
+    write.assert_called_once_with("汉字\n🍊")
+
+
+def test_windows_clipboard_transfers_utf16_handle(monkeypatch):
+    buffer = ctypes.create_string_buffer(100)
+    kernel, user = Mock(), Mock()
+    kernel.GlobalAlloc.return_value = 13
+    kernel.GlobalLock.return_value = ctypes.addressof(buffer)
+    user.CreateWindowExW.return_value = 17
+    monkeypatch.setattr(ctypes, "WinDLL", lambda name, **kwargs: {"user32": user, "kernel32": kernel}[name],
+                        raising=False)
+    text = "汉字🍊"
+    deck_windows.set_clipboard(text)
+    expected = (text + "\0").encode("utf-16-le")
+    assert buffer.raw[:len(expected)] == expected
+    kernel.GlobalAlloc.assert_called_once_with(2, len(expected))
+    user.OpenClipboard.assert_called_once_with(17)
+    user.SetClipboardData.assert_called_once_with(13, 13)
+    user.CloseClipboard.assert_called_once_with()
+    user.DestroyWindow.assert_called_once_with(17)
+    kernel.GlobalFree.assert_not_called()
+
+
+def test_windows_keep_awake_renews_toggles_expires_and_closes_on_owner_thread(monkeypatch):
+    calls = []
+    released = Event()
+
+    def record(active):
+        calls.append((get_ident(), active))
+        if not active:
+            released.set()
+
+    monkeypatch.setattr(deck_windows, "_set_execution_state", record)
+    actions = engine()
+    awake = actions.windows_awake
+    try:
+        assert asyncio.run(actions.invoke(Action(id="keep_awake"), "hub", None)) == {"value": True}
+        assert awake.set("on", 720)
+        assert not awake.set("toggle", 0)
+        assert not awake.set("off", 0)
+        released.clear()
+        assert awake.set("on", 0.001)  # Exercise the worker's timer without waiting a minute.
+        assert released.wait(1)
+        assert awake.set("toggle", 0)
+    finally:
+        asyncio.run(actions.close())
+    assert [active for _, active in calls] == [True, False, True, False, True, False]
+    assert len({thread for thread, _ in calls}) == 1
+
+
+def test_macos_keep_awake_shares_quick_control_state():
+    setter = Mock(return_value=False)
+    power = SimpleNamespace(awake=SimpleNamespace(set=setter))
+    result = asyncio.run(engine("macos", power=power).invoke(Action(id="keep_awake"), "hub", None))
+    setter.assert_called_once_with("toggle", 0)
+    assert result == {"value": False}
+
+
+def test_audio_cycle_wraps_both_directions_and_requires_multiple_devices():
+    a, b, c, d = (letter * 64 for letter in "abcd")
+    volume = {"devices": [{"id": a}, {"id": b}], "device_id": b,
+              "input_devices": [{"id": c}, {"id": d}], "input_device_id": c}
+    media = SimpleNamespace(volume=AsyncMock(return_value=volume), set_volume=AsyncMock())
+    actions = engine(media=media)
+    for direction, expected in [("output", {"device_id": a}), ("input", {"input_device_id": d})]:
+        result = asyncio.run(actions.invoke(Action(id="audio_cycle", params={"direction": direction}), "hub", None))
+        assert result == {}
+        assert media.set_volume.await_args.args[1].model_dump(exclude_none=True) == expected
+    volume["devices"].pop()
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(actions.invoke(Action(id="audio_cycle"), "hub", None))
+    assert (error.value.status_code, error.value.detail) == (409, "没有可切换的音频输出设备")
+
+
+@pytest.mark.parametrize("action,args,clipboard,command,payload,expected,error_detail", [
+    ("open_url", {"url": "https://example.invalid"}, None, "open_url", {"url": "https://example.invalid"},
+     {"effect": "opened"}, "此设备不支持打开网址"),
+    ("clipboard", {}, "hello", "clipboard_set", {"text": "hello"}, {}, "此设备不支持剪贴板写入"),
+    ("keep_awake", {}, None, "keep_awake", {"action": "toggle", "minutes": 0}, {"value": False}, "此设备不支持保持唤醒"),
+    ("audio_cycle", {"direction": "input"}, None, "input_audio_device_set", {"device_id": "mic-b"}, {}, None),
+])
+def test_remote_deck_actions_use_target_capabilities_and_receipt(action, args, clipboard, command,
+                                                                payload, expected, error_detail):
+    registry = AgentRegistry()
+    actions = engine(agents=registry)
+    device = Heartbeat(name="test", os="macos", timestamp=datetime.now(timezone.utc), volume={
+        "input_devices": [{"id": "mic-a", "name": "A"}, {"id": "mic-b", "name": "B"}], "input_device_id": "mic-a",
+    })
+    registry.heartbeat("test-mac", device)
+    step = Action(id=action, params=args)
+
+    async def run():
+        if error_detail:
+            with pytest.raises(HTTPException) as error:
+                await actions.invoke(step, "test-mac", None, clipboard)
+            assert (error.value.status_code, error.value.detail) == (409, error_detail)
+        device.capabilities = [command]
+        registry.heartbeat("test-mac", device)
+        task = asyncio.create_task(actions.invoke(step, "test-mac", None, clipboard))
+        await asyncio.sleep(0)
+        queued, = registry.heartbeat("test-mac", device)["commands"]
+        assert (queued["action"], queued["payload"]) == (command, payload)
+        registry.result("test-mac", UUID(queued["id"]), CommandResult(ok=True, value=expected.get("value")))
+        assert await asyncio.wait_for(task, 1) == expected
+
+    asyncio.run(run())

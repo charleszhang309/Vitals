@@ -2,6 +2,9 @@
 
 import asyncio
 import json
+import os
+import subprocess
+import webbrowser
 from uuid import UUID
 from typing import Literal
 
@@ -10,11 +13,13 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from mac_agent.desktop_input import PRESETS, dispatch_input, parse_hotkey, text_units
+from mac_agent import macos
 
-from .agents import (AudioDeviceCommand, ButtonCommand, DeckKeyboardCommand, MuteCommand,
-                     VolumeCommand)
+from .agents import (AudioDeviceCommand, ButtonCommand, ClipboardSetCommand, DeckKeyboardCommand,
+                     KeepAwake, KeepAwakeCommand, MuteCommand, OpenUrl, OpenUrlCommand, VolumeCommand)
 from .config import load_settings
 from .deck_plugins import DeckPluginError
+from . import deck_windows
 from .launchers import launch_app
 from .media import MediaAction, VolumeChange
 
@@ -89,16 +94,31 @@ def choice(identifier, name, choices, default=None):
 
 
 direction = choice("direction", "音频方向", [("output", "输出"), ("input", "输入")])
-DESKTOP_PRESET_NAMES = ["左侧桌面", "右侧桌面", "窗口左分屏", "窗口右分屏", "新建虚拟桌面",
-                        "关闭虚拟桌面", "任务视图", "调度中心", "切换应用"]
+DESKTOP_PRESET_NAMES = {
+    "desktop_left": "左侧桌面", "desktop_right": "右侧桌面", "snap_left": "窗口左分屏",
+    "snap_right": "窗口右分屏", "new_desktop": "新建虚拟桌面", "close_desktop": "关闭虚拟桌面",
+    "task_view": "任务视图", "mission_control": "调度中心", "switch_app": "切换应用",
+    "task_manager": "任务管理器", "snipping_tool": "截图工具", "show_desktop": "显示桌面",
+    "maximize_window": "最大化窗口", "spotlight": "聚焦搜索", "screenshot_area": "区域截图",
+}
 BUILTINS = {
     "hotkey": ("快捷键", Hotkey, [field("shortcut", "组合键", default="ctrl+shift+a")]),
-    "preset": ("桌面预设", Preset, [choice("preset", "预设", list(zip(PRESETS, DESKTOP_PRESET_NAMES)))]),
+    "preset": ("桌面预设", Preset, [field("preset", "预设", "select", default="desktop_left", options=[
+        {"value": key, "label": DESKTOP_PRESET_NAMES[key], "platforms": list(platforms)}
+        for key, platforms in PRESETS.items()
+    ])]),
     "text": ("文本片段", Text, [field("text", "输入文本", "textarea")]),
+    "open_url": ("打开网址", OpenUrl, [field("url", "网址", "url")]),
+    "clipboard": ("发送剪贴板", Arguments, []),
+    "keep_awake": ("保持唤醒", KeepAwake, [
+        choice("action", "动作", [("toggle", "开启 / 关闭"), ("on", "开启"), ("off", "关闭")]),
+        field("minutes", "时长（分钟，0 为不限）", "integer", default=0, minimum=0, maximum=720),
+    ]),
     "webhook": ("HTTP Webhook", Webhook, [field("id", "Webhook", "webhook"), field("body", "JSON 请求体", "textarea")]),
     "mute": ("静音切换", Direction, [direction]),
     "volume": ("音量步进", StepVolume, [direction, field("step", "音量变化", "integer", default=10, minimum=-100, maximum=100)]),
     "audio_device": ("切换音频设备", AudioDevice, [direction, field("device_id", "设备", "audio_device")]),
+    "audio_cycle": ("切换音频输出", Direction, [direction]),
     "media": ("媒体控制", Media, [choice("action", "动作", [("toggle", "播放 / 暂停"), ("next", "下一首"), ("previous", "上一首")])]),
     "power": ("电源模式", Power, [field("mode", "模式", "power", default="balanced")]),
     "launcher": ("快捷启动", Id, [field("id", "启动项", "launcher")]),
@@ -107,6 +127,8 @@ BUILTINS = {
                                field("minutes", "分钟", "integer", default=25, minimum=1, maximum=180)]),
     "screenshot": ("看一眼屏幕", Arguments, []),
 }
+
+
 def parameters(action_id, args):
     model = PluginAction if action_id == "plugin" else BUILTINS.get(action_id, (None, None, None))[1]
     if not model:
@@ -139,6 +161,11 @@ class DeckActions:
         self.settings, self.config_path, self.platform = settings, config_path, platform
         self.agents, self.power, self.media, self.plugins = agents, power, media, plugins
         self.plugin_lock = asyncio.Lock()
+        self.windows_awake = deck_windows.WindowsKeepAwake() if platform == "windows" else None
+
+    async def close(self):
+        if self.windows_awake is not None:
+            await asyncio.to_thread(self.windows_awake.close)
 
     def target(self, device_id):
         if device_id == "hub":
@@ -159,6 +186,7 @@ class DeckActions:
             "webhooks": [{ "id": entry.id, "name": entry.name, "method": entry.method } for entry in settings.deck.webhooks],
             "launchers": [entry.model_dump(exclude={"target"}) for entry in settings.launchers],
             "power_modes": list(settings.power_modes),
+            "live_sources": ["cpu", "gpu", "system", "focus", "ai"],
         }
 
     async def audio(self, client, snapshot):
@@ -187,7 +215,7 @@ class DeckActions:
                 status, result = self.agents.command_state(target, identifier)
                 if result is not None:
                     if result.ok:
-                        return
+                        return getattr(result, "value", None)
                     raise HTTPException(409, result.message or "设备执行 Deck 动作失败")
                 if status == "expired":
                     break
@@ -211,8 +239,13 @@ class DeckActions:
                 raise HTTPException(422 if error.code == "invalid_parameters" else 409,
                                     messages.get(error.code, "Deck 插件执行失败")) from None
 
-    async def invoke(self, action, target, client):
-        action_id, args = action.id, parameters(action.id, action.params)
+    async def invoke(self, action, target, client, clipboard=None):
+        action_id = action.id
+        try:
+            args = parameters(action_id, action.params)
+        except ValueError as error:
+            detail = "Deck 网址无效" if action_id == "open_url" else str(error)
+            raise HTTPException(422, detail) from None
         platform, remote = self.target(target)
         is_remote = remote is not None
         if action_id in {"hotkey", "preset", "text"}:
@@ -223,6 +256,45 @@ class DeckActions:
                 await self.remote(target, DeckKeyboardCommand(payload=payload))
             else:
                 await asyncio.to_thread(dispatch_input, platform, **payload)
+        elif action_id == "open_url":
+            if is_remote:
+                await self.remote(target, OpenUrlCommand(payload=args))
+            elif platform == "windows":
+                await asyncio.to_thread(os.startfile, args.url)
+            elif platform == "macos":
+                try:
+                    await asyncio.to_thread(macos.open_url, args.url)
+                except subprocess.SubprocessError:
+                    raise HTTPException(409, "Deck 动作执行失败") from None
+            elif not await asyncio.to_thread(webbrowser.open, args.url):
+                raise HTTPException(409, "Deck 动作执行失败")
+            return {"effect": "opened"}
+        elif action_id == "keep_awake":
+            if is_remote:
+                active = await self.remote(target, KeepAwakeCommand(payload=args))
+                if type(active) is not bool:
+                    raise HTTPException(409, "设备执行 Deck 动作失败")
+            elif platform == "windows":
+                active = await asyncio.to_thread(self.windows_awake.set, args.action, args.minutes)
+            elif platform == "macos":
+                active = await asyncio.to_thread(self.power.awake.set, args.action, args.minutes)
+            else:
+                raise HTTPException(409, "此设备不支持保持唤醒")
+            return {"value": active}
+        elif action_id == "clipboard":
+            if not isinstance(clipboard, str) or not 1 <= len(clipboard) <= 20000:
+                raise HTTPException(422, "剪贴板内容为空或过长")
+            if is_remote:
+                await self.remote(target, ClipboardSetCommand(payload={"text": clipboard}))
+            elif platform == "windows":
+                await asyncio.to_thread(deck_windows.set_clipboard, clipboard)
+            elif platform == "macos":
+                try:
+                    await asyncio.to_thread(macos.set_clipboard, clipboard)
+                except subprocess.SubprocessError:
+                    raise HTTPException(409, "Deck 动作执行失败") from None
+            else:
+                raise HTTPException(409, "此设备不支持剪贴板写入")
         elif action_id == "webhook":
             settings = await asyncio.to_thread(self.settings_now)
             entry = next((item for item in settings.deck.webhooks if item.id == args.id), None)
@@ -235,7 +307,7 @@ class DeckActions:
                         response.raise_for_status()
             except httpx.HTTPError:
                 raise HTTPException(502, "Deck Webhook 请求失败") from None
-        elif action_id in {"mute", "volume", "audio_device"}:
+        elif action_id in {"mute", "volume", "audio_device", "audio_cycle"}:
             prefix = "input_" if args.direction == "input" else ""
             volume = await self.audio(client, remote)
             if action_id == "mute":
@@ -251,9 +323,18 @@ class DeckActions:
                 change = {"percent": round(min(100, max(0, current + args.step)))}
                 command = VolumeCommand(action=prefix + "volume_set", payload=change) if is_remote else None
             else:
-                if not any(item["id"] == args.device_id for item in volume.get(prefix + "devices", [])):
+                devices = [item["id"] for item in volume.get(prefix + "devices", [])]
+                if action_id == "audio_cycle":
+                    if len(devices) < 2:
+                        raise HTTPException(409, "没有可切换的音频输出设备")
+                    current = volume.get(prefix + "device_id")
+                    index = devices.index(current) + 1 if current in devices else 0
+                    device_id = devices[index % len(devices)]
+                else:
+                    device_id = args.device_id
+                if device_id not in devices:
                     raise HTTPException(409, "音频设备暂不可用")
-                change = {"device_id": args.device_id}
+                change = {"device_id": device_id}
                 command = AudioDeviceCommand(action=prefix + "audio_device_set", payload=change) if is_remote else None
             if is_remote:
                 await self.remote(target, command)

@@ -17,7 +17,7 @@ const STORAGE_KEY = 'pcc-appearance';
 const defaults = { theme: 'light', material: 'glass', opacity: 46, strength: 60, clockStyle: 'flip', widgets: readOverviewWidgets(null),
   cardOrder: defaultCardOrder, cardWidths: {}, defaultDevice: HUB_DEVICE_ID, autoUpdateCheck: true };
 const level = (value, fallback) => Number.isFinite(value) ? Math.max(0, Math.min(100, value)) : fallback;
-const themes = [{ value: 'light', get label() { return t('浅色'); } }, { value: 'dark', get label() { return t('深色'); } }, { value: 'system', get label() { return t('跟随系统'); } }];
+const themes = [{ value: 'system', get label() { return t('跟随系统'); } }, { value: 'light', get label() { return t('浅色'); } }, { value: 'dark', get label() { return t('深色'); } }];
 const systemColorScheme = '(prefers-color-scheme: dark)';
 const materials = [{ value: 'glass', get label() { return t('液态玻璃'); } }, { value: 'acrylic', get label() { return t('亚克力'); } }];
 const baseCategories = [
@@ -274,11 +274,6 @@ export function useAppearance(immersiveView) {
       } else {
         await request('/api/wallpaper', { method: 'DELETE' });
         setWallpaper(null);
-        setPreferences((current) => ({
-          ...defaults, widgets: current.widgets, clockStyle: current.clockStyle, defaultDevice: current.defaultDevice,
-          cardOrder: current.cardOrder, cardWidths: current.cardWidths,
-          autoUpdateCheck: current.autoUpdateCheck,
-        }));
       }
     } catch (error) {
       setAppearanceError(error.message);
@@ -609,7 +604,7 @@ export function AppearanceDialog({ appearance, onClose, ai, telemetry, deviceSet
                 }} />
               </div>
               <p className="muted">{t('PNG、JPEG 或 WebP，最大 10 MiB。壁纸会同步到其他设备。')}</p>
-              <Button disabled={busy || (!appearance.wallpaper && preferences.theme === 'light')} onClick={() => changeWallpaper()}>
+              <Button disabled={busy || !appearance.wallpaper} onClick={() => changeWallpaper()}>
                 <RotateCcw size={16} />{t('恢复默认背景')}</Button>
             </div>
             <Slider label={t('遮罩透明度')} value={preferences.opacity} onChange={(value) => update('opacity', value)} />
