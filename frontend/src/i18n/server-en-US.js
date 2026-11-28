@@ -1,4 +1,6 @@
 export default {
+  "这台 Mac 未开启 Deck 键盘控制，请在这台 Mac 的 Vitals 中开启": "Deck Keyboard Control is off. Turn it on in Vitals on that Mac.",
+  "操作过于频繁，请稍后重试": "Too many commands. Try again shortly.",
   // Setup and host settings
   "暂时无法查询城市，请稍后重试或手动填写": "Can’t look up cities right now. Try again or enter the city manually.",
   "请使用 application/json": "Use application/json.",
@@ -318,6 +320,7 @@ export default {
   '没有可切换的音频输出设备': 'No other audio output to switch to.',
   '找不到该设备的 Deck 布局': 'No Deck layout found for this device.',
   '无法删除主机的 Deck 布局': 'The hub Deck layout cannot be deleted.',
+  'Mac 尚未允许 Vitals 发送按键，请在这台 Mac 的 Vitals 中授予键盘控制权限后重试': "This Mac hasn't allowed Vitals to send keystrokes. Grant keyboard control in Vitals on that Mac, then try again.",
 };
 
 const messagePatterns = [

@@ -7,8 +7,23 @@ import { bytes, measure, rateText, sleepTime, time } from './format.js';
 import ScreenshotControl from './ScreenshotControl.jsx';
 import { Button, DetailLink, DetailValues, Modal, ProgressBar, Segmented } from './ui.jsx';
 
+import { reportedPermissions } from './controlDevice.js';
+
 export { HUB_DEVICE_ID } from './controlDevice.js';
 const compactPicker = '(max-width: 640px)';
+const permissionLabels = { post_event: '键盘控制', screen_recording: '屏幕录制' };
+
+/** macOS privacy permissions the agent reports; rows with unknown values are hidden. */
+export function MacPermissions({ device }) {
+  const permissions = reportedPermissions(device);
+  if (!permissions.length) return null;
+  const keyboardDenied = permissions.some(([key, granted]) => key === 'post_event' && !granted);
+  return <div className="remote-permissions" role="group" aria-label={t('系统权限')}>
+    <DetailValues items={permissions.map(([key, granted]) => [t(permissionLabels[key]), <span key={key}
+      className="remote-permission" data-granted={granted}>{t(granted ? '已允许' : '未允许')}</span>])} />
+    {keyboardDenied && <p className="panel-note muted">{t('请在这台 Mac 的 Vitals 菜单中选择「授予键盘控制权限…」')}</p>}
+  </div>;
+}
 
 export function DeviceDot({ online }) {
   return <span className="device-dot" data-online={Boolean(online)} aria-hidden="true" />;
@@ -334,6 +349,7 @@ export function RemoteControl({ device, onMonitor, onCommand, onActivity, childr
         {device.os === 'macos' && device.snapshot.capabilities?.includes('screenshot') &&
           <ScreenshotControl deviceId={device.device_id} deviceName={device.name} disabled={disabled} />}
       </div>
+      <MacPermissions device={device} />
     </section>
     {children({
       media: playback, onAction: controlPlayback,

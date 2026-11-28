@@ -940,4 +940,12 @@ export default {
   "暂无订阅": "No subscriptions yet",
   "本月暂无账单": "No receipts this month",
   "正在读取订阅…": "Loading subscriptions…",
+  "键盘控制": "Keyboard control",
+  "屏幕录制": "Screen recording",
+  "已允许": "Allowed",
+  "未允许": "Not allowed",
+  "系统权限": "System permissions",
+  "请在这台 Mac 的 Vitals 菜单中选择「授予键盘控制权限…」": "On that Mac, choose \"Allow Keyboard Control…\" from the Vitals menu.",
+  "授予键盘控制权限…": "Allow Keyboard Control…",
+  "无法打开键盘控制授权。": "Couldn't open the keyboard control prompt.",
 };

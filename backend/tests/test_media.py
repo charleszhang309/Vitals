@@ -361,9 +361,9 @@ async def test_lyrics_retry_endpoint_keeps_identity_and_origin_guard(tmp_path):
     external = object()
     app.state.external_client = external
     path = f"/api/media/lyrics?track_id={track_id}&refresh=1"
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="https://demo.example-tail.ts.net") as client:
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="https://100.64.0.1") as client:
         assert (await client.get(path, headers={"Origin": "https://external.invalid"})).status_code == 403
-        reply = await client.get(path, headers={"Origin": "https://demo.example-tail.ts.net"})
+        reply = await client.get(path, headers={"Origin": "https://100.64.0.1"})
         assert reply.status_code == 200 and reply.json()["status"] == "missing"
         assert (await client.get(path.replace(track_id, "d" * 64))).json()["status"] == "missing"
     cache.get.assert_awaited_once_with(external, track, refresh=True)

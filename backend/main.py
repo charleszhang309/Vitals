@@ -11,6 +11,7 @@ import re
 import socket
 import sys
 from threading import Lock, Thread
+from time import monotonic
 from typing import Literal
 from urllib.parse import urlsplit
 
@@ -46,7 +47,7 @@ from .monitor import Monitor, host_identity
 from .rates import RatePins, Rates, rates_router
 from .rate_history import RateHistory
 from .scratchpad import Scratchpad, scratchpad_router
-from .setup_api import direct_setup_request, setup_router
+from .setup_api import (TAILSCALE_ERRORS, direct_setup_request, setup_router, tailscale_candidates, tailscale_json)
 from .screenshot import screenshot_router
 from .updates import updates_router
 from .wallpaper import wallpaper_router
@@ -97,18 +98,28 @@ def http_origin(value: str) -> tuple[str, str, int] | None:
     return authority.scheme, hostname, port or default_port
 
 
-def trusted_host(value: str) -> bool:
+def tailnet_dnsname():
+    for exe in tailscale_candidates():
+        try:
+            status = tailscale_json(exe, "status", "--json")
+            name = (status.get("Self") or {}).get("DNSName")
+            if status.get("BackendState") == "Running" and isinstance(name, str):
+                name = name.lower().rstrip(".")
+                if re.fullmatch(r"[a-z0-9-]+\.[a-z0-9-]+\.ts\.net", name):
+                    return name
+        except (AttributeError, *TAILSCALE_ERRORS):
+            continue
+    return ""
+
+
+def trusted_host(value: str, dnsname: str = "") -> bool:
     authority = http_origin(f"http://{value}")
-    if authority is None:
+    if not authority:
         return False
-    _, hostname, _ = authority
-    if local_address(hostname):
+    hostname = authority[1].rstrip(".")
+    if local_address(hostname) or hostname in {"localhost", socket.gethostname().lower().split(".")[0]}:
         return True
-    # 允许 MagicDNS 短名和完整设备名，限制浏览器可使用的其他域名。
-    labels = hostname.rstrip(".").split(".")
-    return len(labels) in (1, 4) and (len(labels) == 1 or labels[-2:] == ["ts", "net"]) and all(
-        DNS_LABEL.fullmatch(label) for label in labels
-    )
+    return bool(dnsname and hostname in {dnsname, dnsname.split(".")[0]})
 
 
 class FrontendFiles(StaticFiles):
@@ -123,6 +134,21 @@ class FrontendFiles(StaticFiles):
 class PrivateNetwork:
     def __init__(self, app):
         self.app = app
+        self.dnsname = ""
+        self.dns_expires = 0
+        self.dns_lock = asyncio.Lock()
+
+    async def accepts_host(self, host):
+        if trusted_host(host):
+            return True
+        origin = http_origin("http://" + host)
+        if not origin or not re.fullmatch(r"[a-z0-9-]+(?:\.[a-z0-9-]+\.ts\.net)?\.?", origin[1]):
+            return False
+        async with self.dns_lock:
+            if monotonic() >= self.dns_expires:
+                self.dnsname = await asyncio.to_thread(tailnet_dnsname)
+                self.dns_expires = monotonic() + (60 if self.dnsname else 15)
+        return trusted_host(host, self.dnsname)
 
     async def __call__(self, scope, receive, send):
         scope_type = scope["type"]
@@ -145,15 +171,16 @@ class PrivateNetwork:
                 await JSONResponse({"detail": "主机配置仅允许本机直连访问"}, 403,
                                    headers={"Cache-Control": "no-store"})(scope, receive, send)
             return
-        allowed = bool(peer and local_address(peer[0]) and trusted_host(host))
-        if allowed and (scope_type == "websocket" or scope["method"] not in {"GET", "HEAD", "OPTIONS"} or path.startswith("/api/deck")
-                        or scope.get("path", "").rstrip("/") in {"/api/ai/briefing", "/api/media/lyrics", "/api/system/backup"}):
-            origin = headers.get("origin")
-            parsed_origin = http_origin(origin) if origin is not None else None
+        allowed = bool(peer and local_address(peer[0]) and len(headers.getlist("host")) == 1
+                       and await self.accepts_host(host))
+        if allowed and (scope_type == "websocket" or path.startswith("/api/") or headers.get("origin") is not None):
+            secure = scope.get("scheme") in {"https", "wss"}
+            if ipaddress.ip_address(peer[0]).is_loopback and headers.get("x-forwarded-proto") == "https":
+                secure = True
+            scheme = "https" if secure else "http"
+            origins = headers.getlist("origin")
             allowed = headers.get("sec-fetch-site") != "cross-site" and (
-                origin is None or (parsed_origin is not None and parsed_origin in {
-                    http_origin(f"http://{host}"), http_origin(f"https://{host}")
-                })
+                not origins or (len(origins) == 1 and http_origin(origins[0]) == http_origin(f"{scheme}://{host}"))
             )
         if allowed:
             await self.app(scope, receive, send)

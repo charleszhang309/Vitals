@@ -1,5 +1,19 @@
 # Changelog
 
+## 3.2.2 (pre-release)
+
+Mac-local keyboard consent and redacted dispatch auditing. The Hub now validates its own MagicDNS name and rate-limits Deck runs and agent queues.
+
+### macOS keyboard control (advanced, opt-in)
+
+Deck keyboard control starts **off** on each Mac. Only that Mac's Vitals tray or bundled desktop settings can change it. The switch controls Deck shortcuts, presets and text snippets. Opening URLs, keeping the Mac awake and copying to the clipboard work independently.
+
+**Understand the grant before enabling it.** A full macOS 27.3 *System & App Protection Override* grant allows an app to read, change, delete and export all data, including data in other accounts, browse websites as you, monitor keystrokes and windows (including background windows), and control Mac settings and apps. Vitals executes keystrokes sent from the Hub. A compromised device with access to the Hub could drive the Mac as you. [Apple’s explanation](https://support.apple.com/en-us/149699)
+
+Enable this only on trusted networks. Use **Tailscale Serve**, never Funnel. Restrict tailnet ACLs or grants to your own devices. Never share the Hub node or pairing token. For Serve-only deployments, bind the Hub to loopback to close direct network access. [Tailscale Serve](https://tailscale.com/docs/features/tailscale-serve)
+
+To revoke, turn off **Deck Keyboard Control** on that Mac first. Then remove Vitals in **System Settings → Privacy & Security → System & App Protection Override**, or run `tccutil reset PostEvent org.vitals.desktop`. Ad-hoc builds must be granted access again after every update. Keyboard dispatches are recorded in `~/Library/Logs/vitals-input.log` (1 MiB, one rotated copy). Text snippets are represented only by their length.
+
 ## 3.2.1
 
 Fix blank-screen crashes after updates and on component errors; smooth tab switching.

@@ -195,11 +195,13 @@ def set_clipboard(text):
                    env={**os.environ, "LC_ALL": "en_US.UTF-8"})
 
 
-def execute_command(action: str, params: dict, *, caffeinate=None, clipboard_push=None, quick=None):
+def execute_command(action: str, params: dict, *, caffeinate=None, clipboard_push=None, quick=None, keyboard_identity=("local", "hub")):
     if not isinstance(params, dict):
         raise ValueError("params 必须是对象")
     if action == "deck_keyboard":
-        dispatch_input("macos", **params)
+        if not params.keys() <= {"preset", "shortcut", "text"}:
+            raise ValueError("无效的 Deck 键盘指令")
+        dispatch_input("macos", audit_hub=keyboard_identity[0], audit_device=keyboard_identity[1], **params)
     elif action == "open_url":
         if params.keys() != {"url"}:
             raise ValueError("Deck 网址无效")

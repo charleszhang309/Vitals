@@ -147,7 +147,7 @@ def test_v2_2_1_mac_agent_can_report_and_complete_commands(tmp_path):
     async def verify():
         app = agent_app(tmp_path)
         transport = httpx.ASGITransport(app=app, client=("100.64.0.23", 42000))
-        async with httpx.AsyncClient(transport=transport, base_url="https://vitals.fixture.ts.net") as client:
+        async with httpx.AsyncClient(transport=transport, base_url="https://100.64.0.1") as client:
             async def heartbeat():
                 response = await client.post(AGENT + "/heartbeat", json=previous_snapshot, headers=AUTH)
                 response.raise_for_status()

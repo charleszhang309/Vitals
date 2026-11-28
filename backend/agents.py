@@ -21,6 +21,8 @@ from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import StreamingResponse
 
+from mac_agent.keyboard_policy import DISABLED, NOT_GRANTED
+from .command_limits import BurstLimit
 from mac_agent.deck_url import validate_url
 from .lyrics import metadata_track_id
 
@@ -146,7 +148,14 @@ class Media(BaseModel):
     artwork_version: Digest | None = None
 
 
+class MacPermissions(BaseModel):
+    keyboard_control_enabled: StrictBool | None = None
+    post_event: StrictBool | None = None
+    screen_recording: StrictBool | None = None
+
+
 class Heartbeat(BaseModel):
+    permissions: MacPermissions | None = None
     name: Label
     os: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=32)]
     timestamp: AwareDatetime
@@ -291,6 +300,7 @@ class Device:
     artwork: tuple[str, bytes] | None = None
     stream_wake: asyncio.Event | None = None
     profile_dirty: bool = False
+    rate: BurstLimit = field(default_factory=lambda: BurstLimit(40))
 
     def online(self, now):
         return now - self.heartbeat_at <= OFFLINE_AFTER
@@ -489,6 +499,12 @@ class AgentRegistry:
                 raise HTTPException(409, "设备已休眠或离线")
             volume = device.snapshot["volume"] or {}
             for payload in payloads:
+                if payload.action == "deck_keyboard":
+                    permission = device.snapshot.get("permissions") or {}
+                    if permission.get("keyboard_control_enabled") is False:
+                        raise HTTPException(409, DISABLED)
+                    if permission.get("post_event") is False:
+                        raise HTTPException(409, NOT_GRANTED)
                 if payload.action in DECK_CAPABILITY_ERRORS and payload.action not in device.snapshot["capabilities"]:
                     raise HTTPException(409, DECK_CAPABILITY_ERRORS[payload.action])
                 if payload.action == "deck_keyboard" and (
@@ -509,6 +525,7 @@ class AgentRegistry:
                     raise HTTPException(409, "当前设备不支持麦克风音量控制")
                 if payload.action == "input_volume_mute" and volume.get("input_muted") is None:
                     raise HTTPException(409, "当前设备不支持麦克风静音控制")
+            device.rate.take(now, len(payloads))
             extra = len(device.commands) + len(payloads) - MAX_COMMANDS
             if extra > 0:
                 removable = [key for key, command in device.commands.items() if command.status(now) not in {"queued", "delivered"}]

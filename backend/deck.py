@@ -8,6 +8,9 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints, field_validator, model_validator
 
 from .agents import DEVICE_PATTERN
+from time import monotonic
+
+from .command_limits import BurstLimit
 from .deck_actions import DeckActions, execute_macro, parameters
 from .deck_icons import MAX_ICON_VALUE_LENGTH, validate_icon_value
 
@@ -281,6 +284,7 @@ class DeckStore:
 def deck_router(store: DeckStore, actions: DeckActions):
     router = APIRouter(prefix="/api/deck", tags=["deck"])
     executing = set()
+    run_rate = BurstLimit(30)
 
     def current(revision, device):
         loaded = store.read(device)
@@ -335,6 +339,7 @@ def deck_router(store: DeckStore, actions: DeckActions):
     @router.post("/run")
     async def run(payload: Run, request: Request):
         actions.target(payload.target)
+        run_rate.take(monotonic())
         if payload.target in executing:
             raise HTTPException(409, "该设备正在执行 Deck 动作")
         executing.add(payload.target)

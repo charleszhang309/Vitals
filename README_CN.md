@@ -16,6 +16,17 @@
 
 </div>
 
+## macOS 键盘控制（高级功能，需主动开启）
+
+每台 Mac 的 Deck 键盘控制默认关闭。仅可通过该 Mac 的 Vitals 菜单栏或随包桌面设置更改。开关控制快捷键、预设和文本输入。打开网址、保持唤醒和写入剪贴板均无需此授权。
+
+**开启前请了解系统授权范围。** macOS 27.3 的完整「系统与 App 保护覆盖」授权允许应用读取、更改、删除及导出全部数据（含其他账户的数据），以你的身份浏览网站，监控按键和窗口（包括后台窗口），并控制 Mac 设置和应用。Vitals 会执行主中心发来的按键。任何能访问主中心的受控设备都可能被用来操控这台 Mac。[Apple 授权说明](https://support.apple.com/en-us/149699)
+
+仅在可信网络启用。使用 **Tailscale Serve**，严禁使用 Funnel。将 Tailscale ACL 或授权规则限制为自己的设备，切勿共享主中心节点或配对 Token。仅通过 Serve 访问时，建议将 Hub 绑定到回环地址，关闭直接网络入口。[Tailscale Serve 文档](https://tailscale.com/docs/features/tailscale-serve)
+
+撤销时先在该 Mac 关闭「Deck 键盘控制」，再从「系统设置 → 隐私与安全性 → 系统与 App 保护覆盖」移除 Vitals，或执行 `tccutil reset PostEvent org.vitals.desktop`。使用 ad-hoc 签名的版本每次更新后均须重新授权。按键调度日志位于 `~/Library/Logs/vitals-input.log`，单文件 1 MiB，保留一个轮转副本。文本片段仅记录长度。
+
+
 ---
 
 ## 界面预览
@@ -104,7 +115,7 @@ tailscale serve status
 - **四种按键形态**：触发键、双态开关键、实时信息键（CPU/GPU 温度、专注倒计时、AI 额度）、场景分页与文件夹（支持 `3×2` 至 `6×3` 网格、拖拽排序与 JSON 导入导出）。
 - **临时切换目标主机**：进入 Deck 后可临时切换控制 Windows 或 MacBook，退出 Deck 时自动切回默认主机。
 - **内置通用动作引擎**：
-  - 跨平台**全局快捷键与文本片段**（Windows `SendInput`，macOS `CGEvent` / `osascript`，Mac 需授予 `Vitals` 辅助功能权限）。
+  - 跨平台**全局快捷键与文本片段**（Windows `SendInput`，macOS `CGEvent`，需在 Mac 本机开启 Deck 键盘控制并授予 PostEvent 权限）。
   - **系统桌面预设**：切换虚拟桌面（`Ctrl+Win+←/→` / `Ctrl+←/→`）、分屏、`Win+Tab`、调度中心、新建/关闭虚拟桌面等。
   - **一键多动作宏（Multi-Action）**、**HTTP Webhook**（需先在主机 `config.json` 注册白名单 URL）及全部 Vitals 原生控制动作。
 - **跨端插件商店与开放底座（`plugins/`）**：

@@ -3,6 +3,8 @@
 mod autostart;
 #[cfg(any(test, target_os = "macos"))]
 mod dock;
+#[cfg(target_os = "macos")]
+mod keyboard;
 mod language;
 mod service;
 mod settings;
@@ -100,6 +102,36 @@ fn open_desktop_settings(window: WebviewWindow) -> Result<(), &'static str> {
     require_bundled_page(&window, MAIN_WINDOW, "/index.html")?;
     open_window(window.app_handle(), SETTINGS_WINDOW);
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[tauri::command]
+fn keyboard_control_status(window: WebviewWindow) -> Result<keyboard::Status, &'static str> {
+    require_bundled_page(&window, SETTINGS_WINDOW, "/settings.html")?;
+    Ok(keyboard::status())
+}
+
+#[cfg(target_os = "macos")]
+fn apply_keyboard(app: &AppHandle, enabled: bool) -> Result<keyboard::Status, &'static str> {
+    let result = keyboard::set(enabled);
+    let actual = keyboard::enabled();
+    for menu in &app.state::<NativeMenus>().menus {
+        let _ = menu.keyboard.set_checked(actual);
+    }
+    result.map_err(|_| {
+        desktop_language(app).choose("Could not save keyboard control.", "无法保存键盘控制设置。")
+    })?;
+    Ok(keyboard::status())
+}
+
+#[cfg(target_os = "macos")]
+#[tauri::command]
+fn set_keyboard_control(
+    window: WebviewWindow,
+    enabled: bool,
+) -> Result<keyboard::Status, &'static str> {
+    require_bundled_page(&window, SETTINGS_WINDOW, "/settings.html")?;
+    apply_keyboard(window.app_handle(), enabled)
 }
 
 #[tauri::command]
@@ -469,6 +501,8 @@ struct TrayMenu<R: Runtime> {
     start: MenuItem<R>,
     stop: MenuItem<R>,
     restart: MenuItem<R>,
+    #[cfg(target_os = "macos")]
+    keyboard: CheckMenuItem<R>,
     autostart: CheckMenuItem<R>,
     quit: MenuItem<R>,
 }
@@ -519,6 +553,15 @@ impl<R: Runtime> TrayMenu<R> {
                 false,
                 None::<&str>,
             )?,
+            #[cfg(target_os = "macos")]
+            keyboard: CheckMenuItem::with_id(
+                app,
+                "deck-keyboard",
+                language.choose("Deck Keyboard Control", "Deck 键盘控制"),
+                true,
+                keyboard::enabled(),
+                None::<&str>,
+            )?,
             autostart: CheckMenuItem::with_id(
                 app,
                 "autostart",
@@ -537,8 +580,8 @@ impl<R: Runtime> TrayMenu<R> {
         })
     }
 
-    fn items(&self) -> [&dyn IsMenuItem<R>; 9] {
-        [
+    fn items(&self) -> Vec<&dyn IsMenuItem<R>> {
+        vec![
             &self.open,
             &self.settings,
             &self.status,
@@ -546,12 +589,18 @@ impl<R: Runtime> TrayMenu<R> {
             &self.start,
             &self.stop,
             &self.restart,
+            #[cfg(target_os = "macos")]
+            &self.keyboard,
             &self.autostart,
             &self.quit,
         ]
     }
 
     fn set_language(&self, language: Language) {
+        #[cfg(target_os = "macos")]
+        let _ = self
+            .keyboard
+            .set_text(language.choose("Deck Keyboard Control", "Deck 键盘控制"));
         let _ = self
             .open
             .set_text(language.choose("Open Vitals", "打开 Vitals"));
@@ -982,6 +1031,13 @@ fn build_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                 "stop" => Operation::Stop,
                 "restart" => Operation::Restart,
                 "quit" => Operation::Quit,
+                #[cfg(target_os = "macos")]
+                "deck-keyboard" => {
+                    if let Err(error) = apply_keyboard(app, !keyboard::enabled()) {
+                        eprintln!("{error}");
+                    }
+                    return;
+                }
                 "autostart" => {
                     match autostart::is_enabled() {
                         Ok(enabled) => {
@@ -1036,6 +1092,10 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             start_service,
             open_desktop_settings,
+            #[cfg(target_os = "macos")]
+            keyboard_control_status,
+            #[cfg(target_os = "macos")]
+            set_keyboard_control,
             read_desktop_settings,
             save_desktop_settings,
             desktop_window_action,
@@ -1088,6 +1148,29 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keyboard_commands_are_only_granted_to_the_bundled_settings_window() {
+        let cap: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/desktop-settings.json")).unwrap();
+        assert_eq!(cap["local"], true);
+        assert!(cap.get("remote").is_none());
+        assert_eq!(cap["windows"], serde_json::json!(["desktop-settings"]));
+        let desktop = include_str!("../permissions/startup.toml");
+        let dashboard = include_str!("../permissions/desktop-preferences.toml");
+        for command in ["keyboard_control_status", "set_keyboard_control"] {
+            assert!(desktop
+                .split("allow-manage-desktop-settings")
+                .last()
+                .unwrap()
+                .contains(command));
+            assert!(!dashboard.contains(command));
+        }
+        assert!(!is_bundled_page(
+            &Url::parse("https://hub.example.test/settings.html").unwrap(),
+            "/settings.html"
+        ));
+    }
 
     #[test]
     fn wizard_restart_only_accepts_the_local_hub_address() {

@@ -639,6 +639,22 @@ div.deck-key[data-empty="true"] .deck-key-empty-plus { display: none; }
 .deck-view [data-tone="warm"] { --tone: #f0972c; }
 .deck-view [data-tone="hot"] { --tone: #ef5868; }
 
+/* Device permission status: a warm dot on keys that need keyboard control the target hasn't granted. */
+.deck-key-led[data-permission="blocked"] {
+  background: var(--tone);
+  box-shadow: 0 0 6px color-mix(in srgb, var(--tone) 70%, transparent);
+}
+.deck-permission-notice::before {
+  content: "";
+  display: inline-block;
+  width: 7px;
+  aspect-ratio: 1;
+  margin-inline-end: 7px;
+  border-radius: 50%;
+  vertical-align: 0.08em;
+  background: var(--tone);
+}
+
 .deck-live-value {
   margin-top: auto;
   font-size: calc(var(--unit) * 0.3);

@@ -41,7 +41,7 @@ def clients(manager):
     ))
     return (
         TestClient(app, base_url="http://127.0.0.1:3993", client=("127.0.0.1", 50001)),
-        TestClient(app, base_url="https://demo.example.ts.net", client=("100.64.1.2", 50002)),
+        TestClient(app, base_url="https://100.64.0.1", client=("100.64.1.2", 50002)),
     )
 
 

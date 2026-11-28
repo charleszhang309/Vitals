@@ -1,5 +1,16 @@
 # Vitals Mac agent
 
+## macOS 键盘控制（高级功能，需主动开启）
+
+每台 Mac 的 Deck 键盘控制默认关闭。仅可通过该 Mac 的 Vitals 菜单栏或随包桌面设置更改。开关控制快捷键、预设和文本输入。打开网址、保持唤醒和写入剪贴板均无需此授权。
+
+**开启前请了解系统授权范围。** macOS 27.3 的完整「系统与 App 保护覆盖」授权允许应用读取、更改、删除及导出全部数据（含其他账户的数据），以你的身份浏览网站，监控按键和窗口（包括后台窗口），并控制 Mac 设置和应用。Vitals 会执行主中心发来的按键。任何能访问主中心的受控设备都可能被用来操控这台 Mac。[Apple 授权说明](https://support.apple.com/en-us/149699)
+
+仅在可信网络启用。使用 **Tailscale Serve**，严禁使用 Funnel。将 Tailscale ACL 或授权规则限制为自己的设备，切勿共享主中心节点或配对 Token。仅通过 Serve 访问时，建议将 Hub 绑定到回环地址，关闭直接网络入口。[Tailscale Serve 文档](https://tailscale.com/docs/features/tailscale-serve)
+
+撤销时先在该 Mac 关闭「Deck 键盘控制」，再从「系统设置 → 隐私与安全性 → 系统与 App 保护覆盖」移除 Vitals，或执行 `tccutil reset PostEvent org.vitals.desktop`。使用 ad-hoc 签名的版本每次更新后均须重新授权。按键调度日志位于 `~/Library/Logs/vitals-input.log`，单文件 1 MiB，保留一个轮转副本。文本片段仅记录长度。
+
+
 在登录后的 Mac 会话运行。每 3 秒向 Vitals 上报 CPU、内存、磁盘、网速、内存占用最高的 5 个进程、电池、系统音量及 Music / Spotify 状态。每 30 秒同步选定的 Apple 提醒事项列表。
 
 新版中心端通过 SSE 实时下发指令。Mac 执行后立即回报结果，并单独上报变化的控制状态。切歌回报表示播放器已接收操作。新曲目由独立线程在播放器状态更新后上报，硬件仍每 3 秒采集一次。指令流断开时按 1、2、5 秒退避重连，心跳仍可接收排队中的指令。升级中心端和 Mac Agent 后启用实时通道。

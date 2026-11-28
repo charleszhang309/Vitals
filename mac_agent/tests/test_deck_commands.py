@@ -8,7 +8,9 @@ import pytest
 from mac_agent import agent, desktop_input, macos
 
 
-def test_new_presets_dispatch_on_supported_platforms(monkeypatch):
+def test_new_presets_dispatch_on_supported_platforms(monkeypatch, tmp_path):
+    monkeypatch.setattr("mac_agent.keyboard_policy.require_enabled", lambda: None)
+    monkeypatch.setattr("mac_agent.keyboard_policy.Path.home", lambda: tmp_path)
     windows, mac = Mock(), Mock()
     monkeypatch.setattr(desktop_input, "windows_input", windows)
     monkeypatch.setattr(desktop_input, "mac_input", mac)

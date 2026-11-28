@@ -290,7 +290,9 @@ def test_macro_orders_delays_and_stops_on_error():
     asyncio.run(workflow())
 
 
-def test_native_shortcuts_and_snippets_dispatch_without_shell(monkeypatch):
+def test_native_shortcuts_and_snippets_dispatch_without_shell(monkeypatch, tmp_path):
+    monkeypatch.setattr("mac_agent.keyboard_policy.require_enabled", lambda: None)
+    monkeypatch.setattr("mac_agent.keyboard_policy.Path.home", lambda: tmp_path)
     calls = []
     monkeypatch.setattr("mac_agent.desktop_input.windows_input", lambda *args: calls.append(("windows", *args)))
     monkeypatch.setattr("mac_agent.desktop_input.mac_input", lambda *args: calls.append(("macos", *args)))

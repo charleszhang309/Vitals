@@ -4,6 +4,8 @@ import ctypes as c
 from ctypes import wintypes as w
 from threading import Lock
 
+from mac_agent import keyboard_policy
+
 
 PRESETS = {
     "desktop_left": {"windows": "ctrl+win+left", "macos": "ctrl+left"},
@@ -107,10 +109,6 @@ def windows_input(modifiers, key, text):
 def mac_input(modifiers, key, text):
     quartz = c.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
     foundation = c.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
-    services = c.CDLL("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices")
-    services.AXIsProcessTrusted.restype = c.c_bool
-    if not services.AXIsProcessTrusted():
-        raise RuntimeError("请为 Vitals 授予辅助功能权限")
     quartz.CGEventCreateKeyboardEvent.argtypes = [c.c_void_p, c.c_uint16, c.c_bool]
     quartz.CGEventCreateKeyboardEvent.restype = c.c_void_p
     quartz.CGEventSetFlags.argtypes = [c.c_void_p, c.c_uint64]
@@ -151,7 +149,7 @@ def mac_input(modifiers, key, text):
             post(MAC_MOD_CODES[modifier], False, flags)
 
 
-def dispatch_input(platform, *, shortcut=None, preset=None, text=None):
+def dispatch_input(platform, *, audit_device="hub", audit_hub="local", shortcut=None, preset=None, text=None):
     if sum(item is not None for item in (shortcut, preset, text)) != 1:
         raise ValueError("只能指定一种桌面输入")
     if preset is not None:
@@ -165,4 +163,10 @@ def dispatch_input(platform, *, shortcut=None, preset=None, text=None):
     if send is None:
         raise ValueError("此平台不支持桌面输入")
     with INPUT_LOCK:
+        if platform == "macos":
+            keyboard_policy.require_enabled()
+            # Validate and redact before the native operation. Fail closed on an unwritable log.
+            detail = ({"text_length": len(text)} if text is not None else
+                      {"preset": preset} if preset is not None else {"hotkey": "+".join([*modifiers, key])})
+            keyboard_policy.audit(audit_hub, audit_device, detail)
         send(modifiers, key, text)

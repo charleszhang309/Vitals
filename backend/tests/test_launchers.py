@@ -18,7 +18,7 @@ def test_launcher_api_uses_only_saved_ids_and_hides_application_paths(tmp_path, 
     path = tmp_path / "config.json"
     path.write_text(json.dumps({"launchers": [APP, LINK]}), encoding="utf-8")
     app = create_app(config_path=path, data_dir=tmp_path / "data", static_dir=tmp_path / "static")
-    main = TestClient(app, base_url="https://vitals.tailnet.ts.net", client=("100.80.1.2", 45000))
+    main = TestClient(app, base_url="https://100.64.0.1", client=("100.80.1.2", 45000))
     start = Mock()
     monkeypatch.setattr(launchers, "launch_app", start)
 
@@ -46,7 +46,7 @@ def test_only_local_setup_can_save_launchers_and_changes_apply_immediately(tmp_p
     path.write_text('{"agents":{"token":"fixture-token"}}', encoding="utf-8")
     app = create_app(config_path=path, data_dir=tmp_path / "data", static_dir=tmp_path / "static")
     local = TestClient(app, base_url="http://127.0.0.1:3993", client=("127.0.0.1", 45000))
-    remote = TestClient(app, base_url="https://vitals.tailnet.ts.net", client=("100.80.1.2", 45000))
+    remote = TestClient(app, base_url="https://100.64.0.1", client=("100.80.1.2", 45000))
     assert remote.patch("/api/setup/config", json={"launchers": [APP]}).status_code == 403
     response = local.patch("/api/setup/config", json={"launchers": [APP, LINK]})
     assert response.status_code == 200
