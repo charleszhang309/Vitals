@@ -153,6 +153,7 @@ const keyboard = {
   steps: document.getElementById('kb-steps'),
   feedback: document.getElementById('kb-feedback'),
   toggle: document.getElementById('kb-toggle'),
+  revoke: document.getElementById('kb-revoke'),
 };
 const keyboardText = chinese ? {
   on: '已开启', off: '已关闭', allowed: '已允许', denied: '未允许',
@@ -175,6 +176,10 @@ function renderKeyboard() {
   keyboard.permission.dataset.state = allowed ? 'on' : 'off';
   // While off, the risk warning and consent gate the switch; once on, only setup and revoke guidance remain.
   keyboard.warning.hidden = enabled;
+  // Keep the action next to what it depends on: under the consent box while off, under the status once on.
+  if (enabled) keyboard.section.insertBefore(keyboard.toggle, keyboard.revoke);
+  else keyboard.warning.append(keyboard.toggle);
+  keyboard.toggle.before(keyboard.feedback);
   keyboard.steps.hidden = !enabled || allowed;
   keyboard.toggle.textContent = enabled ? keyboardText.turnOff : keyboardText.turnOn;
   keyboard.toggle.classList.toggle('secondary', enabled);
