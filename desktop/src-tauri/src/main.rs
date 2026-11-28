@@ -923,13 +923,18 @@ fn settings_title(language: Language) -> &'static str {
 
 fn build_settings_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     let language = desktop_language(app);
+    let height = if cfg!(target_os = "macos") {
+        760.0
+    } else {
+        495.0
+    };
     WebviewWindowBuilder::new(
         app,
         SETTINGS_WINDOW,
         WebviewUrl::App(format!("settings.html?language={}", language.tag()).into()),
     )
     .title(settings_title(language))
-    .inner_size(540.0, 495.0)
+    .inner_size(540.0, height)
     .min_inner_size(410.0, 430.0)
     .visible(false)
     .on_navigation(|url| is_bundled_page(url, "/settings.html"))
