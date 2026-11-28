@@ -8,9 +8,9 @@ import pytest
 from mac_agent import agent, desktop_input, macos
 
 
-def test_new_presets_dispatch_on_supported_platforms(monkeypatch, tmp_path):
+def test_new_presets_dispatch_on_supported_platforms(monkeypatch):
     monkeypatch.setattr("mac_agent.keyboard_policy.require_enabled", lambda: None)
-    monkeypatch.setattr("mac_agent.keyboard_policy.Path.home", lambda: tmp_path)
+    monkeypatch.setattr("mac_agent.keyboard_policy.audit", lambda *args: None)
     windows, mac = Mock(), Mock()
     monkeypatch.setattr(desktop_input, "windows_input", windows)
     monkeypatch.setattr(desktop_input, "mac_input", mac)
@@ -30,6 +30,22 @@ def test_new_presets_dispatch_on_supported_platforms(monkeypatch, tmp_path):
     assert [desktop_input.MAC_KEYS[f"f{i}"] for i in range(1, 13)] == [
         0x7A, 0x78, 0x63, 0x76, 0x60, 0x61, 0x62, 0x64, 0x65, 0x6D, 0x67, 0x6F,
     ]
+
+
+def test_text_stops_at_the_next_chunk_when_keyboard_control_is_disabled(monkeypatch):
+    quartz = Mock()
+    foundation = Mock()
+    libraries = iter((quartz, foundation))
+    monkeypatch.setattr(desktop_input.c, "CDLL", lambda _: next(libraries))
+    check = Mock(side_effect=[None, RuntimeError("Deck 键盘控制已关闭")])
+    monkeypatch.setattr("mac_agent.keyboard_policy.require_enabled", check)
+
+    with pytest.raises(RuntimeError, match="Deck 键盘控制已关闭"):
+        desktop_input.mac_input([], None, "x" * 19 + "🍎" + "y" * 20)
+
+    assert check.call_count == 2
+    assert quartz.CGEventPost.call_count == 2  # Key down and up for the first chunk only.
+    assert [call.args[1] for call in quartz.CGEventKeyboardSetUnicodeString.call_args_list] == [19, 19]
 
 
 def test_mac_url_and_clipboard_use_native_programs(monkeypatch):
@@ -96,6 +112,10 @@ def test_agent_advertises_capabilities_and_reports_actual_state_once(tmp_path, m
     child = Mock(poll=Mock(return_value=None))
     popen = Mock(return_value=child)
     monkeypatch.setattr(macos.subprocess, "Popen", popen)
+    monkeypatch.setattr(agent.keyboard_policy, "status", lambda: {
+        "keyboard_control_enabled": False, "post_event": True,
+    })
+    monkeypatch.setattr(agent.screenshot, "screen_recording_allowed", lambda: True)
     client = Mock()
     client.post.return_value.json.return_value = {"commands": []}
     config = SimpleNamespace(device_id="test-mac", device_name="Test Mac")
@@ -106,5 +126,8 @@ def test_agent_advertises_capabilities_and_reports_actual_state_once(tmp_path, m
         receipt, heartbeat = client.post.call_args_list
         assert receipt.kwargs["json"] == {"ok": True, "message": "已完成", "value": True}
         assert heartbeat.kwargs["json"]["caffeinate"] is True
+        assert heartbeat.kwargs["json"]["permissions"] == {
+            "keyboard_control_enabled": False, "post_event": True, "screen_recording": True,
+        }
         assert set(heartbeat.kwargs["json"]["capabilities"]) >= {"open_url", "keep_awake", "clipboard_set"}
         popen.assert_called_once()

@@ -1,6 +1,12 @@
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from html import unescape
 import json
+import os
+from pathlib import Path
+import re
+import stat
 from threading import Event
 from unittest.mock import AsyncMock, Mock
 
@@ -11,6 +17,7 @@ from backend import agents, deck, main
 from mac_agent import desktop_input, keyboard_policy as policy, macos
 
 
+@pytest.mark.skipif(os.name != "posix", reason="macOS audit uses POSIX file locking")
 def test_keyboard_gate_is_local_immediate_and_audit_redacts(tmp_path, monkeypatch):
     monkeypatch.setattr(policy.Path, "home", lambda: tmp_path)
     monkeypatch.setattr(policy, "post_event", lambda: True)
@@ -44,6 +51,71 @@ def test_keyboard_gate_is_local_immediate_and_audit_redacts(tmp_path, monkeypatc
     path.unlink()
     with pytest.raises(RuntimeError, match=policy.DISABLED):
         macos.execute_command("deck_keyboard", {"text": "secret"})
+
+
+@pytest.mark.skipif(os.name != "posix", reason="macOS CLI uses POSIX file modes")
+def test_cli_requires_consent_and_writes_an_owner_only_shared_preference(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(policy.Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(policy, "post_event", lambda: True)
+    view = (Path(__file__).parents[2] / "desktop/startup/settings.html").read_text(encoding="utf-8")
+    risks = tuple(unescape(text) for text in re.findall(r'<li id="kb-risk-[^"]+">([^<]+)</li>', view))
+    assert risks == policy.RISK_NOTICE
+    path = policy.preference_path()
+    monkeypatch.setattr(policy.sys, "argv", ["keyboard_policy", "enable"])
+    monkeypatch.setattr("builtins.input", lambda _: "yes")
+    assert policy.main() == 1
+    assert not path.exists()
+    declined_output = capsys.readouterr().out
+    assert all(text in declined_output for text in risks)
+    monkeypatch.setattr("builtins.input", lambda _: "YES")
+    assert policy.main() == 0
+    output = capsys.readouterr().out
+    assert all(text in output for text in risks)
+    assert path.read_bytes() == b"true\n" and stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert json.loads(output.splitlines()[-1]) == {"keyboard_control_enabled": True, "post_event": True}
+    monkeypatch.setattr(policy.sys, "argv", ["keyboard_policy", "disable"])
+    assert policy.main() == 0
+    assert path.read_bytes() == b"false\n"
+    capsys.readouterr()
+    monkeypatch.setattr(policy.sys, "argv", ["keyboard_policy", "status"])
+    assert policy.main() == 0
+    assert json.loads(capsys.readouterr().out) == {"keyboard_control_enabled": False, "post_event": True}
+
+
+@pytest.mark.skipif(os.name != "posix", reason="macOS audit uses POSIX file locking")
+def test_audit_serializes_rotation_and_makes_both_log_generations_private(tmp_path, monkeypatch):
+    monkeypatch.setattr(policy.Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(policy, "LOG_LIMIT", 4096)
+    log = tmp_path / "Library/Logs/vitals-input.log"
+    log.parent.mkdir(parents=True)
+    prior = b"x" * policy.LOG_LIMIT
+    log.write_bytes(prior)
+    log.chmod(0o644)
+
+    def write(index):
+        policy.audit("hub", f"fixture-{index}", {"preset": "spotlight"})
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(write, range(24)))
+
+    old = log.with_suffix(".log.old")
+    assert old.read_bytes() == prior
+    assert all(stat.S_IMODE(file.stat().st_mode) == 0o600 for file in (log, old))
+    assert {json.loads(row)["device"] for row in log.read_text().splitlines()} == {
+        f"fixture-{i}" for i in range(24)
+    }
+
+
+@pytest.mark.skipif(os.name != "posix", reason="macOS audit uses POSIX file modes")
+def test_audit_os_error_prevents_dispatch(tmp_path, monkeypatch):
+    monkeypatch.setattr(policy.Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(policy, "require_enabled", lambda: None)
+    send = Mock()
+    monkeypatch.setattr(desktop_input, "mac_input", send)
+    monkeypatch.setattr(policy.os, "fchmod", Mock(side_effect=OSError("fixture denied")))
+    with pytest.raises(RuntimeError, match="^无法写入键盘审计日志$"):
+        desktop_input.dispatch_input("macos", preset="spotlight")
+    send.assert_not_called()
 
 
 @pytest.mark.parametrize(("permissions", "reason"), [

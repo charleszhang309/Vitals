@@ -29,21 +29,21 @@ if (chinese) {
     'kb-switch-label': '这台 Mac',
     'kb-permission-label': 'macOS 权限',
     'kb-warning-title': '开启前请阅读',
-    'kb-risk-grant': 'macOS 只能通过「System & App Protection Override」授予此权限。授权后，Vitals 可以读取、修改和导出你的全部数据，以你的身份浏览网页，看到你输入的所有内容，并控制这台 Mac。',
+    'kb-risk-grant': '在 macOS 27.3 上，这项权限属于「System & App Protection Override」。完整授权允许 Vitals 读取、修改和导出你的全部数据，以你的身份浏览网页，看到你输入的所有内容，并控制这台 Mac。',
     'kb-risk-remote': 'Vitals 会执行主机发来的按键。如果你网络中的某台设备被入侵，它可能借此控制这台 Mac。',
     'kb-risk-network': '请只使用 Tailscale Serve，不要开启 Funnel；将 Tailscale 访问限制在你自己的设备，并且不要分享配对令牌。',
     'kb-consent-label': '我了解以上风险，并决定开启',
-    'kb-step-1': '打开「系统设置」，进入「隐私与安全性」中的「System & App Protection Override」。',
+    'kb-step-1': '在「系统设置 → 隐私与安全性」中打开「System & App Protection Override」（面板显示英文）。',
     'kb-step-2': '添加或选中 Vitals，逐项确认后选择「Allow」。',
     'kb-step-3': '回到这个窗口，状态会自动更新。',
-    'kb-revoke': '如需撤销，请关闭此开关，并在「System & App Protection Override」中移除 Vitals。每次按键都会记录在 ~/Library/Logs/vitals-input.log（文本只记录长度）。',
+    'kb-revoke': '如需撤销，请关闭此开关，并从「系统设置 → 隐私与安全性 → System & App Protection Override」移除 Vitals。每次按键都会记录在 ~/Library/Logs/vitals-input.log（文本只记录长度）。',
   };
   Object.assign(keyboardLabels, {
     'screen-heading': '屏幕录制',
     'screen-summary': '允许主机上的「看一眼屏幕」截取这台 Mac 的画面。',
     'sc-permission-label': 'macOS 权限',
     'sc-step-1': '点击下方的「打开录屏设置」。',
-    'sc-step-2': '在「系统设置」的「屏幕与系统音频录制」中打开 Vitals。',
+    'sc-step-2': '在「系统设置 → 隐私与安全性 → 录屏与系统录音」中打开 Vitals。',
     'sc-step-3': '从菜单栏退出 Vitals，再重新打开。',
     'sc-request': '打开录屏设置',
   });
@@ -117,6 +117,33 @@ async function load() {
 
 load();
 
+let permissionQueue = Promise.resolve();
+
+function runPermissionOperation(operation) {
+  const result = permissionQueue.then(operation);
+  permissionQueue = result.catch(() => {});
+  return result;
+}
+
+function throttlePermissionStatus(loadStatus) {
+  let nextStart = 0;
+  let pending = false;
+  return function refresh() {
+    if (pending) return;
+    pending = true;
+    setTimeout(() => {
+      runPermissionOperation(async () => {
+        nextStart = performance.now() + 5000;
+        try {
+          await loadStatus();
+        } finally {
+          pending = false;
+        }
+      });
+    }, Math.max(0, nextStart - performance.now()));
+  };
+}
+
 const keyboard = {
   section: document.getElementById('keyboard'),
   switchState: document.getElementById('kb-switch'),
@@ -140,6 +167,7 @@ let keyboardBusy = false;
 function renderKeyboard() {
   if (!keyboardStatus) return;
   const { enabled, post_event: allowed } = keyboardStatus;
+  const reveal = keyboard.section.hidden;
   keyboard.section.hidden = false;
   keyboard.switchState.textContent = enabled ? keyboardText.on : keyboardText.off;
   keyboard.switchState.dataset.state = enabled ? 'on' : 'off';
@@ -151,16 +179,17 @@ function renderKeyboard() {
   keyboard.toggle.textContent = enabled ? keyboardText.turnOff : keyboardText.turnOn;
   keyboard.toggle.classList.toggle('secondary', enabled);
   keyboard.toggle.disabled = keyboardBusy || (!enabled && !keyboard.consent.checked);
+  if (reveal && location.hash === '#keyboard') keyboard.section.scrollIntoView();
 }
 
-async function loadKeyboard() {
+const loadKeyboard = throttlePermissionStatus(async () => {
   try {
     keyboardStatus = await window.__TAURI__.core.invoke('keyboard_control_status');
     renderKeyboard();
   } catch {
     // Only macOS builds with keyboard control expose this command.
   }
-}
+});
 
 keyboard.consent.addEventListener('change', renderKeyboard);
 keyboard.toggle.addEventListener('click', async () => {
@@ -171,7 +200,8 @@ keyboard.toggle.addEventListener('click', async () => {
   keyboard.feedback.textContent = '';
   renderKeyboard();
   try {
-    keyboardStatus = await window.__TAURI__.core.invoke('set_keyboard_control', { enabled });
+    keyboardStatus = await runPermissionOperation(() =>
+      window.__TAURI__.core.invoke('set_keyboard_control', { enabled }));
     if (!keyboardStatus.enabled) keyboard.consent.checked = false;
   } catch (error) {
     keyboard.feedback.textContent = typeof error === 'string' ? error : keyboardText.error;
@@ -209,20 +239,20 @@ function renderScreen(allowed) {
   screen.request.hidden = allowed;
 }
 
-async function loadScreen() {
+const loadScreen = throttlePermissionStatus(async () => {
   try {
     const status = await window.__TAURI__.core.invoke('screen_capture_status');
     if (typeof status?.allowed === 'boolean') renderScreen(status.allowed);
   } catch {
     // Only macOS builds that expose the screen capture commands show this section.
   }
-}
+});
 
 screen.request.addEventListener('click', async () => {
   screen.request.disabled = true;
   screen.feedback.textContent = '';
   try {
-    const status = await window.__TAURI__.core.invoke('request_screen_capture');
+    const status = await runPermissionOperation(() => window.__TAURI__.core.invoke('request_screen_capture'));
     if (typeof status?.allowed === 'boolean') renderScreen(status.allowed);
   } catch (error) {
     screen.feedback.textContent = typeof error === 'string' ? error : screenText.error;

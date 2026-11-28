@@ -18,13 +18,15 @@
 
 ## macOS 键盘控制（高级功能，需主动开启）
 
-每台 Mac 的 Deck 键盘控制默认关闭。仅可通过该 Mac 的 Vitals 菜单栏或随包桌面设置更改。开关控制快捷键、预设和文本输入。打开网址、保持唤醒和写入剪贴板均无需此授权。
+每台 Mac 的 Deck 键盘控制默认关闭。打包版在该 Mac 的 Vitals 桌面设置中确认风险后开启，已开启时可从菜单栏直接关闭。独立代理使用[本机命令行](mac_agent/README.md#macos-键盘控制高级功能需主动开启)。开关控制快捷键、预设和文本输入。打开网址、保持唤醒和写入剪贴板均无需此授权。
 
-**开启前请了解系统授权范围。** macOS 27.3 的完整「系统与 App 保护覆盖」授权允许应用读取、更改、删除及导出全部数据（含其他账户的数据），以你的身份浏览网站，监控按键和窗口（包括后台窗口），并控制 Mac 设置和应用。Vitals 会执行主中心发来的按键。任何能访问主中心的受控设备都可能被用来操控这台 Mac。[Apple 授权说明](https://support.apple.com/en-us/149699)
+**开启前请了解系统授权范围。** macOS 27.3 的完整「System & App Protection Override」授权允许应用读取、更改、删除及导出全部数据（含其他账户的数据），以你的身份浏览网站，监控按键和窗口（包括后台窗口），并控制 Mac 设置和应用。Vitals 会执行主中心发来的按键。任何能访问主中心的受控设备都可能被用来操控这台 Mac。[Apple 授权说明](https://support.apple.com/en-us/149699)
 
 仅在可信网络启用。使用 **Tailscale Serve**，严禁使用 Funnel。将 Tailscale ACL 或授权规则限制为自己的设备，切勿共享主中心节点或配对 Token。仅通过 Serve 访问时，建议将 Hub 绑定到回环地址，关闭直接网络入口。[Tailscale Serve 文档](https://tailscale.com/docs/features/tailscale-serve)
 
-撤销时先在该 Mac 关闭「Deck 键盘控制」，再从「系统设置 → 隐私与安全性 → 系统与 App 保护覆盖」移除 Vitals，或执行 `tccutil reset PostEvent org.vitals.desktop`。使用 ad-hoc 签名的版本每次更新后均须重新授权。按键调度日志位于 `~/Library/Logs/vitals-input.log`，单文件 1 MiB，保留一个轮转副本。文本片段仅记录长度。
+撤销打包版权限时，先在该 Mac 关闭「Deck 键盘控制」，再从「系统设置 → 隐私与安全性 → System & App Protection Override」移除 Vitals，或执行 `tccutil reset PostEvent org.vitals.desktop`。使用 ad-hoc 签名的版本每次更新后均须重新授权。按键调度日志位于 `~/Library/Logs/vitals-input.log`，单文件最大 1 MiB，保留一个轮转副本。文本片段仅记录长度。
+
+屏幕截图使用独立的「系统设置 → 隐私与安全性 → 录屏与系统录音」权限。
 
 
 ---

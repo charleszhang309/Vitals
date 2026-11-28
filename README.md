@@ -18,7 +18,7 @@ Unifies a customizable **Today Bento Dashboard**, real-time **Windows & macOS Ha
 
 ## macOS keyboard control (advanced, opt-in)
 
-Deck keyboard control starts **off** on each Mac. Only that Mac's Vitals tray or bundled desktop settings can change it. The switch controls Deck shortcuts, presets and text snippets. Opening URLs, keeping the Mac awake and copying to the clipboard work independently.
+Deck keyboard control starts **off** on each Mac. The bundled desktop settings require local consent to enable it, and the tray can turn it off directly. For a standalone agent, use the [local consent command](mac_agent/README.md#macos-键盘控制高级功能需主动开启). The switch controls Deck shortcuts, presets and text snippets. Opening URLs, keeping the Mac awake and copying to the clipboard work independently.
 
 **Understand the grant before enabling it.** A full macOS 27.3 *System & App Protection Override* grant allows an app to read, change, delete and export all data, including data in other accounts, browse websites as you, monitor keystrokes and windows (including background windows), and control Mac settings and apps. Vitals executes keystrokes sent from the Hub. A compromised device with access to the Hub could drive the Mac as you. [Apple’s explanation](https://support.apple.com/en-us/149699)
 

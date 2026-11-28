@@ -26,7 +26,7 @@ if __package__ in ("", None):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from mac_agent.api import CONFIG_PATH, Config
-from mac_agent import keyboard_policy
+from mac_agent import keyboard_policy, screenshot
 from mac_agent.clipboard import notify, push
 from mac_agent.macos import Caffeinate, Sampler, execute_command
 from mac_agent.playback import MEDIA_ACTIONS, read_playback
@@ -74,7 +74,7 @@ class SnapshotPublisher:
         response = self.client.post(self.path + "/heartbeat", json={
             "name": self.device_name, "os": "macos",
             "timestamp": datetime.now(timezone.utc).isoformat(), **self.snapshot,
-            "permissions": keyboard_policy.status(),
+            "permissions": {**keyboard_policy.status(), "screen_recording": screenshot.screen_recording_allowed()},
             "capabilities": ["screenshot", "deck_keyboard", "open_url", "keep_awake", "clipboard_set"],
         })
         response.raise_for_status()

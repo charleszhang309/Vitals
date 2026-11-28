@@ -2,18 +2,28 @@
 
 ## macOS 键盘控制（高级功能，需主动开启）
 
-每台 Mac 的 Deck 键盘控制默认关闭。仅可通过该 Mac 的 Vitals 菜单栏或随包桌面设置更改。开关控制快捷键、预设和文本输入。打开网址、保持唤醒和写入剪贴板均无需此授权。
+每台 Mac 的 Deck 键盘控制默认关闭。打包版可从菜单栏「Deck 键盘控制」打开本机桌面设置，完成风险确认后开启；已开启时，菜单项可直接关闭。开关控制快捷键、预设和文本输入。打开网址、保持唤醒和写入剪贴板均无需此授权。
 
-**开启前请了解系统授权范围。** macOS 27.3 的完整「系统与 App 保护覆盖」授权允许应用读取、更改、删除及导出全部数据（含其他账户的数据），以你的身份浏览网站，监控按键和窗口（包括后台窗口），并控制 Mac 设置和应用。Vitals 会执行主中心发来的按键。任何能访问主中心的受控设备都可能被用来操控这台 Mac。[Apple 授权说明](https://support.apple.com/en-us/149699)
+**开启前请了解系统授权范围。** macOS 27.3 的完整「System & App Protection Override」授权允许应用读取、更改、删除及导出全部数据（含其他账户的数据），以你的身份浏览网站，监控按键和窗口（包括后台窗口），并控制 Mac 设置和应用。Vitals 会执行主中心发来的按键。任何能访问主中心的受控设备都可能被用来操控这台 Mac。[Apple 授权说明](https://support.apple.com/en-us/149699)
 
 仅在可信网络启用。使用 **Tailscale Serve**，严禁使用 Funnel。将 Tailscale ACL 或授权规则限制为自己的设备，切勿共享主中心节点或配对 Token。仅通过 Serve 访问时，建议将 Hub 绑定到回环地址，关闭直接网络入口。[Tailscale Serve 文档](https://tailscale.com/docs/features/tailscale-serve)
 
-撤销时先在该 Mac 关闭「Deck 键盘控制」，再从「系统设置 → 隐私与安全性 → 系统与 App 保护覆盖」移除 Vitals，或执行 `tccutil reset PostEvent org.vitals.desktop`。使用 ad-hoc 签名的版本每次更新后均须重新授权。按键调度日志位于 `~/Library/Logs/vitals-input.log`，单文件 1 MiB，保留一个轮转副本。文本片段仅记录长度。
+撤销打包版权限时，先在该 Mac 关闭「Deck 键盘控制」，再从「系统设置 → 隐私与安全性 → System & App Protection Override」移除 Vitals，或执行 `tccutil reset PostEvent org.vitals.desktop`。使用 ad-hoc 签名的版本每次更新后均须重新授权。按键调度日志位于 `~/Library/Logs/vitals-input.log`，单文件最大 1 MiB，保留一个轮转副本。文本片段仅记录长度。
+
+独立 LaunchAgent 使用它的虚拟环境 Python 可执行文件作为系统授权条目。从仓库根目录用该 LaunchAgent 的 Python 执行：
+
+```sh
+mac_agent/.venv/bin/python -m mac_agent.keyboard_policy status
+mac_agent/.venv/bin/python -m mac_agent.keyboard_policy enable
+mac_agent/.venv/bin/python -m mac_agent.keyboard_policy disable
+```
+
+`enable` 会显示完整风险说明，输入 `YES` 才保存。本机设置与打包版使用同一个权限文件（仅所有者可读写）。撤销独立代理的权限时，先执行 `disable`，再从「系统设置 → 隐私与安全性 → System & App Protection Override」移除该虚拟环境的 Python 条目。
 
 
 ## macOS 截图权限
 
-在 Vitals 桌面设置的「屏幕录制」中申请权限，再到「系统设置 → 隐私与安全性 → 屏幕与系统音频录制」允许 Vitals 并重新打开应用。若系统没有弹出授权提示，申请按钮会打开该设置页。列表中没有 Vitals 时，可用添加按钮选择 `/Applications/Vitals.app`。控制页的截图只检查权限。
+在 Vitals 桌面设置的「屏幕录制」中申请权限，再到「系统设置 → 隐私与安全性 → 录屏与系统录音」允许 Vitals 并重新打开应用。若系统没有弹出授权提示，申请按钮会打开该设置页。列表中没有 Vitals 时，可用添加按钮选择 `/Applications/Vitals.app`。控制页的截图只检查权限。
 
 每次更新 ad-hoc 签名版后都需重新授权。如果旧条目显示已开启但截图仍失败，先完全退出 Vitals，运行 `tccutil reset ScreenCapture org.vitals.desktop`，再重新打开 Vitals，从桌面设置申请授权。
 

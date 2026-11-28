@@ -62,6 +62,17 @@ def text_units(text):
     return [int.from_bytes(encoded[i:i + 2], "little") for i in range(0, len(encoded), 2)]
 
 
+def mac_text_chunks(units):
+    start = 0
+    while start < len(units):
+        end = min(start + 20, len(units))
+        # Do not split a UTF-16 surrogate pair across events.
+        if end < len(units) and 0xD800 <= units[end - 1] <= 0xDBFF:
+            end -= 1
+        yield units[start:end]
+        start = end
+
+
 def windows_input(modifiers, key, text):
     class Keyboard(c.Structure):
         _fields_ = [("key", w.WORD), ("scan", w.WORD), ("flags", w.DWORD),
@@ -115,12 +126,8 @@ def mac_input(modifiers, key, text):
     quartz.CGEventKeyboardSetUnicodeString.argtypes = [c.c_void_p, c.c_ulong, c.POINTER(c.c_uint16)]
     quartz.CGEventPost.argtypes = [c.c_uint32, c.c_void_p]
     foundation.CFRelease.argtypes = [c.c_void_p]
-    units = text_units(text) if text is not None else None
-    codes = [units[i:i + 20] for i in range(0, len(units), 20)] if units is not None else [None]
-    # Keep non-BMP characters together when dividing long snippets.
-    for index, group in enumerate(codes[:-1]):
-        if group and 0xD800 <= group[-1] <= 0xDBFF:
-            codes[index + 1].insert(0, group.pop())
+    codes = mac_text_chunks(text_units(text)) if text is not None else (None,)
+
     def post(code, down, flags, group=None):
         event = quartz.CGEventCreateKeyboardEvent(None, code, down)
         if not event:
@@ -141,6 +148,8 @@ def mac_input(modifiers, key, text):
             post(MAC_MOD_CODES[modifier], True, flags)
             pressed.append(modifier)
         for group in codes:
+            if group is not None:
+                keyboard_policy.require_enabled()
             for down in (True, False):
                 post(MAC_KEYS[key] if key else 0, down, flags, group)
     finally:

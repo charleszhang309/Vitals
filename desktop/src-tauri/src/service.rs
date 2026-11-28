@@ -238,30 +238,53 @@ impl Hub {
     }
 
     #[cfg(target_os = "macos")]
+    fn permission_status<T: serde::de::DeserializeOwned>(
+        &self,
+        module: &str,
+        log_name: &str,
+        sidecar_arg: &str,
+        python_arg: &str,
+    ) -> io::Result<T> {
+        // Probe from the same executable and launch path as the remote Mac agent.
+        let mut command = self.command(&self.home, log_name, module, &[sidecar_arg])?;
+        if self.dev_project.is_some() {
+            command.arg(python_arg);
+        }
+        let output = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .output()?;
+        if !output.status.success() {
+            return Err(io::Error::other(
+                "Vitals sidecar could not read macOS permissions",
+            ));
+        }
+        Ok(serde_json::from_slice(&output.stdout)?)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn keyboard_control_status(&self) -> io::Result<crate::keyboard::Status> {
+        self.permission_status(
+            "mac_agent.keyboard_policy",
+            "desktop-keyboard-permission.log",
+            "--keyboard-status",
+            "status",
+        )
+    }
+
+    #[cfg(target_os = "macos")]
     pub fn screen_capture_permission(&self, request: bool) -> io::Result<ScreenCaptureStatus> {
         let operation = if request {
             "--request-screen-capture"
         } else {
             "--screen-capture-status"
         };
-        // Use the same executable and launch path as the agent that takes screenshots.
-        let output = self
-            .command(
-                &self.home,
-                "desktop-screen-permission.log",
-                "mac_agent.screenshot",
-                &[],
-            )?
-            .arg(operation)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .output()?;
-        if !output.status.success() {
-            return Err(io::Error::other(
-                "Vitals sidecar could not read screen capture access",
-            ));
-        }
-        let status: ScreenCaptureStatus = serde_json::from_slice(&output.stdout)?;
+        let status: ScreenCaptureStatus = self.permission_status(
+            "mac_agent.screenshot",
+            "desktop-screen-permission.log",
+            operation,
+            operation,
+        )?;
         if request && !status.allowed {
             // On macOS versions that do not prompt, let the user grant access in System Settings.
             let open = |url| {

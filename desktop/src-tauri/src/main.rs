@@ -105,33 +105,50 @@ fn open_desktop_settings(window: WebviewWindow) -> Result<(), &'static str> {
 }
 
 #[cfg(target_os = "macos")]
-#[tauri::command]
-fn keyboard_control_status(window: WebviewWindow) -> Result<keyboard::Status, &'static str> {
-    require_bundled_page(&window, SETTINGS_WINDOW, "/settings.html")?;
-    Ok(keyboard::status())
+async fn read_keyboard_status(app: AppHandle) -> Result<keyboard::Status, &'static str> {
+    let error = desktop_language(&app).choose(
+        "Could not check keyboard control permission.",
+        "无法检查键盘控制权限。",
+    );
+    tauri::async_runtime::spawn_blocking(move || {
+        Hub::new(&app)
+            .map_err(|_| error)?
+            .keyboard_control_status()
+            .map_err(|_| error)
+    })
+    .await
+    .map_err(|_| error)?
 }
 
 #[cfg(target_os = "macos")]
-fn apply_keyboard(app: &AppHandle, enabled: bool) -> Result<keyboard::Status, &'static str> {
-    let result = keyboard::set(enabled);
+#[tauri::command]
+async fn keyboard_control_status(window: WebviewWindow) -> Result<keyboard::Status, &'static str> {
+    require_bundled_page(&window, SETTINGS_WINDOW, "/settings.html")?;
+    read_keyboard_status(window.app_handle().clone()).await
+}
+
+#[cfg(target_os = "macos")]
+fn sync_keyboard_menu(app: &AppHandle) {
     let actual = keyboard::enabled();
     for menu in &app.state::<NativeMenus>().menus {
         let _ = menu.keyboard.set_checked(actual);
     }
-    result.map_err(|_| {
-        desktop_language(app).choose("Could not save keyboard control.", "无法保存键盘控制设置。")
-    })?;
-    Ok(keyboard::status())
 }
 
 #[cfg(target_os = "macos")]
 #[tauri::command]
-fn set_keyboard_control(
+async fn set_keyboard_control(
     window: WebviewWindow,
     enabled: bool,
 ) -> Result<keyboard::Status, &'static str> {
     require_bundled_page(&window, SETTINGS_WINDOW, "/settings.html")?;
-    apply_keyboard(window.app_handle(), enabled)
+    let app = window.app_handle().clone();
+    let result = keyboard::set(enabled);
+    sync_keyboard_menu(&app);
+    result.map_err(|_| {
+        desktop_language(&app).choose("Could not save keyboard control.", "无法保存键盘控制设置。")
+    })?;
+    read_keyboard_status(app).await
 }
 
 #[cfg(target_os = "macos")]
@@ -481,23 +498,37 @@ fn set_desktop_language(
 }
 
 fn open_window(app: &AppHandle, label: &'static str) {
+    open_window_with_keyboard_section(app, label, false);
+}
+
+fn open_window_with_keyboard_section(app: &AppHandle, label: &'static str, show_keyboard: bool) {
     let app = app.clone();
     // WebView2 creation must run outside synchronous window and IPC callbacks.
     tauri::async_runtime::spawn_blocking(move || {
-        let result = show_or_build_window(&app, label);
+        let result = show_or_build_window(&app, label, show_keyboard);
         if let Err(error) = result {
             eprintln!("Could not open Vitals window {label}: {error}");
         }
     });
 }
 
-fn show_or_build_window(app: &AppHandle, label: &str) -> tauri::Result<()> {
+fn show_or_build_window(app: &AppHandle, label: &str, show_keyboard: bool) -> tauri::Result<()> {
     let navigation = app.state::<Mutex<DashboardNavigation>>();
     let mut navigation = navigation.lock().unwrap();
     let window = match app.get_webview_window(label) {
-        Some(window) => window,
+        Some(window) => {
+            if show_keyboard
+                && label == SETTINGS_WINDOW
+                && window
+                    .url()
+                    .is_ok_and(|url| is_bundled_page(&url, "/settings.html"))
+            {
+                window.eval("location.hash = 'keyboard'; document.getElementById('keyboard')?.scrollIntoView();")?;
+            }
+            window
+        }
         None if label == MAIN_WINDOW => navigation.build_window(app)?,
-        None => build_settings_window(app)?,
+        None => build_settings_window(app, show_keyboard)?,
     };
     #[cfg(target_os = "macos")]
     {
@@ -958,7 +989,7 @@ fn settings_title(language: Language) -> &'static str {
     language.choose("Vitals Desktop Settings", "Vitals 桌面设置")
 }
 
-fn build_settings_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
+fn build_settings_window(app: &AppHandle, show_keyboard: bool) -> tauri::Result<WebviewWindow> {
     let language = desktop_language(app);
     let height = if cfg!(target_os = "macos") {
         760.0
@@ -968,7 +999,14 @@ fn build_settings_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     WebviewWindowBuilder::new(
         app,
         SETTINGS_WINDOW,
-        WebviewUrl::App(format!("settings.html?language={}", language.tag()).into()),
+        WebviewUrl::App(
+            format!(
+                "settings.html?language={}{}",
+                language.tag(),
+                if show_keyboard { "#keyboard" } else { "" },
+            )
+            .into(),
+        ),
     )
     .title(settings_title(language))
     .inner_size(540.0, height)
@@ -1075,8 +1113,14 @@ fn build_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                 "quit" => Operation::Quit,
                 #[cfg(target_os = "macos")]
                 "deck-keyboard" => {
-                    if let Err(error) = apply_keyboard(app, !keyboard::enabled()) {
-                        eprintln!("{error}");
+                    let result = keyboard::tray_click();
+                    sync_keyboard_menu(app);
+                    match result {
+                        Ok(keyboard::TrayAction::OpenConsent) => {
+                            open_window_with_keyboard_section(app, SETTINGS_WINDOW, true);
+                        }
+                        Ok(keyboard::TrayAction::Disabled) => {}
+                        Err(error) => eprintln!("Could not save keyboard control: {error}"),
                     }
                     return;
                 }

@@ -15,11 +15,15 @@
 
 ## Contract for the macOS settings UI
 
-The native menu toggle works independently of the Hub. The two IPC commands are limited to the bundled `desktop-settings` WebView at `/settings.html`. Neither a network page loaded by the desktop shell nor a browser can call them. In remote-client mode, use the native menu or bundled settings window.
+The native menu works independently of the Hub. When keyboard control is off, its menu item opens the consent section of desktop settings. When it is on, the item turns it off. All four IPC commands are limited to the bundled `desktop-settings` WebView at `/settings.html`. Network pages and browsers have no access to these commands.
 
-- `keyboard_control_status()` returns `{enabled, post_event}`.
-- `set_keyboard_control({enabled: boolean})` writes the Mac-local preference atomically and returns fresh status. It never requests or grants OS permission.
-- Heartbeats report `permissions.keyboard_control_enabled` and `permissions.post_event`. Missing values from older agents mean unknown. Only an upgraded Mac Agent enforces this local kill switch. The last heartbeat can lag a toggle; the execution-side check reads the live value.
+- `keyboard_control_status()` returns `{enabled, post_event}` from the bundled sidecar.
+- `set_keyboard_control({enabled: boolean})` writes the Mac-local preference atomically and returns the sidecar's status. It never requests or grants OS permission.
+- `screen_capture_status()` returns `{allowed}` from the sidecar's screen recording preflight.
+- `request_screen_capture()` returns `{allowed}`. It requests screen recording access from the sidecar after a user action and opens System Settings if access is still unavailable.
+- Heartbeats report `permissions.keyboard_control_enabled`, `permissions.post_event`, and `permissions.screen_recording`. Missing values from older agents mean unknown. Only an upgraded Mac Agent enforces this local switch. The execution-side check reads the live value, including before each text chunk.
 - Local audit entries record dispatch attempts, including attempts rejected by the OS after preflight. They contain a UTC timestamp, a hub origin fingerprint and device ID, and one of preset, normalized hotkey, or Unicode text length. They are not proof the foreground app acted on a key.
 
-See the [macOS keyboard control warning](../README.md#macos-keyboard-control-advanced-opt-in) before enabling this feature.
+On macOS 27.3, Simplified Chinese System Settings uses **隐私与安全性 → 录屏与系统录音** for Screen & System Audio Recording, and displays **System & App Protection Override** in English.
+
+See the [macOS keyboard control warning](../README.md#macos-keyboard-control-advanced-opt-in) before enabling this feature. For a standalone LaunchAgent, see [the Mac agent instructions](../mac_agent/README.md#macos-键盘控制高级功能需主动开启).

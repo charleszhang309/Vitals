@@ -49,7 +49,10 @@ def _screen_capture_function(name):
 
 
 def screen_recording_allowed():
-    preflight = _screen_capture_function("CGPreflightScreenCaptureAccess")
+    try:
+        preflight = _screen_capture_function("CGPreflightScreenCaptureAccess")
+    except OSError:
+        return False
     if preflight is None:
         return True
     return preflight()

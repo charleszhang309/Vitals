@@ -2,6 +2,9 @@ from importlib import import_module
 import sys
 
 if __name__ == "__main__":
+    if sys.platform == "darwin" and sys.argv[1:] == ["--keyboard-status"]:
+        raise SystemExit(import_module("mac_agent.keyboard_policy").print_status())
+
     if sys.platform == "darwin" and sys.argv[1:] in (
         ["--screen-capture-status"],
         ["--request-screen-capture"],
