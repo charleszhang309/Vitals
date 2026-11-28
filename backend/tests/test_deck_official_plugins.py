@@ -211,11 +211,18 @@ def test_obs_rejected_commands_keep_connection(registry, obs):
 @pytest.mark.parametrize(("platform", "native", "primary"), [
     ("win32", "windows_input", "ctrl"), ("darwin", "mac_input", "cmd"),
 ])
-def test_resolve_actions_dispatch_native_shortcuts(registry, monkeypatch, platform, native, primary):
+def test_resolve_actions_dispatch_native_shortcuts(registry, monkeypatch, tmp_path, platform, native, primary):
     module = registry._plugins[RESOLVE].module
     inputs = Mock()
     monkeypatch.setattr(module, "sys", SimpleNamespace(platform=platform))
     monkeypatch.setattr(desktop_input, native, inputs)
+    if platform == "darwin":
+        policy = desktop_input.keyboard_policy
+        monkeypatch.setattr(policy.Path, "home", lambda: tmp_path)
+        monkeypatch.setattr(policy, "post_event", lambda: True)
+        assert registry.execute_action(RESOLVE, "play-pause")["ok"] is False
+        inputs.assert_not_called()
+        monkeypatch.setattr(policy, "enabled", lambda: True)
     expected = {
         "play-pause": ([], "space"),
         "shuttle-reverse": ([], "j"), "shuttle-stop": ([], "k"), "shuttle-forward": ([], "l"),

@@ -42,10 +42,10 @@ if (chinese) {
     'screen-heading': '屏幕录制',
     'screen-summary': '允许主机上的「看一眼屏幕」截取这台 Mac 的画面。',
     'sc-permission-label': 'macOS 权限',
-    'sc-step-1': '点击下方的「申请权限」。',
+    'sc-step-1': '点击下方的「打开录屏设置」。',
     'sc-step-2': '在「系统设置」的「屏幕与系统音频录制」中打开 Vitals。',
     'sc-step-3': '从菜单栏退出 Vitals，再重新打开。',
-    'sc-request': '申请权限',
+    'sc-request': '打开录屏设置',
   });
   for (const [id, label] of Object.entries(keyboardLabels)) {
     document.getElementById(id).textContent = label;

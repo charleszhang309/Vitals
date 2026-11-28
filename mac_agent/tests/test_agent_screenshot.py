@@ -1,4 +1,5 @@
 from pathlib import Path
+from unittest.mock import Mock
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -6,7 +7,31 @@ import httpx
 import pytest
 
 from mac_agent.agent import process_commands
+from mac_agent import screenshot
 from mac_agent.screenshot import ScreenRecordingDenied, capture_mac
+
+
+@pytest.mark.parametrize("allowed", [False, True])
+def test_screen_capture_permission_cli_prompts_only_for_the_request(monkeypatch, capsys, allowed):
+    preflight = Mock(return_value=False)
+    request = Mock(return_value=allowed)
+    graphics = SimpleNamespace(
+        CGPreflightScreenCaptureAccess=preflight,
+        CGRequestScreenCaptureAccess=request,
+    )
+    monkeypatch.setattr(screenshot.ctypes, "CDLL", lambda _: graphics)
+
+    monkeypatch.setattr(screenshot.sys, "argv", ["vitals-hub", "--screen-capture-status"])
+    screenshot.permission_main()
+    assert capsys.readouterr().out == '{"allowed": false}\n'
+    with pytest.raises(ScreenRecordingDenied):
+        capture_mac()
+    request.assert_not_called()
+
+    monkeypatch.setattr(screenshot.sys, "argv", ["vitals-hub", "--request-screen-capture"])
+    screenshot.permission_main()
+    assert capsys.readouterr().out == ('{"allowed": true}\n' if allowed else '{"allowed": false}\n')
+    request.assert_called_once_with()
 
 
 def test_native_mac_capture_uses_fixed_primary_display_jpeg_arguments(monkeypatch):

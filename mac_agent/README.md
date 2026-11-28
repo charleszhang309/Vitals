@@ -11,6 +11,12 @@
 撤销时先在该 Mac 关闭「Deck 键盘控制」，再从「系统设置 → 隐私与安全性 → 系统与 App 保护覆盖」移除 Vitals，或执行 `tccutil reset PostEvent org.vitals.desktop`。使用 ad-hoc 签名的版本每次更新后均须重新授权。按键调度日志位于 `~/Library/Logs/vitals-input.log`，单文件 1 MiB，保留一个轮转副本。文本片段仅记录长度。
 
 
+## macOS 截图权限
+
+在 Vitals 桌面设置的「屏幕录制」中申请权限，再到「系统设置 → 隐私与安全性 → 屏幕与系统音频录制」允许 Vitals 并重新打开应用。若系统没有弹出授权提示，申请按钮会打开该设置页。列表中没有 Vitals 时，可用添加按钮选择 `/Applications/Vitals.app`。控制页的截图只检查权限。
+
+每次更新 ad-hoc 签名版后都需重新授权。如果旧条目显示已开启但截图仍失败，先完全退出 Vitals，运行 `tccutil reset ScreenCapture org.vitals.desktop`，再重新打开 Vitals，从桌面设置申请授权。
+
 在登录后的 Mac 会话运行。每 3 秒向 Vitals 上报 CPU、内存、磁盘、网速、内存占用最高的 5 个进程、电池、系统音量及 Music / Spotify 状态。每 30 秒同步选定的 Apple 提醒事项列表。
 
 新版中心端通过 SSE 实时下发指令。Mac 执行后立即回报结果，并单独上报变化的控制状态。切歌回报表示播放器已接收操作。新曲目由独立线程在播放器状态更新后上报，硬件仍每 3 秒采集一次。指令流断开时按 1、2、5 秒退避重连，心跳仍可接收排队中的指令。升级中心端和 Mac Agent 后启用实时通道。

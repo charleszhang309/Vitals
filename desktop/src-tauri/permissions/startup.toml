@@ -11,4 +11,8 @@ commands.allow = ["open_desktop_settings"]
 [[permission]]
 identifier = "allow-manage-desktop-settings"
 description = "Read and save desktop settings from the bundled settings window."
-commands.allow = ["read_desktop_settings", "save_desktop_settings", "keyboard_control_status", "set_keyboard_control"]
+commands.allow = [
+    "read_desktop_settings", "save_desktop_settings",
+    "keyboard_control_status", "set_keyboard_control",
+    "screen_capture_status", "request_screen_capture",
+]

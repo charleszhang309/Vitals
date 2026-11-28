@@ -46,7 +46,7 @@ def test_sampling_preference_updates_live_and_survives_reload(sampling_app):
 @pytest.mark.parametrize("payload", [{"mode": "fast"}, {"mode": 1}, {}, {"mode": "smart", "extra": True}])
 def test_sampling_preference_rejects_invalid_updates(sampling_app, payload):
     app, path = sampling_app
-    client = TestClient(app, client=("127.0.0.1", 50000))
+    client = TestClient(app, base_url="http://127.0.0.1:3993", client=("127.0.0.1", 50000))
     before = path.read_bytes()
 
     assert client.put(SAMPLING_URL, json=payload).status_code == 422
@@ -56,7 +56,7 @@ def test_sampling_preference_rejects_invalid_updates(sampling_app, payload):
 
 def test_sampling_preference_leaves_running_mode_unchanged_if_write_fails(sampling_app):
     app, path = sampling_app
-    client = TestClient(app, client=("127.0.0.1", 50000))
+    client = TestClient(app, base_url="http://127.0.0.1:3993", client=("127.0.0.1", 50000))
     path.write_text("{{ invalid", encoding="utf-8")
 
     assert client.put(SAMPLING_URL, json={"mode": "realtime"}).status_code == 409
@@ -85,7 +85,7 @@ def test_concurrent_sampling_and_setup_updates_keep_both_changes(sampling_app):
 
 def test_sampling_preference_without_config_path_uses_provided_settings(tmp_path):
     app = create_app(Settings(sampling_mode="eco"), data_dir=tmp_path / "data")
-    client = TestClient(app, client=("127.0.0.1", 50000))
+    client = TestClient(app, base_url="http://127.0.0.1:3993", client=("127.0.0.1", 50000))
 
     assert client.get(SAMPLING_URL).json() == {"mode": "eco"}
     assert client.put(SAMPLING_URL, json={"mode": "realtime"}).status_code == 409
