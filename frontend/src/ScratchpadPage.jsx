@@ -1,5 +1,5 @@
 import { t } from './i18n/messages.js';
-import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { Archive, Copy, Download, Eye, File, FileText, Image, Paperclip, Pin, RotateCw, Sparkles, Trash2 } from 'lucide-react';
 import { httpUrl, postJson, request, sendJson } from './api.js';
@@ -9,9 +9,11 @@ import { documentType, PREVIEW_LIMIT } from './previewFormat.js';
 import { filterScratchpadItems, scratchpadTitle } from './scratchpadSearch.js';
 import { Button, IconButton, Modal } from './ui.jsx';
 import AiConfirmation, { useAiConfirmations } from './AiConfirmation.jsx';
+import { SectionBoundary } from './ErrorBoundary.jsx';
+import { lazyWithRetry } from './lazyWithRetry.js';
 
 const SCRATCHPAD = '/api/scratchpad';
-const DocumentPreview = lazy(() => import('./DocumentPreview.jsx'));
+const DocumentPreview = lazyWithRetry(() => import('./DocumentPreview.jsx'), 'DocumentPreview');
 const PREVIEW = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/avif', 'image/bmp', 'image/x-icon']);
 const CLIPBOARD_EXTENSIONS = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif' };
 
@@ -23,15 +25,34 @@ function sortRecent(items) {
   return [...items].sort((a, b) => Number(b.pinned) - Number(a.pinned) || Date.parse(b.created_at) - Date.parse(a.created_at) || b.id - a.id);
 }
 
+function mergeItems(previous, incoming) {
+  if (!previous) return incoming;
+  const byId = new Map(previous.map((item) => [item.id, item]));
+  // Older hosts have no updated_at. Compare the visible fields so metadata and restored text stay fresh.
+  const merged = incoming.map((item) => {
+    const old = byId.get(item.id);
+    return old && old.updated_at === item.updated_at && old.pinned === item.pinned &&
+      old.created_at === item.created_at && old.kind === item.kind && old.text === item.text &&
+      old.filename === item.filename && old.size_bytes === item.size_bytes && old.mime_type === item.mime_type
+      ? old : item;
+  });
+  return previous.length === merged.length && merged.every((item, i) => item === previous[i]) ? previous : merged;
+}
+
 function TextCard({ text, tools }) {
   const [expanded, setExpanded] = useState(false);
   const [selecting, setSelecting] = useState(false);
   const [copyStatus, setCopyStatus] = useState('');
   const field = useRef(null);
-  const length = [...text].length;
-  const lines = text.split('\n');
-  const truncated = length > 175 || lines.length > 4;
-  const preview = [...lines.slice(0, 4).join('\n')].slice(0, 175).join('') + (truncated ? '…' : '');
+  const { preview, truncated, rows } = useMemo(() => {
+    const points = Array.from(text.slice(0, 400));
+    const lines = points.slice(0, 175).join('').split('\n');
+    const truncated = points.length > 175 || lines.length > 4;
+    return {
+      preview: lines.slice(0, 4).join('\n') + (truncated ? '…' : ''),
+      truncated, rows: Math.max(4, text.split('\n', 10).length),
+    };
+  }, [text]);
 
   useLayoutEffect(() => {
     if (!selecting || !field.current) return;
@@ -58,7 +79,7 @@ function TextCard({ text, tools }) {
   return (
     <>
       <div className="scratch-card-content">
-        {expanded ? <textarea className="text-expand" rows={Math.min(10, Math.max(4, lines.length))} readOnly ref={field}
+        {expanded ? <textarea className="text-expand" rows={rows} readOnly ref={field}
           aria-label={t('中转站文本内容')} value={text} /> : <p className="text-excerpt">{preview}</p>}
         {truncated && <Button className="quiet-button" onClick={() => setExpanded(!expanded)} aria-expanded={expanded}>{expanded ? t('收起') : t('展开')}</Button>}
         {copyStatus && <p className="feedback" role="status">{copyStatus}</p>}
@@ -71,7 +92,8 @@ function TextCard({ text, tools }) {
   );
 }
 
-function ItemCard({ item, title, openImage, openDocument, remove, pin, busy, aiEnabled, ref }) {
+const ItemCard = memo(function ItemCard({ item, title, openImage, openDocument, remove, pin, busy, aiEnabled, ref }) {
+  const { t } = useI18n();
   const text = item.kind === 'text';
   const document = !text && Boolean(documentType(item.filename));
   const image = !text && !document && PREVIEW.has(item.mime_type);
@@ -110,7 +132,7 @@ function ItemCard({ item, title, openImage, openDocument, remove, pin, busy, aiE
   </>;
 
   return (
-    <motion.li ref={ref} layout="position" className="surface scratch-card"
+    <motion.li ref={ref} className="surface scratch-card"
       initial={{ opacity: 0, scale: 0.92 }}
       animate={{ opacity: 1, scale: 1 }}
       exit={{ opacity: 0, scale: 0.88, transition: { duration: 0.16, ease: [0.32, 0, 0.67, 0] } }}
@@ -142,9 +164,9 @@ function ItemCard({ item, title, openImage, openDocument, remove, pin, busy, aiE
       </AnimatePresence>
     </motion.li>
   );
-}
+});
 
-export default function ScratchpadPage({ aiEnabled = false }) {
+export default memo(function ScratchpadPage({ aiEnabled = false }) {
   const { t } = useI18n();
   const [items, setItems] = useState(null);
   const [query, setQuery] = useState('');
@@ -169,7 +191,7 @@ export default function ScratchpadPage({ aiEnabled = false }) {
       const sequence = ++revision.current;
       try {
         const all = await request(SCRATCHPAD, { signal: controller.signal });
-        if (!controller.signal.aborted && sequence === revision.current) setItems(all);
+        if (!controller.signal.aborted && sequence === revision.current) setItems((previous) => mergeItems(previous, all));
       } catch (error) {
         if (reportError && !controller.signal.aborted && sequence === revision.current) setNotice({ error: true, text: error.message });
       }
@@ -187,7 +209,7 @@ export default function ScratchpadPage({ aiEnabled = false }) {
     };
   }, [reload]);
 
-  async function change(action, pendingText) {
+  const change = useCallback(async (action, pendingText) => {
     if (changing.current) return;
     changing.current = true;
     revision.current += 1;
@@ -203,7 +225,7 @@ export default function ScratchpadPage({ aiEnabled = false }) {
       setBusy(false);
       setReload((value) => value + 1);
     }
-  }
+  }, []);
 
   function saveText(event) {
     event.preventDefault();
@@ -264,23 +286,23 @@ export default function ScratchpadPage({ aiEnabled = false }) {
     uploadFiles(Array.from(event.dataTransfer.files));
   }
 
-  function remove(id) {
+  const remove = useCallback((id) => {
     change(async () => {
       await request(`${SCRATCHPAD}/${id}`, { method: 'DELETE' });
       setItems((previous) => previous?.filter((item) => item.id !== id));
       setActiveImage((previous) => previous?.id === id ? null : previous);
     }, t('正在删除…'));
-  }
+  }, [change, t]);
 
-  function pin(item) {
+  const pin = useCallback((item) => {
     change(async () => {
       const updated = await sendJson('PATCH', `${SCRATCHPAD}/${item.id}/pin`, { pinned: !item.pinned });
       setItems((previous) => sortRecent((previous ?? []).map((record) => record.id === item.id ? updated : record)));
     }, item.pinned ? t('正在取消固定…') : t('正在固定…'));
-  }
+  }, [change, t]);
 
   const textTitle = t('文本');
-  const visibleItems = filterScratchpadItems(items ?? [], query, textTitle);
+  const visibleItems = useMemo(() => filterScratchpadItems(items ?? [], query, textTitle), [items, query, textTitle]);
 
   return (
     <>
@@ -337,15 +359,19 @@ export default function ScratchpadPage({ aiEnabled = false }) {
         </>
       )}
       <AnimatePresence>
-        {activeImage && <Modal key="image" id="image-preview" title={activeImage.filename} className="preview-dialog" onClose={() => setActiveImage(null)}>
-          <img className="preview-image" src={fileUrl(activeImage.id)} alt={activeImage.filename} />
-          <div className="card-tools"><IconButton label={t('下载图片')} href={fileUrl(activeImage.id, true)} download><Download size={18} /></IconButton></div>
-        </Modal>}
-        {activeDocument && <Suspense key="document" fallback={null}>
-          <DocumentPreview item={activeDocument} inline={httpUrl(`${SCRATCHPAD}/files/${activeDocument.id}?preview=true`).href}
-            download={fileUrl(activeDocument.id, true)} onClose={() => setActiveDocument(null)} />
-        </Suspense>}
+        {activeImage && <SectionBoundary key="image" overlay resetKeys={[activeImage.id]} onBack={() => setActiveImage(null)}>
+          <Modal id="image-preview" title={activeImage.filename} className="preview-dialog" onClose={() => setActiveImage(null)}>
+            <img className="preview-image" src={fileUrl(activeImage.id)} alt={activeImage.filename} />
+            <div className="card-tools"><IconButton label={t('下载图片')} href={fileUrl(activeImage.id, true)} download><Download size={18} /></IconButton></div>
+          </Modal>
+        </SectionBoundary>}
+        {activeDocument && <SectionBoundary key="document" overlay resetKeys={[activeDocument.id]} onBack={() => setActiveDocument(null)}>
+          <Suspense fallback={null}>
+            <DocumentPreview item={activeDocument} inline={httpUrl(`${SCRATCHPAD}/files/${activeDocument.id}?preview=true`).href}
+              download={fileUrl(activeDocument.id, true)} onClose={() => setActiveDocument(null)} />
+          </Suspense>
+        </SectionBoundary>}
       </AnimatePresence>
     </>
   );
-}
+});

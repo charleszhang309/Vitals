@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { httpUrl, request } from './api.js';
 
 export function useMedia(enabled) {
@@ -32,12 +32,14 @@ export function useMedia(enabled) {
     };
   }, [enabled, revision]);
 
-  const state = reading?.state;
-  const sessions = state?.sessions ?? [];
-  const current = sessions.find((item) => item.session_id === state?.current_session_id) ?? null;
-  const track = sessions.find((item) => item.session_id === selectedId) ?? current;
-  return { sessions, track, current, reason: state?.reason, received: reading?.received ?? 0, select,
-    reload: () => setRevision((value) => value + 1) };
+  const reload = useCallback(() => setRevision((value) => value + 1), []);
+  return useMemo(() => {
+    const state = reading?.state;
+    const sessions = state?.sessions ?? [];
+    const current = sessions.find((item) => item.session_id === state?.current_session_id) ?? null;
+    const track = sessions.find((item) => item.session_id === selectedId) ?? current;
+    return { sessions, track, current, reason: state?.reason, received: reading?.received ?? 0, select, reload };
+  }, [reading, selectedId, reload]);
 }
 
 export function artworkUrl(track) {

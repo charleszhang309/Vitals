@@ -1,5 +1,5 @@
 import { t } from './i18n/messages.js';
-import { lazy, Suspense, useState } from 'react';
+import { Suspense, useState } from 'react';
 import { AnimatePresence } from 'framer-motion';
 import { Activity, Battery, Cpu, Gpu, MemoryStick, Wifi, HardDrive, Fan, ArrowDown, ArrowUp, TriangleAlert } from 'lucide-react';
 import { bytes, duration, measure, number, rate, rateText, time } from './format.js';
@@ -7,8 +7,10 @@ import { DetailLink, Modal, ProgressBar, Segmented } from './ui.jsx';
 import HardwareDetails from './HardwareDetails.jsx';
 import { PowerCard } from './HostControls.jsx';
 import { batteryNote, DevicePicker, RemoteHardware } from './RemoteDevice.jsx';
+import { ChartBoundary } from './ErrorBoundary.jsx';
+import { lazyWithRetry } from './lazyWithRetry.js';
 
-const TrendChart = lazy(() => import('./TrendChart.jsx'));
+const TrendChart = lazyWithRetry(() => import('./TrendChart.jsx'), 'TrendChart');
 const trendModes = [{ value: 'usage', get label() { return t('占用'); } }, { value: 'temperature', get label() { return t('温度'); } }];
 const fanLabels = { get cpu() { return t('CPU 风扇'); }, get gpu() { return t('GPU 风扇'); }, get chassis() { return t('机箱风扇'); } };
 
@@ -142,9 +144,11 @@ function HostMonitor({ telemetry, platform, dark, power }) {
             </div>
             <ul className="legend trend-legend"><li className="tone-red">CPU</li>{!mac && <li className="tone-orange">GPU</li>}
               {trendMode === 'usage' && <li className="tone-purple">{t('内存')}</li>}</ul>
-            <Suspense fallback={<div className="trend-plot chart-loading muted">{t('正在加载图表…')}</div>}>
-              <TrendChart history={history} gpuId={chartGpu} dark={dark} mode={trendMode} />
-            </Suspense>
+            <ChartBoundary resetKeys={[trendMode, chartGpu]}>
+              <Suspense fallback={<div className="trend-plot chart-loading muted">{t('正在加载图表…')}</div>}>
+                <TrendChart history={history} gpuId={chartGpu} dark={dark} mode={trendMode} />
+              </Suspense>
+            </ChartBoundary>
           </section>
           <div className="side-stack">{platform === 'windows' && <PowerCard controller={power} />}<TaskCard sample={sample} /></div>
           <Disks items={sample?.disks ?? []} ready={Boolean(sample)} />

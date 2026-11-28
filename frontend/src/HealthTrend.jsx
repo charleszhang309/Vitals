@@ -1,10 +1,12 @@
 import { t } from './i18n/messages.js';
-import { lazy, Suspense, useEffect, useState } from 'react';
+import { Suspense, useEffect, useState } from 'react';
 import { request } from './api.js';
 import { measure } from './format.js';
 import { DetailValues, Segmented } from './ui.jsx';
+import { ChartBoundary } from './ErrorBoundary.jsx';
+import { lazyWithRetry } from './lazyWithRetry.js';
 
-const TrendChart = lazy(() => import('./OverviewChart.jsx'));
+const TrendChart = lazyWithRetry(() => import('./OverviewChart.jsx'), 'OverviewChart');
 const recentDay = { value: '24h', get label() { return t('24小时'); } };
 const recentWeek = { value: '7d', get label() { return t('7天'); } };
 const recentMonth = { value: '30d', get label() { return t('30天'); } };
@@ -59,10 +61,12 @@ export default function HealthTrend({ metric, title, dark }) {
     {ready?.error && <p className="feedback error" role="status">{t('趋势暂不可用')}<button className="text-link" type="button"
       onClick={() => setRetry((value) => value + 1)}>{t('重试')}</button></p>}
     {data?.points.some((point) => Number.isFinite(point.avg))
-      ? <Suspense fallback={<div className="chart-loading trend-plot muted">{t('正在加载图表…')}</div>}>
-        <TrendChart type={metric} period={period} readings={data.points} timezone={data.timezone}
-          start={Date.parse(data.start)} end={Date.parse(data.end)} dark={dark} />
-      </Suspense>
+      ? <ChartBoundary resetKeys={[metric, period]}>
+        <Suspense fallback={<div className="chart-loading trend-plot muted">{t('正在加载图表…')}</div>}>
+          <TrendChart type={metric} period={period} readings={data.points} timezone={data.timezone}
+            start={Date.parse(data.start)} end={Date.parse(data.end)} dark={dark} />
+        </Suspense>
+      </ChartBoundary>
       : !ready?.error && <p className="overview-chart-empty muted" role="status">{ready ? t('这个时间范围暂无数据') : t('正在读取趋势…')}</p>}
   </>;
 }

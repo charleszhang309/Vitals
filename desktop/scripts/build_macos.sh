@@ -35,6 +35,7 @@ mkdir -p "$build" "$binaries"
 
 npm --prefix "$project/frontend" ci
 npm --prefix "$project/frontend" run build -- --outDir "$static"
+"$python" "$scripts/check_frontend.py" "$static"
 "$python" -m pip install pyinstaller==6.22.3 -r "$project/backend/requirements.txt" -r "$project/mac_agent/requirements.txt"
 
 pyinstaller=(

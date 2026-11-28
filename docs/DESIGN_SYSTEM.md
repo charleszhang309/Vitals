@@ -261,6 +261,12 @@ Every text input, select and textarea uses the well recipe: `--well` background,
 - Loading: `—` in values; `.chart-loading` for chart slots; `Suspense` fallbacks are plain muted text.
 - Error: `.feedback.error` with `role="alert"`, placed directly below the control that failed. Notices that need attention but are not errors use `.overview-notice` (amber).
 
+### Error recovery
+
+Wrap each tab and overlay in `SectionBoundary`. An overlay uses the shared `Modal` for focus, Escape, and Back. Keep the original presence key on its boundary. Use `ChartBoundary` around a chart’s `Suspense` so the surrounding readings stay accessible.
+
+`CrashNotice` uses a centered glass panel with wrapping actions. Retry remounts the affected section. A missing chunk makes Reload the primary action. The root notice fills the viewport and offers Reload in both languages.
+
 ## 5. Responsive and bilingual guardrails
 
 Breakpoints used across the app include **1120** (weather three-column), **1024** (Deck editor becomes a bottom sheet below this width), **1000**, **850** (Bento to 2 columns), **720** (most grids to 1 column and Deck Touch Strip to 2 columns), **700** (header tabs wrap to a second row, AI chat becomes a bottom sheet), **620** (Bento to 1 column), **530**, **440** (Deck keys to two columns and the Touch Strip to one), and **390/370/365** (tightest phone tweaks).

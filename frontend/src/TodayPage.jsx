@@ -1,5 +1,5 @@
 import { localizedDate, localizedNumber, t } from './i18n/messages.js';
-import { lazy, Suspense, useEffect, useState } from 'react';
+import { memo, Suspense, useEffect, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { Activity, ArrowDown, ArrowUp, ArrowUpRight, Cloud, CloudDrizzle, CloudFog, CloudLightning, CloudRain, CloudSun, Flame, Footprints, HeartPulse, MoonStar, RotateCw, Snowflake, Sparkles, Sun } from 'lucide-react';
 import { MediaCover, playbackLabels } from './ControlPage.jsx';
@@ -13,10 +13,13 @@ import { AiUsageDetails, AiUsagePreview } from './AiUsageWidget.jsx';
 import { CalendarDetails, CalendarPreview } from './CalendarWidget.jsx';
 import { ExpensesDetails, ExpensesPreview } from './ExpensesWidget.jsx';
 import { CountdownDetails, CountdownPreview, RateDetails, RatePreview, TasksDetails, TasksPreview } from './LifeWidgets.jsx';
+import { ChartBoundary, SectionBoundary } from './ErrorBoundary.jsx';
+import { lazyWithRetry } from './lazyWithRetry.js';
+import { useI18n } from './i18n/index.jsx';
 import './overviewWidgets.css';
 
-const OverviewChart = lazy(() => import('./OverviewChart.jsx'));
-const HealthDetails = lazy(() => import('./HealthDetails.jsx'));
+const OverviewChart = lazyWithRetry(() => import('./OverviewChart.jsx'), 'OverviewChart');
+const HealthDetails = lazyWithRetry(() => import('./HealthDetails.jsx'), 'HealthDetails');
 const modeLabels = { get silent() { return t('静音'); }, get balanced() { return t('平衡'); }, get performance() { return t('性能'); } };
 const taskLabels = { get idle() { return t('空闲'); }, get running() { return t('高负载运行中'); }, get completed() { return t('已完工'); } };
 const stages = [
@@ -285,6 +288,8 @@ function Weather({ resource, dark }) {
   const clock = localizedDate({ timeZone: data?.timezone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
   const solarTime = (stamp) => Number.isFinite(stamp) ? clock.format(stamp * 1000) : '—';
   const hourlyKey = weatherMetric === 'rain' ? 'precipitation_percent' : 'temperature_c';
+  const hourly = data?.hourly ?? [];
+  const daily = data?.daily ?? [];
   return (
     <section className="today-detail-content" aria-label={t('天气预报')}>
       {data ? <>
@@ -307,12 +312,14 @@ function Weather({ resource, dark }) {
           <section className="surface panel"><div className="panel-header weather-chart-header"><h3>{t('未来 24 小时')}</h3>
             <Segmented id="weather-chart" label={t('天气图表')} options={weatherMetrics} value={weatherMetric} onChange={setWeatherMetric} />
           </div>
-            {data.hourly.some((hour) => Number.isFinite(hour[hourlyKey])) ? <Suspense fallback={<div className="chart-loading trend-plot muted">{t('正在加载图表…')}</div>}>
-              <OverviewChart type="weather" weatherMetric={weatherMetric} readings={data.hourly} timezone={data.timezone} dark={dark}
-                start={data.hourly_start == null ? undefined : data.hourly_start * 1000} end={data.hourly_end == null ? undefined : data.hourly_end * 1000} />
-            </Suspense> : <p className="section-empty">{t('暂无逐小时数据')}</p>}
+            {hourly.some((hour) => Number.isFinite(hour[hourlyKey])) ? <ChartBoundary resetKeys={[weatherMetric]}>
+              <Suspense fallback={<div className="chart-loading trend-plot muted">{t('正在加载图表…')}</div>}>
+                <OverviewChart type="weather" weatherMetric={weatherMetric} readings={hourly} timezone={data.timezone} dark={dark}
+                  start={data.hourly_start == null ? undefined : data.hourly_start * 1000} end={data.hourly_end == null ? undefined : data.hourly_end * 1000} />
+              </Suspense>
+            </ChartBoundary> : <p className="section-empty">{t('暂无逐小时数据')}</p>}
           </section>
-          {data.daily.length > 0 && <ForecastDays days={data.daily} />}
+          {daily.length > 0 && <ForecastDays days={daily} />}
         </div>
       </> : <div className="surface panel overview-empty">
         <Cloud size={24} aria-hidden="true" />
@@ -386,6 +393,7 @@ function WeeklyComparison({ resource }) {
 
 function Health({ resource, weekly, dark }) {
   const [detail, setDetail] = useState(null);
+  const closeDetail = () => setDetail(null);
   const { data, error, retry } = resource;
   const totals = data?.totals;
   const latest = data?.latest;
@@ -422,14 +430,17 @@ function Health({ resource, weekly, dark }) {
         </div>
       </div>
       <AnimatePresence>
-        {detail && <Suspense fallback={null}><HealthDetails category={detail} dark={dark} onClose={() => setDetail(null)} /></Suspense>}
+        {detail && <SectionBoundary key={detail} overlay onBack={closeDetail}>
+          <Suspense fallback={null}><HealthDetails category={detail} dark={dark} onClose={closeDetail} /></Suspense>
+        </SectionBoundary>}
       </AnimatePresence>
     </section>
   );
 }
 
-export default function TodayPage({ telemetry, media, hub, primaryDevice, waitingForPrimary, dark, openMonitor, openControl,
+function TodayPage({ telemetry, media, hub, primaryDevice, waitingForPrimary, dark, openMonitor, openControl,
   briefingEnabled, widgets, cardOrder, cardWidths }) {
+  useI18n();
   const [open, setOpen] = useState(null);
   const [usageSource, setUsageSource] = useState(null);
   const [usageReadAt, setUsageReadAt] = useState(null);
@@ -498,3 +509,5 @@ export default function TodayPage({ telemetry, media, hub, primaryDevice, waitin
     </AnimatePresence>
   </>;
 }
+
+export default memo(TodayPage);

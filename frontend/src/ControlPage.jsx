@@ -1,5 +1,5 @@
 import { t } from './i18n/messages.js';
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence } from 'framer-motion';
 import { Maximize2, MessageSquareQuote, Mic, MicOff, Music2, Volume2, VolumeX } from 'lucide-react';
 import { postJson, request } from './api.js';
@@ -8,10 +8,13 @@ import { artworkUrl } from './useMedia.js';
 import { HardwareSummary, MacQuickControlCard, PowerCard, QuickControlCard } from './HostControls.jsx';
 import { DevicePicker, RemoteControl } from './RemoteDevice.jsx';
 import Launchers from './Launchers.jsx';
+import { SectionBoundary } from './ErrorBoundary.jsx';
+import { lazyWithRetry } from './lazyWithRetry.js';
+import { useI18n } from './i18n/index.jsx';
 
 export const playbackLabels = { get playing() { return t('播放中'); }, get paused() { return t('已暂停'); }, get stopped() { return t('已停止'); }, get offline() { return t('设备离线'); }, get unavailable() { return t('设备状态暂不可用'); } };
 const volumePath = '/api/media/volume';
-const AmllLyrics = lazy(() => import('./AmllLyrics.jsx'));
+const AmllLyrics = lazyWithRetry(() => import('./AmllLyrics.jsx'), 'AmllLyrics');
 
 export function MediaCover({ track, compact = false }) {
   const [failedVersion, setFailedVersion] = useState(null);
@@ -89,10 +92,10 @@ function PlayerCard({ media, onOpen, onAction }) {
       <span>{clockText(duration)}</span>
     </div>}
     {track && <div className="player-card-actions" role="group" aria-label={t('快捷播放控制')}>
-      <IconButton label={t('上一首')} disabled={pending || !track.actions?.previous} onClick={() => send('previous')}><PlaybackGlyph kind="previous" /></IconButton>
-      <IconButton className="player-card-primary" label={playing ? t('暂停') : t('播放')} disabled={pending || !track.actions?.[toggleAction]}
+      <IconButton label={t('上一首')} disabled={pending || !track?.actions?.previous} onClick={() => send('previous')}><PlaybackGlyph kind="previous" /></IconButton>
+      <IconButton className="player-card-primary" label={playing ? t('暂停') : t('播放')} disabled={pending || !track?.actions?.[toggleAction]}
         onClick={() => send(toggleAction)}><PlaybackGlyph kind={playing ? 'pause' : 'play'} /></IconButton>
-      <IconButton label={t('下一首')} disabled={pending || !track.actions?.next} onClick={() => send('next')}><PlaybackGlyph kind="next" /></IconButton>
+      <IconButton label={t('下一首')} disabled={pending || !track?.actions?.next} onClick={() => send('next')}><PlaybackGlyph kind="next" /></IconButton>
     </div>}
     {onOpen && <button className="detail-link" type="button" aria-label={t('展开正在播放')} aria-haspopup="dialog" onClick={onOpen}>
       <Maximize2 size={17} aria-hidden="true" />
@@ -301,7 +304,7 @@ function VolumeCard({ sound }) {
   </section>;
 }
 
-function NowPlaying({ media, sound, lyricsPreferred, onLyrics, onClose, onAction, commandStatus, commandError }) {
+export function NowPlaying({ media, sound, lyricsPreferred, onLyrics, onClose, onAction, commandStatus, commandError }) {
   const { track, sessions } = media;
   const foundLyrics = useTrackLyrics(track);
   const lyrics = Number.isFinite(track?.position_seconds) ? foundLyrics : { plain: foundLyrics?.plain };
@@ -311,12 +314,12 @@ function NowPlaying({ media, sound, lyricsPreferred, onLyrics, onClose, onAction
   const [pending, setPending] = useState(false);
   const [feedback, setFeedback] = useState('');
   const playing = track?.status === 'playing';
-  const action = track?.actions.toggle ? 'toggle' : playing ? 'pause' : 'play';
+  const action = track?.actions?.toggle ? 'toggle' : playing ? 'pause' : 'play';
   const duration = track?.duration_seconds;
   const progress = duration > 0 && position != null ? position / duration * 100 : null;
 
   async function send(operation) {
-    if (pending || !track?.actions[operation]) return;
+    if (pending || !track?.actions?.[operation]) return;
     setPending(true);
     setFeedback('');
     try {
@@ -362,10 +365,10 @@ function NowPlaying({ media, sound, lyricsPreferred, onLyrics, onClose, onAction
         </div>}
         <div className="now-transport">
           {track && <div className="player-actions">
-            <IconButton label={t('上一首')} disabled={pending || !track.actions.previous} onClick={() => send('previous')}><PlaybackGlyph kind="previous" /></IconButton>
-            <IconButton className="player-primary" label={playing ? t('暂停') : t('播放')} disabled={pending || !track.actions[action]}
+            <IconButton label={t('上一首')} disabled={pending || !track?.actions?.previous} onClick={() => send('previous')}><PlaybackGlyph kind="previous" /></IconButton>
+            <IconButton className="player-primary" label={playing ? t('暂停') : t('播放')} disabled={pending || !track?.actions?.[action]}
               onClick={() => send(action)}><PlaybackGlyph kind={playing ? 'pause' : 'play'} /></IconButton>
-            <IconButton label={t('下一首')} disabled={pending || !track.actions.next} onClick={() => send('next')}><PlaybackGlyph kind="next" /></IconButton>
+            <IconButton label={t('下一首')} disabled={pending || !track?.actions?.next} onClick={() => send('next')}><PlaybackGlyph kind="next" /></IconButton>
           </div>}
           <VolumeControls sound={sound} immersive />
         </div>
@@ -373,7 +376,9 @@ function NowPlaying({ media, sound, lyricsPreferred, onLyrics, onClose, onAction
           : commandStatus && <p className="muted" role="status">{commandStatus}</p>}
       </div>
       <div className="now-lyrics-slot">
-        {showLyrics && <LyricsPanel key={`${track.session_id}:${track.track_id}`} lyrics={lyrics} track={track} received={media.received} />}
+        {showLyrics && <SectionBoundary key={`${track.session_id}:${track.track_id}`} onBack={() => onLyrics(false)}>
+          <LyricsPanel lyrics={lyrics} track={track} received={media.received} />
+        </SectionBoundary>}
       </div>
     </div>
     <div className="now-footer">
@@ -387,14 +392,17 @@ function NowPlaying({ media, sound, lyricsPreferred, onLyrics, onClose, onAction
 
 function PlaybackControls({ media, sound, open, onOpenChange, onAction, commandStatus, commandError }) {
   const [lyricsPreferred, setLyricsPreferred] = useState(true);
+  const closePlayer = () => onOpenChange(false);
   return <>
     <div className="media-control-grid">
       <PlayerCard media={media} onOpen={() => onOpenChange(true)} onAction={onAction} />
       <VolumeCard sound={sound} />
     </div>
     <AnimatePresence>
-      {open && <NowPlaying media={media} sound={sound} lyricsPreferred={lyricsPreferred} onLyrics={setLyricsPreferred}
-        onClose={() => onOpenChange(false)} onAction={onAction} commandStatus={commandStatus} commandError={commandError} />}
+      {open && <SectionBoundary key="now-playing" overlay onBack={closePlayer}>
+        <NowPlaying media={media} sound={sound} lyricsPreferred={lyricsPreferred} onLyrics={setLyricsPreferred}
+          onClose={closePlayer} onAction={onAction} commandStatus={commandStatus} commandError={commandError} />
+      </SectionBoundary>}
     </AnimatePresence>
     {!open && (commandError ? <p className="feedback error" role="alert">{commandError}</p>
       : commandStatus && <p className="feedback muted" role="status">{commandStatus}</p>)}
@@ -416,7 +424,8 @@ function HostControl({ sample, platform, power, onMonitor, media, ...player }) {
   </>;
 }
 
-export default function ControlPage({ hub, devices, device, loadingDevices, offlineNotice, onDevice, onAgentCommand, onAgentActivity, ...props }) {
+function ControlPage({ hub, devices, device, loadingDevices, offlineNotice, onDevice, onAgentCommand, onAgentActivity, ...props }) {
+  useI18n();
   return <>
     <div className="page-heading control-heading"><h1>{t('控制')}</h1>
       <DevicePicker id="control-device" hub={hub} devices={devices} device={device} onChange={onDevice} />
@@ -431,3 +440,5 @@ export default function ControlPage({ hub, devices, device, loadingDevices, offl
     {!device && <HostControl platform={hub.platform} {...props} />}
   </>;
 }
+
+export default memo(ControlPage);

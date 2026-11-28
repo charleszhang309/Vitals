@@ -102,8 +102,11 @@ export function Modal({ id, title, onClose, className = '', headerActions, style
   useLayoutEffect(() => {
     if (!present || release.current) return;
     const dialog = ref.current;
+    if (!dialog?.isConnected) return;
     const entry = { dialog, opener: document.activeElement };
-    if (!dialog.open) dialog.showModal();
+    if (!dialog.open) {
+      try { dialog.showModal(); } catch { dialog.setAttribute('open', ''); }
+    }
     modalStack.push(entry);
     release.current = () => {
       release.current = null;
@@ -112,7 +115,8 @@ export function Modal({ id, title, onClose, className = '', headerActions, style
       const above = modalStack[index + 1];
       if (above && dialog.contains(above.opener)) above.opener = entry.opener;
       modalStack.splice(index, 1);
-      dialog.close();
+      if (typeof dialog.close === 'function') dialog.close();
+      else dialog.removeAttribute('open');
       if (above) return;
       const next = modalStack.at(-1)?.dialog;
       const opener = entry.opener;

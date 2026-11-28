@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { metricsUrl } from './api.js';
 
 const WINDOW_MS = 120_000;
@@ -33,7 +33,7 @@ export function useTelemetry(enabled = true, { activeTelemetry = false } = {}) {
     let disposed = false;
 
     function publishClientState() {
-      if (socket?.readyState !== WebSocket.OPEN) return;
+      if (!socket || socket.readyState !== WebSocket.OPEN) return;
       const visible = !document.hidden;
       const active = visible && clientState.current.activeTelemetry && Date.now() - lastInteractionAt < ACTIVITY_IDLE_MS;
       if (lastClientState?.visible === visible && lastClientState.active_telemetry === active) return;
@@ -61,7 +61,7 @@ export function useTelemetry(enabled = true, { activeTelemetry = false } = {}) {
     function retrySocket(current) {
       if (disposed || socket !== current) return;
       socket = undefined;
-      if (current.readyState < WebSocket.CLOSING) current.close();
+      if (current && current.readyState < WebSocket.CLOSING) current.close();
       setConnection('offline');
       if (!document.hidden) {
         retry = window.setTimeout(connect, Math.min(750 * 2 ** attempts, 10_000));
@@ -77,7 +77,11 @@ export function useTelemetry(enabled = true, { activeTelemetry = false } = {}) {
       lastClientState = undefined;
       staleAfter = STALE_MS;
       setConnection('connecting');
-      const current = new WebSocket(metricsUrl());
+      let current;
+      try { current = new WebSocket(metricsUrl()); } catch {
+        retrySocket(current);
+        return;
+      }
       socket = current;
 
       current.onopen = () => {
@@ -171,5 +175,5 @@ export function useTelemetry(enabled = true, { activeTelemetry = false } = {}) {
     };
   }, [enabled]);
 
-  return { connection, sample: history.at(-1), history, fanPeaks };
+  return useMemo(() => ({ connection, sample: history.at(-1), history, fanPeaks }), [connection, history, fanPeaks]);
 }

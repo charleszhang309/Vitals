@@ -1,3 +1,4 @@
+import { randomId } from './randomId.js';
 import { t } from './i18n/messages.js';
 import { useEffect, useRef, useState } from 'react';
 import { Copy, Plus, Sparkles, Trash2 } from 'lucide-react';
@@ -108,7 +109,7 @@ function CalendarSetup({ config, save }) {
   const action = useSetupAction();
   const update = (id, values) => setSources((current) => current.map((source) => source.id === id ? { ...source, ...values } : source));
   function add() {
-    const id = `calendar-${crypto.randomUUID().slice(0, 8)}`;
+    const id = `calendar-${randomId().slice(0, 8)}`;
     setSources((current) => [...current, { id, type: 'icloud', name: '', color: '#007AFF', writable: true }]);
   }
   const submit = (event) => {
@@ -242,7 +243,7 @@ function LauncherSetup({ entries, save }) {
     </fieldset>)}
     <div className="host-setup-actions">
       <Button disabled={action.busy || items.length >= 32} onClick={() => {
-        const id = `app-${crypto.randomUUID()}`;
+        const id = `app-${randomId()}`;
         setItems((previous) => [...previous, { id, name: '', kind: 'app', target: '' }]);
       }}><Plus size={16} aria-hidden="true" />{t('添加启动项')}</Button>
       <Button type="submit" disabled={action.busy}>{t('保存')}</Button>

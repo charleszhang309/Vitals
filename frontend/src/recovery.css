@@ -1,0 +1,33 @@
+.recovery-container {
+  display: grid;
+  place-items: center;
+  padding: var(--space-lg);
+}
+
+.recovery-viewport { min-height: 100dvh; }
+
+.recovery-content {
+  display: grid;
+  justify-items: center;
+  gap: var(--space-md);
+  min-width: 0;
+  width: min(100%, 32rem);
+  text-align: center;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.recovery-content h2 { font-size: var(--text-heading); font-weight: 730; }
+.recovery-content p, .chart-recovery { color: var(--muted); }
+.recovery-icon { color: var(--amber-text); }
+.recovery-dialog .recovery-content { width: 100%; }
+
+.recovery-actions, .chart-recovery {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-sm);
+}
+
+.chart-recovery { padding: var(--space-sm); font-size: var(--text-body); text-align: center; }

@@ -91,11 +91,12 @@ export function CalendarPreview({ resource, wide }) {
   const today = localDateTime(now, zone).slice(0, 10);
   const date = new Date(today);
   const limit = dayAfter(today, 7);
-  const remaining = data?.events.filter((item) => calendarDate(item.start, zone) < limit && (
+  const sources = data?.sources ?? [];
+  const remaining = (data?.events ?? []).filter((item) => calendarDate(item.start, zone) < limit && (
     item.all_day ? item.end > today : Math.max(Date.parse(item.end), Date.parse(item.start) + 1) > now
-  )) ?? [];
+  ));
   const next = remaining.find((item) => item.all_day ? item.start >= today : Date.parse(item.start) > now) ?? remaining[0];
-  const unavailable = error || (data?.sources.length > 0 && !data.sources.some((source) => ['live', 'stale'].includes(source.status)));
+  const unavailable = error || (sources.length > 0 && !sources.some((source) => ['live', 'stale'].includes(source.status)));
   const upcoming = next ? remaining.slice(remaining.indexOf(next), remaining.indexOf(next) + (wide ? 4 : 1)) : [];
   return <div className={wide ? 'preview-split calendar-preview-split' : 'calendar-preview'}>
     <time className="calendar-preview-date" dateTime={today} aria-label={namedDate.format(date)}>
@@ -127,7 +128,7 @@ function eventFields(event, data, day) {
   };
   const now = Date.now();
   const currentDay = localDateTime(now, zone).slice(0, 10);
-  return { source_id: data.sources.find((source) => source.writable)?.id ?? '', title: '', all_day: false, location: '', notes: '',
+  return { source_id: (data?.sources ?? []).find((source) => source.writable)?.id ?? '', title: '', all_day: false, location: '', notes: '',
     start: day === currentDay ? localDateTime(now, zone) : `${day}T09:00`,
     end: day === currentDay ? localDateTime(now + 3_600_000, zone) : `${day}T10:00` };
 }
@@ -164,7 +165,7 @@ function CalendarForm({ event, data, day, onSave, onCancel, busy, savingError })
   return <form className="widget-form" onSubmit={submit}>
     <h3>{event ? t('编辑日程') : t('新建日程')}</h3>
     {!event && <label>{t('日历')}<select required value={fields.source_id} onChange={(change) => set('source_id', change.target.value)}>
-      {data.sources.filter((source) => source.writable).map((source) => <option key={source.id} value={source.id}>{source.name}</option>)}
+      {(data?.sources ?? []).filter((source) => source.writable).map((source) => <option key={source.id} value={source.id}>{source.name}</option>)}
     </select></label>}
     <label>{t('标题')}<input required maxLength={300} value={fields.title} onChange={(change) => set('title', change.target.value)} /></label>
     <label className="widget-checkbox"><input type="checkbox" checked={fields.all_day} onChange={(change) => toggleDay(change.target.checked)} />{t('全天')}</label>
@@ -180,6 +181,7 @@ function CalendarForm({ event, data, day, onSave, onCancel, busy, savingError })
 
 export function CalendarDetails({ resource, onClose }) {
   const { data, error, replace, retry } = resource;
+  const sources = data?.sources ?? [];
   const [selectedDay, setSelectedDay] = useState(null);
   const [editing, setEditing] = useState(null);
   const [confirm, setConfirm] = useState(null);
@@ -203,7 +205,7 @@ export function CalendarDetails({ resource, onClose }) {
   const headerActions = <>
     <IconButton label={t('刷新同步')} disabled={busy || Boolean(editing)}
       onClick={() => change(async () => replace(await request(`${endpoint}?refresh=1`)))}><RefreshCw size={17} /></IconButton>
-    <IconButton label={t('新建日程')} disabled={busy || Boolean(editing) || !data?.sources.some((source) => source.writable)}
+    <IconButton label={t('新建日程')} disabled={busy || Boolean(editing) || !sources.some((source) => source.writable)}
       onClick={() => open(null)}><Plus size={19} /></IconButton>
   </>;
   return <Modal id="overview-calendar" title={t('日历')} className="detail-dialog overview-dialog calendar-dialog" onClose={onClose} headerActions={headerActions}>
@@ -221,7 +223,7 @@ export function CalendarDetails({ resource, onClose }) {
           </Button>;
         })}
       </div>
-      {data?.sources.length > 0 && <ul className="calendar-sources" aria-label={t('日历来源')}>{data.sources.map((source) => <li key={source.id}><Dot color={source.color} />{source.name}{!source.writable && t(' · 只读')}{source.status === 'stale' && t(' · 缓存')}{source.status === 'unavailable' && t(' · 暂不可用')}</li>)}</ul>}
+      {sources.length > 0 && <ul className="calendar-sources" aria-label={t('日历来源')}>{sources.map((source) => <li key={source.id}><Dot color={source.color} />{source.name}{!source.writable && t(' · 只读')}{source.status === 'stale' && t(' · 缓存')}{source.status === 'unavailable' && t(' · 暂不可用')}</li>)}</ul>}
       {editing?.event === null && <CalendarForm data={data} day={day} busy={busy} savingError={failure} onCancel={() => setEditing(null)}
         onSave={(payload) => change(async () => {
           await sendJson('POST', endpoint, payload);
@@ -233,7 +235,7 @@ export function CalendarDetails({ resource, onClose }) {
       <section className="widget-detail-stack calendar-group" aria-labelledby="calendar-day-heading">
         <h3 id="calendar-day-heading">{relativeDay(day, today)}</h3>
         {!items.length && <p className="section-empty">{!data ? (error ? t('日历暂不可用') : t('正在读取日程…'))
-          : data.sources.length ? t('当天暂无日程') : t('请在服务端配置日历来源。')}</p>}
+          : sources.length ? t('当天暂无日程') : t('请在服务端配置日历来源。')}</p>}
         {items.map((event) => {
           const key = `${event.source_id}:${event.id}`;
           const active = editing?.event && eventPath(editing.event) === eventPath(event);

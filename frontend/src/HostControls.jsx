@@ -1,5 +1,5 @@
 import { t } from './i18n/messages.js';
-import { useEffect, useId, useState } from 'react';
+import { useEffect, useId, useMemo, useState } from 'react';
 import { AnimatePresence } from 'framer-motion';
 import { Activity, Coffee, Lock, MonitorOff, Moon, Power, RotateCw, Timer, XCircle } from 'lucide-react';
 import { postJson, request } from './api.js';
@@ -12,26 +12,27 @@ const powerModes = [{ value: 'silent', get label() { return t('静音'); } }, { 
 const powerPath = '/api/control/power';
 
 export function usePowerControls(enabled) {
-  const resource = useResource(powerPath, 15_000, enabled);
+  const { data, error, retry, replace, setData } = useResource(powerPath, 15_000, enabled);
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState('');
 
-  async function select(mode) {
-    if (busy) return;
-    setBusy(true);
-    setFeedback('');
-    try {
-      const result = await postJson(powerPath, { mode });
-      resource.replace({ ...resource.data, mode: result.mode, guid: result.guid, name: null });
-      if (result.fan_control?.status === 'failed') setFeedback(result.fan_control.message);
-    } catch (error) {
-      setFeedback(error.message);
-    } finally {
-      setBusy(false);
+  return useMemo(() => {
+    async function select(mode) {
+      if (busy) return;
+      setBusy(true);
+      setFeedback('');
+      try {
+        const result = await postJson(powerPath, { mode });
+        replace({ ...data, mode: result.mode, guid: result.guid, name: null });
+        if (result.fan_control?.status === 'failed') setFeedback(result.fan_control.message);
+      } catch (error) {
+        setFeedback(error.message);
+      } finally {
+        setBusy(false);
+      }
     }
-  }
-
-  return { ...resource, busy, feedback, select };
+    return { data, error, retry, replace, setData, busy, feedback, select };
+  }, [data, error, retry, replace, setData, busy, feedback]);
 }
 
 export function PowerCard({ controller }) {

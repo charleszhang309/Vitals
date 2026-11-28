@@ -134,7 +134,12 @@
   --shadow-hover: 0 2px 6px rgb(0 0 0 / 0.55), 0 18px 40px -8px rgb(0 0 0 / 0.62), 0 30px 60px -16px rgb(0 0 0 / 0.48);
 }
 
-html { min-width: 280px; }
+html { min-width: 280px; scrollbar-gutter: stable; }
+/* The immersive surface covers the viewport, including the normal page's scrollbar space. */
+html:has(.deck-view, .clock-dialog[open], .now-playing-dialog[open]) {
+  scrollbar-gutter: auto;
+  overflow: hidden;
+}
 body { min-width: 0; margin: 0; }
 button:not(:disabled), a, input[type="range"] { cursor: pointer; }
 button:disabled { cursor: default; }
@@ -168,6 +173,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .app-frame { min-height: 100dvh; background-color: var(--background); background-image: var(--ambient-bg); background-attachment: fixed; }
 .app-frame.has-wallpaper { background-image: none; }
 .app-layer { position: relative; z-index: 1; }
+.app-layer:has(> .app-header) { display: grid; grid-template-rows: auto 1fr; min-height: 100dvh; }
 
 .wallpaper { position: fixed; inset: 0; z-index: 0; pointer-events: none; overflow: hidden; }
 .wallpaper img { width: 100%; height: 100%; object-fit: cover; display: block; }
@@ -258,7 +264,9 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .error { color: var(--error); }
 .delete-button:hover { color: var(--error); }
 
-.main-content { --main-padding-inline: clamp(17px, 3.5vw, 42px); max-width: 1260px; margin-inline: auto;
+/* The second grid row fills the viewport below the header, including when tabs wrap onto a second line. */
+.app-header + .main-content { min-height: 100%; }
+.main-content { --main-padding-inline: clamp(17px, 3.5vw, 42px); width: 100%; max-width: 1260px; margin-inline: auto;
   padding: clamp(26px, 3.8vw, 49px) max(var(--main-padding-inline), env(safe-area-inset-right, 0px))
     calc(48px + env(safe-area-inset-bottom, 0px)) max(var(--main-padding-inline), env(safe-area-inset-left, 0px)); }
 .page-heading { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 9px 20px; margin-bottom: 26px; }

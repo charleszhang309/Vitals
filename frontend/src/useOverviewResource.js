@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { request } from './api.js';
 
-export default function useOverviewResource(path, interval, enabled = true) {
+export default function useOverviewResource(path, interval, enabled = true, foregroundThrottle = 0) {
   const [data, setData] = useState(null);
   const [error, setError] = useState('');
   const [version, refresh] = useState(0);
@@ -9,9 +9,11 @@ export default function useOverviewResource(path, interval, enabled = true) {
     if (!enabled) return undefined;
     const controller = new AbortController();
     let pending = false;
+    let lastAttempt = -Infinity;
     async function load() {
       if (pending || document.hidden) return;
       pending = true;
+      lastAttempt = performance.now();
       try {
         const result = await request(path, { signal: controller.signal });
         if (!controller.signal.aborted) { setData(result); setError(''); }
@@ -23,18 +25,24 @@ export default function useOverviewResource(path, interval, enabled = true) {
     }
     load();
     const timer = window.setInterval(load, interval);
-    document.addEventListener('visibilitychange', load);
+    function onForeground() {
+      if (performance.now() - lastAttempt >= foregroundThrottle) load();
+    }
+    document.addEventListener('visibilitychange', onForeground);
+    if (foregroundThrottle) window.addEventListener('focus', onForeground);
     return () => {
       controller.abort();
       window.clearInterval(timer);
-      document.removeEventListener('visibilitychange', load);
+      document.removeEventListener('visibilitychange', onForeground);
+      if (foregroundThrottle) window.removeEventListener('focus', onForeground);
     };
-  }, [path, interval, version, enabled]);
+  }, [path, interval, version, enabled, foregroundThrottle]);
 
   const replace = useCallback((value) => {
     setData(value);
     setError('');
     refresh((current) => current + 1);
   }, []);
-  return { data, setData, error, replace, retry: () => refresh((value) => value + 1) };
+  const retry = useCallback(() => refresh((value) => value + 1), []);
+  return { data, setData, error, replace, retry };
 }

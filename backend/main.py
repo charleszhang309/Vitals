@@ -111,6 +111,15 @@ def trusted_host(value: str) -> bool:
     )
 
 
+class FrontendFiles(StaticFiles):
+    async def get_response(self, path, scope):
+        response = await super().get_response(path, scope)
+        # StaticFiles normalizes paths using the host OS separator.
+        asset = Path(path).parts[:1] == ("assets",)
+        response.headers["Cache-Control"] = "public, max-age=31536000, immutable" if asset else "no-cache"
+        return response
+
+
 class PrivateNetwork:
     def __init__(self, app):
         self.app = app
@@ -351,7 +360,7 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
             await asyncio.gather(*tasks, return_exceptions=True)
 
     if (static_dir / "index.html").is_file():
-        app.mount("/", StaticFiles(directory=static_dir, html=True), name="frontend")
+        app.mount("/", FrontendFiles(directory=static_dir, html=True), name="frontend")
     else:
         @app.get("/", include_in_schema=False)
         def index():

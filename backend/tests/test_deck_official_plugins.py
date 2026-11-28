@@ -189,7 +189,7 @@ def test_obs_unavailable_and_bad_config_return_friendly_results(registry, obs):
 
     obs.config.write_text('{"port":true,"password":"local-secret"}', encoding="utf-8")
     outcome = registry.execute_action(OBS, "start-recording")
-    assert outcome["ok"] is False and "config.json" in outcome["message"]
+    assert outcome["ok"] is False and "Check the OBS connection in Deck Plugins" in outcome["message"]
     assert "local-secret" not in outcome["message"]
     obs.connect.assert_called_once()
 

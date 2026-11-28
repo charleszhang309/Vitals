@@ -6,6 +6,7 @@ import { defineConfig } from 'vite';
 export default defineConfig({
   plugins: [react(), tailwindcss()],
   worker: { format: 'es' },
+  test: { include: ['tests/*.test.jsx'], environment: 'jsdom', setupFiles: ['./tests/setup.jsx'] },
   build: {
     outDir: fileURLToPath(new URL('../backend/static/', import.meta.url)),
     emptyOutDir: true,

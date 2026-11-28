@@ -1,3 +1,4 @@
+import { randomId } from './randomId.js';
 import { t } from './i18n/messages.js';
 import { useEffect, useRef, useState } from 'react';
 import { postJson } from './api.js';
@@ -15,15 +16,6 @@ function restore() {
       && (saved.deadline === null || /^[a-f0-9-]{36}$/i.test(saved.id))) return saved;
   } catch { /* 当前会话内仍可使用。 */ }
   return initial();
-}
-
-function sessionId() {
-  if (crypto.randomUUID) return crypto.randomUUID();
-  const parts = Array.from(crypto.getRandomValues(new Uint8Array(16)));
-  parts[6] = (parts[6] & 15) | 64;
-  parts[8] = (parts[8] & 63) | 128;
-  const id = parts.map((part) => part.toString(16).padStart(2, '0')).join('');
-  return [id.slice(0, 8), id.slice(8, 12), id.slice(12, 16), id.slice(16, 20), id.slice(20)].join('-');
 }
 
 export function focusClock(milliseconds) {
@@ -93,7 +85,7 @@ export function useFocusTimer(enabled = true) {
     if (deadline) {
       if (deadline > current) setTimer({ ...timer, remaining: deadline - current, deadline: null });
     } else {
-      setTimer({ ...timer, deadline: current + timer.remaining, id: timer.id ?? sessionId() });
+      setTimer({ ...timer, deadline: current + timer.remaining, id: timer.id ?? randomId() });
     }
   }
   function control(action, minutes = timer.minutes) {
@@ -101,7 +93,7 @@ export function useFocusTimer(enabled = true) {
     const current = Date.now();
     setNow(current);
     setNotice('');
-    const id = sessionId();
+    const id = randomId();
     setTimer((previous) => {
       if (action === 'reset') return initial(minutes);
       if (previous.deadline) {

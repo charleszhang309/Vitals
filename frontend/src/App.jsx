@@ -1,5 +1,5 @@
 import { t } from './i18n/messages.js';
-import { lazy, Suspense, useEffect, useRef, useState } from 'react';
+import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, MotionConfig, motion, useReducedMotion } from 'framer-motion';
 import { Activity, Grid2X2, RefreshCw, Settings, Sparkles } from 'lucide-react';
 import { AppearanceDialog, AppearanceFrame, useAppearance } from './appearance.jsx';
@@ -19,17 +19,20 @@ import { controlDevice, HUB_DEVICE_ID, reportedDevices } from './controlDevice.j
 import { request, sendJson } from './api.js';
 import { useI18n } from './i18n/index.jsx';
 import DesktopChrome, { desktopPlatform, dragDesktop } from './DesktopChrome.jsx';
+import { SectionBoundary } from './ErrorBoundary.jsx';
+import { lazyWithRetry } from './lazyWithRetry.js';
 import './desktopChrome.css';
 
-const AiChat = lazy(() => import('./AiChat.jsx'));
-const SetupWizard = lazy(() => import('./SetupWizard.jsx'));
-const DeckPage = lazy(() => import('./DeckPage.jsx'));
+const AiChat = lazyWithRetry(() => import('./AiChat.jsx'), 'AiChat');
+const SetupWizard = lazyWithRetry(() => import('./SetupWizard.jsx'), 'SetupWizard');
+const DeckPage = lazyWithRetry(() => import('./DeckPage.jsx'), 'DeckPage');
+const noAliases = {};
 const setupWizardKey = 'vitals.setup-wizard.seen';
 const views = [{ value: 'today', get label() { return t('今日概览'); } }, { value: 'control', get label() { return t('控制'); } },
   { value: 'scratchpad', get label() { return t('中转站'); } }];
 
 function useHostUpdate() {
-  const host = useOverviewResource('/api/system/version', 300_000).data;
+  const host = useOverviewResource('/api/system/version', 300_000, true, 30_000).data;
   const initial = useRef(null);
   const [available, setAvailable] = useState(false);
   useEffect(() => {
@@ -90,20 +93,21 @@ export default function App() {
   const info = useOverviewResource('/api/system/info', 60_000);
   const agents = useOverviewResource('/api/agents', agentActive ? 250 : 2500, watchAgents);
   const aliasResource = useOverviewResource('/api/agents/aliases', 10_000, deckOpen || view !== 'scratchpad' || settings);
-  const aliases = aliasResource.data?.aliases ?? {};
-  const devices = reportedDevices(agents.data, aliasResource.data, agents.error);
-  const device = controlDevice(selectedDevice ?? defaultDevice, devices, aliases);
-  const onlineDevices = devices.filter((item) => item.online);
+  const aliases = aliasResource.data?.aliases ?? noAliases;
+  const devices = useMemo(() => reportedDevices(agents.data, aliasResource.data, agents.error),
+    [agents.data, aliasResource.data, agents.error]);
+  const device = useMemo(() => controlDevice(selectedDevice ?? defaultDevice, devices, aliases),
+    [selectedDevice, defaultDevice, devices, aliases]);
+  const onlineDevices = useMemo(() => devices.filter((item) => item.online), [devices]);
   const primaryDevice = devices.find((item) => item.device_id === defaultDevice);
   const waitingForPrimary = defaultDevice !== HUB_DEVICE_ID && !agents.data;
   const telemetry = useTelemetry(true, { activeTelemetry: deckOpen || monitorOpen || view === 'control' });
   const platform = info.data?.platform ?? telemetry.sample?.platform;
-  const hub = {
-    device_id: HUB_DEVICE_ID, platform,
-    reportedName: info.data?.name,
-    name: aliases[HUB_DEVICE_ID] ?? (platform === 'macos' ? t('本机 Mac') : platform === 'windows' ? 'Windows' : t('本机')),
-    online: Boolean((info.data && !info.error) || telemetry.connection === 'online'),
-  };
+  const reportedName = info.data?.name;
+  const hubName = aliases[HUB_DEVICE_ID] ?? (platform === 'macos' ? t('本机 Mac') : platform === 'windows' ? 'Windows' : t('本机'));
+  const online = Boolean((info.data && !info.error) || telemetry.connection === 'online');
+  const hub = useMemo(() => ({ device_id: HUB_DEVICE_ID, platform, name: hubName, reportedName, online }),
+    [platform, hubName, reportedName, online]);
   const power = usePowerControls((view === 'control' || monitorOpen) && !device && platform === 'windows');
   const ai = useAiSettings();
   const media = useMedia(!deckOpen && ((view === 'control' && !device) ||
@@ -136,7 +140,7 @@ export default function App() {
   useEffect(() => {
     if (view !== 'control' || !agentData || agentsError) return;
     const id = selectedDevice ?? defaultDevice;
-    const offline = agentData.devices.find((item) => item.device_id === id && item.online === false);
+    const offline = agentData.devices?.find((item) => item.device_id === id && item.online === false);
     if (offline) {
       setOfflineNotice(t('{p1} 已离线，已切回本机。', { p1: aliases[id] ?? offline.name }));
       setSelectedDevice(HUB_DEVICE_ID);
@@ -156,19 +160,41 @@ export default function App() {
     if (selectedDevice === id) chooseDevice(HUB_DEVICE_ID);
   }
 
-  function chooseDevice(next) {
+  const chooseDevice = useCallback((next) => {
     setSelectedDevice(next);
     setPlayerOpen(false);
     setOfflineNotice('');
-  }
-  function navigate(next, selection = null) {
+  }, []);
+  const navigate = useCallback((next, selection = null) => {
     if (next !== view) chooseDevice(selection);
     setView(next);
+  }, [chooseDevice, view]);
+  useLayoutEffect(() => {
     window.scrollTo({ top: 0, behavior: 'instant' });
-  }
-  function openSettings(category) {
+  }, [view]);
+  const openSettings = useCallback((category) => {
     setSettingsCategory(category);
     setSettings(true);
+  }, []);
+  const showMonitor = useCallback(() => setMonitorOpen(true), []);
+  const primaryId = primaryDevice?.device_id;
+  const openPrimaryMonitor = useCallback(() => {
+    navigate('control', primaryId ?? HUB_DEVICE_ID);
+    showMonitor();
+  }, [navigate, primaryId, showMonitor]);
+  const { select } = media;
+  const sessionId = media.current?.session_id;
+  const openPrimaryControl = useCallback(() => {
+    if (!primaryId) select(sessionId ?? null);
+    navigate('control', primaryId ?? HUB_DEVICE_ID);
+  }, [navigate, primaryId, select, sessionId]);
+  function closeDeck() {
+    setDeckOpen(false);
+    chooseDevice(null);
+  }
+  function closeSettings() {
+    if (!ai.settings?.enabled) setChat(false);
+    setSettings(false);
   }
 
   function closeWizard() {
@@ -204,54 +230,57 @@ export default function App() {
           {hostUpdated && <div className="host-update-notice" role="status">
             <Button onClick={() => window.location.reload()}><RefreshCw size={16} aria-hidden="true" />{t('Vitals 已更新，点击刷新')}</Button>
           </div>}
-          <AnimatePresence initial={false} mode="wait">
-            <motion.section key={view} role="tabpanel" aria-labelledby={`tab-${view}`} id={`panel-${view}`}
-              initial={{ opacity: 0, y: reduced ? 0 : 7 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: 0 }} transition={{ duration: reduced ? 0 : 0.16 }}>
-              {view === 'today' && <TodayPage telemetry={telemetry} media={media} dark={dark} widgets={widgets}
+          <motion.section key={view} role="tabpanel" aria-labelledby={`tab-${view}`} id={`panel-${view}`}
+            initial={{ opacity: 0, y: reduced ? 0 : 7 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: reduced ? 0 : 0.16 }}>
+            <SectionBoundary resetKeys={[view]} onBack={view === 'today' ? undefined : () => navigate('today')}>
+              {view === 'today' && <TodayPage telemetry={primaryDevice || widgets.host === false ? undefined : telemetry}
+                media={media} dark={dark} widgets={widgets}
                 cardOrder={cardOrder} cardWidths={cardWidths}
                 hub={hub} primaryDevice={primaryDevice} waitingForPrimary={waitingForPrimary}
-                openMonitor={() => { navigate('control', primaryDevice?.device_id ?? HUB_DEVICE_ID); setMonitorOpen(true); }}
-                openControl={() => {
-                  if (!primaryDevice) media.select(media.current?.session_id ?? null);
-                  navigate('control', primaryDevice?.device_id ?? HUB_DEVICE_ID);
-                }}
+                openMonitor={openPrimaryMonitor} openControl={openPrimaryControl}
                 briefingEnabled={Boolean(ai.settings?.enabled && ai.settings.configured && ai.settings.include_vitals_context)} />}
               {view === 'control' && <ControlPage media={media} open={playerOpen} onOpenChange={setPlayerOpen} hub={hub}
-                sample={telemetry.sample} power={power} onMonitor={() => setMonitorOpen(true)}
+                sample={device ? undefined : telemetry.sample} power={power} onMonitor={showMonitor}
                 devices={onlineDevices} device={device} offlineNotice={offlineNotice} onDevice={chooseDevice}
                 loadingDevices={!agents.data && !agents.error} onAgentCommand={agents.retry} onAgentActivity={setAgentActive} />}
               {view === 'scratchpad' && <ScratchpadPage aiEnabled={Boolean(ai.settings?.enabled && ai.settings.configured)} />}
-            </motion.section>
-          </AnimatePresence>
+            </SectionBoundary>
+          </motion.section>
         </main>
         </>}
-        {deckOpen && <Suspense fallback={<p className="main-content" role="status">{t('正在加载 Deck…')}</p>}>
-          <DeckPage close={() => { setDeckOpen(false); chooseDevice(null); }} hub={hub} devices={devices}
-            defaultDevice={defaultDevice} sample={telemetry.sample} focus={focusTimer} refreshDevices={agents.retry} />
-        </Suspense>}
+        {deckOpen && <SectionBoundary fullViewport onBack={closeDeck}>
+          <Suspense fallback={<p className="main-content" role="status">{t('正在加载 Deck…')}</p>}>
+            <DeckPage close={closeDeck} hub={hub} devices={devices}
+              defaultDevice={defaultDevice} sample={telemetry.sample} focus={focusTimer} refreshDevices={agents.retry} />
+          </Suspense>
+        </SectionBoundary>}
         <AnimatePresence>
-          {chat && ai.settings?.enabled && <Suspense key="chat" fallback={null}>
-            <AiChat settings={ai.settings} onClose={() => setChat(false)} />
-          </Suspense>}
-          {settings && <AppearanceDialog key="settings" appearance={appearance} ai={ai} telemetry={telemetry}
-            initialCategory={settingsCategory} onOpenWizard={() => setWizardOpen(true)} wizardOpen={wizardOpen}
-            deviceSettings={{ hub, devices, aliases, defaultDevice, error: agents.error || aliasResource.error,
-              onRename: renameDevice, onRemove: removeDevice,
-              onDefault: (id) => { appearance.update('defaultDevice', id); chooseDevice(null); } }}
-            onClose={() => {
-              if (!ai.settings?.enabled) setChat(false);
-              setSettings(false);
-            }} />}
-          {wizardOpen && <Suspense key="setup-wizard" fallback={null}>
-            <SetupWizard desktop={setupDesktop} onClose={closeWizard} onRemember={rememberSetupWizard} onOpenHost={() => {
-              openSettings('host');
-              closeWizard();
-            }} />
-          </Suspense>}
-          {monitorOpen && <MonitorPage key="monitor" telemetry={telemetry} dark={dark} power={power} hub={hub}
-            onClose={() => setMonitorOpen(false)} devices={onlineDevices} device={device} onDevice={chooseDevice} />}
-          {clockOpen && <ClockDialog key="clock" style={appearance.preferences.clockStyle} focus={focusTimer}
-            onClose={() => setClockOpen(false)} />}
+          {chat && ai.settings?.enabled && <SectionBoundary key="chat" overlay onBack={() => setChat(false)}>
+            <Suspense fallback={null}><AiChat settings={ai.settings} onClose={() => setChat(false)} /></Suspense>
+          </SectionBoundary>}
+          {settings && <SectionBoundary key="settings" overlay onBack={closeSettings}>
+            <AppearanceDialog appearance={appearance} ai={ai} telemetry={telemetry}
+              initialCategory={settingsCategory} onOpenWizard={() => setWizardOpen(true)} wizardOpen={wizardOpen}
+              deviceSettings={{ hub, devices, aliases, defaultDevice, error: agents.error || aliasResource.error,
+                onRename: renameDevice, onRemove: removeDevice,
+                onDefault: (id) => { appearance.update('defaultDevice', id); chooseDevice(null); } }}
+              onClose={closeSettings} />
+          </SectionBoundary>}
+          {wizardOpen && <SectionBoundary key="setup-wizard" overlay onBack={closeWizard}>
+            <Suspense fallback={null}>
+              <SetupWizard desktop={setupDesktop} onClose={closeWizard} onRemember={rememberSetupWizard} onOpenHost={() => {
+                openSettings('host');
+                closeWizard();
+              }} />
+            </Suspense>
+          </SectionBoundary>}
+          {monitorOpen && <SectionBoundary key="monitor" overlay onBack={() => setMonitorOpen(false)}>
+            <MonitorPage telemetry={telemetry} dark={dark} power={power} hub={hub}
+              onClose={() => setMonitorOpen(false)} devices={onlineDevices} device={device} onDevice={chooseDevice} />
+          </SectionBoundary>}
+          {clockOpen && <SectionBoundary key="clock" overlay onBack={() => setClockOpen(false)}>
+            <ClockDialog style={appearance.preferences.clockStyle} focus={focusTimer} onClose={() => setClockOpen(false)} />
+          </SectionBoundary>}
         </AnimatePresence>
         <FocusNotice notice={focusTimer.notice} clockOpen={clockOpen} />
       </AppearanceFrame>

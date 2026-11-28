@@ -38,6 +38,7 @@ function SceneRail({ list, scene, trail, onSelect }) {
   const railRef = useRef(null);
   const highlightRef = useRef(null);
   const measured = useRef(false);
+  const sceneKey = list.map(({ id, title }) => `${id}:${title}`).join('|');
   useLayoutEffect(() => {
     const rail = railRef.current;
     const highlight = highlightRef.current;
@@ -57,7 +58,7 @@ function SceneRail({ list, scene, trail, onSelect }) {
     const observer = new ResizeObserver(() => sync(false));
     observer.observe(rail);
     return () => observer.disconnect();
-  }, [scene?.id, list, trail.length]);
+  }, [scene?.id, sceneKey, trail.length]);
   return <div className="deck-scene-list" ref={railRef} aria-label={t('场景')}>
     {!trail.length && <span className="deck-scene-highlight" ref={highlightRef} aria-hidden="true" />}
     {trail.length ? <strong className="deck-folder-crumb"><FolderOpen size={13} aria-hidden="true" />{t(scene.title)}</strong> : list.map((item) =>

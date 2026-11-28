@@ -1,9 +1,11 @@
 import { getLocale, localizedDate, localizedNumber, t } from './i18n/messages.js';
-import { lazy, Suspense, useState } from 'react';
+import { Suspense, useState } from 'react';
 import { ArrowDown, ArrowLeftRight, ArrowUp, Check, Circle, Pin, Plus, X } from 'lucide-react';
 import { postJson, request, sendJson } from './api.js';
 import { Button, IconButton, ProgressBar, Segmented } from './ui.jsx';
 import useResource from './useOverviewResource.js';
+import { ChartBoundary } from './ErrorBoundary.jsx';
+import { lazyWithRetry } from './lazyWithRetry.js';
 
 const calendarDate = localizedDate({ year: 'numeric', month: 'short', day: 'numeric', timeZone: 'UTC' });
 const count = localizedNumber({ maximumFractionDigits: 0 });
@@ -18,8 +20,8 @@ function ReminderSource({ item }) {
 
 export function TasksPreview({ todos, habits, wide }) {
   if (!todos.data || !habits.data) return <p className="widget-muted">{todos.error || habits.error ? t('事项暂不可用') : t('正在读取事项…')}</p>;
-  const todoItems = todos.data.items.map((item) => ({ ...item, kind: t('待办') }));
-  const habitItems = habits.data.items.map((item) => ({ ...item, kind: t('习惯') }));
+  const todoItems = (todos.data?.items ?? []).map((item) => ({ ...item, kind: t('待办') }));
+  const habitItems = (habits.data?.items ?? []).map((item) => ({ ...item, kind: t('习惯') }));
   const items = [...todoItems, ...habitItems];
   const done = items.filter((item) => item.done).length;
   const progress = <>
@@ -59,6 +61,7 @@ function TaskList({ title, resource, kind }) {
   const [error, setError] = useState('');
   const [confirm, setConfirm] = useState(null);
   const { data, retry } = resource;
+  const items = data?.items ?? [];
   const path = `/api/${kind}`;
   async function change(action, wasAdd = false) {
     setBusy(true); setError('');
@@ -80,8 +83,8 @@ function TaskList({ title, resource, kind }) {
       <Button type="submit" disabled={busy || !draft.trim()}><Plus size={16} />{t('添加')}</Button>
     </form>
     {(error || resource.error) && <p className="feedback error" role="alert">{error || resource.error}</p>}
-    {data?.items.length ? <ul className="widget-detail-stack">
-      {data.items.map((item) => <li key={item.id} className="widget-list-row task-line">
+    {items.length ? <ul className="widget-detail-stack">
+      {items.map((item) => <li key={item.id} className="widget-list-row task-line">
         <label className="widget-checkbox"><input type="checkbox" checked={item.done} disabled={busy}
           onChange={(event) => { const done = event.target.checked; change(() => sendJson('PUT', `${path}/${item.id}/check`, { done })); }} />
           <span>{item.title}<ReminderSource item={item} /></span></label>
@@ -102,7 +105,7 @@ export function TasksDetails({ todos, habits }) {
 }
 
 export function CountdownPreview({ resource, wide }) {
-  const [next, ...upcoming] = resource.data?.items.filter((item) => item.days >= 0).slice(0, wide ? 4 : 1) ?? [];
+  const [next, ...upcoming] = (resource.data?.items ?? []).filter((item) => item.days >= 0).slice(0, wide ? 4 : 1);
   if (!next) return <p className="widget-muted">{resource.error ? t('倒数日暂不可用') : resource.data ? t('暂无未到期倒数日') : t('正在读取倒数日…')}</p>;
   const summary = <><p className="widget-value numeric">{next.days === 0 ? t('就在今天') : <>{count.format(next.days)}<small>{t('天后')}</small></>}</p>
     <p className="widget-truncate" title={next.title}>{next.title}</p>
@@ -150,7 +153,7 @@ export function CountdownDetails({ resource }) {
       <div className="widget-actions"><Button disabled={busy} type="submit">{t('保存倒数日')}</Button><Button disabled={busy} onClick={() => setDraft(null)}>{t('取消')}</Button></div>
     </form>}
     {[[false, t('未到期')], [true, t('已过去')]].map(([past, label]) => {
-      const items = data?.items.filter((item) => (item.days < 0) === past) ?? [];
+      const items = (data?.items ?? []).filter((item) => (item.days < 0) === past);
       return <section className="widget-detail-stack" key={label}><h3>{label}</h3>
         {items.length ? items.map((item) => <article key={item.id} className="widget-list-row widget-detail-stack">
           <div className="countdown-row"><strong>{item.title}</strong><span className="muted numeric">{countdownTime(item.days)}</span></div>
@@ -169,7 +172,7 @@ export function CountdownDetails({ resource }) {
 const rateNumber = localizedNumber({ maximumSignificantDigits: 6 });
 const defaultPair = { base: 'CAD', target: 'CNY' };
 const samePair = (left, right) => left?.base === right.base && left?.target === right.target;
-const RatePlot = lazy(() => import('./RatePlot.jsx'));
+const RatePlot = lazyWithRetry(() => import('./RatePlot.jsx'), 'RatePlot');
 const rateRanges = [{ value: '24h', get label() { return t('24小时'); } }, { value: '7d', get label() { return t('7天'); } }, { value: '30d', get label() { return t('30天'); } }, { value: '1y', get label() { return t('1年'); } }];
 
 function RateHistory({ base, target, dark }) {
@@ -193,9 +196,11 @@ function RateHistory({ base, target, dark }) {
       <Segmented id="rate-history-range" label={t('汇率时间范围')} options={rateRanges} value={range} onChange={setRange} />
     </div>
     <div className={`rate-history-stage${loading && points > 0 ? ' is-loading' : ''}`}>
-      {points > 0 ? <Suspense fallback={<p className="section-empty">{t('正在加载图表…')}</p>}>
-        <RatePlot data={shown} dark={dark} />
-      </Suspense> : <p className="section-empty">{error || (current ? t('该区间暂无可用汇率') : t('正在读取历史汇率…'))}</p>}
+      {points > 0 ? <ChartBoundary resetKeys={[base, target, range]}>
+        <Suspense fallback={<p className="section-empty">{t('正在加载图表…')}</p>}>
+          <RatePlot data={shown} dark={dark} />
+        </Suspense>
+      </ChartBoundary> : <p className="section-empty">{error || (current ? t('该区间暂无可用汇率') : t('正在读取历史汇率…'))}</p>}
     </div>
     <p className="muted rate-history-note">{note || '\u00a0'}</p>
   </section>;

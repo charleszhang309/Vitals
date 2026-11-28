@@ -1,5 +1,5 @@
 import { getLocale, t } from './i18n/messages.js';
-import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { AnimatePresence } from 'framer-motion';
 import { Activity, ArrowDown, ArrowUp, Download, ImagePlus, Inbox, Info, LayoutGrid, Palette, RotateCcw, ServerCog, Sparkles, Upload } from 'lucide-react';
 import { httpUrl, request, sendJson } from './api.js';
@@ -11,7 +11,10 @@ import { AboutSettings, useReleaseUpdates } from './AboutSettings.jsx';
 import SamplingModeSettings from './SamplingModeSettings.jsx';
 import { DockSetting } from './DesktopChrome.jsx';
 import { useI18n } from './i18n/index.jsx';
-const HostSetup = lazy(() => import('./HostSetup.jsx'));
+import { SectionBoundary } from './ErrorBoundary.jsx';
+import { lazyWithRetry } from './lazyWithRetry.js';
+
+const HostSetup = lazyWithRetry(() => import('./HostSetup.jsx'), 'HostSetup');
 
 const STORAGE_KEY = 'pcc-appearance';
 const defaults = { theme: 'light', material: 'glass', opacity: 46, strength: 60, clockStyle: 'flip', widgets: readOverviewWidgets(null),
@@ -631,9 +634,11 @@ export function AppearanceDialog({ appearance, onClose, ai, telemetry, deviceSet
             <BackupSettings />
           </div>}
           {category === 'host' && (hostConfig
-            ? <Suspense fallback={<p className="muted" role="status">{t('正在加载主机配置…')}</p>}>
-              <HostSetup config={hostConfig} onConfig={setHostConfig} onOpenWizard={onOpenWizard} />
-            </Suspense>
+            ? <SectionBoundary onBack={() => setCategory('appearance')}>
+              <Suspense fallback={<p className="muted" role="status">{t('正在加载主机配置…')}</p>}>
+                <HostSetup config={hostConfig} onConfig={setHostConfig} onOpenWizard={onOpenWizard} />
+              </Suspense>
+            </SectionBoundary>
             : <p className="muted" role="status">{t('正在加载主机配置…')}</p>)}
           {category === 'about' && <AboutSettings updates={appearance.updates} enabled={preferences.autoUpdateCheck}
             onToggle={(value) => update('autoUpdateCheck', value)} />}
