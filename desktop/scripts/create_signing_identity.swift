@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Security
 
@@ -80,28 +81,61 @@ func selfSignedCertificate(name: String, privateKey: SecKey) throws -> SecCertif
     return cert
 }
 
-func createIdentity(keychain: SecKeychain, name: String) throws -> SecCertificate {
+func enrollmentAccess(name: String) throws -> SecAccess {
     var codesign: SecTrustedApplication?
     try check(SecTrustedApplicationCreateFromPath("/usr/bin/codesign", &codesign), "Locate codesign")
     guard let codesign else { throw SigningError(detail: "Could not locate codesign.") }
+    var current: SecTrustedApplication?
+    try check(SecTrustedApplicationCreateFromPath(nil, &current), "Identify the enrollment process")
+    guard let current else { throw SigningError(detail: "Could not identify the enrollment process.") }
+    let signers = [codesign, current]
     var access: SecAccess?
-    try check(SecAccessCreate(name as CFString, [codesign] as CFArray, &access), "Set signing key access")
-    guard let access else { throw SigningError(detail: "Could not set signing key access.") }
+    try check(SecAccessCreate(name as CFString, signers as CFArray, &access), "Create signing access")
+    guard let access else { throw SigningError(detail: "Could not create signing access.") }
+    var list: CFArray?
+    try check(SecAccessCopyACLList(access, &list), "Read signing access rules")
+    guard let entries = list as? [SecACL] else { throw SigningError(detail: "Signing access rules unavailable.") }
+    let sign = kSecACLAuthorizationSign as String
+    let export = [kSecACLAuthorizationExportClear as String, kSecACLAuthorizationExportWrapped as String]
+    for entry in entries {
+        let permissions = SecACLCopyAuthorizations(entry) as? [String] ?? []
+        if permissions.contains(sign) {
+            var applications: CFArray?
+            var description: CFString?
+            var prompt = SecKeychainPromptSelector()
+            try check(SecACLCopyContents(entry, &applications, &description, &prompt), "Read the signing access")
+            try check(SecACLSetContents(entry, signers as CFArray, name as CFString, prompt),
+                      "Replace the default signer list")
+            try check(SecACLUpdateAuthorizations(entry, [sign] as CFArray), "Limit the access rule to signing")
+        } else if permissions.contains(where: export.contains) {
+            try check(SecACLRemove(entry), "Remove the export rule")
+        }
+    }
+    return access
+}
+
+func fingerprint(_ certificate: SecCertificate) -> String {
+    Insecure.SHA1.hash(data: SecCertificateCopyData(certificate) as Data)
+        .map { String(format: "%02X", $0) }.joined()
+}
+
+func createIdentity(keychain: SecKeychain, name: String) throws -> SecCertificate {
+    let access = try enrollmentAccess(name: name)
     let privateAttributes: [CFString: Any] = [
-        kSecUseKeychain: keychain, kSecAttrIsPermanent: true, kSecAttrLabel: name,
-        kSecAttrIsExtractable: false, kSecAttrAccess: access,
+        kSecAttrIsPermanent: true, kSecAttrLabel: name,
     ]
     let attributes: [CFString: Any] = [
         kSecAttrKeyType: kSecAttrKeyTypeRSA, kSecAttrKeySizeInBits: 3072,
-        kSecUseKeychain: keychain, kSecPrivateKeyAttrs: privateAttributes,
+        kSecUseKeychain: keychain, kSecAttrAccess: access,
+        // The file-backed Keychain reads extractability from the top level.
+        kSecAttrIsExtractable: false, kSecPrivateKeyAttrs: privateAttributes,
     ]
-    var error: Unmanaged<CFError>?
-    guard let privateKey = SecKeyCreateRandomKey(attributes as CFDictionary, &error) else {
-        let detail = error?.takeRetainedValue().localizedDescription ?? "unknown error"
-        throw SigningError(detail: "Could not generate the key in the login keychain: \(detail)")
-    }
+    var privateKey: SecKey?
+    try check(SecKeyGeneratePair(attributes as CFDictionary, nil, &privateKey), "Generate the private key in the login keychain")
+    guard let privateKey else { throw SigningError(detail: "The login keychain returned no private key reference.") }
     do {
         let certificate = try selfSignedCertificate(name: name, privateKey: privateKey)
+        try restrictSigningAccess(privateKey: privateKey, name: name)
         let cert: [CFString: Any] = [kSecValueRef: certificate, kSecUseKeychain: keychain]
         try check(SecItemAdd(cert as CFDictionary, nil), "Store the signing certificate")
         return certificate
@@ -114,23 +148,61 @@ func createIdentity(keychain: SecKeychain, name: String) throws -> SecCertificat
     }
 }
 
-func setupIdentity(keychain: SecKeychain, name: String) throws {
+func findCertificate(keychain: SecKeychain, name: String, hash: String) throws -> SecCertificate {
     let query: [CFString: Any] = [
         kSecClass: kSecClassCertificate, kSecMatchSearchList: [keychain],
-        kSecAttrLabel: name, kSecReturnRef: true,
+        kSecAttrLabel: name, kSecReturnRef: true, kSecMatchLimit: kSecMatchLimitAll,
     ]
     var result: CFTypeRef?
-    let status = SecItemCopyMatching(query as CFDictionary, &result)
-    let certificate: SecCertificate
-    if status == errSecItemNotFound {
-        certificate = try createIdentity(keychain: keychain, name: name)
-    } else {
-        try check(status, "Look up the signing certificate")
-        certificate = result as! SecCertificate
-        var identity: SecIdentity?
-        try check(SecIdentityCreateWithCertificate(keychain, certificate, &identity),
-                  "The existing certificate needs its original private key")
+    try check(SecItemCopyMatching(query as CFDictionary, &result), "Look up the signing certificate")
+    guard let certificates = result as? [SecCertificate],
+          let certificate = certificates.first(where: { fingerprint($0) == hash }) else {
+        throw SigningError(detail: "The selected signing certificate was unavailable.")
     }
+    return certificate
+}
+
+func restrictSigningAccess(privateKey: SecKey, name: String) throws {
+    var codesign: SecTrustedApplication?
+    try check(SecTrustedApplicationCreateFromPath("/usr/bin/codesign", &codesign), "Locate codesign")
+    guard let codesign else { throw SigningError(detail: "Could not locate codesign.") }
+    let item = unsafeBitCast(privateKey, to: SecKeychainItem.self)
+    var access: SecAccess?
+    try check(SecKeychainItemCopyAccess(item, &access), "Read existing private key access")
+    guard let access else { throw SigningError(detail: "Could not read private key access.") }
+    var list: CFArray?
+    try check(SecAccessCopyACLList(access, &list), "Read existing private key ACL entries")
+    guard let entries = list as? [SecACL] else { throw SigningError(detail: "Signing access rules unavailable.") }
+    let sign = kSecACLAuthorizationSign as String
+    var found = false
+    for entry in entries {
+        let permissions = SecACLCopyAuthorizations(entry) as? [String] ?? []
+        if !permissions.contains(sign) { continue }
+        var applications: CFArray?
+        var description: CFString?
+        var prompt = SecKeychainPromptSelector()
+        try check(SecACLCopyContents(entry, &applications, &description, &prompt), "Read signer ACL")
+        try check(SecACLSetContents(entry, [codesign] as CFArray, name as CFString, prompt), "Remove enrollment process")
+        try check(SecACLUpdateAuthorizations(entry, [sign] as CFArray), "Retain signing only")
+        found = true
+    }
+    guard found else { throw SigningError(detail: "Could not find the existing signing rule.") }
+    try check(SecKeychainItemSetAccess(item, access), "Restrict private key use to codesign")
+}
+
+func restrictIdentity(keychain: SecKeychain, name: String, hash: String) throws {
+    let certificate = try findCertificate(keychain: keychain, name: name, hash: hash)
+    var identity: SecIdentity?
+    try check(SecIdentityCreateWithCertificate(keychain, certificate, &identity), "Locate the signing key")
+    guard let identity else { throw SigningError(detail: "The selected identity was unavailable.") }
+    var privateKey: SecKey?
+    try check(SecIdentityCopyPrivateKey(identity, &privateKey), "Locate the private key reference")
+    guard let privateKey else { throw SigningError(detail: "The selected key was unavailable.") }
+    try restrictSigningAccess(privateKey: privateKey, name: name)
+}
+
+func trustIdentity(keychain: SecKeychain, name: String, hash: String) throws {
+    let certificate = try findCertificate(keychain: keychain, name: name, hash: hash)
     guard let policy = SecPolicyCreateWithProperties(kSecPolicyAppleCodeSigning, nil) else {
         throw SigningError(detail: "Could not create the code signing trust policy.")
     }
@@ -143,10 +215,17 @@ func setupIdentity(keychain: SecKeychain, name: String) throws {
 }
 
 do {
+    let args = CommandLine.arguments
     var keychain: SecKeychain?
-    try check(SecKeychainOpen(CommandLine.arguments[1], &keychain), "Open the login keychain")
+    try check(SecKeychainOpen(args[1], &keychain), "Open the login keychain")
     guard let keychain else { throw SigningError(detail: "Could not open the login keychain.") }
-    try setupIdentity(keychain: keychain, name: CommandLine.arguments[2])
+    if args.count == 3 {
+        print(fingerprint(try createIdentity(keychain: keychain, name: args[2])))
+    } else if args.count == 5 && args[4] == "--restrict" {
+        try restrictIdentity(keychain: keychain, name: args[2], hash: args[3])
+    } else {
+        try trustIdentity(keychain: keychain, name: args[2], hash: args[3])
+    }
 } catch {
     FileHandle.standardError.write(Data("\(error.localizedDescription)\n".utf8))
     exit(1)

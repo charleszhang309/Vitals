@@ -16,6 +16,10 @@ if [[ ${APPLE_SIGNING_IDENTITY+x} != x && -n "$local_identity" ]]; then
     APPLE_SIGNING_IDENTITY="$local_identity"
 fi
 export APPLE_SIGNING_IDENTITY="${APPLE_SIGNING_IDENTITY:--}"
+if [[ "$APPLE_SIGNING_IDENTITY" == 'Vitals Local Signing' && -z "$local_identity" ]]; then
+    printf '%s\n' 'The verified Vitals Local Signing identity is unavailable; refusing a release build.' >&2
+    exit 1
+fi
 local_signing=false
 if [[ -n "$local_identity" ]] && [[ "$APPLE_SIGNING_IDENTITY" == "$local_identity" || "$APPLE_SIGNING_IDENTITY" == 'Vitals Local Signing' ]]; then
     APPLE_SIGNING_IDENTITY="$local_identity"
@@ -36,6 +40,15 @@ if [[ "$("$python" -c 'import platform; print(platform.machine())')" != "$arch" 
     printf '%s\n' 'Python 的架构必须与 Rust 工具链一致。请使用同架构的 Python 虚拟环境。' >&2
     exit 1
 fi
+
+# Remove the local account path from Rust source locations in the release binary.
+if [[ ${CARGO_ENCODED_RUSTFLAGS+x} == x ]]; then
+    IFS=$'\x1f' read -r -a rustflags <<< "$CARGO_ENCODED_RUSTFLAGS"
+else
+    read -r -a rustflags <<< "${RUSTFLAGS:-}"
+fi
+rustflags+=("--remap-path-prefix=$HOME=/vitals-build" "--remap-path-prefix=$project=/vitals-source")
+export CARGO_ENCODED_RUSTFLAGS="$(IFS=$'\x1f'; printf '%s' "${rustflags[*]}")"
 
 build="$desktop/.build/$target"
 static="$build/static"
@@ -74,3 +87,7 @@ if [[ "$APPLE_SIGNING_IDENTITY" == "-" || "$local_signing" == true ]]; then
 fi
 # Tauri can create the drag-to-Applications image without controlling Finder.
 CI=true npm --prefix "$desktop" run tauri -- "${tauri[@]}" -- --locked
+
+target_dir="$(cargo metadata --locked --no-deps --format-version 1 --manifest-path "$desktop/src-tauri/Cargo.toml" |
+    "$python" -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
+"$python" "$scripts/check_macos_privacy.py" "$target_dir/$target/release/bundle/macos/Vitals.app" "$project"

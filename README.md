@@ -16,18 +16,22 @@ Unifies a customizable **Today Bento Dashboard**, real-time **Windows & macOS Ha
 
 </div>
 
-## macOS: Re-grant access after an update
+## macOS: Re-grant access when the signing identity changes
 
-An ad-hoc signed update can leave the old Vitals entry enabled in System Settings. Quit Vitals, then open **System Settings → Privacy & Security**. In **Screen & System Audio Recording** and **System & App Protection Override**, remove the old Vitals entry and add the current `/Applications/Vitals.app` for each feature you use. Review the keyboard-control grant below before allowing it. Open Vitals again and check the permissions in its desktop settings.
+When you move from an ad-hoc release (macOS v3.2.2 or earlier) to the first identity-signed release, grant access once to the new Vitals. Quit Vitals and open **System Settings → Privacy & Security**. In **Screen & System Audio Recording** and **System & App Protection Override**, remove the old Vitals entry and add the current `/Applications/Vitals.app` for each feature you use. Review the keyboard-control grant below before allowing it. Open Vitals again and confirm the permissions in its desktop settings. Updates signed by the same identity can reuse these grants.
 
-For repeated builds on your own Mac, create the identity and build from the repository root.
+### Local builds and public release signing
+
+To build locally with your own identity, run these commands from the repository root.
 
 ```sh
 ./desktop/scripts/create_signing_identity.sh
 ./desktop/scripts/build_macos.sh
 ```
 
-The script reuses **Vitals Local Signing** in your login keychain and trusts it for code signing in your account. macOS may ask you to approve the trust setting and let `codesign` use the key. Keep the private key in that keychain. Grant permissions once after switching to this identity, and use the same identity for subsequent local builds. Set `APPLE_SIGNING_IDENTITY=-` to request an ad-hoc build.
+The script verifies a non-exportable **Vitals Local Signing** key in the local login keychain with `codesign` as its authorized signer. macOS may ask permission to restrict key access and trust the public certificate for code signing. Grant access once when you switch to your own signer. Set `APPLE_SIGNING_IDENTITY=-` to request an ad-hoc build.
+
+Public macOS releases should be built on the signing Mac with `APPLE_SIGNING_IDENTITY='Vitals Local Signing'`. Save and compare the public certificate's SHA-256 fingerprint across releases. Distribute the signed app and DMG. The embedded public certificate has only the common name `Vitals Local Signing`. The private key remains in the signing Mac's login keychain. Each macOS build checks the Mach-O files and frozen Python payloads for local build paths and the build account name.
 
 ## macOS keyboard control (advanced, opt-in)
 

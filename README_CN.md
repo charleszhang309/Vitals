@@ -16,18 +16,22 @@
 
 </div>
 
-## macOS：更新后重新授权
+## macOS：签名身份变更时重新授权
 
-使用 ad-hoc 签名的版本更新后，系统设置可能仍显示旧版 Vitals 已获授权。先退出 Vitals，打开「系统设置 → 隐私与安全性」。按需在「录屏与系统录音」和「System & App Protection Override」中分别移除旧条目，再添加当前的 `/Applications/Vitals.app`。授权键盘控制前请阅读下方说明。重新打开 Vitals 后，可在桌面设置确认权限。
+从 ad-hoc 签名的 macOS 版本（v3.2.2 及以前）更新到首个证书签名版时，需要给新版 Vitals 授权一次。先退出 Vitals，打开「系统设置 → 隐私与安全性」。按需在「录屏与系统录音」和「System & App Protection Override」中分别移除旧条目，再添加当前的 `/Applications/Vitals.app`。授权键盘控制前请阅读下方说明。重新打开 Vitals 后，可在桌面设置确认权限。后续使用同一签名身份的更新可以沿用这些授权。
 
-如果经常在自己的 Mac 上构建，可在仓库根目录创建签名身份并构建应用。
+### 本机构建与公开版本签名
+
+如需使用自己的签名身份构建，可在仓库根目录运行以下命令。
 
 ```sh
 ./desktop/scripts/create_signing_identity.sh
 ./desktop/scripts/build_macos.sh
 ```
 
-脚本会复用登录钥匙串中的 **Vitals Local Signing**，信任范围限于本用户的代码签名。macOS 可能要求确认信任设置，并允许 `codesign` 使用密钥。请将私钥保留在钥匙串中。首次改用该身份需要重新授权，后续本机构建继续使用同一个身份。设置 `APPLE_SIGNING_IDENTITY=-` 可指定 ad-hoc 签名。
+脚本会验证本机登录钥匙串中的 **Vitals Local Signing** 私钥不可导出，且签名权限仅授予 `codesign`。macOS 可能提示限制密钥访问和信任公开的代码签名证书。首次切换到自己的签名身份时需要授权一次。设置 `APPLE_SIGNING_IDENTITY=-` 可指定 ad-hoc 签名。
+
+公开 macOS 版本应在签名 Mac 上用 `APPLE_SIGNING_IDENTITY='Vitals Local Signing'` 构建，并核对公开证书的 SHA-256 指纹与前次发布一致。发布签名后的应用和 DMG 即可。包内的公开证书只包含通用名称 `Vitals Local Signing`，私钥留在签名 Mac 的登录钥匙串。macOS 构建会检查 Mach-O 文件及打包后的 Python 内容中是否含有本机构建路径或账户名。
 
 ## macOS 键盘控制（高级功能，需主动开启）
 
