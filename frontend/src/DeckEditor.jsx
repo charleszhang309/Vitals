@@ -67,7 +67,8 @@ function options(catalog, key, values, audio, lists) {
   if (key === 'folder') return [...builtinFolders.map(([value, label]) => ({ value, label: t(label) })),
     ...(catalog?.folders ?? []).map((item) => ({ value: `custom:${item.id}`, label: item.name }))];
   if (key === 'display') return [{ value: 'all', label: t('全部显示器') },
-    ...(lists?.displays ?? []).map((item) => ({ value: item.id, label: item.name }))];
+    // Hubs and agents name built-in and numbered displays in Chinese; translate those, keep monitor model names.
+    ...(lists?.displays ?? []).map((item) => ({ value: item.id, label: t(item.name) }))];
   return null;
 }
 
