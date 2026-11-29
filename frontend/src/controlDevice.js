@@ -1,4 +1,22 @@
 export const HUB_DEVICE_ID = 'hub';
+/** Request header telling the hub which remote agent the foreground UI is watching, so idle agents can slow down. */
+export const VIEWED_DEVICE_HEADER = 'X-Vitals-Viewed-Device';
+
+/**
+ * The remote device whose live data is on screen, or `hub` when none is.
+ * Deck and the monitor follow their own target; Today counts only when it shows a remote host or media card.
+ */
+export function viewedDevice({ deckOpen, deckDevice, monitorOpen, view, device, defaultDevice, primaryDevice, widgets = {} }) {
+  if (deckOpen) return deckDevice ?? defaultDevice ?? HUB_DEVICE_ID;
+  if (monitorOpen || view === 'control') return device?.device_id ?? HUB_DEVICE_ID;
+  if (view === 'today' && primaryDevice && (widgets.host !== false || widgets.media !== false)) return defaultDevice;
+  return HUB_DEVICE_ID;
+}
+
+/** Header object for the agents poll; device IDs outside printable ASCII are left out so fetch cannot reject them. */
+export function viewedDeviceHeaders(id) {
+  return typeof id === 'string' && /^[!-~]{1,128}$/.test(id) ? { [VIEWED_DEVICE_HEADER]: id } : undefined;
+}
 
 export function reportedDevices(report, aliasData, queryError) {
   return (report?.devices ?? []).map((item) => ({

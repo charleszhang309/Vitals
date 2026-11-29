@@ -77,9 +77,11 @@ function SceneRail({ list, scene, trail, onSelect }) {
   </div>;
 }
 
-export default function DeckPage({ close, hub, devices, defaultDevice, sample, focus, refreshDevices }) {
+export default function DeckPage({ close, hub, devices, defaultDevice, sample, focus, refreshDevices, onTarget }) {
   const [selection, setSelection] = useState(defaultDevice);
   const target = deckTarget(selection, hub, devices);
+  // Tell the shell which host the Deck is driving so that agent keeps full-rate sampling.
+  useEffect(() => { onTarget?.(target.device_id); }, [onTarget, target.device_id]);
   const [saved, setSaved] = useState(null);
   // Services from v3.2 return `device` and keep one layout per target host.
   const profilesSupported = typeof saved?.device === 'string';

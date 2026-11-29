@@ -15,7 +15,7 @@ import { useAiSettings } from './useAiSettings.js';
 import { useMedia } from './useMedia.js';
 import { useFocusTimer } from './useFocusTimer.js';
 import useOverviewResource from './useOverviewResource.js';
-import { controlDevice, HUB_DEVICE_ID, reportedDevices } from './controlDevice.js';
+import { controlDevice, HUB_DEVICE_ID, reportedDevices, viewedDevice, viewedDeviceHeaders } from './controlDevice.js';
 import { request, sendJson } from './api.js';
 import { useI18n } from './i18n/index.jsx';
 import DesktopChrome, { desktopPlatform, dragDesktop } from './DesktopChrome.jsx';
@@ -84,6 +84,7 @@ export default function App() {
   const [selectedDevice, setSelectedDevice] = useState(null);
   const [offlineNotice, setOfflineNotice] = useState('');
   const [agentActive, setAgentActive] = useState(false);
+  const [deckDevice, setDeckDevice] = useState(null);
   const hostUpdated = useHostUpdate();
   const immersiveView = deckOpen ? 'deck' : clockOpen ? 'clock' : view === 'control' && playerOpen ? 'player' : null;
   const appearance = useAppearance(immersiveView);
@@ -91,7 +92,10 @@ export default function App() {
   const watchAgents = deckOpen || view === 'control' || monitorOpen || settings ||
     (view === 'today' && defaultDevice !== HUB_DEVICE_ID && (widgets.host !== false || widgets.media !== false));
   const info = useOverviewResource('/api/system/info', 60_000);
-  const agents = useOverviewResource('/api/agents', agentActive ? 250 : 2500, watchAgents);
+  // Header for the next agents poll comes from the previous render's selection; an immediate reload follows any change.
+  const [viewed, setViewed] = useState(HUB_DEVICE_ID);
+  const viewedHeaders = useMemo(() => viewedDeviceHeaders(viewed), [viewed]);
+  const agents = useOverviewResource('/api/agents', agentActive ? 250 : 2500, watchAgents, 0, viewedHeaders);
   const aliasResource = useOverviewResource('/api/agents/aliases', 10_000, deckOpen || view !== 'scratchpad' || settings);
   const aliases = aliasResource.data?.aliases ?? noAliases;
   const devices = useMemo(() => reportedDevices(agents.data, aliasResource.data, agents.error),
@@ -100,6 +104,8 @@ export default function App() {
     [selectedDevice, defaultDevice, devices, aliases]);
   const onlineDevices = useMemo(() => devices.filter((item) => item.online), [devices]);
   const primaryDevice = devices.find((item) => item.device_id === defaultDevice);
+  const nextViewed = viewedDevice({ deckOpen, deckDevice, monitorOpen, view, device, defaultDevice, primaryDevice, widgets });
+  useEffect(() => setViewed(nextViewed), [nextViewed]);
   const waitingForPrimary = defaultDevice !== HUB_DEVICE_ID && !agents.data;
   const telemetry = useTelemetry(true, { activeTelemetry: deckOpen || monitorOpen || view === 'control' });
   const platform = info.data?.platform ?? telemetry.sample?.platform;
@@ -252,7 +258,7 @@ export default function App() {
         </>}
         {deckOpen && <SectionBoundary fullViewport onBack={closeDeck}>
           <Suspense fallback={<p className="main-content" role="status">{t('正在加载 Deck…')}</p>}>
-            <DeckPage close={closeDeck} hub={hub} devices={devices}
+            <DeckPage close={closeDeck} hub={hub} devices={devices} onTarget={setDeckDevice}
               defaultDevice={defaultDevice} sample={telemetry.sample} focus={focusTimer} refreshDevices={agents.retry} />
           </Suspense>
         </SectionBoundary>}

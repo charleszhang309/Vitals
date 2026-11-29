@@ -1,7 +1,14 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { request } from './api.js';
 
-export default function useOverviewResource(path, interval, enabled = true, foregroundThrottle = 0) {
+/**
+ * Polls `path` while enabled and the page is visible. Optional `headers` ride on every poll;
+ * a change to them triggers an immediate reload so the hub learns about it without waiting a full interval.
+ */
+export default function useOverviewResource(path, interval, enabled = true, foregroundThrottle = 0, headers = undefined) {
+  const headerKey = headers ? JSON.stringify(headers) : '';
+  const latestHeaders = useRef(headers);
+  latestHeaders.current = headers;
   const [data, setData] = useState(null);
   const [error, setError] = useState('');
   const [version, refresh] = useState(0);
@@ -15,7 +22,7 @@ export default function useOverviewResource(path, interval, enabled = true, fore
       pending = true;
       lastAttempt = performance.now();
       try {
-        const result = await request(path, { signal: controller.signal });
+        const result = await request(path, { signal: controller.signal, headers: latestHeaders.current });
         if (!controller.signal.aborted) { setData(result); setError(''); }
       } catch (failure) {
         if (!controller.signal.aborted) setError(failure.message);
@@ -36,7 +43,7 @@ export default function useOverviewResource(path, interval, enabled = true, fore
       document.removeEventListener('visibilitychange', onForeground);
       if (foregroundThrottle) window.removeEventListener('focus', onForeground);
     };
-  }, [path, interval, version, enabled, foregroundThrottle]);
+  }, [path, interval, version, enabled, foregroundThrottle, headerKey]);
 
   const replace = useCallback((value) => {
     setData(value);
