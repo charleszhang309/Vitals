@@ -1,22 +1,32 @@
 import { useEffect, useRef, useState } from 'react';
-import { ArrowDown, ArrowUp, ImagePlus, Plus, Sparkles, Trash2, X } from 'lucide-react';
+import { ArrowDown, ArrowUp, ImagePlus, LayoutGrid, Plus, Sparkles, Trash2, X } from 'lucide-react';
 import { Button, IconButton, Segmented } from './ui.jsx';
 import { httpUrl, request } from './api.js';
 import { getLocale, t } from './i18n/messages.js';
 import { CUSTOM_ICON_RE, DECK_ICON_KEYS, DECK_ICONS } from './deckIcons.js';
 import { fitsDeckGrid, grids } from './deckLayout.js';
 import { liveLabels } from './deckTiles.jsx';
+import { AppPicker, APP_ICON_RE, appIconUrl, usePeripherals, useTargetList } from './deckApps.jsx';
+import { supports } from './controlDevice.js';
 
 export { liveLabels };
 
 export const palettes = ['slate', 'blue', 'teal', 'green', 'amber', 'pink', 'purple', 'red'];
 const typeLabels = { action: '触发键', toggle: '开关键', live: '实时信息键', folder: '文件夹 / 切页' };
 const actionGroups = [
-  ['常用', ['open_url', 'launcher', 'hotkey', 'text']],
-  ['桌面与窗口', ['preset', 'desktop', 'screenshot', 'keep_awake', 'clipboard']],
-  ['音频与媒体', ['mute', 'volume', 'audio_device', 'audio_cycle', 'media']],
+  ['常用', ['app', 'open_url', 'launcher', 'hotkey', 'text']],
+  ['桌面与窗口', ['preset', 'window_topmost', 'open_folder', 'desktop', 'screenshot', 'keep_awake', 'clipboard']],
+  ['显示与外观', ['brightness', 'appearance', 'dnd']],
+  ['音频与媒体', ['mute', 'volume', 'app_volume', 'app_mute', 'audio_device', 'audio_cycle', 'media']],
   ['系统与自动化', ['power', 'focus', 'webhook']],
 ];
+/** The capability a target must report before an action is offered; unknown targets keep everything. */
+const actionCapabilities = { app: 'app_launch', brightness: 'brightness', appearance: 'appearance_toggle', dnd: 'dnd_toggle',
+  app_volume: 'app_audio', app_mute: 'app_audio', window_topmost: 'window_topmost', open_folder: 'open_folder' };
+const builtinFolders = [['desktop', '桌面'], ['downloads', '下载'], ['documents', '文稿'], ['pictures', '图片'],
+  ['music', '音乐'], ['videos', '视频'], ['home', '个人文件夹']];
+const aiProviders = [['auto', '自动'], ['codex', 'Codex'], ['claude', 'Claude Code'], ['deepseek', 'DeepSeek'],
+  ['openai', 'OpenAI'], ['anthropic', 'Anthropic'], ['vitals', 'Vitals']];
 const platformNames = { windows: 'Windows', macos: 'macOS' };
 const keyNames = { left: '←', right: '→', up: '↑', down: '↓', escape: 'Esc', space: 'Space', tab: 'Tab', enter: 'Enter',
   backspace: 'Backspace', delete: 'Delete', home: 'Home', end: 'End', pageup: 'PgUp', pagedown: 'PgDn' };
@@ -44,7 +54,7 @@ function name(label) {
     ? label[getLocale()] ?? label[getLocale().slice(0, 2)] ?? label['en-US'] ?? label.en ?? Object.values(label)[0] : t(label);
 }
 
-function options(catalog, key, values, audio) {
+function options(catalog, key, values, audio, lists) {
   if (key === 'audio_device') return (audio?.[values.direction === 'input' ? 'input_devices' : 'devices'] ?? [])
     .map((item) => ({ value: item.id, label: item.name }));
   if (key === 'power') return (catalog?.power_modes ?? []).map((mode) => ({
@@ -52,11 +62,39 @@ function options(catalog, key, values, audio) {
   }));
   if (key === 'launcher' || key === 'webhook') return (catalog?.[key === 'launcher' ? 'launchers' : 'webhooks'] ?? [])
     .map((item) => ({ value: item.id, label: item.name }));
+  if (key === 'folder') return [...builtinFolders.map(([value, label]) => ({ value, label: t(label) })),
+    ...(catalog?.folders ?? []).map((item) => ({ value: `custom:${item.id}`, label: item.name }))];
+  if (key === 'display') return [{ value: 'all', label: t('全部显示器') },
+    ...(lists?.displays ?? []).map((item) => ({ value: item.id, label: item.name }))];
   return null;
 }
 
-function Params({ fields, value, set, catalog, audio, platform }) {
+/** Shows the chosen app (icon + name) and opens the target's app picker. */
+function AppField({ field, value, target, onApp }) {
+  const [open, setOpen] = useState(false);
+  const chosen = value && target ? value : null;
+  return <div className="deck-field"><span>{name(field.name)}</span>
+    <button type="button" className="deck-app-field" onClick={() => setOpen(true)} disabled={!target}>
+      {chosen ? <img src={appIconUrl(target.device_id, chosen)} alt="" decoding="async" /> : <LayoutGrid size={18} aria-hidden="true" />}
+      <span>{chosen ? onApp.label ?? t('已选择应用') : t('选择应用…')}</span>
+    </button>
+    {open && <AppPicker target={target.device_id} targetName={target.name} onClose={() => setOpen(false)}
+      onPick={(app) => { setOpen(false); onApp(app); }} />}
+  </div>;
+}
+
+function Params({ fields, value, set, catalog, audio, platform, lists, target, onApp }) {
   return fields?.map((field) => {
+    if (field.type === 'app') return <AppField key={field.id} field={field} value={value[field.id]} target={target} onApp={onApp} />;
+    if (field.type === 'audio_app') {
+      const listId = `deck-audio-apps-${field.id}`;
+      return <label key={field.id} className="deck-field"><span>{name(field.name)}</span>
+        <input type="text" list={listId} maxLength={260} autoCapitalize="none" spellCheck={false} placeholder="spotify.exe"
+          value={value[field.id] ?? ''} onChange={(event) => set({ ...value, [field.id]: event.target.value.trim().toLowerCase() })} />
+        <datalist id={listId}>{(lists?.sessions ?? []).map((item) => <option key={item.app} value={item.app}>{item.name}</option>)}</datalist>
+        <small>{t('输入或选择正在播放声音的应用')}</small>
+      </label>;
+    }
     const actual = value[field.id] ?? field.default ?? '';
     const update = (next) => {
       const values = { ...value };
@@ -67,7 +105,7 @@ function Params({ fields, value, set, catalog, audio, platform }) {
     };
     const choices = field.options?.map((item) => ({ ...item, label: name(item.label) }))
       ?? field.choices?.map((item) => ({ value: item, label: String(item) }))
-      ?? options(catalog, field.type, value, audio);
+      ?? options(catalog, field.type, value, audio, lists);
     const current = choices?.findIndex((item) => Object.is(item.value, actual));
     const byPlatform = choices?.some((item) => Array.isArray(item.platforms));
     const unsupported = byPlatform && platform && current >= 0 && !choices[current].platforms?.includes(platform);
@@ -120,8 +158,14 @@ function defaults(fields = []) {
   return Object.fromEntries(fields.filter((field) => field.default != null).map((field) => [field.id, field.default]));
 }
 
-function ActionFields({ action, catalog, audio, set, platform }) {
+function ActionFields({ action, catalog, audio, set, platform, target, onApp }) {
   const builtins = catalog?.actions ?? [];
+  const targetId = target ? encodeURIComponent(target.device_id) : '';
+  const displays = useTargetList(`/api/display/brightness?target=${targetId}`, Boolean(target) && action.id === 'brightness');
+  const sessions = useTargetList(`/api/audio/apps?target=${targetId}`, Boolean(target) && ['app_volume', 'app_mute'].includes(action.id));
+  const unsupported = (id) => actionCapabilities[id] && target && !supports(target, actionCapabilities[id]);
+  const option = (item) => <option key={item.id} value={item.id} disabled={unsupported(item.id) && item.id !== action.id}>
+    {unsupported(item.id) ? t('{p1}（此设备不支持）', { p1: name(item.name) }) : name(item.name)}</option>;
   const plugins = (catalog?.plugins ?? []).filter((plugin) => plugin.enabled);
   const plugin = plugins.find((item) => item.id === action.params.plugin_id);
   const spec = action.id === 'plugin' ? plugin?.actions.find((item) => item.id === action.params.action_id)
@@ -139,12 +183,12 @@ function ActionFields({ action, catalog, audio, set, platform }) {
       {actionGroups.map(([group, ids]) => {
         const items = ids.map((id) => builtins.find((item) => item.id === id)).filter(Boolean);
         return items.length > 0 && <optgroup key={group} label={t(group)}>
-          {items.map((item) => <option key={item.id} value={item.id}>{name(item.name)}</option>)}
+          {items.map(option)}
         </optgroup>;
       })}
       {builtins.some((item) => !actionGroups.some(([, ids]) => ids.includes(item.id))) && <optgroup label={t('其他')}>
         {builtins.filter((item) => !actionGroups.some(([, ids]) => ids.includes(item.id)))
-          .map((item) => <option key={item.id} value={item.id}>{name(item.name)}</option>)}
+          .map(option)}
       </optgroup>}
       {plugins.filter((item) => item.actions.length).map((item) => <optgroup key={item.id} label={name(item.name)}>
         {item.actions.map((definition) => <option key={definition.id} value={`plugin:${item.id}:${definition.id}`}>{name(definition.name)}</option>)}
@@ -152,11 +196,16 @@ function ActionFields({ action, catalog, audio, set, platform }) {
     </select></label>
     <Params fields={spec?.parameters} value={action.id === 'plugin' ? action.params.args ?? {} : action.params}
       set={(params) => set({ ...action, params: action.id === 'plugin' ? { ...action.params, args: params } : params })}
-      catalog={catalog} audio={audio} platform={platform} />
+      catalog={catalog} audio={audio} platform={platform} target={target} onApp={onApp}
+      lists={{ displays: displays?.displays, sessions: sessions?.sessions }} />
+    {unsupported(action.id) && <small className="deck-field-error">{t('当前目标主机不支持此动作')}</small>}
   </>;
 }
 
-function FeedbackFields({ tile, catalog, set, audio }) {
+function FeedbackFields({ tile, catalog, set, audio, target, canExpand }) {
+  const { devices } = usePeripherals(target?.device_id, tile.live === 'peripherals');
+  const usage = useTargetList('/api/ai/usage', tile.live === 'ai');
+  const available = new Set((usage?.sources ?? []).filter((item) => item.available).map((item) => item.id));
   const plugins = (catalog?.plugins ?? []).filter((item) => item.enabled);
   const spec = tile.feedback;
   const active = plugins.find((item) => item.id === spec?.plugin_id);
@@ -168,7 +217,10 @@ function FeedbackFields({ tile, catalog, set, audio }) {
     <label className="deck-field"><span>{t('状态来源')}</span><select value={selected} onChange={(event) => {
       const [source, kind, id] = event.target.value.split(':');
       const match = plugins.find((item) => item.id === source)?.feedbacks.find((item) => item.id === id);
-      set({ ...tile, live: kind ? null : source || null,
+      const live = kind ? null : source || null;
+      // System Overview needs the width; widen it automatically when the slot to the right is free.
+      const span = live === 'system' && canExpand ? 2 : tile.span;
+      set({ ...tile, live, span, live_source: null,
         feedback: kind ? { plugin_id: source, [kind]: id, args: kind === 'feedback_id' ? defaults(match?.parameters) : {} } : null });
     }}>
       {tile.kind === 'toggle' && <option value="">{t('使用动作状态')}</option>}
@@ -186,11 +238,22 @@ function FeedbackFields({ tile, catalog, set, audio }) {
     </select></label>
     <Params fields={field?.parameters} value={spec?.args ?? {}} set={(args) => set({ ...tile, feedback: { ...spec, args } })}
       catalog={catalog} audio={audio} />
+    {tile.live === 'ai' && <label className="deck-field"><span>{t('额度来源')}</span>
+      <select value={tile.live_source ?? 'auto'} onChange={(event) => set({ ...tile, live_source: event.target.value === 'auto' ? null : event.target.value })}>
+        {aiProviders.map(([value, label]) => <option key={value} value={value}
+          disabled={value !== 'auto' && usage && !available.has(value) && tile.live_source !== value}>{t(label)}</option>)}
+      </select></label>}
+    {tile.live === 'peripherals' && <label className="deck-field"><span>{t('设备')}</span>
+      <select value={tile.live_source ?? 'lowest'} onChange={(event) => set({ ...tile, live_source: event.target.value === 'lowest' ? null : event.target.value })}>
+        <option value="lowest">{t('电量最低的设备')}</option>
+        {tile.live_source && !devices?.some((item) => item.id === tile.live_source) && <option value={tile.live_source}>{t('已断开的设备')}</option>}
+        {(devices ?? []).map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+      </select></label>}
     {tile.live === 'system' && (tile.span ?? 1) === 1 && <small className="deck-field-hint">{t('系统概览建议使用宽键 2×1')}</small>}
   </>;
 }
 
-export function TileEditor({ tile, set, onClose, onRemove, scenes, scene, ensureFolder, catalog, audio, canExpand, platform }) {
+export function TileEditor({ tile, set, onClose, onRemove, scenes, scene, ensureFolder, catalog, audio, canExpand, platform, target }) {
   const [pickerOpen, setPickerOpen] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState('');
@@ -233,7 +296,7 @@ export function TileEditor({ tile, set, onClose, onRemove, scenes, scene, ensure
     }
     const executable = kind === 'action' || kind === 'toggle';
     set({ ...tile, kind, steps: executable ? tile.steps.length ? tile.steps : freshTile().steps : [],
-      live: kind === 'live' ? 'cpu' : null, page: kind === 'folder' ? target.id : null, feedback: null });
+      live: kind === 'live' ? 'cpu' : null, live_source: null, page: kind === 'folder' ? target.id : null, feedback: null });
   }
   function shift(index, offset) {
     const steps = [...tile.steps];
@@ -290,7 +353,8 @@ export function TileEditor({ tile, set, onClose, onRemove, scenes, scene, ensure
       onChange={(event) => set({ ...tile, page: event.target.value })}>
       {scenes.filter((item) => item.id !== scene.id).map((item) => <option key={item.id} value={item.id}>{t(item.title)}</option>)}
     </select></label>}
-    {['live', 'toggle'].includes(tile.kind) && <FeedbackFields tile={tile} catalog={catalog} set={set} audio={audio} />}
+    {['live', 'toggle'].includes(tile.kind) && <FeedbackFields tile={tile} catalog={catalog} set={set} audio={audio}
+      target={target} canExpand={canExpand} />}
     {tile.steps.map((step, index) => <fieldset key={index} className="deck-step">
       <legend>{t('步骤 {p1}', { p1: index + 1 })}</legend>
       {tile.steps.length > 1 && <div className="deck-step-tools">
@@ -298,7 +362,11 @@ export function TileEditor({ tile, set, onClose, onRemove, scenes, scene, ensure
         <IconButton label={t('下移')} disabled={index === tile.steps.length - 1} onClick={() => shift(index, 1)}><ArrowDown size={15} /></IconButton>
         <IconButton label={t('删除步骤')} onClick={() => set({ ...tile, steps: tile.steps.filter((_, i) => i !== index) })}><Trash2 size={15} /></IconButton>
       </div>}
-      <ActionFields action={step.action} catalog={catalog} audio={audio} platform={platform} set={(action) => setStep(index, { ...step, action })} />
+      <ActionFields action={step.action} catalog={catalog} audio={audio} platform={platform} target={target}
+        set={(action) => setStep(index, { ...step, action })} onApp={Object.assign((app) => set({
+          ...tile, title: tile.title || app.name, icon: tile.icon && !APP_ICON_RE.test(tile.icon) ? tile.icon : `app:${app.id}`,
+          steps: tile.steps.map((item, i) => i === index ? { ...item, action: { id: 'app', params: { app_id: app.id } } } : item),
+        }), { label: tile.title || null })} />
       {(tile.steps.length > 1 || step.delay_ms > 0) && <label className="deck-field"><span>{t('步骤前延迟（毫秒）')}</span>
         <input type="number" min="0" max="3000" step="1" value={step.delay_ms}
           onChange={(event) => setStep(index, { ...step, delay_ms: Math.max(0, Math.min(3000, Number.parseInt(event.target.value, 10) || 0)) })} />

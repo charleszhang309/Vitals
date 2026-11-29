@@ -1,9 +1,13 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { Mic, MicOff, Pause, Play, SkipForward, Volume2, VolumeX } from 'lucide-react';
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { AnimatePresence } from 'framer-motion';
+import { AudioLines, Mic, MicOff, Pause, Play, SkipForward, Sun, Volume2, VolumeX } from 'lucide-react';
 import { MediaCover } from './ControlPage.jsx';
 import { postJson, request } from './api.js';
 import { t } from './i18n/messages.js';
-import { IconButton } from './ui.jsx';
+import { IconButton, Modal } from './ui.jsx';
+import AppMixer from './AppMixer.jsx';
+import { reports } from './controlDevice.js';
+import { sendJson } from './api.js';
 
 const faderInterval = 120;
 
@@ -84,7 +88,7 @@ export function useDeckFaders(target, snapshot, setHostAudio, refreshDevices, re
   return { values, change, flush };
 }
 
-function Fader({ audio, input = false, disabled }) {
+function Fader({ audio, input = false, disabled, onMixer }) {
   const volumeField = input ? 'input_percent' : 'percent';
   const muteField = input ? 'input_muted' : 'muted';
   const percent = audio.values?.[volumeField];
@@ -96,7 +100,9 @@ function Fader({ audio, input = false, disabled }) {
   const muteLabel = input ? t(muted ? '开启麦克风' : '关闭麦克风') : t(muted ? '取消静音' : '静音');
   const Icon = input ? (muted ? MicOff : Mic) : (muted ? VolumeX : Volume2);
   return <div className="deck-strip-module deck-fader" role="group" aria-label={label}>
-    <span className="deck-strip-label">{label}</span>
+    <span className="deck-strip-label">{label}
+      {onMixer && <button type="button" className="deck-strip-link" onClick={onMixer}>
+        <AudioLines size={13} aria-hidden="true" />{t('应用混音')}</button>}</span>
     <div className="deck-fader-controls">
       <IconButton label={muteLabel} aria-pressed={canMute ? muted : undefined} disabled={disabled || !canMute}
         onClick={() => audio.change(muteField, !muted, true)}><Icon size={16} aria-hidden="true" /></IconButton>
@@ -108,7 +114,42 @@ function Fader({ audio, input = false, disabled }) {
   </div>;
 }
 
-export default function DeckTouchStrip({ deviceId, track, faders, onMediaChange, reportError, disabled }) {
+/** Brightness for every display on the target; shown only when the host reports writable brightness. */
+function BrightnessFader({ target, disabled, reportError }) {
+  const [percent, setPercent] = useState(null);
+  const timer = useRef(null);
+  const path = `/api/display/brightness?target=${encodeURIComponent(target)}`;
+  useEffect(() => {
+    const controller = new AbortController();
+    request(path, { signal: controller.signal }).then((result) => {
+      const levels = (result.displays ?? []).map((item) => item.percent).filter(Number.isFinite);
+      setPercent(levels.length ? Math.round(levels.reduce((sum, value) => sum + value, 0) / levels.length) : null);
+    }).catch(() => {});
+    return () => { controller.abort(); window.clearTimeout(timer.current); };
+  }, [path]);
+  function change(value) {
+    setPercent(value);
+    window.clearTimeout(timer.current);
+    timer.current = window.setTimeout(() => sendJson('POST', path, { display: 'all', percent: value })
+      .catch((error) => reportError(error.message)), 180);
+  }
+  const level = percent ?? 0;
+  return <div className="deck-strip-module deck-fader" role="group" aria-label={t('亮度')}>
+    <span className="deck-strip-label">{t('亮度')}</span>
+    <div className="deck-fader-controls">
+      <span className="deck-strip-glyph" aria-hidden="true"><Sun size={16} /></span>
+      <input type="range" min="0" max="100" aria-label={t('亮度')} disabled={disabled || percent === null} value={level}
+        style={{ '--deck-level': `${level}%` }} onChange={(event) => change(Number(event.target.value))} />
+      <output className="numeric">{percent === null ? '—' : `${level}%`}</output>
+    </div>
+  </div>;
+}
+
+export default function DeckTouchStrip({ deviceId, target, track, faders, onMediaChange, reportError, disabled }) {
+  const mixerId = useId();
+  const [mixerOpen, setMixerOpen] = useState(false);
+  const brightness = reports(target, 'brightness');
+  const mixer = reports(target, 'app_audio');
   const [pending, setPending] = useState(false);
   const playing = track?.status === 'playing';
   const action = track?.actions?.toggle ? 'toggle' : playing ? 'pause' : 'play';
@@ -136,9 +177,10 @@ export default function DeckTouchStrip({ deviceId, track, faders, onMediaChange,
     }
   }
 
-  return <div className="deck-touch-strip" role="group" aria-label={t('触控条')}>
-    <Fader audio={faders} disabled={disabled} />
+  return <div className="deck-touch-strip" role="group" aria-label={t('触控条')} data-modules={brightness ? 4 : 3}>
+    <Fader audio={faders} disabled={disabled} onMixer={mixer ? () => setMixerOpen(true) : null} />
     <Fader audio={faders} input disabled={disabled} />
+    {brightness && <BrightnessFader target={deviceId} disabled={disabled} reportError={reportError} />}
     <div className="deck-strip-module deck-strip-media">
       <MediaCover compact track={track} />
       <div className="deck-strip-track">
@@ -152,5 +194,10 @@ export default function DeckTouchStrip({ deviceId, track, faders, onMediaChange,
           onClick={() => control('next')}><SkipForward size={16} aria-hidden="true" /></IconButton>
       </div>
     </div>
+    <AnimatePresence>
+      {mixerOpen && <Modal key="mixer" id={mixerId} title={t('应用混音')} className="app-mixer-dialog" onClose={() => setMixerOpen(false)}>
+        <AppMixer target={deviceId} />
+      </Modal>}
+    </AnimatePresence>
   </div>;
 }

@@ -1,5 +1,5 @@
 import { t } from './i18n/messages.js';
-import { CalendarDays, CircleDollarSign, CloudSun, HeartPulse, ListTodo, CalendarClock, ChartNoAxesColumnIncreasing, Receipt } from 'lucide-react';
+import { BatteryCharging, CalendarDays, CircleDollarSign, CloudSun, HeartPulse, ListTodo, CalendarClock, ChartNoAxesColumnIncreasing, Receipt } from 'lucide-react';
 
 export const overviewStrips = [
   { id: 'host', get title() { return t('主机状态条'); } },
@@ -16,7 +16,10 @@ export const overviewCards = [
   { id: 'rates', get title() { return t('汇率'); }, Icon: CircleDollarSign, tone: 'blue' },
   { id: 'ai-usage', get title() { return t('AI 用量'); }, Icon: ChartNoAxesColumnIncreasing, tone: 'green' },
   { id: 'expenses', get title() { return t('账单'); }, Icon: Receipt, tone: 'purple' },
+  { id: 'peripherals', get title() { return t('外设电量'); }, Icon: BatteryCharging, tone: 'green' },
 ];
+/** Cards that stay off until the user turns them on, also for people upgrading with saved preferences. */
+const optInCards = new Set(['peripherals']);
 
 export const overviewModules = [...overviewStrips, ...overviewCards];
 export const defaultCardOrder = overviewCards.map(({ id }) => id);
@@ -24,8 +27,8 @@ const cardsById = new Map(overviewCards.map((card) => [card.id, card]));
 
 export function readOverviewWidgets(preferences) {
   const existing = preferences !== null && typeof preferences === 'object' && !Array.isArray(preferences);
-  return Object.fromEntries(overviewModules.map(({ id }) => [id, existing
-    ? preferences.widgets?.[id] !== false : id !== 'expenses']));
+  return Object.fromEntries(overviewModules.map(({ id }) => [id, optInCards.has(id) ? preferences?.widgets?.[id] === true
+    : existing ? preferences.widgets?.[id] !== false : id !== 'expenses']));
 }
 
 export function readCardOrder(storedOrder) {

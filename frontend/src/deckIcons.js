@@ -1,6 +1,6 @@
 import { createElement } from 'react';
 import {
-  Activity, AppWindow, Bell, Bookmark, Camera, Circle, Clapperboard, ClipboardPaste, Code2, Coffee, Cpu,
+  Activity, AppWindow, ArrowDownUp, AudioLines, BatteryCharging, BellOff, Gamepad2, Mouse, Pin, SunMoon, Bell, Bookmark, Camera, Circle, Clapperboard, ClipboardPaste, Code2, Coffee, Cpu,
   ExternalLink, Film, Gpu, MemoryStick, Flame, FolderOpen, Gauge, Globe, Headphones, Home, Keyboard, Layers, Lock, Mic, MicOff,
   Monitor, MonitorOff, MonitorSpeaker, Moon, Music, Pause, Play, Plug, Power, Radio, Rocket, Scissors, Search,
   SkipBack, SkipForward, Sliders, Sparkles, Sun, Terminal, Thermometer, Timer, Tv, Video, Volume1, Volume2,
@@ -186,7 +186,8 @@ export const DECK_ICONS = {
   layers: Layers, sliders: Sliders, timer: Timer, thermometer: Thermometer, cpu: Cpu,
   sparkles: Sparkles, 'folder-open': FolderOpen, plug: Plug, zap: Zap, flame: Flame,
   bell: Bell, bookmark: Bookmark, wifi: Wifi, home: Home, circle: Circle,
-  search: Search, activity: Activity, coffee: Coffee, clipboard: ClipboardPaste, gauge: Gauge,
+  search: Search, activity: Activity, pin: Pin, 'bell-off': BellOff, 'sun-moon': SunMoon, mouse: Mouse,
+  gamepad: Gamepad2, battery: BatteryCharging, 'arrow-down-up': ArrowDownUp, 'audio-lines': AudioLines, coffee: Coffee, clipboard: ClipboardPaste, gauge: Gauge,
   'external-link': ExternalLink, 'app-window': AppWindow, 'audio-output': MonitorSpeaker,
   obs: ObsIcon, davinci: DavinciIcon, rec: RecIcon,
   'screen-peek': ScreenPeekIcon, stream: StreamIcon, scene: SceneIcon,
@@ -203,7 +204,7 @@ export const PRESET_ICONS = {
   new_desktop: 'new-desktop', close_desktop: 'close-desktop', task_view: 'task-view',
   mission_control: 'mission-control', switch_app: 'switch-app',
   task_manager: 'activity', snipping_tool: 'snip', show_desktop: 'show-desktop', maximize_window: 'maximize-window',
-  spotlight: 'search', screenshot_area: 'snip', lock_screen: 'lock', mac_show_desktop: 'show-desktop',
+  spotlight: 'search', screenshot_area: 'snip', region_screenshot: 'snip', lock_screen: 'lock', mac_show_desktop: 'show-desktop',
 };
 
 export const DECK_ICON_KEYS = Object.keys(DECK_ICONS);

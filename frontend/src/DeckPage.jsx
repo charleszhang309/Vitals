@@ -14,7 +14,8 @@ import { freshTile, SceneEditor, TileEditor } from './DeckEditor.jsx';
 import { KeyIcon, labelFor, LiveReadout, tileState } from './deckTiles.jsx';
 import DeckProfiles from './DeckProfiles.jsx';
 import { deckActionTile, deckSlots, fitsDeckGrid, grids } from './deckLayout.js';
-import { deckTarget, HUB_DEVICE_ID, keyboardBlockReason, usesKeyboard } from './controlDevice.js';
+import { deckTarget, HUB_DEVICE_ID, keyboardBlockReason, reports, targetState, usesKeyboard } from './controlDevice.js';
+import { usePeripherals } from './deckApps.jsx';
 import DeckPlugins from './DeckPlugins.jsx';
 import DeckTouchStrip, { useDeckFaders } from './DeckTouchStrip.jsx';
 import ScreenshotControl from './ScreenshotControl.jsx';
@@ -133,11 +134,10 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
   const reportError = (text) => setMessage({ text, error: true });
   const faders = useDeckFaders(canRun ? audioTarget : null, localTarget ? hostAudio : target.snapshot?.volume, setHostAudio, refreshDevices, reportError);
   const audio = faders.values;
-  const { data: aiData } = useResource('/api/ai/usage', 60_000, Boolean(scene?.tiles.some((tile) => tile?.live === 'ai')));
-  const quota = aiData?.sources?.find((item) => item.id === 'codex' || item.source === 'codex')?.quota;
-  const aiWindow = Number.isFinite(quota?.five_hour?.remaining_percent) ? 'five_hour'
-    : Number.isFinite(quota?.seven_day?.remaining_percent) ? 'seven_day' : null;
-  const ai = aiWindow ? { percent: quota[aiWindow].remaining_percent, window: aiWindow } : null;
+  const { data: ai } = useResource('/api/ai/usage', 60_000, Boolean(scene?.tiles.some((tile) => tile?.live === 'ai')));
+  const { devices: peripherals } = usePeripherals(audioTarget,
+    reports(target, 'peripherals') && Boolean(scene?.tiles.some((tile) => tile?.live === 'peripherals')));
+  const system = targetState(target);
   const activeSceneId = scene?.id;
   const feedbackKey = scene?.tiles.flatMap((tile, index) => tile?.feedback ? [index] : []).join(',');
   const savedRevision = saved?.revision;
@@ -635,7 +635,7 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
                 {deckSlots(scene).map((index) => {
                   const tile = scene.tiles[index];
                   const state = tileState(tile, { sample: localTarget ? sample : target.snapshot, audio,
-                    media: targetTrack, focus, ai, feedback: feedback[index] });
+                    media: targetTrack, focus, ai, feedback: feedback[index], peripherals, system });
                   const label = tile ? labelFor(tile, layout, catalog) : t('添加按键');
                   const isButton = editing || tile?.kind === 'folder' || Boolean(tile?.steps.length);
                   const classes = 'deck-key';
@@ -647,11 +647,11 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
                     {blocked ? <span className="deck-key-led" data-tone="warm" data-permission="blocked" aria-hidden="true" />
                       : hasLed && <span className="deck-key-led" data-active={Boolean(state.active)} aria-hidden="true" />}
                     {state.readings ? <LiveReadout tile={tile} title={label} readings={state.readings} /> : state.value ? <>
-                      <div className="deck-key-metric-top"><KeyIcon tile={tile} state={state} /></div>
+                      <div className="deck-key-metric-top"><KeyIcon tile={tile} state={state} deviceId={audioTarget} /></div>
                       <div className="deck-key-reading"><strong className="deck-key-value numeric">{state.value}</strong>
                         <span className="deck-key-name">{label}</span></div>
                     </> : <>
-                      <KeyIcon tile={tile} state={state} />
+                      <KeyIcon tile={tile} state={state} deviceId={audioTarget} />
                       {(tile || editing) && <span className="deck-key-name">{label}</span>}
                     </>}
                   </>;
@@ -695,12 +695,12 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
             <div className="deck-editor-scrim" aria-hidden="true" />
             <TileEditor key={`${scene.id}:${entry}`} tile={scene.tiles[entry]} scene={scene} scenes={draft.scenes}
               set={(tile) => editTile(scene.id, entry, tile)} ensureFolder={addFolder} catalog={catalog} audio={audio}
-              canExpand={entry % columns < columns - 1 && !scene.tiles[entry + 1]} platform={target.platform ?? target.os}
+              canExpand={entry % columns < columns - 1 && !scene.tiles[entry + 1]} platform={target.platform ?? target.os} target={target}
               onClose={() => setEntry(null)} onRemove={() => { updateScene(changeTile(entry, null)); setEntry(null); }} />
           </>}
         </div>
       </> : !message && <p className="deck-loading" role="status">{t('正在加载 Deck…')}</p>}
-      <DeckTouchStrip key={audioTarget} deviceId={audioTarget} track={targetTrack} faders={faders} reportError={reportError} disabled={!canRun}
+      <DeckTouchStrip key={audioTarget} deviceId={audioTarget} target={target} track={targetTrack} faders={faders} reportError={reportError} disabled={!canRun}
         onMediaChange={localTarget ? media.reload : refreshDevices} />
       {message && <div className={`deck-toast ${message.error ? 'is-error' : ''}`} role={message.error ? 'alert' : 'status'}>
         {!message.error && <Check size={14} aria-hidden="true" />}

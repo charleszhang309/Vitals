@@ -12,6 +12,7 @@ import { orderedCards } from './overviewCards.js';
 import { AiUsageDetails, AiUsagePreview } from './AiUsageWidget.jsx';
 import { CalendarDetails, CalendarPreview } from './CalendarWidget.jsx';
 import { ExpensesDetails, ExpensesPreview } from './ExpensesWidget.jsx';
+import { PeripheralsDetails, PeripheralsPreview } from './Peripherals.jsx';
 import { CountdownDetails, CountdownPreview, RateDetails, RatePreview, TasksDetails, TasksPreview } from './LifeWidgets.jsx';
 import { ChartBoundary, SectionBoundary } from './ErrorBoundary.jsx';
 import { lazyWithRetry } from './lazyWithRetry.js';
@@ -469,6 +470,7 @@ function TodayPage({ telemetry, media, hub, primaryDevice, waitingForPrimary, da
     rates: <RatePreview resource={rates} wide={isWide('rates')} />,
     'ai-usage': <AiUsagePreview resource={aiUsage} wide={isWide('ai-usage')} preferredSource={usageSource} />,
     expenses: <ExpensesPreview resource={expenses} wide={isWide('expenses')} />,
+    peripherals: visible('peripherals') && <PeripheralsPreview target={primaryDevice ?? hub} wide={isWide('peripherals')} />,
   };
   const details = {
     weather: <Weather resource={weather} dark={dark} />, health: <Health resource={health} weekly={healthWeek} dark={dark} />,
@@ -476,6 +478,7 @@ function TodayPage({ telemetry, media, hub, primaryDevice, waitingForPrimary, da
     countdowns: <CountdownDetails resource={countdowns} />, rates: <RateDetails resource={rates} dark={dark} />,
     'ai-usage': <AiUsageDetails resource={aiUsage} preferredSource={usageSource} onSource={setUsageSource} readAt={usageReadAt} />,
     expenses: <ExpensesDetails resource={expenses} />,
+    peripherals: <PeripheralsDetails target={primaryDevice ?? hub} />,
   };
   const shown = orderedCards(cardOrder).filter(({ id }) => visible(id));
   const selected = shown.find(({ id }) => id === open);

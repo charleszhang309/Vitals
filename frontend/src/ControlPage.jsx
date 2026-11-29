@@ -8,6 +8,9 @@ import { artworkUrl } from './useMedia.js';
 import { HardwareSummary, MacQuickControlCard, PowerCard, QuickControlCard } from './HostControls.jsx';
 import { DevicePicker, RemoteControl } from './RemoteDevice.jsx';
 import Launchers from './Launchers.jsx';
+import AppMixer from './AppMixer.jsx';
+import { PeripheralsPanel } from './Peripherals.jsx';
+import { reports } from './controlDevice.js';
 import { SectionBoundary } from './ErrorBoundary.jsx';
 import { lazyWithRetry } from './lazyWithRetry.js';
 import { useI18n } from './i18n/index.jsx';
@@ -436,6 +439,11 @@ function ControlPage({ hub, devices, device, loadingDevices, offlineNotice, onDe
       {(playback) => <PlaybackControls {...playback} open={props.open} onOpenChange={props.onOpenChange} />}
     </RemoteControl>}
     {!device && <HostControl platform={hub.platform} {...props} />}
+    {!device && reports(hub, 'app_audio') && <section className="surface panel app-mixer-panel" aria-labelledby="mixer-heading">
+      <div className="panel-header"><h2 id="mixer-heading">{t('分应用音量')}</h2></div>
+      <AppMixer target="hub" />
+    </section>}
+    <PeripheralsPanel key={device?.device_id ?? 'hub'} target={device ?? hub} />
   </>;
 }
 

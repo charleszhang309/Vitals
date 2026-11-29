@@ -106,8 +106,10 @@ export default function App() {
   const reportedName = info.data?.name;
   const hubName = aliases[HUB_DEVICE_ID] ?? (platform === 'macos' ? t('本机 Mac') : platform === 'windows' ? 'Windows' : t('本机'));
   const online = Boolean((info.data && !info.error) || telemetry.connection === 'online');
-  const hub = useMemo(() => ({ device_id: HUB_DEVICE_ID, platform, name: hubName, reportedName, online }),
-    [platform, hubName, reportedName, online]);
+  const { capabilities: hubCapabilities, permissions: hubPermissions, appearance: hubAppearance, dnd: hubDnd } = info.data ?? {};
+  const hub = useMemo(() => ({ device_id: HUB_DEVICE_ID, platform, name: hubName, reportedName, online,
+    capabilities: hubCapabilities, permissions: hubPermissions, appearance: hubAppearance, dnd: hubDnd }),
+  [platform, hubName, reportedName, online, hubCapabilities, hubPermissions, hubAppearance, hubDnd]);
   const power = usePowerControls((view === 'control' || monitorOpen) && !device && platform === 'windows');
   const ai = useAiSettings();
   const media = useMedia(!deckOpen && ((view === 'control' && !device) ||
