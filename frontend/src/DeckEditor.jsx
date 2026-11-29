@@ -56,7 +56,14 @@ function Params({ fields, value, set, catalog, audio, platform }) {
     const current = choices?.findIndex((item) => Object.is(item.value, actual));
     const byPlatform = choices?.some((item) => Array.isArray(item.platforms));
     const unsupported = byPlatform && platform && current >= 0 && !choices[current].platforms?.includes(platform);
-    const option = (item, index) => <option key={index} value={index}>{item.label}</option>;
+    // Presets shared by both systems appear in each OS group, so values carry the group to stay unique,
+    // and the target's own OS group is listed first and preferred for the selection.
+    const groups = byPlatform ? Object.keys(platformNames).sort((a, b) => (b === platform) - (a === platform)) : [];
+    const selectedGroup = current >= 0 && byPlatform
+      ? groups.find((key) => choices[current].platforms?.includes(key)) : null;
+    const selectedValue = current < 0 ? '' : selectedGroup ? `${selectedGroup}:${current}` : String(current);
+    const option = (item, index, group) => <option key={`${group ?? ''}:${index}`}
+      value={group ? `${group}:${index}` : index}>{item.label}</option>;
     if (field.type === 'url') {
       const invalid = actual !== '' && !isWebUrl(actual);
       return <label key={field.id} className="deck-field"><span>{name(field.name)}</span>
@@ -69,13 +76,14 @@ function Params({ fields, value, set, catalog, audio, platform }) {
       </label>;
     }
     return <label key={field.id} className="deck-field"><span>{name(field.name)}</span>
-      {choices ? <select value={current < 0 ? '' : current} onChange={(event) =>
-        update(event.target.value === '' ? undefined : choices[Number(event.target.value)].value)}>
+      {choices ? <select value={selectedValue} onChange={(event) =>
+        update(event.target.value === '' ? undefined : choices[Number(event.target.value.split(':').at(-1))].value)}>
         <option value="">{actual !== '' && current < 0 ? String(actual) : t('请选择')}</option>
-        {byPlatform ? Object.entries(platformNames).map(([key, label]) => {
+        {byPlatform ? groups.map((key) => {
           const items = choices.map((item, index) => [item, index]).filter(([item]) => item.platforms?.includes(key));
-          return items.length > 0 && <optgroup key={key} label={label}>{items.map(([item, index]) => option(item, index))}</optgroup>;
-        }) : choices.map(option)}
+          return items.length > 0 && <optgroup key={key} label={platformNames[key]}>
+            {items.map(([item, index]) => option(item, index, key))}</optgroup>;
+        }) : choices.map((item, index) => option(item, index))}
       </select> : field.type === 'boolean' ? <select value={typeof actual === 'boolean' ? String(actual) : ''}
         onChange={(event) => update(event.target.value === '' ? undefined : event.target.value === 'true')}>
         <option value="">{t('请选择')}</option><option value="true">{t('开启')}</option><option value="false">{t('关闭')}</option>
