@@ -16,6 +16,23 @@
 
 </div>
 
+## macOS：签名身份变更时重新授权
+
+从 ad-hoc 签名的 macOS 版本（v3.2.2 及以前）更新到首个证书签名版时，需要给新版 Vitals 授权一次。先退出 Vitals，打开「系统设置 → 隐私与安全性」。按需在「录屏与系统录音」和「System & App Protection Override」中分别移除旧条目，再添加当前的 `/Applications/Vitals.app`。授权键盘控制前请阅读下方说明。重新打开 Vitals 后，可在桌面设置确认权限。后续使用同一签名身份的更新可以沿用这些授权。
+
+### 本机构建与公开版本签名
+
+如需使用自己的签名身份构建，可在仓库根目录运行以下命令。
+
+```sh
+./desktop/scripts/create_signing_identity.sh
+./desktop/scripts/build_macos.sh
+```
+
+脚本会验证本机登录钥匙串中的 **Vitals Local Signing** 私钥不可导出，且签名权限仅授予 `codesign`。macOS 可能提示限制密钥访问和信任公开的代码签名证书。首次切换到自己的签名身份时需要授权一次。设置 `APPLE_SIGNING_IDENTITY=-` 可指定 ad-hoc 签名。
+
+公开 macOS 版本应在签名 Mac 上用 `APPLE_SIGNING_IDENTITY='Vitals Local Signing'` 构建，并核对公开证书的 SHA-256 指纹与前次发布一致。发布签名后的应用和 DMG 即可。包内的公开证书只包含通用名称 `Vitals Local Signing`，私钥留在签名 Mac 的登录钥匙串。macOS 构建会检查 Mach-O 文件及打包后的 Python 内容中是否含有本机构建路径或账户名。
+
 ## macOS 键盘控制（高级功能，需主动开启）
 
 每台 Mac 的 Deck 键盘控制默认关闭。打包版在该 Mac 的 Vitals 桌面设置中确认风险后开启，已开启时可从菜单栏直接关闭。独立代理使用[本机命令行](mac_agent/README.md#macos-键盘控制高级功能需主动开启)。开关控制快捷键、预设和文本输入。打开网址、保持唤醒和写入剪贴板均无需此授权。
@@ -24,7 +41,7 @@
 
 仅在可信网络启用。使用 **Tailscale Serve**，严禁使用 Funnel。将 Tailscale ACL 或授权规则限制为自己的设备，切勿共享主中心节点或配对 Token。仅通过 Serve 访问时，建议将 Hub 绑定到回环地址，关闭直接网络入口。[Tailscale Serve 文档](https://tailscale.com/docs/features/tailscale-serve)
 
-撤销打包版权限时，先在该 Mac 关闭「Deck 键盘控制」，再从「系统设置 → 隐私与安全性 → System & App Protection Override」移除 Vitals，或执行 `tccutil reset PostEvent org.vitals.desktop`。使用 ad-hoc 签名的版本每次更新后均须重新授权。按键调度日志位于 `~/Library/Logs/vitals-input.log`，单文件最大 1 MiB，保留一个轮转副本。文本片段仅记录长度。
+撤销打包版权限时，先在该 Mac 关闭「Deck 键盘控制」，再从「系统设置 → 隐私与安全性 → System & App Protection Override」移除 Vitals，或执行 `tccutil reset PostEvent org.vitals.desktop`。按键调度日志位于 `~/Library/Logs/vitals-input.log`，单文件最大 1 MiB，保留一个轮转副本。文本片段仅记录长度。
 
 屏幕截图使用独立的「系统设置 → 隐私与安全性 → 录屏与系统录音」权限。
 
