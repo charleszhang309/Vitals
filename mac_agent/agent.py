@@ -26,7 +26,7 @@ if __package__ in ("", None):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from mac_agent.api import CONFIG_PATH, Config
-from mac_agent import keyboard_policy, screenshot
+from mac_agent import keyboard_policy, screenshot, native_bridge
 from mac_agent.clipboard import notify, push
 from mac_agent.macos import Caffeinate, Sampler, execute_command
 from mac_agent.playback import MEDIA_ACTIONS, read_playback
@@ -60,6 +60,7 @@ class SnapshotPublisher:
         self.lock = Lock()
         self.generation = 0
         self.changed = {}
+        self.native = native_bridge.NativeSnapshot()
 
     def revision(self):
         with self.lock:
@@ -71,11 +72,13 @@ class SnapshotPublisher:
             return media.get("track_id"), media.get("status")
 
     def _post(self):
+        native = self.native.latest()
         response = self.client.post(self.path + "/heartbeat", json={
+            **native,
             "name": self.device_name, "os": "macos",
             "timestamp": datetime.now(timezone.utc).isoformat(), **self.snapshot,
             "permissions": {**keyboard_policy.status(), "screen_recording": screenshot.screen_recording_allowed()},
-            "capabilities": ["screenshot", "deck_keyboard", "open_url", "keep_awake", "clipboard_set"],
+            "capabilities": ["screenshot", "deck_keyboard", "open_url", "keep_awake", "clipboard_set", *native["capabilities"]],
         })
         response.raise_for_status()
         reply = response.json()
@@ -249,7 +252,9 @@ def process_commands(client, config, commands, directory, caffeinate, quick, pub
             params = command.get("payload", {})
             started = monotonic()
             try:
-                if action == "deck_keyboard":
+                if action in {"apps_sync", "app_launch", "brightness_get", "brightness", "appearance", "dnd", "open_folder"}:
+                    update = native_bridge.dispatch(action, params, client, config, command_id)
+                elif action == "deck_keyboard":
                     update = execute_command(action, params, keyboard_identity=(
                         keyboard_policy.hub_id(config.server_url), config.device_id))
                 else:
@@ -265,6 +270,10 @@ def process_commands(client, config, commands, directory, caffeinate, quick, pub
             receipt["result"] = {"ok": True, "message": "已完成"}
             if action == "keep_awake":
                 receipt["result"]["value"] = update["caffeinate"]
+            elif action in {"brightness", "brightness_get"}:
+                receipt["result"]["value"] = update
+            elif action in {"appearance", "dnd"} and type(update["value"]) is bool:
+                receipt["result"]["value"] = update["value"]
         except FAILURES as exc:
             receipt["result"] = {"ok": False, "message": str(exc)[:500]}
         save_state(path, receipts)
@@ -351,8 +360,9 @@ def run_agent(config, directory, stopped):
     except ScriptError as exc:
         logger.debug("AppleScript 预热失败：%s", exc)
     with (closing(Caffeinate()) as caffeinate, config.client(timeout=3) as client,
-          ThreadPoolExecutor(max_workers=3) as workers):
+          ThreadPoolExecutor(max_workers=4) as workers):
         publisher = SnapshotPublisher(client, config, caffeinate, inbox)
+        workers.submit(publisher.native.collect, stopped)
         workers.submit(hardware_heartbeats, publisher, sampler, listener, stopped)
         workers.submit(refresh_media, publisher, media_refresh, stopped)
         workers.submit(sync_reminders, config, directory, stopped)

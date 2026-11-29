@@ -301,6 +301,9 @@ def backup_router(backups, identity):
         info = {**identity, "capabilities": [], "dnd": None}
         if identity["platform"] == "macos":
             from mac_agent import keyboard_policy, screenshot
+            from mac_agent.native_mac import capabilities, state
+
+            info.update(state(), capabilities=capabilities())
             info["permissions"] = {**keyboard_policy.status(), "screen_recording": screenshot.screen_recording_allowed()}
         return info
 

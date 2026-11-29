@@ -31,6 +31,21 @@ mac_agent/.venv/bin/python -m mac_agent.keyboard_policy disable
 
 新版中心端通过 SSE 实时下发指令。Mac 执行后立即回报结果，并单独上报变化的控制状态。切歌回报表示播放器已接收操作。新曲目由独立线程在播放器状态更新后上报，硬件仍每 3 秒采集一次。指令流断开时按 1、2、5 秒退避重连，心跳仍可接收排队中的指令。升级中心端和 Mac Agent 后启用实时通道。
 
+## macOS 勿扰快捷指令与自定义文件夹
+
+在受控的 Mac 上，可用 `~/Library/Application Support/org.vitals.desktop/macos-controls.json` 配置本机的勿扰快捷指令和文件夹。
+
+```json
+{
+  "dnd_shortcut": "Toggle Do Not Disturb",
+  "deck": {
+    "folders": [{"id": "projects", "path": "/absolute/path/to/projects"}]
+  }
+}
+```
+
+`dnd_shortcut` 对应在 macOS「快捷指令」中已创建的切换勿扰模式指令。设置为开启或关闭时，Vitals 会先检查当前状态，只在需要切换时运行该指令。远程自定义文件夹要求 Windows Hub 的 `deck.folders` 和受控 Mac 都配置同一个 ID。文件夹路径由各端在本机解析。
+
 ## 安装和配置
 
 Vitals 2.1 桌面应用可在菜单栏选择「配置桌面模式…」并切换为「远程（Remote）」。输入主机的 HTTPS 地址及配对令牌后，桌面应用会打开远程网页并管理内置 Mac agent。此方式使用系统默认提醒事项列表。已有独立 LaunchAgent 的用户切换前应先停用旧登录项，避免两个 agent 同步同一个列表。
