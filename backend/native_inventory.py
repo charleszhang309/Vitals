@@ -15,7 +15,7 @@ from PIL import Image
 
 from .agents import DEVICE_PATTERN, DeviceId
 from .inventory_models import (App, AppID, AppLaunchCommand, Apps, AppsSyncCommand, AppsUpload,
-                               MAX_APPS, MAX_ICON, Peripheral, Peripherals)
+                               MAX_APPS, MAX_ICON, Peripheral, Peripherals, live_peripherals)
 
 Target = Annotated[str, Query(pattern=DEVICE_PATTERN)]
 MAX_UPLOAD = MAX_APPS * (4 * ((MAX_ICON + 2) // 3) + 1500)
@@ -63,9 +63,10 @@ class Transfer:
 
 
 class NativeInventory:
-    def __init__(self, platform, agents, vendor_hid=True):
+    def __init__(self, platform, agents, vendor_hid=True, include_phones=False):
         self.agents = agents
         self.vendor_hid = vendor_hid
+        self.include_phones = include_phones
         self.platform = platform
         self.native = None
         if platform == "windows":
@@ -200,19 +201,22 @@ class NativeInventory:
     async def peripherals(self, target):
         if target != "hub":
             device = self.remote(target, "peripherals")
-            rows = device.snapshot.get("peripherals", [])
+            rows = list(live_peripherals(device.snapshot.get("peripherals", [])))
             stamp = max((Peripheral.model_validate(row).updated_at for row in rows), default=device.last_seen)
             return Peripherals(devices=rows, updated_at=stamp)
         async with self.peripheral_lock:
             if monotonic() >= self.devices_deadline:
                 try:
-                    args = (self.vendor_hid,) if self.platform == "windows" else ()
+                    args = (self.vendor_hid, self.include_phones) if self.platform == "windows" else ()
                     values = await asyncio.to_thread(self.native.peripherals, *args)
                     self.devices = Peripherals(devices=values[:16], updated_at=now())
                 except Exception:
                     self.devices = Peripherals(devices=[], updated_at=now())
                 self.devices_deadline = monotonic()+60
-        return self.devices
+        return self.devices.model_copy(update={"devices": list(live_peripherals(self.devices.devices))})
+
+    def has_peripherals(self):
+        return next(live_peripherals(self.devices.devices), None) is not None
 
     async def poll_peripherals(self):
         while True:

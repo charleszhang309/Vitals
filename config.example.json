@@ -9,6 +9,7 @@
   "upload_limit_mib": 50,
   "sampling_mode": "smart",
   "peripherals_vendor_hid": true,
+  "peripherals_include_phones": false,
   "launchers": [],
   "weather": {
     "city_name": "伦敦",

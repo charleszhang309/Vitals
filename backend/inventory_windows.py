@@ -242,6 +242,6 @@ class WindowsInventory:
         else:
             os.startfile(app.target)
 
-    def peripherals(self, vendor_hid=True):
+    def peripherals(self, vendor_hid=True, include_phones=False):
         from .peripherals_windows import collect
-        return collect(vendor_hid)
+        return collect(vendor_hid, include_phones)

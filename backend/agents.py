@@ -24,7 +24,7 @@ from starlette.responses import StreamingResponse
 from mac_agent.keyboard_policy import DISABLED, NOT_GRANTED
 from .command_limits import BurstLimit
 from .control_models import DisplayList
-from .inventory_models import Peripheral
+from .inventory_models import Peripheral, live_peripherals
 from mac_agent.deck_url import validate_url
 from .lyrics import metadata_track_id
 
@@ -458,7 +458,7 @@ class AgentRegistry:
 
     @staticmethod
     def public_snapshot(device):
-        snapshot = device.snapshot
+        snapshot = {**device.snapshot, "peripherals": list(live_peripherals(device.snapshot.get("peripherals", [])))}
         media = snapshot["media"]
         if media and media["artwork_version"] and not device.artwork:
             return {**snapshot, "media": {**media, "artwork_version": None}}

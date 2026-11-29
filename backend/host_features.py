@@ -65,8 +65,14 @@ class HostFeatures:
         labels, state = await asyncio.gather(
             self.refresh(), asyncio.to_thread(native_state, platform), return_exceptions=True
         )
-        data = {**self.identity, "capabilities": labels if isinstance(labels, list) else [],
-                "dnd": None}
+        capabilities = set(labels) if isinstance(labels, list) else set()
+        if platform == "windows":
+            # Battery reports refresh more often than the other hardware probes.
+            if self.inventory.has_peripherals():
+                capabilities.add("peripherals")
+            else:
+                capabilities.discard("peripherals")
+        data = {**self.identity, "capabilities": sorted(capabilities), "dnd": None}
         if isinstance(state, dict):
             if state.get("appearance") in ("light", "dark"):
                 data["appearance"] = state["appearance"]

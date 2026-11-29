@@ -1,86 +1,273 @@
-"""Inspect vendor receiver descriptors; read only declared percentage usages.
+"""Windows HID metadata and bounded shared I/O for allowlisted receivers."""
 
-Some receivers require vendor output commands to discover devices. Such receivers
-are intentionally skipped if neither PnP nor a readable HID report exports charge.
-"""
-
+from collections import defaultdict
+from contextlib import ExitStack, contextmanager
 import ctypes as ct
 from ctypes import wintypes as wt
+from dataclasses import dataclass
+from functools import lru_cache
 import re
+from time import monotonic, sleep
+
+from . import peripheral_queries as queries
+
+
+MATCH = re.compile(r"vid_(046d|1532|0b05)&pid_([0-9a-f]{4})(?:&mi_([0-9a-f]{2}))?", re.I)
+INVALID_HANDLE = wt.HANDLE(-1).value
+SET_FEATURE, GET_FEATURE = 0xB0191, 0xB0192  # Windows HID class IOCTLs
+REQUEST_SECONDS = 0.30
+_failed = set()
 
 
 class HidCaps(ct.Structure):
     _fields_ = [("usage", wt.USHORT), ("page", wt.USHORT), ("input", wt.USHORT),
-                ("output", wt.USHORT), ("feature", wt.USHORT), ("reserved", wt.USHORT*17),
-                ("nodes", wt.USHORT), ("reports", wt.USHORT*9)]
+                ("output", wt.USHORT), ("feature", wt.USHORT), ("reserved", wt.USHORT * 17),
+                ("counts", wt.USHORT * 10)]
 
 
-class ValueCaps(ct.Structure):
-    _fields_ = [("page", wt.USHORT), ("report", ct.c_ubyte), ("alias", ct.c_ubyte),
-                ("bitfield", wt.USHORT), ("link", wt.USHORT), ("link_usage", wt.USHORT),
-                ("link_page", wt.USHORT), ("flags", ct.c_ubyte*6), ("bits", wt.USHORT),
-                ("count", wt.USHORT), ("reserved", wt.USHORT*5), ("units_exp", wt.ULONG),
-                ("units", wt.ULONG), ("minimum", wt.LONG), ("maximum", wt.LONG),
-                ("physical_min", wt.LONG), ("physical_max", wt.LONG), ("usages", wt.USHORT*8)]
+class Overlapped(ct.Structure):
+    _fields_ = [("internal", ct.c_size_t), ("internal_high", ct.c_size_t),
+                ("offset", wt.DWORD), ("offset_high", wt.DWORD), ("event", wt.HANDLE)]
 
 
-def read_level(hid, handle, parsed):
-    caps = HidCaps()
-    if hid.HidP_GetCaps(parsed, ct.byref(caps)) < 0:
-        return None
-    for report_type, size, read in [(2, caps.feature, hid.HidD_GetFeature),
-                                    (0, caps.input, hid.HidD_GetInputReport)]:
-        if not 1 <= size <= 4096:
-            continue
-        # HID Usage Tables, Battery System: Relative State Of Charge (0x64)
-        # or Remaining Capacity (0x66) explicitly advertised as 0..100.
-        for usage in (0x64, 0x66):
-            values = (ValueCaps*8)()
-            count = wt.USHORT(len(values))
-            if hid.HidP_GetSpecificValueCaps(report_type, 0x85, 0, usage, values, ct.byref(count), parsed) < 0:
-                continue
-            for capability in values[:count.value]:
-                if (capability.minimum, capability.maximum, capability.count) != (0, 100, 1):
-                    continue
-                report = (ct.c_ubyte*size)()
-                report[0] = capability.report
-                if not read(handle, report, size):
-                    continue
-                level = wt.ULONG()
-                status = hid.HidP_GetUsageValue(report_type, 0x85, capability.link, usage,
-                                                ct.byref(level), parsed, report, size)
-                if status >= 0 and level.value <= 100:
-                    return level.value
-    return None
+@dataclass(frozen=True)
+class Interface:
+    path: str
+    vid: int
+    pid: int
+    number: int | None
+    page: int
+    usage: int
+    product: str
+    input_size: int
+    output_size: int
+    feature_size: int
+
+    @property
+    def key(self):
+        # Collections on the same composite USB interface share this instance prefix.
+        parts = self.path.casefold().split("#")
+        return parts[2].rsplit("&", 1)[0] if len(parts) >= 3 else self.path
 
 
-def battery_reports(vendors):
-    hid, cfg, kernel = ct.windll.hid, ct.windll.cfgmgr32, ct.windll.kernel32
-    guid, length = (ct.c_ubyte*16)(), wt.ULONG()
+@lru_cache(maxsize=1)
+def libraries():
+    hid = ct.WinDLL("hid", use_last_error=True)
+    cfg = ct.WinDLL("cfgmgr32", use_last_error=True)
+    kernel = ct.WinDLL("kernel32", use_last_error=True)
+    ptr = ct.c_void_p
+    handle, dword, boolean = wt.HANDLE, wt.DWORD, wt.BOOL
+    kernel.CreateFileW.argtypes = [wt.LPCWSTR, dword, dword, ptr, dword, dword, handle]
+    kernel.CreateFileW.restype = handle
+    kernel.CreateEventW.argtypes = [ptr, boolean, boolean, wt.LPCWSTR]
+    kernel.CreateEventW.restype = handle
+    kernel.CloseHandle.argtypes = [handle]
+    op, count = ct.POINTER(Overlapped), ct.POINTER(dword)
+    kernel.ReadFile.argtypes = kernel.WriteFile.argtypes = [handle, ptr, dword, count, op]
+    kernel.DeviceIoControl.argtypes = [handle, dword, ptr, dword, ptr, dword, count, op]
+    kernel.GetOverlappedResultEx.argtypes = [handle, op, count, dword, boolean]
+    kernel.GetOverlappedResult.argtypes = [handle, op, count, boolean]
+    kernel.CancelIoEx.argtypes = [handle, op]
+    hid.HidD_GetPreparsedData.argtypes = [handle, ct.POINTER(ptr)]
+    hid.HidD_FreePreparsedData.argtypes = [ptr]
+    hid.HidD_GetProductString.argtypes = [handle, ptr, dword]
+    return hid, cfg, kernel
+
+
+@contextmanager
+def open_shared(path, access=0, flags=0):
+    kernel = libraries()[2]
+    handle = kernel.CreateFileW(path, access, 3, None, 3, flags, None)
+    if handle in (None, INVALID_HANDLE):
+        raise ct.WinError(ct.get_last_error())
+    try:
+        yield handle
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def interfaces():
+    hid, cfg, _ = libraries()
+    guid, length = (ct.c_ubyte * 16)(), wt.ULONG()
     hid.HidD_GetHidGuid(guid)
-    if cfg.CM_Get_Device_Interface_List_SizeW(ct.byref(length), guid, None, 0) or not 1 < length.value < 1024*1024:
+    if cfg.CM_Get_Device_Interface_List_SizeW(ct.byref(length), guid, None, 0) or not 1 < length.value < 1024 * 1024:
         return
     paths = ct.create_unicode_buffer(length.value)
     if cfg.CM_Get_Device_Interface_ListW(guid, None, paths, length, 0):
         return
-    kernel.CreateFileW.restype = wt.HANDLE
     for path in paths[:].split("\0"):
-        vendor = re.search(r"vid_([0-9a-f]{4})", path.casefold())
-        if not vendor or vendor[1] not in vendors:
+        match = MATCH.search(path)
+        if match is None or not path.casefold().startswith("\\\\?\\hid#vid_"):
             continue
-        # GENERIC_READ, shared read and write. Never acquire an exclusive handle.
-        raw = kernel.CreateFileW(ct.c_wchar_p(path), wt.DWORD(0x80000000), 3, None, 3, 0, None)
-        if raw in (None, wt.HANDLE(-1).value):
-            continue
-        handle, parsed = wt.HANDLE(raw), ct.c_void_p()
+        vendor, product, number = (int(value, 16) if value else None for value in match.groups())
         try:
-            if hid.HidD_GetPreparsedData(handle, ct.byref(parsed)):
-                level = read_level(hid, handle, parsed)
-                if level is not None:
-                    name = ct.create_unicode_buffer(128)
-                    hid.HidD_GetProductString(handle, name, ct.sizeof(name))
-                    yield path, name.value or vendors[vendor[1]], level, vendors[vendor[1]]
+            with open_shared(path) as handle:
+                caps, parsed = HidCaps(), ct.c_void_p()
+                name = ct.create_unicode_buffer(128)
+                hid.HidD_GetProductString(handle, name, ct.sizeof(name))
+                if not hid.HidD_GetPreparsedData(handle, ct.byref(parsed)):
+                    continue
+                try:
+                    if hid.HidP_GetCaps(parsed, ct.byref(caps)) >= 0:
+                        yield Interface(path, vendor, product, number, caps.page, caps.usage, name.value,
+                                        caps.input, caps.output, caps.feature)
+                finally:
+                    hid.HidD_FreePreparsedData(parsed)
+        except OSError:
+            continue
+
+
+class Exchange:
+    def __init__(self, handle, interface):
+        self.handle = handle
+        self.interface = interface
+        self.kernel = libraries()[2]
+
+    def _io(self, deadline, function, *args):
+        timeout = int((deadline - monotonic()) * 1000)
+        if timeout <= 0:
+            raise TimeoutError("HID query timed out")
+        event = self.kernel.CreateEventW(None, True, False, None)
+        if not event:
+            raise ct.WinError(ct.get_last_error())
+        op, size = Overlapped(event=event), wt.DWORD()
+        try:
+            if function(self.handle, *args, ct.byref(size), ct.byref(op)):
+                return size.value
+            if ct.get_last_error() != 997:  # ERROR_IO_PENDING
+                raise ct.WinError(ct.get_last_error())
+            if self.kernel.GetOverlappedResultEx(self.handle, ct.byref(op), ct.byref(size), timeout, False):
+                return size.value
+            error = ct.get_last_error()
+            # Keep the overlapped buffers alive until Windows acknowledges cancellation.
+            self.kernel.CancelIoEx(self.handle, ct.byref(op))
+            self.kernel.GetOverlappedResult(self.handle, ct.byref(op), ct.byref(size), True)
+            if error == 258:  # WAIT_TIMEOUT
+                raise TimeoutError("HID query timed out")
+            raise ct.WinError(error)
         finally:
-            if parsed:
-                hid.HidD_FreePreparsedData(parsed)
-            kernel.CloseHandle(handle)
+            self.kernel.CloseHandle(event)
+
+    def packet(self, frame, accepts, short=None):
+        if len(frame) != self.interface.output_size or not 1 <= self.interface.input_size <= 64:
+            raise ValueError("Report size differs from the known receiver descriptor")
+        deadline = monotonic() + REQUEST_SECONDS
+        output = ct.create_string_buffer(frame, len(frame))
+        if self._io(deadline, self.kernel.WriteFile, output, len(frame)) != len(frame):
+            raise OSError("Incomplete HID query")
+        ports = (self, short) if short else (self,)
+        buffers = [ct.create_string_buffer(port.interface.input_size) for port in ports]
+        while monotonic() < deadline:
+            for port, received in zip(ports, buffers):
+                limit = min(deadline, monotonic() + 0.015) if short else deadline
+                try:
+                    nbytes = port._io(limit, port.kernel.ReadFile, received, len(received))
+                except TimeoutError:
+                    continue
+                if not nbytes:
+                    raise OSError("HID endpoint disconnected")
+                reply = received.raw[:nbytes]
+                if accepts(reply):
+                    return reply
+        raise TimeoutError("HID query timed out")
+
+    def feature(self, frame, accepts):
+        if len(frame) != self.interface.feature_size or len(frame) != 91:
+            raise ValueError("Feature size differs from the known receiver descriptor")
+        deadline = monotonic() + REQUEST_SECONDS
+        output = ct.create_string_buffer(frame, len(frame))
+        self._io(deadline, self.kernel.DeviceIoControl, SET_FEATURE, output, len(output), None, 0)
+        response = ct.create_string_buffer(len(frame))
+        while monotonic() + 0.06 < deadline:
+            sleep(0.06)
+            self._io(deadline, self.kernel.DeviceIoControl, GET_FEATURE, response, len(response), response, len(response))
+            reply = response.raw
+            if accepts(reply) or reply[:3] in {b"\0\x03\x1f", b"\0\x04\x1f", b"\0\x05\x1f"}:
+                return reply
+            response[0] = b"\0"
+        raise TimeoutError("HID feature query timed out")
+
+
+@contextmanager
+def connect(interface):
+    with open_shared(interface.path, 0xC0000000, 0x40000000) as handle:
+        yield Exchange(handle, interface)
+
+
+def razer_viper(interface):
+    with connect(interface) as port:
+        def query(command):
+            frame = queries.razer_frame(7, command)
+            return queries.razer_value(port.feature(frame, lambda reply: queries.razer_value(reply, command) is not None), command)
+
+        raw = query(0x80)
+        if raw is None:
+            raise TimeoutError("Mouse did not return a current battery response")
+        charging = query(0x84)
+        return [(interface.key, "Razer Viper V4 Pro", "mouse", round(raw * 100 / 255),
+                 bool(charging) if charging in (0, 1) else None, "razer")]
+
+
+def logitech(interface, short_interface):
+    output = []
+    with ExitStack() as stack:
+        port = stack.enter_context(connect(interface))
+        short = stack.enter_context(connect(short_interface)) if short_interface else None
+        for slot in range(1, queries.LOGITECH[interface.pid] + 1):
+            try:
+                client = queries.Hidpp(lambda frame, matches: port.packet(frame, matches, short), slot)
+                reading = client.sample() if client.is_active() else None
+            except TimeoutError:
+                continue
+            if reading:
+                output.append((f"{interface.key}:{slot}", *reading, "logitech"))
+    if not output:
+        raise TimeoutError("No paired Logitech device returned a current battery reading")
+    return output
+
+
+def rog_omni(devices):
+    control = devices[0xFF02]
+
+    def ask(interface, query):
+        frame = queries.rog_frame(query)
+        with connect(interface) as port:
+            return port.packet(frame, lambda reply: reply.startswith(queries.ROG_HEADERS[query]))
+
+    result = []
+    for pid in queries.rog_pairs(ask(control, "pairs")):
+        if pid not in queries.ROG_MODELS:
+            continue
+        name, kind, level_byte = queries.ROG_MODELS[pid]
+        interface = devices.get(0xFF00 if kind == "keyboard" else 0xFF01)
+        if not interface:
+            continue
+
+        def read():
+            level = queries.rog_level(ask(interface, kind), kind, level_byte)
+            return [(f"{control.key}:{pid:04x}", name, kind, *level, "rog")] if level else []
+
+        result.extend(queries.read_receiver(f"ROG {pid:04x}", read, _failed))
+    return result
+
+
+def battery_reports():
+    omni = defaultdict(dict)
+    lightspeed = defaultdict(dict)
+    for interface in list(interfaces())[:256]:
+        vid, pid, number = interface.vid, interface.pid, interface.number
+        signature = interface.page, interface.usage, interface.input_size, interface.output_size
+        if vid == 0x046D and pid in queries.LOGITECH and signature in {(0xFF00, 2, 20, 20), (0xFF00, 1, 7, 7)}:
+            lightspeed[pid, interface.key][interface.usage] = interface
+        elif (vid == 0x1532 and pid in queries.RAZER_VIPER and number == 3
+              and signature == (0x000C, 1, 0, 0) and interface.feature_size == 91):
+            yield from queries.read_receiver(f"Razer {pid:04x}", lambda: razer_viper(interface), _failed)
+        elif (vid == 0x0B05 and pid == queries.ROG_OMNI and number == 2 and interface.usage == 1
+              and signature in {(0xFF02, 1, 64, 64), (0xFF01, 1, 64, 64), (0xFF00, 1, 64, 64)}):
+            omni[interface.key][interface.page] = interface
+    for (pid, _), group in lightspeed.items():
+        if 2 in group:
+            yield from queries.read_receiver(f"Logitech {pid:04x}", lambda: logitech(group[2], group.get(1)), _failed)
+    for group in omni.values():
+        if 0xFF02 in group:
+            yield from queries.read_receiver("ROG 1ace", lambda: rog_omni(group), _failed)

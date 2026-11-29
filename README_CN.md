@@ -35,6 +35,12 @@
 
 Claude Code 用户可连接本机[额度状态栏](docs/CLAUDE_QUOTA.md)，在 AI 用量组件查看 5 小时与 7 天窗口余量。
 
+## Windows 外设电量
+
+Vitals 仅显示当前已连接设备的蓝牙电量。默认隐藏手机。在主中心配置中将 `peripherals_include_phones` 设为 `true` 后，可显示已连接的手机。电脑与免提音频网关始终隐藏。十分钟内没有新采样的电量记录会过期。
+
+`peripherals_vendor_hid` 控制 Logitech HID++ 2.0、Razer Viper V4 Pro 和 ROG OMNI 支持型号的只读电量查询。设备以实际型号显示，每分钟最多通过共享句柄查询一次。设备休眠或接收器被占用时，电量可能暂时消失。Razer Mouse Dock V2 Pro 与 BlackShark V2 Pro（2023）接收器暂未纳入查询白名单。
+
 ## macOS 键盘控制（高级功能，需主动开启）
 
 每台 Mac 的 Deck 键盘控制默认关闭。打包版在该 Mac 的 Vitals 桌面设置中确认风险后开启，已开启时可从菜单栏直接关闭。独立代理使用[本机命令行](mac_agent/README.md#macos-键盘控制高级功能需主动开启)。开关控制快捷键、预设和文本输入。打开网址、保持唤醒和写入剪贴板均无需此授权。

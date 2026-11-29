@@ -300,6 +300,7 @@ class Settings(ConfigModel):
     upload_limit_mib: int = Field(default=50, strict=True, gt=0)
     sampling_mode: SamplingMode = "smart"
     peripherals_vendor_hid: bool = Field(default=True, strict=True)
+    peripherals_include_phones: bool = Field(default=False, strict=True)
     lhm: LhmConfig = Field(default_factory=LhmConfig)
     task: TaskConfig = Field(default_factory=TaskConfig)
     alerts: AlertConfig = Field(default_factory=AlertConfig)

@@ -1,5 +1,6 @@
 """Wire types shared by the inventory endpoints and Agent heartbeat."""
 
+from datetime import datetime, timedelta, timezone
 from typing import Annotated, Literal
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictBool, StringConstraints, model_validator
@@ -67,6 +68,25 @@ class Peripheral(BatteryPart):
     parts: dict[Literal["left", "right", "case"], BatteryPart] | None
     source: Literal["bluetooth", "logitech", "razer", "rog", "apple"]
     updated_at: AwareDatetime
+    connected: StrictBool = True
+    last_seen: AwareDatetime | None = None
+
+    @model_validator(mode="after")
+    def seen_time(self):
+        if self.last_seen is None:
+            self.last_seen = self.updated_at  # Older agents report only updated_at.
+        return self
+
+
+def live_peripherals(rows, now=None):
+    cutoff = (now or datetime.now(timezone.utc)) - timedelta(minutes=10)
+    for row in rows:
+        if isinstance(row, dict):  # Serialized, already validated Agent snapshot.
+            connected, seen = row["connected"], datetime.fromisoformat(row["last_seen"])
+        else:
+            connected, seen = row.connected, row.last_seen
+        if connected and seen >= cutoff:
+            yield row
 
 
 class Peripherals(InventoryModel):

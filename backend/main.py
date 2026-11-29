@@ -289,7 +289,8 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
     deck = DeckStore(store.connect)
     plugin_path = (config_path.parent if config_path else ROOT) / "plugins"
     plugins = DeckPluginRegistry(plugin_path, settings.deck.enabled_plugins)
-    inventory = NativeInventory(identity["platform"], agents, vendor_hid=settings.peripherals_vendor_hid)
+    inventory = NativeInventory(identity["platform"], agents, vendor_hid=settings.peripherals_vendor_hid,
+                                include_phones=settings.peripherals_include_phones)
     features = HostFeatures(identity, inventory)
     deck_actions = DeckActions(settings, config_path, identity["platform"], agents, power, media, plugins, inventory)
     plugin_manager = DeckPluginManager(plugins, data_dir, ROOT / "plugins", store.connect)

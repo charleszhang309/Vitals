@@ -35,6 +35,12 @@ Public macOS releases should be built on the signing Mac with `APPLE_SIGNING_IDE
 
 Claude Code users can connect the local [quota status line](docs/CLAUDE_QUOTA.md) to show their five-hour and seven-day windows in the AI usage widget.
 
+## Windows peripheral batteries
+
+Vitals reports Bluetooth batteries only for connected devices. Phones are hidden by default. Set `peripherals_include_phones` to `true` in the Hub configuration to include connected phones. Computers and Hands-Free audio gateways stay hidden. Battery rows expire after ten minutes without a fresh observation.
+
+`peripherals_vendor_hid` enables read-only battery queries for supported Logitech HID++ 2.0, Razer Viper V4 Pro and ROG OMNI receivers. Supported devices report under their own model name. Vitals uses shared handles and polls at most once a minute. A sleeping device or busy receiver may temporarily disappear. The Razer Mouse Dock V2 Pro and BlackShark V2 Pro (2023) receiver are outside this query allowlist.
+
 ## macOS keyboard control (advanced, opt-in)
 
 Deck keyboard control starts **off** on each Mac. The bundled desktop settings require local consent to enable it, and the tray can turn it off directly. For a standalone agent, use the [local consent command](mac_agent/README.md#macos-键盘控制高级功能需主动开启). The switch controls Deck shortcuts, presets and text snippets. Opening URLs, keeping the Mac awake and copying to the clipboard work independently.
