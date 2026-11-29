@@ -18,6 +18,21 @@ const actionGroups = [
   ['系统与自动化', ['power', 'focus', 'webhook']],
 ];
 const platformNames = { windows: 'Windows', macos: 'macOS' };
+const keyNames = { left: '←', right: '→', up: '↑', down: '↓', escape: 'Esc', space: 'Space', tab: 'Tab', enter: 'Enter',
+  backspace: 'Backspace', delete: 'Delete', home: 'Home', end: 'End', pageup: 'PgUp', pagedown: 'PgDn' };
+const macModifiers = [['ctrl', '⌃'], ['alt', '⌥'], ['shift', '⇧'], ['cmd', '⌘']];
+const winModifiers = [['ctrl', 'Ctrl'], ['alt', 'Alt'], ['shift', 'Shift'], ['win', 'Win']];
+
+/** "ctrl+up" → "⌃↑" on macOS, "ctrl+win+left" → "Ctrl+Win+←" on Windows. */
+export function formatShortcut(shortcut, platform) {
+  if (typeof shortcut !== 'string' || !shortcut) return '';
+  const parts = shortcut.toLowerCase().split('+');
+  const key = parts.at(-1);
+  const keyLabel = keyNames[key] ?? key.toUpperCase();
+  const order = platform === 'macos' ? macModifiers : winModifiers;
+  const mods = order.filter(([name]) => parts.slice(0, -1).includes(name)).map(([, label]) => label);
+  return platform === 'macos' ? `${mods.join('')}${keyLabel}` : [...mods, keyLabel].join('+');
+}
 const isWebUrl = (value) => {
   try { return ['http:', 'https:'].includes(new URL(value).protocol); } catch { return false; }
 };
@@ -62,8 +77,11 @@ function Params({ fields, value, set, catalog, audio, platform }) {
     const selectedGroup = current >= 0 && byPlatform
       ? groups.find((key) => choices[current].platforms?.includes(key)) : null;
     const selectedValue = current < 0 ? '' : selectedGroup ? `${selectedGroup}:${current}` : String(current);
-    const option = (item, index, group) => <option key={`${group ?? ''}:${index}`}
-      value={group ? `${group}:${index}` : index}>{item.label}</option>;
+    const option = (item, index, group) => {
+      const keys = group ? formatShortcut(item.shortcuts?.[group], group) : '';
+      return <option key={`${group ?? ''}:${index}`} value={group ? `${group}:${index}` : index}>
+        {keys ? `${item.label} · ${keys}` : item.label}</option>;
+    };
     if (field.type === 'url') {
       const invalid = actual !== '' && !isWebUrl(actual);
       return <label key={field.id} className="deck-field"><span>{name(field.name)}</span>

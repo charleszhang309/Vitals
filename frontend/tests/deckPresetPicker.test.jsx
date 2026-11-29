@@ -6,6 +6,8 @@ import { setLocale } from '../src/i18n/messages.js';
 const presetField = { id: 'preset', name: '预设', type: 'select', options: [
   { value: 'show_desktop', label: '显示桌面', platforms: ['windows', 'macos'] },
   { value: 'mission_control', label: '调度中心', platforms: ['windows', 'macos'] },
+  { value: 'desktop_left', label: '左侧桌面', platforms: ['windows', 'macos'],
+    shortcuts: { windows: 'ctrl+win+left', macos: 'ctrl+left' } },
   { value: 'task_manager', label: '任务管理器', platforms: ['windows'] },
   { value: 'spotlight', label: '聚焦搜索', platforms: ['macos'] },
 ] };
@@ -22,6 +24,13 @@ function presetSelect(platform, preset, set = vi.fn()) {
 }
 
 describe('Deck preset picker', () => {
+  it('labels each option with that OS shortcut', () => {
+    const select = presetSelect('macos', 'desktop_left');
+    const labels = [...select.querySelectorAll('optgroup')].map((group) =>
+      [...group.querySelectorAll('option')].find((option) => option.textContent.startsWith('Desktop Left'))?.textContent);
+    expect(labels).toEqual([expect.stringMatching(/ · ⌃←$/), expect.stringMatching(/ · Ctrl\+Win\+←$/)]);
+  });
+
   it('shows a shared preset in the target OS group, listed first', () => {
     const select = presetSelect('macos', 'show_desktop');
     const groups = [...select.querySelectorAll('optgroup')].map((group) => group.label);
