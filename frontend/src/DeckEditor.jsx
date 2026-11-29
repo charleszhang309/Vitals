@@ -5,8 +5,8 @@ import { httpUrl, request } from './api.js';
 import { getLocale, t } from './i18n/messages.js';
 import { CUSTOM_ICON_RE, DECK_ICON_KEYS, DECK_ICONS } from './deckIcons.js';
 import { fitsDeckGrid, grids } from './deckLayout.js';
-import { liveLabels } from './deckTiles.jsx';
-import { AppPicker, APP_ICON_RE, appIconUrl, usePeripherals, useTargetList } from './deckApps.jsx';
+import { liveLabels, presetLabels } from './deckTiles.jsx';
+import { AppPicker, appIconUrl, usePeripherals, useTargetList } from './deckApps.jsx';
 import { supports } from './controlDevice.js';
 
 export { liveLabels };
@@ -103,7 +103,7 @@ function Params({ fields, value, set, catalog, audio, platform, lists, target, o
       if (field.id === 'direction' && 'device_id' in values) delete values.device_id;
       set(values);
     };
-    const choices = field.options?.map((item) => ({ ...item, label: name(item.label) }))
+    const choices = field.options?.map((item) => ({ ...item, label: field.id === 'preset' && presetLabels[item.value] ? t(presetLabels[item.value]) : name(item.label) }))
       ?? field.choices?.map((item) => ({ value: item, label: String(item) }))
       ?? options(catalog, field.type, value, audio, lists);
     const current = choices?.findIndex((item) => Object.is(item.value, actual));
@@ -364,7 +364,7 @@ export function TileEditor({ tile, set, onClose, onRemove, scenes, scene, ensure
       </div>}
       <ActionFields action={step.action} catalog={catalog} audio={audio} platform={platform} target={target}
         set={(action) => setStep(index, { ...step, action })} onApp={Object.assign((app) => set({
-          ...tile, title: tile.title || app.name, icon: tile.icon && !APP_ICON_RE.test(tile.icon) ? tile.icon : `app:${app.id}`,
+          ...tile, title: tile.title || app.name, icon: CUSTOM_ICON_RE.test(tile.icon ?? '') ? tile.icon : `app:${app.id}`,
           steps: tile.steps.map((item, i) => i === index ? { ...item, action: { id: 'app', params: { app_id: app.id } } } : item),
         }), { label: tile.title || null })} />
       {(tile.steps.length > 1 || step.delay_ms > 0) && <label className="deck-field"><span>{t('步骤前延迟（毫秒）')}</span>

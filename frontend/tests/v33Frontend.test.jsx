@@ -58,6 +58,7 @@ describe('live readouts', () => {
       { id: 'deepseek', name: 'DeepSeek', available: true, today_tokens: 900 },
     ] };
     expect(aiReading(ai, 'auto')).toMatchObject({ name: 'Codex', window: 'seven_day', percent: 70 });
+    expect(liveReadings('ai', { ai, source: 'claude' })).toMatchObject({ name: 'Claude Code', load: 40 });
     expect(aiReading(ai, 'claude')).toMatchObject({ name: 'Claude Code', window: 'five_hour', percent: 40 });
     expect(aiReading(ai, 'deepseek')).toMatchObject({ name: 'DeepSeek', percent: null, tokens: 900 });
     expect(aiReading(ai, 'openai')).toBe(null);

@@ -10,6 +10,8 @@ export const liveLabels = { cpu: 'CPU 负载与温度', gpu: 'GPU 负载与温�
   peripherals: '外设电量', focus: '专注计时', ai: 'AI 余量' };
 const liveTitles = { cpu: 'CPU', gpu: 'GPU', memory: '内存', network: '网络', system: '系统概览', peripherals: '外设电量',
   focus: '专注计时', ai: 'AI 余量' };
+/** 「截图」 already means Screen Peek in the UI, so the keystroke screenshot preset gets its own name. */
+export const presetLabels = { region_screenshot: '区域截图' };
 const folderNames = { desktop: '桌面', downloads: '下载', documents: '文稿', pictures: '图片', music: '音乐', videos: '视频', home: '个人文件夹' };
 const peripheralIcons = { mouse: 'mouse', keyboard: 'keyboard', headset: 'headphones', earbuds: 'headphones', controller: 'gamepad' };
 
@@ -44,6 +46,7 @@ export function labelFor(tile, layout, catalog) {
     return pluginLabel(plugin?.actions.find((item) => item.id === action.params.action_id)?.name, '插件动作');
   }
   if (action?.id === 'preset') {
+    if (presetLabels[action.params.preset]) return t(presetLabels[action.params.preset]);
     const labels = catalog?.actions.find((item) => item.id === 'preset')?.parameters[0]?.options;
     return t(labels?.find((item) => item.value === action.params.preset)?.label ?? '桌面预设');
   }
@@ -165,7 +168,7 @@ export function liveReadings(kind, { sample, focus, ai, peripherals, source }) {
   if (kind === 'ai') {
     const provider = aiReading(ai, source);
     const percent = clamp(finite(provider?.percent));
-    return { load: percent, tone: reserve(percent), badge: provider?.name ?? null, tokens: provider?.tokens ?? null,
+    return { load: percent, tone: reserve(percent), name: provider?.name ?? null, tokens: provider?.tokens ?? null,
       hint: provider?.window ? t(provider.window === 'seven_day' ? '7 天窗口' : '5 小时窗口')
         : provider?.tokens != null ? t('今日 {p1}', { p1: compactTokens(provider.tokens) }) : null };
   }
