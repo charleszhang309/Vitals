@@ -8,6 +8,9 @@ Pillow>=12.2,<13
 PyYAML>=6.0.2,<7
 tzdata>=2025.2
 winrt-Windows.Media.Control>=3.2; sys_platform == "win32"
+winrt-Windows.Devices.Bluetooth>=3.2; sys_platform == "win32"
+winrt-Windows.Devices.Bluetooth.GenericAttributeProfile>=3.2; sys_platform == "win32"
+winrt-Windows.Devices.Enumeration>=3.2; sys_platform == "win32"
 winrt-Windows.Storage.Streams>=3.2; sys_platform == "win32"
 pycaw>=20260927; sys_platform == "win32"
 caldav>=3.3,<4

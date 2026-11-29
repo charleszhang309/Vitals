@@ -32,8 +32,9 @@ from .backup import Backups, backup_router
 from .calendar_service import CalendarService, calendar_router
 from .config import ConfigModel, MIB, ROOT, SamplingMode, Settings, load_settings, update_settings_file
 from .deck import DeckStore, deck_router
+from .host_features import HostFeatures
+from .native_inventory import NativeInventory, inventory_router
 from .native_control import native_control_router
-from .native_inventory import inventory_router
 from .deck_actions import DeckActions
 from .deck_plugin_manager import DeckPluginManager, deck_plugin_router
 from .deck_icons import deck_icons_router
@@ -288,7 +289,9 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
     deck = DeckStore(store.connect)
     plugin_path = (config_path.parent if config_path else ROOT) / "plugins"
     plugins = DeckPluginRegistry(plugin_path, settings.deck.enabled_plugins)
-    deck_actions = DeckActions(settings, config_path, identity["platform"], agents, power, media, plugins)
+    inventory = NativeInventory(identity["platform"], agents, vendor_hid=settings.peripherals_vendor_hid)
+    features = HostFeatures(identity, inventory)
+    deck_actions = DeckActions(settings, config_path, identity["platform"], agents, power, media, plugins, inventory)
     plugin_manager = DeckPluginManager(plugins, data_dir, ROOT / "plugins", store.connect)
 
     def initialize_data():
@@ -315,6 +318,8 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
                 app.state.external_client = external_client
                 app.state.media_client = media_client
                 workers = [
+                    asyncio.create_task(features.run(), name="host-capabilities"),
+                    asyncio.create_task(inventory.poll_peripherals(), name="peripherals"),
                     asyncio.create_task(monitor.run(lhm_client, lambda: power.latest), name="metrics"),
                     asyncio.create_task(periodic("电源计划查询", 15, power.active_power), name="power"),
                     asyncio.create_task(periodic("中转站清理", 3600, store.cleanup), name="cleanup"),
@@ -352,7 +357,10 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
     app.include_router(screenshot_router(agents, agent_auth, identity["platform"]))
     app.include_router(scratchpad_router(store, settings.upload_limit_mib * MIB))
     app.include_router(wallpaper_router(data_dir, wallpaper_lock))
-    app.include_router(backup_router(backups, identity))
+    app.include_router(backup_router(backups))
+    app.add_api_route("/api/system/info", features.info, methods=["GET"], tags=["system"])
+    app.include_router(inventory_router(inventory, agent_auth))
+    app.include_router(native_control_router(deck_actions))
     app.include_router(updates_router(identity["platform"], static_dir / "index.html"))
     app.include_router(health_router(health))
     app.include_router(weather_router(weather))
@@ -365,8 +373,6 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
     app.include_router(usage_router(AiUsage(usage_ledger, settings.ai_usage, health.zone)))
     app.include_router(media_router(media, LyricsCache(store), agents))
     app.include_router(deck_router(deck, deck_actions))
-    app.include_router(native_control_router(deck_actions))
-    app.include_router(inventory_router(None, agent_auth))
     app.include_router(deck_icons_router(data_dir))
     app.include_router(deck_plugin_router(
         plugin_manager, lambda request: direct_setup_request(request.scope, request.headers, http_origin),

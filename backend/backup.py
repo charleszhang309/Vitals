@@ -293,16 +293,8 @@ class BodyTooLarge(MultiPartException):
     pass
 
 
-def backup_router(backups, identity):
+def backup_router(backups):
     router = APIRouter(prefix="/api/system", tags=["system"])
-
-    @router.get("/info")
-    def info():
-        info = {**identity, "capabilities": [], "dnd": None}
-        if identity["platform"] == "macos":
-            from mac_agent import keyboard_policy, screenshot
-            info["permissions"] = {**keyboard_policy.status(), "screen_recording": screenshot.screen_recording_allowed()}
-        return info
 
     @router.get("/backup")
     def export():

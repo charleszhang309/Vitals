@@ -254,7 +254,7 @@ class DeckWebhook(ConfigModel):
 
 
 class DeckFolder(ConfigModel):
-    id: str = Field(pattern=r"^[a-z0-9_-]{1,48}$")
+    id: str = Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,47}$")
     name: str = Field(min_length=1, max_length=64)
     path: str = Field(min_length=1, max_length=1024)
 
