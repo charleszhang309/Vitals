@@ -443,7 +443,8 @@ function ControlPage({ hub, devices, device, loadingDevices, offlineNotice, onDe
       <div className="panel-header"><h2 id="mixer-heading">{t('分应用音量')}</h2></div>
       <AppMixer target="hub" />
     </section>}
-    <PeripheralsPanel key={device?.device_id ?? 'hub'} target={device ?? hub} />
+    {/* Distinct key prefix: sharing RemoteControl's key duplicated sibling keys and stacked stale copies. */}
+    <PeripheralsPanel key={`peripherals:${device?.device_id ?? 'hub'}`} target={device ?? hub} />
   </>;
 }
 
