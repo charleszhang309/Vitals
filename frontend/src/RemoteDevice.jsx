@@ -14,8 +14,9 @@ const compactPicker = '(max-width: 640px)';
 const permissionLabels = { screen_recording: '屏幕录制' };
 
 /** macOS privacy permissions the agent reports (keyboard control lives in the Mac's desktop settings and the Deck notice). */
+/** Mac permission rows, shown only when a reported permission still needs granting. */
 export function MacPermissions({ device }) {
-  const permissions = reportedPermissions(device);
+  const permissions = reportedPermissions(device).filter(([, granted]) => !granted);
   if (!permissions.length) return null;
   return <div className="remote-permissions" role="group" aria-label={t('系统权限')}>
     <DetailValues items={permissions.map(([key, granted]) => [t(permissionLabels[key]), <span key={key}

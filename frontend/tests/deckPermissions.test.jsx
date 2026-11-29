@@ -80,7 +80,7 @@ describe('Deck keyboard permission status', () => {
 });
 
 describe('Control page permission rows', () => {
-  it('shows only screen recording and hides unknown values; keyboard control is not listed here', () => {
+  it('shows only a missing screen recording grant; granted, unknown and keyboard values stay hidden', () => {
     const view = render(<MacPermissions device={mac({ post_event: false, keyboard_control_enabled: false })} />);
     expect(screen.queryByRole('group', { name: 'System permissions' })).toBeNull();
     view.rerender(<MacPermissions device={mac({ post_event: true, screen_recording: false })} />);
@@ -88,6 +88,8 @@ describe('Control page permission rows', () => {
     expect(screen.getByText('Not allowed')).toBeTruthy();
     expect(screen.queryByText('Keystroke permission')).toBeNull();
     view.rerender(<MacPermissions device={mac(undefined)} />);
+    expect(screen.queryByRole('group', { name: 'System permissions' })).toBeNull();
+    view.rerender(<MacPermissions device={mac({ post_event: true, screen_recording: true })} />);
     expect(screen.queryByRole('group', { name: 'System permissions' })).toBeNull();
   });
 });
