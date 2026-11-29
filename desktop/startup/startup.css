@@ -50,3 +50,8 @@ h2 { margin: 0 0 .35rem; font-size: 1.2rem; }
 .keyboard + .keyboard { margin-top: 1.25rem; }
 .keyboard-note code { font-size: .8rem; padding: .1rem .3rem; border-radius: 6px; background: color-mix(in srgb, CanvasText 8%, Canvas); overflow-wrap: anywhere; }
 #sc-request[hidden], #screen[hidden] { display: none; }
+.keyboard-regrant { margin: 0 0 1rem; padding: .85rem 1rem; border-radius: 12px; border: 1px solid color-mix(in srgb, #0065d1 40%, Canvas);
+  background: color-mix(in srgb, #0065d1 9%, Canvas); }
+.keyboard-regrant[hidden] { display: none; }
+.keyboard-regrant strong { display: block; margin-bottom: .4rem; }
+.keyboard-regrant ol { margin: 0; padding-left: 1.2rem; line-height: 1.55; }

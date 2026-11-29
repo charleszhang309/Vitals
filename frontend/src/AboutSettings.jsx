@@ -80,21 +80,34 @@ export function useReleaseUpdates(enabled) {
 
 export function AboutSettings({ updates, enabled, onToggle }) {
   const [identity, setIdentity] = useState(null);
+  const [local, setLocal] = useState(null);
+  useEffect(() => {
+    const invoke = window.__TAURI__?.core?.invoke;
+    if (typeof invoke !== 'function') return undefined;
+    let active = true;
+    // Desktop shells report their own version, so a remote-client Mac doesn't show the Windows hub's.
+    invoke('app_info').then((info) => { if (active && info?.version) setLocal(info); }).catch(() => {});
+    return () => { active = false; };
+  }, []);
   useEffect(() => {
     const controller = new AbortController();
     request('/api/system/version', { signal: controller.signal }).then(setIdentity).catch(() => {});
     return () => controller.abort();
   }, []);
   const { result, busy, error, check } = updates;
-  const currentVersion = identity?.version || frontendVersion;
+  const shown = local ?? identity;
+  const currentVersion = shown?.version || frontendVersion;
   const release = result?.current_version === currentVersion ? result : null;
-  const platform = { windows: 'Windows', macos: 'macOS', linux: 'Linux' }[identity?.platform];
+  const platformNames = { windows: 'Windows', macos: 'macOS', linux: 'Linux' };
+  const platform = platformNames[shown?.platform];
+  const hubDiffers = local && identity && (identity.version !== local.version || identity.platform !== local.platform);
 
   return <div className="settings-fields about-settings">
     <div className="about-app">
       <img src={httpUrl('/icon-192.png').href} alt="" width="54" height="54" />
       <div><h3>Vitals</h3>
-        <p className="muted">v{currentVersion}{platform ? ` · ${platform}` : ''}{identity?.desktop ? t(' · 桌面版') : ''}</p>
+        <p className="muted">v{currentVersion}{platform ? ` · ${platform}` : ''}{shown?.desktop ? t(' · 桌面版') : ''}</p>
+        {hubDiffers && <p className="muted">{t('已连接主机：v{p1} · {p2}', { p1: identity.version, p2: platformNames[identity.platform] ?? identity.platform })}</p>}
       </div>
     </div>
     <a className="button about-repository" href={REPOSITORY} target="_blank" rel="noopener noreferrer">

@@ -25,6 +25,10 @@ if (chinese) {
   remote.setAttribute('aria-label', '远程主机连接');
   const keyboardLabels = {
     'keyboard-heading': 'Deck 键盘控制',
+    'kb-regrant-title': 'Vitals 已更新，需要在 macOS 中重新授权',
+    'kb-regrant-1': '打开「系统设置」，进入「隐私与安全性」。',
+    'kb-regrant-2': '在「录屏与系统录音」和「System & App Protection Override」中选中 Vitals，点「−」删除。',
+    'kb-regrant-3': '点「+」重新添加「应用程序」中的 Vitals 并打开，然后退出并重新打开 Vitals。',
     'keyboard-summary': '允许主机上的 Vitals Deck 在这台 Mac 上按键：Spotlight、显示桌面、自定义快捷键和文本。',
     'kb-switch-label': '这台 Mac',
     'kb-permission-label': 'macOS 权限',
@@ -149,6 +153,7 @@ const keyboard = {
   switchState: document.getElementById('kb-switch'),
   permission: document.getElementById('kb-permission'),
   warning: document.getElementById('kb-warning'),
+  regrant: document.getElementById('kb-regrant'),
   consent: document.getElementById('kb-consent'),
   steps: document.getElementById('kb-steps'),
   feedback: document.getElementById('kb-feedback'),
@@ -175,6 +180,7 @@ function renderKeyboard() {
   keyboard.permission.textContent = allowed ? keyboardText.allowed : keyboardText.denied;
   keyboard.permission.dataset.state = allowed ? 'on' : 'off';
   // While off, the risk warning and consent gate the switch; once on, only setup and revoke guidance remain.
+  keyboard.regrant.hidden = keyboardStatus.regrant_hint !== true;
   keyboard.warning.hidden = enabled;
   // Keep the action next to what it depends on: under the consent box while off, under the status once on.
   if (enabled) keyboard.section.insertBefore(keyboard.toggle, keyboard.revoke);

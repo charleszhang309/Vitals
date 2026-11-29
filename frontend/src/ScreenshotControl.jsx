@@ -1,7 +1,7 @@
 import { t } from './i18n/messages.js';
 import { useId, useImperativeHandle, useLayoutEffect, useRef, useState } from 'react';
 import { AnimatePresence } from 'framer-motion';
-import { RefreshCw, ScanLine } from 'lucide-react';
+import { RefreshCw, ScanLine, ZoomIn, ZoomOut } from 'lucide-react';
 import { request } from './api.js';
 import { Button, IconButton, Modal } from './ui.jsx';
 import './ScreenshotControl.css';
@@ -12,6 +12,7 @@ export default function ScreenshotControl({ deviceId, deviceName, disabled = fal
   const objectUrl = useRef(null);
   const [open, setOpen] = useState(false);
   const [view, setView] = useState({ loading: true });
+  const [zoomed, setZoomed] = useState(false);
 
   useLayoutEffect(() => () => {
     captureRequest.current?.abort();
@@ -63,13 +64,17 @@ export default function ScreenshotControl({ deviceId, deviceName, disabled = fal
     </Button>}
     <AnimatePresence>
       {open && <Modal id={id} className="detail-dialog screenshot-dialog" title={deviceName ? t('{p1} 截图', { p1: deviceName }) : t('主屏截图')}
-        onClose={close} headerActions={<IconButton label={t('重新截图')} disabled={disabled || view.loading} onClick={capture}>
-          <RefreshCw size={17} aria-hidden="true" />
-        </IconButton>}>
-        <div className="screenshot-preview" aria-busy={Boolean(view.loading)}>
+        onClose={close} headerActions={<>
+          {view.url && <IconButton label={t(zoomed ? '适应窗口' : '查看原始大小')} aria-pressed={zoomed} onClick={() => setZoomed(!zoomed)}>
+            {zoomed ? <ZoomOut size={17} aria-hidden="true" /> : <ZoomIn size={17} aria-hidden="true" />}
+          </IconButton>}
+          <IconButton label={t('重新截图')} disabled={disabled || view.loading} onClick={capture}>
+            <RefreshCw size={17} aria-hidden="true" />
+          </IconButton></>}>
+        <div className="screenshot-preview" aria-busy={Boolean(view.loading)} data-zoomed={zoomed || undefined}>
           {view.loading && <p className="muted" role="status">{t('正在截取主屏…')}</p>}
           {view.error && <p className="feedback error" role="alert">{view.error}</p>}
-          {view.url && <img src={view.url} decoding="async" alt={deviceName ? t('{p1} 的主屏截图', { p1: deviceName }) : t('本机主屏截图')} />}
+          {view.url && <img src={view.url} decoding="async" onClick={() => setZoomed(!zoomed)} alt={deviceName ? t('{p1} 的主屏截图', { p1: deviceName }) : t('本机主屏截图')} />}
         </div>
       </Modal>}
     </AnimatePresence>

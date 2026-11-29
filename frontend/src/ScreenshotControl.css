@@ -25,3 +25,15 @@
   object-fit: contain;
   border-radius: 12px;
 }
+
+/* v3.3: actual-size view; the preview scrolls inside the dialog instead of the dialog widening */
+.screenshot-preview img { cursor: zoom-in; }
+.screenshot-preview[data-zoomed] {
+  display: block;
+  max-height: min(75dvh, calc(100dvh - 140px));
+  overflow: auto;
+  overscroll-behavior: contain;
+  border-radius: 12px;
+  text-align: start;
+}
+.screenshot-preview[data-zoomed] img { max-width: none; max-height: none; cursor: zoom-out; border-radius: 0; }

@@ -80,20 +80,13 @@ describe('Deck keyboard permission status', () => {
 });
 
 describe('Control page permission rows', () => {
-  it('shows reported values, hides unknown rows and gives the hint only when keyboard control is denied', () => {
-    const view = render(<MacPermissions device={mac({ post_event: false })} />);
-    expect(screen.getByText('Keystroke permission')).toBeTruthy();
-    expect(screen.getByText('Not allowed')).toBeTruthy();
-    expect(screen.queryByText('Screen recording')).toBeNull();
-    expect(screen.getByText(/desktop settings for the permission steps/)).toBeTruthy();
+  it('shows only screen recording and hides unknown values; keyboard control is not listed here', () => {
+    const view = render(<MacPermissions device={mac({ post_event: false, keyboard_control_enabled: false })} />);
+    expect(screen.queryByRole('group', { name: 'System permissions' })).toBeNull();
     view.rerender(<MacPermissions device={mac({ post_event: true, screen_recording: false })} />);
-    expect(screen.getByText('Allowed')).toBeTruthy();
     expect(screen.getByText('Screen recording')).toBeTruthy();
-    expect(screen.queryByText(/permission steps/)).toBeNull();
-    view.rerender(<MacPermissions device={mac({ keyboard_control_enabled: false, post_event: true })} />);
-    expect(screen.getByText('Deck keyboard control')).toBeTruthy();
-    expect(screen.getByText('Off')).toBeTruthy();
-    expect(screen.getByText(/turn on "Deck Keyboard Control" in the Vitals menu/)).toBeTruthy();
+    expect(screen.getByText('Not allowed')).toBeTruthy();
+    expect(screen.queryByText('Keystroke permission')).toBeNull();
     view.rerender(<MacPermissions device={mac(undefined)} />);
     expect(screen.queryByRole('group', { name: 'System permissions' })).toBeNull();
   });

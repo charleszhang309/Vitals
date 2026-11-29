@@ -229,6 +229,30 @@ Rules:
 - **Device permission status:** a macOS agent reports `snapshot.permissions.keyboard_control_enabled` (the Mac-local opt-in switch) and `post_event` (the macOS grant). `keyboardBlockReason()` returns `disabled` before `permission`, and the notice and tooltip name the matching fix. The opt-in itself lives only in the bundled desktop settings window (`desktop/startup/settings.html`), because its IPC is unavailable to network pages. While the switch is off, that window shows an amber risk card and requires a consent checkbox before "Turn on" is enabled; once on, it shows setup steps (until macOS allows it) and revoke guidance. Only an explicit `false` counts as blocked, and a missing value means unknown, which never blocks. Keys whose steps include `hotkey`, `preset` or `text` then show a warm dot (`data-tone="warm"`) at the `.deck-key-led` position, plus the server's message as a tooltip. They stay pressable, and a 409 still lands in `.deck-toast`. One plain `.feedback` notice under the toolbar names the host; it is hidden in Zen mode and disappears once the heartbeat reports `true`. Don't add a new accent, a banner, or `.surface`.
 - The tile editor is a bottom sheet below 1024px and a right-hand panel at wider widths. A fixed scrim softens the background, unselected keys dim to 50%, and the selected key gets the blue focus ring. Actions are grouped (Common / Desktop & Windows / Audio & Media / System & Automation / plugins). Platform-specific presets group by OS (the target's OS first), each option labeled with that OS's keys from the catalog `shortcuts` (macOS symbols such as `⌃↑`, Windows `Ctrl+Win+←`), and warn when the target doesn't support them. URL fields validate `http(s)`. Horizontal board swipes over 60px switch scenes without firing a key.
 
+### Host capabilities (v3.3)
+
+Features that depend on a host are shown only where that host supports them. `controlDevice.js` provides the helpers:
+- `supports(target, capability)` treats an unknown capability list (an older hub or agent) as supported, so existing features never disappear. The tile editor uses it: unsupported actions stay listed but disabled with "(not on this device)", and an already-saved action shows a warning instead of being dropped.
+- `reports(target, capability)` needs the capability to be listed explicitly. Use it for UI that exists only on v3.3+ hosts: the Peripherals panel, the Touch Strip Brightness module, App Mixer entry points, and per-app volume on the Control page.
+- `targetState(target)` reads `appearance` and `dnd` from the hub's `/api/system/info` or an agent snapshot. Appearance and DND toggle keys light up from it.
+- The hub object carries `capabilities`, `permissions`, `appearance` and `dnd`, so a Mac hub gets the same keyboard-control notice as a Mac agent.
+
+### Deck v3.3 additions
+
+- **Launch App:** the `app` field opens `AppPicker` (`deckApps.jsx`), a searchable grid of the target's installed apps with native icons and a green running dot. Picking an app fills the app id, an empty title and the icon `app:<id>`. Keycaps render `app:<id>` as the native icon at 46% of `--unit` (52% on wide keys), with a soft drop shadow and no tint.
+- **Live tiles:** Memory (percent, bar, used/total), Network (↓ as the value, ↑ as the hint), Peripherals (lowest battery or a chosen device; the AirPods case is excluded from "lowest"; tones red <15%, amber <25%; a ⚡ chip while charging; L/R/Case as the hint), and AI quota with a provider picker (`live_source`) and a neutral provider badge chip. "Auto" prefers the first provider with a quota window, then shows today's tokens.
+- System Overview widens to 2×1 automatically when the slot to the right is free. On 1×1 it uses smaller values (12% of `--unit`) so readings never clip.
+- **Touch Strip:** a fourth Brightness module appears when the target reports `brightness` (four columns above 1100px, two below, one at 440px). An "App Mixer" link in the Speaker label opens the per-app mixer dialog when the target reports `app_audio`.
+- **Action groups:** Common (Launch App first) / Desktop & Windows (presets, Always on Top, Open Folder) / Display & Appearance (Brightness, Light/Dark, DND) / Audio & Media (incl. per-app volume and mute) / System & Automation.
+
+### Peripherals, App Mixer, screenshots
+
+- `Peripherals.jsx`: rows sort lowest first, with a kind icon on a tinted 32px tile, the name and kind (or L/R/Case), the percent and a 5px bar. The tone colors the icon tile, the bar, and the percent once it drops below 25%. The Overview card is **opt-in** (`optInCards`), even for saved preferences: 1×1 shows the two lowest in compact rows, 2×1 up to four.
+- `AppMixer.jsx`: one row per session (name · mute · slider · percent). Active sessions come first and inactive names are muted. Drag changes apply optimistically and are coalesced at 160ms. Below 440px the slider wraps to its own line.
+- The screenshot dialog has a zoom toggle (header button or click the image): fit ↔ actual pixels, scrolling inside the preview so the dialog itself never widens.
+- **About:** desktop shells show their own version and platform via `app_info`, plus "Connected hub: vX · OS" when that differs (a remote-client Mac connected to a Windows hub).
+- **Bundled Mac settings:** a blue re-grant card (`#kb-regrant`) above the keyboard status appears when `keyboard_control_status.regrant_hint` is true. It gives the remove-and-re-add steps for both privacy panes.
+
 ### Where styles live
 
 | File | Contents |

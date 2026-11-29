@@ -26,6 +26,14 @@
   <section id="keyboard" class="keyboard" aria-labelledby="keyboard-heading" hidden>
     <h2 id="keyboard-heading">Deck keyboard control</h2>
     <p id="keyboard-summary">Let Vitals Deck on your hub press keys on this Mac: Spotlight, Show Desktop, custom hotkeys and text.</p>
+    <div id="kb-regrant" class="keyboard-regrant" role="status" hidden>
+      <strong id="kb-regrant-title">Vitals was updated: macOS needs you to allow it again</strong>
+      <ol>
+        <li id="kb-regrant-1">Open System Settings, then Privacy &amp; Security.</li>
+        <li id="kb-regrant-2">In Screen &amp; System Audio Recording and in System &amp; App Protection Override, select Vitals and remove it with "−".</li>
+        <li id="kb-regrant-3">Add /Applications/Vitals.app again with "+", allow it, then quit and reopen Vitals.</li>
+      </ol>
+    </div>
     <dl class="keyboard-status">
       <div><dt id="kb-switch-label">On this Mac</dt><dd id="kb-switch" data-state="off">Off</dd></div>
       <div><dt id="kb-permission-label">macOS permission</dt><dd id="kb-permission" data-state="off">Not allowed</dd></div>
