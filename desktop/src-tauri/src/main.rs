@@ -312,6 +312,20 @@ fn desktop_window_action(
 }
 
 #[tauri::command]
+fn app_info(
+    window: WebviewWindow,
+    active: tauri::State<'_, DashboardOrigin>,
+    scope: CommandScope<String>,
+) -> Result<serde_json::Value, &'static str> {
+    require_dashboard(&window, &active, &scope)?;
+    Ok(serde_json::json!({
+        "version": window.app_handle().package_info().version.to_string(),
+        "platform": std::env::consts::OS,
+        "desktop": true,
+    }))
+}
+
+#[tauri::command]
 fn get_desktop_mode(
     window: WebviewWindow,
     active: tauri::State<'_, DashboardOrigin>,
@@ -1189,6 +1203,7 @@ fn main() {
             read_desktop_settings,
             save_desktop_settings,
             desktop_window_action,
+            app_info,
             get_desktop_mode,
             set_desktop_mode,
             restart_desktop_hub,
