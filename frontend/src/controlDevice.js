@@ -5,8 +5,10 @@ export const VIEWED_DEVICE_HEADER = 'X-Vitals-Viewed-Device';
 /**
  * The remote device whose live data is on screen, or `hub` when none is.
  * Deck and the monitor follow their own target; Today counts only when it shows a remote host or media card.
+ * The full-screen clock covers everything, so nothing remote is on screen while it is open.
  */
-export function viewedDevice({ deckOpen, deckDevice, monitorOpen, view, device, defaultDevice, primaryDevice, widgets = {} }) {
+export function viewedDevice({ clockOpen, deckOpen, deckDevice, monitorOpen, view, device, defaultDevice, primaryDevice, widgets = {} }) {
+  if (clockOpen) return HUB_DEVICE_ID;
   if (deckOpen) return deckDevice ?? defaultDevice ?? HUB_DEVICE_ID;
   if (monitorOpen || view === 'control') return device?.device_id ?? HUB_DEVICE_ID;
   if (view === 'today' && primaryDevice && (widgets.host !== false || widgets.media !== false)) return defaultDevice;

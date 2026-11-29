@@ -104,10 +104,11 @@ export default function App() {
     [selectedDevice, defaultDevice, devices, aliases]);
   const onlineDevices = useMemo(() => devices.filter((item) => item.online), [devices]);
   const primaryDevice = devices.find((item) => item.device_id === defaultDevice);
-  const nextViewed = viewedDevice({ deckOpen, deckDevice, monitorOpen, view, device, defaultDevice, primaryDevice, widgets });
+  const nextViewed = viewedDevice({ clockOpen, deckOpen, deckDevice, monitorOpen, view, device, defaultDevice, primaryDevice, widgets });
   useEffect(() => setViewed(nextViewed), [nextViewed]);
   const waitingForPrimary = defaultDevice !== HUB_DEVICE_ID && !agents.data;
-  const telemetry = useTelemetry(true, { activeTelemetry: deckOpen || monitorOpen || view === 'control' });
+  // Live local telemetry only matters while Deck, the monitor or Control are showing this host, not a remote one.
+  const telemetry = useTelemetry(true, { activeTelemetry: !clockOpen && (deckOpen || monitorOpen || view === 'control') && nextViewed === HUB_DEVICE_ID });
   const platform = info.data?.platform ?? telemetry.sample?.platform;
   const reportedName = info.data?.name;
   const hubName = aliases[HUB_DEVICE_ID] ?? (platform === 'macos' ? t('本机 Mac') : platform === 'windows' ? 'Windows' : t('本机'));

@@ -20,6 +20,8 @@ describe('viewed device signal', () => {
     expect(viewedDevice({ view: 'today', defaultDevice: 'mac-1', primaryDevice: mac, widgets: {} })).toBe('mac-1');
     expect(viewedDevice({ view: 'today', defaultDevice: 'mac-1', primaryDevice: mac, widgets: { host: false, media: false } })).toBe('hub');
     expect(viewedDevice({ view: 'scratchpad', device: mac })).toBe('hub');
+    expect(viewedDevice({ clockOpen: true, view: 'control', device: mac })).toBe('hub');
+    expect(viewedDevice({ clockOpen: true, deckOpen: true, deckDevice: 'mac-1' })).toBe('hub');
   });
 
   it('only sends header-safe device IDs', () => {
