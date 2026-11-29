@@ -46,6 +46,19 @@ function usePosition(track, received) {
   return Math.max(0, Math.min(track.duration_seconds ?? Infinity, track.position_seconds + elapsed));
 }
 
+function PlaybackProgress({ track, received, compact = false }) {
+  const position = usePosition(track, received);
+  const duration = track.duration_seconds;
+  const progress = duration > 0 && position != null ? position / duration * 100 : null;
+  const bar = <ProgressBar value={progress} tone="blue" label={t('播放进度')} />;
+  return compact ? <div className="player-card-progress numeric">
+    <span>{clockText(position)}</span>{bar}<span>{clockText(duration)}</span>
+  </div> : <div className="now-progress">
+    {bar}
+    <div className="player-times numeric"><span>{clockText(position)}</span><span>{clockText(duration)}</span></div>
+  </div>;
+}
+
 const emptyPlayback = {
   get desktop_unavailable() { return t('等待 Windows 桌面会话'); },
   get media_unavailable() { return t('Windows 媒体会话暂不可用'); },
@@ -54,12 +67,9 @@ const emptyPlayback = {
 
 function PlayerCard({ media, onOpen, onAction }) {
   const { track } = media;
-  const position = usePosition(track, media.received);
   const [pending, setPending] = useState(false);
   const playing = track?.status === 'playing';
   const toggleAction = track?.actions?.toggle ? 'toggle' : playing ? 'pause' : 'play';
-  const duration = track?.duration_seconds;
-  const progress = duration > 0 ? position / duration * 100 : null;
 
   async function send(operation) {
     if (pending || !track?.actions?.[operation]) return;
@@ -86,11 +96,7 @@ function PlayerCard({ media, onOpen, onAction }) {
         </> : <p className="section-empty">{media.offlineLabel ?? emptyPlayback[media.reason] ?? t('当前未在播放媒体')}</p>}
       </div>
     </div>
-    {track && duration > 0 && <div className="player-card-progress numeric">
-      <span>{clockText(position)}</span>
-      <ProgressBar value={progress} tone="blue" label={t('播放进度')} />
-      <span>{clockText(duration)}</span>
-    </div>}
+    {track?.duration_seconds > 0 && <PlaybackProgress track={track} received={media.received} compact />}
     {track && <div className="player-card-actions" role="group" aria-label={t('快捷播放控制')}>
       <IconButton label={t('上一首')} disabled={pending || !track?.actions?.previous} onClick={() => send('previous')}><PlaybackGlyph kind="previous" /></IconButton>
       <IconButton className="player-card-primary" label={playing ? t('暂停') : t('播放')} disabled={pending || !track?.actions?.[toggleAction]}
@@ -310,13 +316,10 @@ export function NowPlaying({ media, sound, lyricsPreferred, onLyrics, onClose, o
   const lyrics = Number.isFinite(track?.position_seconds) ? foundLyrics : { plain: foundLyrics?.plain };
   const hasLyrics = Boolean(lyrics?.amll_lines?.length || lyrics?.lines?.some((line) => line.text) || lyrics?.plain?.trim());
   const showLyrics = lyricsPreferred && hasLyrics;
-  const position = usePosition(track, media.received);
   const [pending, setPending] = useState(false);
   const [feedback, setFeedback] = useState('');
   const playing = track?.status === 'playing';
   const action = track?.actions?.toggle ? 'toggle' : playing ? 'pause' : 'play';
-  const duration = track?.duration_seconds;
-  const progress = duration > 0 && position != null ? position / duration * 100 : null;
 
   async function send(operation) {
     if (pending || !track?.actions?.[operation]) return;
@@ -357,12 +360,7 @@ export function NowPlaying({ media, sound, lyricsPreferred, onLyrics, onClose, o
             {track?.album && <p className="muted">{track.album}</p>}
           </div>
         </div>
-        {track && <div className="now-progress">
-          <ProgressBar value={progress} tone="blue" label={t('播放进度')} />
-          <div className="player-times numeric">
-            <span>{clockText(position)}</span><span>{clockText(duration)}</span>
-          </div>
-        </div>}
+        {track && <PlaybackProgress track={track} received={media.received} />}
         <div className="now-transport">
           {track && <div className="player-actions">
             <IconButton label={t('上一首')} disabled={pending || !track?.actions?.previous} onClick={() => send('previous')}><PlaybackGlyph kind="previous" /></IconButton>

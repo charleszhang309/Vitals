@@ -69,7 +69,7 @@ export default function ScreenshotControl({ deviceId, deviceName, disabled = fal
         <div className="screenshot-preview" aria-busy={Boolean(view.loading)}>
           {view.loading && <p className="muted" role="status">{t('正在截取主屏…')}</p>}
           {view.error && <p className="feedback error" role="alert">{view.error}</p>}
-          {view.url && <img src={view.url} alt={deviceName ? t('{p1} 的主屏截图', { p1: deviceName }) : t('本机主屏截图')} />}
+          {view.url && <img src={view.url} decoding="async" alt={deviceName ? t('{p1} 的主屏截图', { p1: deviceName }) : t('本机主屏截图')} />}
         </div>
       </Modal>}
     </AnimatePresence>

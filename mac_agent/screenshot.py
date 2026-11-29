@@ -11,9 +11,9 @@ from tempfile import TemporaryDirectory
 from PIL import Image, features
 
 
-MAX_WIDTH = 1440
-MAX_HEIGHT = 4096
-MAX_BYTES = 2 * 1024 * 1024
+MAX_WIDTH = 2560
+MAX_HEIGHT = 8192
+MAX_BYTES = 6 * 1024 * 1024
 SCREEN_RECORDING_HELP = "请给 Vitals 授予录屏权限，然后重启 Vitals。"
 
 
@@ -22,20 +22,20 @@ class ScreenRecordingDenied(RuntimeError):
 
 
 def compress_screen(image):
-    image.thumbnail((MAX_WIDTH, MAX_HEIGHT))
-    # Start from fresh pixel data so the output never carries source metadata.
-    with image.convert("RGB") as rgb, Image.new("RGB", rgb.size) as clean, BytesIO() as target:
-        clean.paste(rgb)
-        if features.check("webp"):
-            clean.save(target, "WEBP", quality=80)
-            if target.tell() <= MAX_BYTES:
-                return "image/webp", target.getvalue()
-        for quality in (82, 65, 48):
-            target.seek(0)
-            target.truncate()
-            clean.save(target, "JPEG", quality=quality, optimize=True)
-            if target.tell() <= MAX_BYTES:
-                return "image/jpeg", target.getvalue()
+    if image.width > MAX_WIDTH:
+        image.thumbnail((MAX_WIDTH, image.height), resample=Image.Resampling.LANCZOS)
+    if image.height > MAX_HEIGHT:
+        raise RuntimeError("截图格式或尺寸无效")
+    use_webp = features.check("webp")
+    fmt = "WEBP" if use_webp else "JPEG"
+    options = {"method": 6} if use_webp else {"optimize": True}
+    with image.convert("RGB") as clean:
+        clean.info.clear()
+        for quality in (88, 72, 54, 38):
+            with BytesIO() as target:
+                clean.save(target, fmt, quality=quality, **options)
+                if target.tell() <= MAX_BYTES:
+                    return f"image/{fmt.lower()}", target.getvalue()
     raise RuntimeError("截图超过大小限制")
 
 
@@ -79,9 +79,9 @@ def capture_mac():
     if not screen_recording_allowed():
         raise ScreenRecordingDenied(SCREEN_RECORDING_HELP)
     with TemporaryDirectory(prefix="vitals-screenshot-") as directory:
-        path = Path(directory) / "screen.jpg"
+        path = Path(directory) / "screen.png"
         capture = subprocess.run(
-            ["/usr/sbin/screencapture", "-x", "-m", "-t", "jpg", str(path)],
+            ["/usr/sbin/screencapture", "-x", "-m", "-t", "png", str(path)],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             timeout=5, check=False,
         )
@@ -89,7 +89,7 @@ def capture_mac():
             raise RuntimeError("Mac 当前无法截图，请在设备上登录并解锁桌面。")
         with path.open("rb") as source:
             path.unlink()
-            with Image.open(source, formats=["JPEG"]) as image:
+            with Image.open(source, formats=["PNG"]) as image:
                 return compress_screen(image)
 
 

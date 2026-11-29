@@ -161,7 +161,7 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
   useEffect(() => {
     alive.current = true;
     region.current?.focus({ preventScroll: true });
-    const connection = new AbortController();
+    let pending;
     async function load(next) {
       if (next <= revision.current) return;
       if (draftRef.current) {
@@ -169,14 +169,28 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
         return;
       }
       const device = profileRef.current;
+      if (pending?.device === device) {
+        if (Number.isFinite(next)) pending.required = Math.max(pending.required, next);
+        return;
+      }
+      pending?.controller.abort();
+      const read = { device, controller: new AbortController(), required: -1 };
+      pending = read;
+      const { signal } = read.controller;
       try {
-        const value = await request(profileUrl(device), { signal: connection.signal });
-        if (connection.signal.aborted || device !== profileRef.current) return;
+        const value = await request(profileUrl(device), { signal });
+        if (signal.aborted || device !== profileRef.current) return;
         if (value.revision < revision.current && (value.device ?? null) === savedDevice.current) return;
         if (draftRef.current) setSyncConflict(value.revision > revision.current);
         else { install(value); setMessage((current) => current?.loadError ? null : current); }
+        if (read.required > value.revision) {
+          pending = null;
+          load(read.required);
+        }
       } catch (error) {
-        if (!connection.signal.aborted) setMessage({ text: error.message, error: true, loadError: true });
+        if (!signal.aborted) setMessage({ text: error.message, error: true, loadError: true });
+      } finally {
+        if (pending === read) pending = null;
       }
     }
     loader.current = load;
@@ -193,7 +207,8 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
     return () => {
       alive.current = false;
       sending.current?.abort();
-      connection.abort();
+      pending?.controller.abort();
+      loader.current = null;
       stream.close();
       document.removeEventListener('visibilitychange', refresh);
     };

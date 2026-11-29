@@ -44,7 +44,7 @@ def test_windows_returns_primary_display_with_no_store(monkeypatch):
         assert response.headers["cache-control"] == "no-store"
         with Image.open(BytesIO(response.content)) as image:
             assert image.format in ("WEBP", "JPEG")
-            assert image.size == (1440, 900)
+            assert image.size == (2560, 1600)
 
     asyncio.run(verify())
 

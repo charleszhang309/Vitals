@@ -5,6 +5,7 @@ from uuid import uuid4
 
 import httpx
 import pytest
+from PIL import Image
 
 from mac_agent.agent import process_commands
 from mac_agent import screenshot
@@ -34,7 +35,7 @@ def test_screen_capture_permission_cli_prompts_only_for_the_request(monkeypatch,
     request.assert_called_once_with()
 
 
-def test_native_mac_capture_uses_fixed_primary_display_jpeg_arguments(monkeypatch):
+def test_native_mac_capture_uses_fixed_primary_display_png_arguments(monkeypatch):
     captured = []
 
     def run(args, **options):
@@ -47,8 +48,8 @@ def test_native_mac_capture_uses_fixed_primary_display_jpeg_arguments(monkeypatc
     monkeypatch.setattr("mac_agent.screenshot.subprocess.run", run)
     with pytest.raises(RuntimeError, match="Mac 当前无法截图"):
         capture_mac()
-    assert captured[:-1] == ["/usr/sbin/screencapture", "-x", "-m", "-t", "jpg"]
-    assert Path(captured[-1]).suffix == ".jpg"
+    assert captured[:-1] == ["/usr/sbin/screencapture", "-x", "-m", "-t", "png"]
+    assert Path(captured[-1]).suffix == ".png"
     assert not Path(captured[-1]).exists()
 
 
@@ -96,3 +97,23 @@ def test_screenshot_permission_error_reports_only_the_error_code(tmp_path, monke
         process_commands(client, SimpleNamespace(device_id="macbook"), [command], tmp_path, None, None, None, None)
     assert seen == [route + "/start", route + "/error/permission"]
     assert not (tmp_path / "command-receipts.json").exists()
+
+
+def test_compression_keeps_portrait_pixels_and_retries_only_above_six_mib(monkeypatch):
+    calls = []
+    assert screenshot.MAX_BYTES == 6 * 1024 * 1024
+    monkeypatch.setattr(screenshot.features, "check", lambda codec: codec == "webp")
+
+    def encode(image, stream, codec, **options):
+        assert image.size == (400, 800)
+        assert not image.info
+        calls.append((codec, options))
+        if len(calls) == 1:
+            stream.seek(screenshot.MAX_BYTES)
+        stream.write(b"x")
+
+    monkeypatch.setattr(Image.Image, "save", encode)
+    with Image.new("RGB", (400, 800)) as image:
+        image.info["comment"] = "private"
+        assert screenshot.compress_screen(image) == ("image/webp", b"x")
+    assert calls == [("WEBP", {"quality": q, "method": 6}) for q in (88, 72)]

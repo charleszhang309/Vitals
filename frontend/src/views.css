@@ -43,7 +43,7 @@
 .device-picker-select { border-radius: var(--radius-pill); }
 
 .quick-control-row { gap: var(--space-sm); }
-.quick-control-row .button {
+.quick-control-row > .button {
   min-height: 44px;
   border: 1px solid transparent;
   border-radius: var(--radius-md);
@@ -51,10 +51,10 @@
   font-weight: 650;
   transition: background-color var(--duration-fast) ease, color var(--duration-fast) ease, border-color var(--duration-fast) ease;
 }
-.quick-control-row .button:not(:disabled):is(:hover, :focus-visible) {
+.quick-control-row > .button:not(:disabled):is(:hover, :focus-visible) {
   background: color-mix(in srgb, var(--text) 10%, var(--track));
 }
-:is(.remote-quick-row, .mac-quick-row) .button[aria-pressed="true"] {
+:is(.remote-quick-row, .mac-quick-row) > .button[aria-pressed="true"] {
   border-radius: var(--radius-md);
   color: var(--link);
   border-color: color-mix(in srgb, var(--blue) 28%, transparent);

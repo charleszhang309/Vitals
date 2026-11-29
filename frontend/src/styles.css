@@ -1124,7 +1124,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .monitor-dialog .modal-header { position: sticky; z-index: 2; top: env(safe-area-inset-top, 0px); background: var(--background); }
 .monitor-dialog .page-meta { margin-bottom: 13px; }
 .quick-control-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
-.quick-control-row .button { min-height: 36px; white-space: nowrap; padding-inline: 8px; font-size: 13px; }
+.quick-control-row > .button { min-height: 36px; white-space: nowrap; padding-inline: 8px; font-size: 13px; }
 .quick-control-row .cancel-shutdown:disabled { color: var(--muted); }
 .quick-control-row .cancel-shutdown:not(:disabled) { color: var(--error); background: color-mix(in srgb, var(--error) 11%, transparent); }
 .quick-control-row .cancel-shutdown:not(:disabled):is(:hover, :focus-visible) { background: color-mix(in srgb, var(--error) 19%, transparent); }
@@ -1369,7 +1369,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
   grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 8px;
 }
-.quick-control-row .button {
+.quick-control-row > .button {
   width: 100%;
   min-width: 0;
   padding: 8px 10px;
@@ -1380,7 +1380,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
   font-size: 13px;
   white-space: nowrap;
 }
-.quick-control-row .button:not(:disabled):hover {
+.quick-control-row > .button:not(:disabled):hover {
   background: color-mix(in srgb, var(--text) 10%, var(--track));
 }
 .quick-control-row .shutdown-button {
@@ -1392,12 +1392,12 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 }
 .quick-control-row.remote-quick-row { grid-template-columns: repeat(auto-fit, minmax(115px, 1fr)); }
 .quick-control-row.mac-quick-row { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-:is(.remote-quick-row, .mac-quick-row) .button[aria-pressed="true"] {
+:is(.remote-quick-row, .mac-quick-row) > .button[aria-pressed="true"] {
   border-radius: 999px;
   color: var(--link);
   background: color-mix(in srgb, var(--blue) 20%, var(--track));
 }
-:is(.remote-quick-row, .mac-quick-row) .button[aria-pressed="true"]:not(:disabled):hover {
+:is(.remote-quick-row, .mac-quick-row) > .button[aria-pressed="true"]:not(:disabled):hover {
   background: color-mix(in srgb, var(--blue) 27%, var(--track));
 }
 @media (max-width: 720px) {
@@ -1411,7 +1411,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 :root:lang(en) .quick-control-row:not(.remote-quick-row, .mac-quick-row) {
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 116px), 1fr));
 }
-:root:lang(en) .quick-control-row .button { white-space: normal; }
+:root:lang(en) .quick-control-row > .button { white-space: normal; }
 
 .player-card-progress {
   display: grid;
