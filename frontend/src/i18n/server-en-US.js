@@ -359,6 +359,8 @@ export default {
   "显示器未接受亮度设置": "The display didn't accept the brightness change.",
   "找不到可调节的显示器": "No adjustable display found.",
   "找不到该文件夹": "Folder not found.",
+  "找不到该文件夹或无法访问": "The folder could not be found or accessed.",
+  "无法在 Finder 中打开该文件夹": "Could not open the folder in Finder.",
   "没有可置顶的前台窗口": "No foreground window to pin.",
   "无法更改当前窗口的置顶状态": "Couldn't change the window's Always on Top state.",
   "设备返回的显示器信息无效": "The device returned invalid display data.",
