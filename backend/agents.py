@@ -646,7 +646,7 @@ class AgentRegistry:
                         device.refresh_requested = False
                 if refresh:
                     keepalive_at = loop.time() + KEEPALIVE_SECONDS
-                    yield b": keepalive\n\n"
+                    yield b": viewer\n\n"
                     continue
                 if command is not None:
                     yield f"event: command\ndata: {json.dumps(command, ensure_ascii=False)}\n\n".encode()

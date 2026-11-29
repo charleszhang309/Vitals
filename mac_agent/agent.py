@@ -143,7 +143,7 @@ def command_events(lines, refresh_hint=None):
                     if isinstance(command, dict):
                         yield command
             event, data = None, []
-        elif line == ": keepalive" and refresh_hint is not None:
+        elif line == ": viewer" and refresh_hint is not None:
             refresh_hint.set()
         elif not line.startswith(":"):
             field, separator, value = line.partition(":")

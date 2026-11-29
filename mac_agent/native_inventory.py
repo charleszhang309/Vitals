@@ -6,19 +6,22 @@ from hashlib import sha256
 from io import BytesIO
 from itertools import islice
 import json
+import logging
 import os
 from pathlib import Path
 import plistlib
 import re
+from stat import S_ISDIR
 import subprocess
 import sys
 from threading import Lock
 from xml.parsers.expat import ExpatError
 
 
-from .native import javascript, native
+from .native import NativeCommandError, javascript, native
 
 
+logger = logging.getLogger(__name__)
 MAX_APPS = 500
 MAX_ICON_BYTES = 64 * 1024
 ICON_SIZE = 256
@@ -229,9 +232,8 @@ def launch_app(app_id: str) -> None:
 def open_folder(folder: str, custom_folders: Mapping[str, str | Path] | None = None) -> None:
     if not isinstance(folder, str):
         raise ValueError("找不到该文件夹")
-    if folder in FOLDERS:
-        path = Path.home() / FOLDERS[folder]
-    else:
+    kind = folder if folder in FOLDERS else "custom"
+    if kind == "custom":
         match = CUSTOM_FOLDER_ID.fullmatch(folder)
         configured = custom_folders.get(match[1]) if match and custom_folders else None
         if configured is None:
@@ -239,10 +241,31 @@ def open_folder(folder: str, custom_folders: Mapping[str, str | Path] | None = N
         path = Path(configured)
         if not path.is_absolute():
             raise ValueError("自定义文件夹必须是已存在的绝对目录")
-        path = path.resolve()
-    if not path.is_dir():
-        raise ValueError("文件夹不可用")
+    try:
+        if kind == "custom":
+            path = path.resolve()
+        else:
+            if sys.platform == "darwin" and not os.environ.get("HOME"):
+                import pwd
+
+                home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+            else:
+                home = Path.home()
+            path = home / FOLDERS[kind]
+        if not S_ISDIR(path.stat().st_mode):
+            raise NotADirectoryError
+    except (KeyError, OSError, RuntimeError) as exc:
+        logger.warning("Folder check failed (%s): %s", kind, type(exc).__name__)
+        raise ValueError("找不到该文件夹或无法访问") from None
     try:
         native("/usr/bin/open", str(path))
-    except (OSError, RuntimeError, subprocess.SubprocessError):
-        raise RuntimeError("文件夹不可用") from None
+    except NativeCommandError as exc:
+        # open may echo the target or another local path in its diagnostics.
+        stderr = exc.stderr.replace(str(path), "[folder]")
+        stderr = " ".join("[redacted]" if "/" in line else line for line in stderr.splitlines())
+        logger.warning("Folder open failed (%s): %s, exit code %s, stderr %.500s",
+                       kind, type(exc).__name__, exc.returncode, stderr)
+        raise RuntimeError("无法在 Finder 中打开该文件夹") from None
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        logger.warning("Folder open failed (%s): %s", kind, type(exc).__name__)
+        raise RuntimeError("无法在 Finder 中打开该文件夹") from None

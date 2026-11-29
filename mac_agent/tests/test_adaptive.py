@@ -1,7 +1,11 @@
 import sys
+from queue import Queue
 from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+
+import httpx
+import pytest
 
 from mac_agent import agent, macos, playback
 
@@ -31,6 +35,45 @@ def test_view_hint_restores_full_snapshot_before_waiting_for_next_heartbeat():
     sampler.sample_idle.assert_called_once_with()
     sampler.sample.assert_called_once_with()
     assert publisher.hardware.call_count == 2
+
+
+@pytest.mark.parametrize(("frame", "wake_after"), [(": keepalive", 25), (": viewer", 20), (None, 20)],
+                         ids=["keepalive", "viewer", "disconnect"])
+def test_idle_heartbeat_wakes_at_deadline_or_on_stream_hint(monkeypatch, frame, wake_after):
+    publisher, sampler, listener = Mock(), Mock(), Mock()
+    publisher.live, publisher.interval = False, 25
+    stopped, stream_stopped, hint = Event(), Event(), Event()
+    clock = Mock(return_value=0)
+    monkeypatch.setattr(agent, "monotonic", clock)
+    sample_times = []
+
+    def sample(*_):
+        sample_times.append(clock.return_value)
+        if len(sample_times) == 2:
+            stopped.set()
+
+    def server(_):
+        return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, text=": connected\n\n")
+
+    config = SimpleNamespace(device_id="mac", client=lambda **kwargs: httpx.Client(
+        base_url="https://fixture.test", transport=httpx.MockTransport(server), **kwargs))
+    monkeypatch.setattr(stream_stopped, "wait", lambda _: stream_stopped.set())
+
+    def wait(timeout):
+        if stopped.is_set():
+            return
+        clock.return_value = 20
+        if frame is None:
+            agent.listen_commands(config, stream_stopped, Queue(), hint)
+        else:
+            assert list(agent.command_events([frame, ""], hint)) == []
+        if not hint.is_set():
+            clock.return_value = timeout
+
+    publisher.hardware.side_effect = sample
+    monkeypatch.setattr(hint, "wait", wait)
+    agent.hardware_heartbeats(publisher, sampler, listener, stopped, hint)
+    assert sample_times == [0, wake_after]
 
 
 def test_audio_list_ttl_and_default_change_and_no_player_shortcut(monkeypatch):

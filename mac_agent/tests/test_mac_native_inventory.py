@@ -2,6 +2,9 @@ from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
 import plistlib
+import subprocess
+import sys
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 from PIL import Image
@@ -76,6 +79,7 @@ def test_launch_only_uses_the_installed_bundle_identifier(tmp_path, monkeypatch)
 
 
 def test_open_folder_resolves_mac_movies_and_configured_custom_id(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     movies = tmp_path / "Movies"
     movies.mkdir()
@@ -89,3 +93,57 @@ def test_open_folder_resolves_mac_movies_and_configured_custom_id(tmp_path, monk
         with pytest.raises(ValueError):
             inventory.open_folder(folder)
     assert native.call_count == 2
+
+
+@pytest.mark.parametrize(("folder", "name"), [("desktop", "Desktop"), ("downloads", "Downloads")])
+@pytest.mark.parametrize("with_home", [True, False], ids=["home", "pwd"])
+def test_open_builtin_folder(tmp_path, monkeypatch, folder, name, with_home):
+    path = tmp_path / name
+    path.mkdir()
+    native = Mock()
+    monkeypatch.setattr(inventory, "native", native)
+    if with_home:
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    else:
+        monkeypatch.delenv("HOME", raising=False)
+        monkeypatch.setattr(inventory, "sys", SimpleNamespace(platform="darwin"))
+        monkeypatch.setattr(inventory.os, "getuid", lambda: 123, raising=False)
+        lookup = Mock(return_value=SimpleNamespace(pw_dir=str(tmp_path)))
+        monkeypatch.setitem(sys.modules, "pwd", SimpleNamespace(getpwuid=lookup))
+
+    inventory.open_folder(folder)
+
+    native.assert_called_once_with("/usr/bin/open", str(path))
+    if not with_home:
+        lookup.assert_called_once_with(123)
+
+
+def test_open_missing_folder_reports_directory_check_failure(tmp_path, monkeypatch, caplog):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    native = Mock()
+    monkeypatch.setattr(inventory, "native", native)
+
+    with pytest.raises(ValueError, match="^找不到该文件夹或无法访问$"):
+        inventory.open_folder("desktop")
+
+    native.assert_not_called()
+    assert "desktop" in caplog.text and "FileNotFoundError" in caplog.text
+    assert str(tmp_path) not in caplog.text
+
+
+def test_open_failure_reports_exit_code_and_redacted_stderr(tmp_path, monkeypatch, caplog):
+    folder = tmp_path / "Downloads"
+    folder.mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(subprocess, "run", lambda args, **_: subprocess.CompletedProcess(
+        args, 7, stdout="", stderr=f"  Permission denied for {folder}\n/Users/other/private\n  "))
+
+    with pytest.raises(RuntimeError, match="^无法在 Finder 中打开该文件夹$"):
+        inventory.open_folder("downloads")
+
+    assert "downloads" in caplog.text and "NativeCommandError, exit code 7" in caplog.text
+    assert "Permission denied for [folder]" in caplog.text
+    assert str(tmp_path) not in caplog.text and "/Users/other/private" not in caplog.text

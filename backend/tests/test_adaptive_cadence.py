@@ -81,7 +81,7 @@ def test_remote_view_wakes_existing_idle_stream_and_deadline_matches_negotiated_
                 waiting = asyncio.create_task(anext(stream))
                 await asyncio.sleep(0)
                 await asyncio.to_thread(registry.list, viewed_target="mac")
-                assert await asyncio.wait_for(waiting, timeout=1) == b": keepalive\n\n"
+                assert await asyncio.wait_for(waiting, timeout=1) == b": viewer\n\n"
                 registry.heartbeat("mac", hb, cadence_headers=headers)
                 assert headers["X-Vitals-Sample-Interval"] == "3"
                 clock.return_value += 9

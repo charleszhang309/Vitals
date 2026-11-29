@@ -4,21 +4,24 @@ from datetime import datetime, timezone
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
+import subprocess
 from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import UUID
 
 from fastapi import FastAPI, HTTPException
+from fastapi.testclient import TestClient
 import httpx
 from PIL import Image
 import pytest
 
-from backend.agents import AgentRegistry, CommandResult, Heartbeat, require_agent_token
+from backend.agents import AgentRegistry, CommandResult, Heartbeat, agents_router, require_agent_token
 from backend.config import Settings
-from backend.deck import Action
+from backend.deck import Action, Layout, deck_router
 from backend.deck_actions import DeckActions
 from backend.native_inventory import NativeInventory, inventory_router
 from mac_agent import native_inventory as mac
+from mac_agent.agent import process_commands
 
 
 APP_ID = sha256(b"org.example.app").hexdigest()
@@ -153,3 +156,46 @@ def test_mac_deck_folders_use_local_config_or_send_the_id_to_the_agent(tmp_path,
 
     asyncio.run(exercise())
     native.assert_called_once_with("/usr/bin/open", str(project))
+
+
+@pytest.mark.parametrize(("exists", "message"), [
+    (False, "找不到该文件夹或无法访问"),
+    (True, "无法在 Finder 中打开该文件夹"),
+])
+def test_remote_open_folder_failure_receipt_is_returned_as_http_409(tmp_path, monkeypatch, exists, message):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    if exists:
+        (tmp_path / "Desktop").mkdir()
+        monkeypatch.setattr(subprocess, "run", lambda args, **_: subprocess.CompletedProcess(
+            args, 1, stdout="", stderr="Permission denied"))
+
+    registry = AgentRegistry()
+    device = heartbeat("open_folder")
+    registry.heartbeat("mac", device)
+    settings = Settings(agents={"token": TOKEN})
+    actions = DeckActions(settings, None, "linux", registry, None, None, None, None)
+    layout = Layout.model_validate({"scenes": [{"id": "test", "title": "Test", "tiles": [
+        {"steps": [{"action": {"id": "open_folder", "params": {"folder": "desktop"}}}]},
+    ]}]})
+    store = SimpleNamespace(read=lambda _: {"revision": 0, "layout": layout})
+    app = FastAPI()
+    app.state.media_client = None
+    app.include_router(agents_router(registry, require_agent_token(settings.agents)))
+    app.include_router(deck_router(store, actions))
+
+    async def exercise():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://vitals.test") as client:
+            request = asyncio.create_task(client.post("/api/deck/run", json={
+                "target": "mac", "revision": 0, "scene": "test", "slot": 0,
+            }))
+            command = await next_command(registry, "mac", device)
+            assert command["action"] == "open_folder"
+            with TestClient(app, headers=HEADERS) as agent_client:
+                process_commands(agent_client, SimpleNamespace(device_id="mac"), [command],
+                                 tmp_path, None, None, None, None)
+            response = await request
+            assert response.status_code == 409
+            assert response.json() == {"detail": message}
+
+    asyncio.run(exercise())
