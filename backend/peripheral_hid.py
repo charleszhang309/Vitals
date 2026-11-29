@@ -253,10 +253,11 @@ def razer_dock(interface):
 
 def logitech(interface, short_interface):
     output = []
+    slot_limit = 6 if interface.pid in {0xC52B, 0xC532, 0xC548, 0xC54D} else 1
     with ExitStack() as stack:
         port = stack.enter_context(connect(interface))
         short = stack.enter_context(connect(short_interface)) if short_interface else None
-        for slot in range(1, queries.LOGITECH[interface.pid] + 1):
+        for slot in range(1, slot_limit + 1):
             try:
                 client = queries.Hidpp(lambda frame, matches: port.packet(frame, matches, short), slot)
                 reading = client.sample() if client.is_active() else None
@@ -279,15 +280,18 @@ def rog_omni(devices):
 
     result = []
     for pid in queries.rog_pairs(ask(control, "pairs")):
-        if pid not in queries.ROG_MODELS:
+        if pid in queries.ROG_OMNI_KEYBOARDS:
+            name, kind, page = queries.ROG_OMNI_KEYBOARDS[pid], "keyboard", 0xFF00
+        elif pid in queries.ROG_OMNI_MICE:
+            name, kind, page = queries.ROG_OMNI_MICE[pid], "mouse", 0xFF01
+        else:
             continue
-        name, kind, level_byte = queries.ROG_MODELS[pid]
-        interface = devices.get(0xFF00 if kind == "keyboard" else 0xFF01)
+        interface = devices.get(page)
         if not interface:
             continue
 
         def read():
-            level = queries.rog_level(ask(interface, kind), kind, level_byte)
+            level = queries.rog_level(ask(interface, kind), kind)
             return [(f"{control.key}:{pid:04x}", name, kind, *level, "rog")] if level else []
 
         result.extend(queries.read_receiver(f"ROG {pid:04x}", read, _failed))
@@ -300,7 +304,8 @@ def battery_reports():
     for interface in list(interfaces())[:256]:
         vid, pid, number = interface.vid, interface.pid, interface.number
         signature = interface.page, interface.usage, interface.input_size, interface.output_size
-        if vid == 0x046D and pid in queries.LOGITECH and signature in {(0xFF00, 2, 20, 20), (0xFF00, 1, 7, 7)}:
+        if (vid == 0x046D and pid in queries.LOGITECH_RECEIVER_IDS
+                and signature in {(0xFF00, 2, 20, 20), (0xFF00, 1, 7, 7)}):
             lightspeed[pid, interface.key][interface.usage] = interface
         elif (vid == 0x1532 and number == 3
               and signature == (0x000C, 1, 0, 0) and interface.feature_size == 91):

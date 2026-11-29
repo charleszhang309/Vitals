@@ -98,10 +98,21 @@ def test_queries_reject_other_operations_before_transport():
 @pytest.mark.parametrize("feature,reply,result", [
     (0x1004, "53 04 00 00", (83, False)),
     (0x1000, "45 28 01", (69, True)),
-    (0x1001, "0f 27 80", (62, True)),
+    (0x1001, "0f 27 80", (None, True)),
+    (0x1001, "0f 27 81", (None, False)),
+    (0x1004, "00 04 00 00", (None, False)),
+    (0x1000, "00 00 01", (None, True)),
 ])
 def test_decode_hidpp_battery(feature, reply, result):
     assert logitech_battery(feature, bytes.fromhex(reply)) == result
+
+
+def test_hidpp_prefers_a_reported_percentage_over_a_battery_bucket():
+    hidpp = Hidpp(Mock(), 1)
+    hidpp.feature = Mock(side_effect=[b"\0\x04\0\0", b"\x0f\x01", b"\x30\x20\0", b"\x0a",
+                                      b"Test ", b"Mouse", b"\x03"])
+    assert hidpp.sample() == ("Test Mouse", "mouse", 48, False)
+    assert logitech_battery(0x1004, b"\0\x01\0\0", has_gauge=True) == (0, False)
 
 
 def test_razer_and_rog_reply_frames():
@@ -117,7 +128,15 @@ def test_razer_and_rog_reply_frames():
     # The USB receiver on the test PC identified the Azoth Extreme SE as 0x1CF1.
     paired = bytes.fromhex("01 a0 00 01 00 f1 1c 02 04").ljust(64, b"\0")
     assert tuple(rog_pairs(paired)) == (0x1CF1,)
-    assert rog_level(bytes.fromhex("02 12 01 00 00 00 5c 00 00 00").ljust(64, b"\0"), "keyboard", 6) == (92, False)
+    assert rog_level(bytes.fromhex("02 12 01 00 00 00 5c 00 00 00").ljust(64, b"\0"), "keyboard") == (92, False)
+
+
+def test_rog_does_not_query_unverified_paired_models(monkeypatch):
+    port = Mock()
+    port.packet.return_value = bytes.fromhex("01 a0 00 01 00 06 1b 02 04").ljust(64, b"\0")
+    monkeypatch.setattr(peripheral_hid, "connect", lambda _interface: nullcontext(port))
+    assert peripheral_hid.rog_omni({0xFF02: object(), 0xFF00: object()}) == []
+    assert port.packet.call_count == 1
 
 
 def test_hidpp_routes_name_type_and_battery_to_the_same_online_slot():

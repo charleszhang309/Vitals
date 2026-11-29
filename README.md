@@ -41,6 +41,8 @@ Vitals reports Bluetooth batteries only for connected devices. Phones are hidden
 
 `peripherals_vendor_hid` enables read-only battery queries for supported Logitech HID++ 2.0, Razer and ROG OMNI receivers. Razer support covers the Viper V4 Pro and the Mouse Dock V2 Pro with one connected Basilisk V4 Pro in the first slot and an empty second slot. The dock reports battery level with charging status unavailable. The BlackShark V2 Pro (2023) receiver is outside the query allowlist. Supported devices report under their own model name. Vitals uses shared handles and polls at most once a minute. A sleeping device or busy receiver may temporarily disappear.
 
+If a Logitech device reports only voltage or a battery band, the percentage is shown as unavailable. ROG OMNI queries are limited to models backed by hardware reports: Azoth, Azoth X, Azoth Extreme SE, Strix Morph 96 Wireless and Keris II Ace.
+
 ## macOS keyboard control (advanced, opt-in)
 
 Deck keyboard control starts **off** on each Mac. The bundled desktop settings require local consent to enable it, and the tray can turn it off directly. For a standalone agent, use the [local consent command](mac_agent/README.md#macos-键盘控制高级功能需主动开启). The switch controls Deck shortcuts, presets and text snippets. Opening URLs, keeping the Mac awake and copying to the clipboard work independently.
