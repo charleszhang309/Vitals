@@ -39,7 +39,7 @@ Claude Code users can connect the local [quota status line](docs/CLAUDE_QUOTA.md
 
 Vitals reports Bluetooth batteries only for connected devices. Phones are hidden by default. Set `peripherals_include_phones` to `true` in the Hub configuration to include connected phones. Computers and Hands-Free audio gateways stay hidden. Battery rows expire after ten minutes without a fresh observation.
 
-`peripherals_vendor_hid` enables read-only battery queries for supported Logitech HID++ 2.0, Razer Viper V4 Pro and ROG OMNI receivers. Supported devices report under their own model name. Vitals uses shared handles and polls at most once a minute. A sleeping device or busy receiver may temporarily disappear. The Razer Mouse Dock V2 Pro and BlackShark V2 Pro (2023) receiver are outside this query allowlist.
+`peripherals_vendor_hid` enables read-only battery queries for supported Logitech HID++ 2.0, Razer and ROG OMNI receivers. Razer support covers the Viper V4 Pro and the Mouse Dock V2 Pro with one connected Basilisk V4 Pro in the first slot and an empty second slot. The dock reports battery level with charging status unavailable. The BlackShark V2 Pro (2023) receiver is outside the query allowlist. Supported devices report under their own model name. Vitals uses shared handles and polls at most once a minute. A sleeping device or busy receiver may temporarily disappear.
 
 ## macOS keyboard control (advanced, opt-in)
 

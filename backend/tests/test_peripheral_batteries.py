@@ -1,16 +1,17 @@
 import asyncio
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
-from backend import native_inventory
+from backend import native_inventory, peripheral_hid
 from backend.agents import AgentRegistry
 from backend.inventory_models import Peripheral, live_peripherals
 from backend.peripherals_windows import BluetoothEndpoint, pnp_sample
 from backend.peripheral_queries import (
-    Hidpp, logitech_battery, razer_frame, razer_value, rog_frame, rog_level, rog_pairs, read_receiver,
+    Hidpp, logitech_battery, razer_dock_payload, razer_frame, razer_value, rog_frame, rog_level, rog_pairs, read_receiver,
 )
 
 
@@ -83,6 +84,10 @@ def test_queries_reject_other_operations_before_transport():
     with pytest.raises(ValueError):
         razer_frame(0x07, 0x01)
     with pytest.raises(ValueError):
+        razer_frame(0, 0xBF)
+    with pytest.raises(ValueError):
+        razer_frame(7, 0x84, dock=True)
+    with pytest.raises(ValueError):
         rog_frame("lighting")
     with pytest.raises(ValueError):
         Hidpp(unexpected, 1).feature(0x2201, 1)
@@ -133,6 +138,108 @@ def test_hidpp_routes_name_type_and_battery_to_the_same_online_slot():
     assert hidpp.sample() == ("G502 PLUS", "mouse", 83, False)
     assert operations == [(0, 1, b"\0\0"), (0, 0, b"\x10\x04"), (11, 1, b"\0\0"),
                           (0, 0, b"\0\x05"), (5, 0, b"\0\0"), (5, 1, b"\0\0"), (5, 2, b"\0\0")]
+
+
+def dock_reply(group, command, payload):
+    data = bytearray(razer_frame(group, command, dock=True))
+    data[1] = 2
+    data[9:9 + len(payload)] = payload
+    for value in payload:
+        data[89] ^= value
+    data[85] = 0x55  # RGB traffic in the unused shared buffer.
+    return bytes(data)
+
+
+@pytest.mark.parametrize("changed_unit", [False, True])
+def test_dock_reports_basilisk_only_while_the_same_unit_is_connected(monkeypatch, changed_unit):
+    # Public TaskBarWidget capture, with a synthetic serial in place of the private one.
+    paired = dock_reply(0, 0xBF, bytes.fromhex("02 01 00 e3 00 ff ff").ljust(31, b"\0"))
+    serial = dock_reply(0, 0x82, b"SYNTHETICSN0015")
+    final_serial = dock_reply(0, 0x82, b"SYNTHETICSN0016") if changed_unit else serial
+    battery = dock_reply(7, 0x80, bytes.fromhex("00 94"))
+    port = Mock()
+    replies = iter([paired, serial, battery, paired, final_serial])
+
+    def exchange(frame, matches):
+        reply = next(replies)
+        assert reply[6:9] == frame[6:9] and matches(reply)
+        corrupted = bytearray(reply)
+        corrupted[10] ^= 1
+        assert not matches(corrupted)
+        return reply
+
+    port.feature.side_effect = exchange
+    monkeypatch.setattr(peripheral_hid, "connect", lambda _interface: nullcontext(port))
+    interface = SimpleNamespace(key="dock", serial="DOCKSERIAL12345")
+    if changed_unit:
+        with pytest.raises(TimeoutError):
+            peripheral_hid.razer_dock(interface)
+    else:
+        _, name, kind, level, charging, vendor = peripheral_hid.razer_dock(interface)[0]
+        assert (name, kind, level, charging, vendor) == ("Razer Basilisk V4 Pro", "mouse", 58, None, "razer")
+    assert port.feature.call_count == 5
+
+
+def test_dock_crc_still_validates_meaningful_data():
+    data = bytearray(dock_reply(0, 0x82, b"SYNTHETICSN0015"))
+    data[26] = 0xFF  # RGB within the legacy declared size, after the 15 serial bytes.
+    assert razer_dock_payload(data, 0, 0x82) == b"SYNTHETICSN0015"
+    data[20] ^= 1
+    assert razer_dock_payload(data, 0, 0x82) is None
+
+
+def test_razer_viper_keeps_valid_battery_if_charge_status_times_out(monkeypatch):
+    port = Mock()
+    level = bytearray(razer_frame(7, 0x80))
+    level[1], level[10] = 2, 160
+    level[89] ^= 160
+    port.feature.side_effect = [bytes(level), TimeoutError()]
+    monkeypatch.setattr(peripheral_hid, "connect", lambda _interface: nullcontext(port))
+    assert peripheral_hid.razer_viper(SimpleNamespace(key="viper"))[0][3:5] == (63, None)
+
+
+def test_razer_transport_waits_through_unrelated_terminal_response(monkeypatch):
+    port = object.__new__(peripheral_hid.Exchange)
+    port.kernel = SimpleNamespace(DeviceIoControl=object())
+    port.interface = SimpleNamespace(feature_size=91)
+    frame = razer_frame(7, 0x80)
+    unrelated = bytearray(razer_frame(7, 0x84))
+    unrelated[1] = 4
+    reply = bytearray(frame)
+    reply[1], reply[10] = 2, 160
+    reply[89] ^= 160
+    replies = iter([bytes(unrelated), bytes(reply)])
+
+    def ioctl(_deadline, _function, code, buffer, _nbytes, _result, _size):
+        if code == peripheral_hid.GET_FEATURE:
+            buffer.raw = next(replies)
+
+    port._io = ioctl
+    monkeypatch.setattr(peripheral_hid, "sleep", lambda _: None)
+    assert port.feature(frame, lambda value: razer_value(value, 0x80) is not None) == bytes(reply)
+
+
+def test_razer_transport_resends_only_the_same_query_after_rgb_takes_the_buffer(monkeypatch):
+    port = object.__new__(peripheral_hid.Exchange)
+    port.kernel = SimpleNamespace(DeviceIoControl=object())
+    port.interface = SimpleNamespace(feature_size=91)
+    frame = razer_frame(7, 0x80, dock=True)
+    clock = [0.0]
+    sent = []
+
+    def ioctl(_deadline, _function, code, buffer, _nbytes, _result, _size):
+        if code == peripheral_hid.SET_FEATURE:
+            sent.append(buffer.raw)
+        else:
+            buffer.raw = b"\0\x02\xf8\0\0\0\x1d\x0f\x03".ljust(91, b"\0")
+            if len(sent) == 2:
+                buffer.raw = dock_reply(7, 0x80, b"\0\x94")
+
+    port._io = ioctl
+    monkeypatch.setattr(peripheral_hid, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(peripheral_hid, "sleep", lambda duration: clock.__setitem__(0, clock[0] + duration))
+    assert port.feature(frame, lambda value: razer_dock_payload(value, 7, 0x80)) == dock_reply(7, 0x80, b"\0\x94")
+    assert sent == [frame, frame]
 
 
 @pytest.mark.parametrize("error", [PermissionError("locked"), TimeoutError("timed out")])

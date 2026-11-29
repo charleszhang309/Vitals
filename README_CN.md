@@ -39,7 +39,7 @@ Claude Code 用户可连接本机[额度状态栏](docs/CLAUDE_QUOTA.md)，在 A
 
 Vitals 仅显示当前已连接设备的蓝牙电量。默认隐藏手机。在主中心配置中将 `peripherals_include_phones` 设为 `true` 后，可显示已连接的手机。电脑与免提音频网关始终隐藏。十分钟内没有新采样的电量记录会过期。
 
-`peripherals_vendor_hid` 控制 Logitech HID++ 2.0、Razer Viper V4 Pro 和 ROG OMNI 支持型号的只读电量查询。设备以实际型号显示，每分钟最多通过共享句柄查询一次。设备休眠或接收器被占用时，电量可能暂时消失。Razer Mouse Dock V2 Pro 与 BlackShark V2 Pro（2023）接收器暂未纳入查询白名单。
+`peripherals_vendor_hid` 控制 Logitech HID++ 2.0、Razer 和 ROG OMNI 支持型号的只读电量查询。雷蛇支持 Viper V4 Pro，以及首槽连接 Basilisk V4 Pro、第二槽无配对设备的 Mouse Dock V2 Pro。通过 Dock 可读取电量，充电状态未知。BlackShark V2 Pro（2023）接收器暂未纳入查询白名单。设备以实际型号显示，每分钟最多通过共享句柄查询一次。设备休眠或接收器被占用时，电量可能暂时消失。
 
 ## macOS 键盘控制（高级功能，需主动开启）
 

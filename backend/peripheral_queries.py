@@ -1,7 +1,7 @@
 """Allowlisted battery protocol operations. No callers supply raw reports.
 
 Protocol references: Logitech HID++ and Solaar's decoders, OpenRazer #2760,
-and the 0B05:1ACE protocol documented by G-Helper and HaloBattery.
+TaskBarWidget's RazerDock-evidence.md, and G-Helper and HaloBattery for 0B05:1ACE.
 """
 
 from functools import reduce
@@ -15,6 +15,9 @@ LOGITECH = {0xC52B: 6, 0xC532: 6, 0xC548: 6, 0xC539: 1, 0xC53A: 1, 0xC53D: 1,
 HIDPP_FEATURES = {0x0005: {0, 1, 2}, 0x1004: {1}, 0x1000: {0}, 0x1001: {0}}
 HIDPP_BATTERIES = ((0x1004, 1), (0x1000, 0), (0x1001, 0))
 RAZER_VIPER = {0x00E5, 0x00E6}
+RAZER_DOCK = 0x00F1
+RAZER_MOUSE_QUERIES = {(7, 0x80): 2, (7, 0x84): 2}
+RAZER_DOCK_QUERIES = {(0, 0xBF): 31, (0, 0x82): 22, (7, 0x80): 2}
 ROG_OMNI = 0x1ACE
 ROG_MODELS = {
     0x1A85: ("ROG Azoth", "keyboard", 6), 0x1B42: ("ROG Azoth Extreme", "keyboard", 6),
@@ -126,13 +129,15 @@ def logitech_battery(feature, data):
     return level, data[2] in {1, 2, 3, 4}
 
 
-def razer_frame(group, command):
-    if (group, command) not in {(0x07, 0x80), (0x07, 0x84)}:
+def razer_frame(group, command, *, dock=False):
+    allowlist = RAZER_DOCK_QUERIES if dock else RAZER_MOUSE_QUERIES
+    size = allowlist.get((group, command))
+    if size is None:
         raise ValueError("Razer operation is outside the battery query allowlist")
     # The Windows HID report includes a zero report ID before the 90-byte payload.
     frame = bytearray(91)
     frame[2] = 0x1F
-    frame[6:9] = bytes((2, group, command))
+    frame[6:9] = bytes((size, group, command))
     frame[89] = reduce(xor, frame[3:89], 0)
     return bytes(frame)
 
@@ -141,6 +146,20 @@ def razer_value(reply, command):
     if (len(reply) == 91 and reply[:3] == b"\0\x02\x1f" and reply[7:9] == bytes((7, command))
             and reduce(xor, reply[3:89], 0) == reply[89]):
         return reply[10]
+    return None
+
+
+def razer_dock_payload(reply, group, command):
+    size = RAZER_DOCK_QUERIES.get((group, command))
+    if size is None or len(reply) != 91 or reply[90] != 0:
+        return None
+    if reply[:9] != bytes((0, 2, 0x1F, 0, 0, 0, size, group, command)):
+        return None
+    # This dock can reuse padding for RGB traffic. The serial occupies 15 bytes
+    # even though its command declares 22. The meaningful bytes still have a CRC.
+    end = 9 + (15 if (group, command) == (0, 0x82) else size)
+    if reduce(xor, reply[3:end], 0) == reply[89]:
+        return reply[9:end]
     return None
 
 

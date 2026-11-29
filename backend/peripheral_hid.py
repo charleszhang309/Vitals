@@ -42,6 +42,7 @@ class Interface:
     input_size: int
     output_size: int
     feature_size: int
+    serial: str = ""
 
     @property
     def key(self):
@@ -71,6 +72,7 @@ def libraries():
     hid.HidD_GetPreparsedData.argtypes = [handle, ct.POINTER(ptr)]
     hid.HidD_FreePreparsedData.argtypes = [ptr]
     hid.HidD_GetProductString.argtypes = [handle, ptr, dword]
+    hid.HidD_GetSerialNumberString.argtypes = [handle, ptr, dword]
     return hid, cfg, kernel
 
 
@@ -109,8 +111,11 @@ def interfaces():
                     continue
                 try:
                     if hid.HidP_GetCaps(parsed, ct.byref(caps)) >= 0:
+                        serial = ct.create_unicode_buffer(128)
+                        if vendor == 0x1532 and product == queries.RAZER_DOCK and number == 3:
+                            hid.HidD_GetSerialNumberString(handle, serial, ct.sizeof(serial))
                         yield Interface(path, vendor, product, number, caps.page, caps.usage, name.value,
-                                        caps.input, caps.output, caps.feature)
+                                        caps.input, caps.output, caps.feature, serial.value)
                 finally:
                     hid.HidD_FreePreparsedData(parsed)
         except OSError:
@@ -176,15 +181,20 @@ class Exchange:
             raise ValueError("Feature size differs from the known receiver descriptor")
         deadline = monotonic() + REQUEST_SECONDS
         output = ct.create_string_buffer(frame, len(frame))
-        self._io(deadline, self.kernel.DeviceIoControl, SET_FEATURE, output, len(output), None, 0)
         response = ct.create_string_buffer(len(frame))
-        while monotonic() + 0.06 < deadline:
-            sleep(0.06)
-            self._io(deadline, self.kernel.DeviceIoControl, GET_FEATURE, response, len(response), response, len(response))
-            reply = response.raw
-            if accepts(reply) or reply[:3] in {b"\0\x03\x1f", b"\0\x04\x1f", b"\0\x05\x1f"}:
-                return reply
-            response[0] = b"\0"
+        for _ in range(3):
+            attempt_end = min(deadline, monotonic() + 0.10)
+            if monotonic() >= attempt_end:
+                break
+            self._io(deadline, self.kernel.DeviceIoControl, SET_FEATURE, output, len(output), None, 0)
+            while monotonic() < attempt_end:
+                self._io(deadline, self.kernel.DeviceIoControl, GET_FEATURE, response, len(response), response, len(response))
+                reply = response.raw
+                if accepts(reply):
+                    return reply
+                response[0] = b"\0"
+                # Synapse can replace the shared reply with an RGB update while a mouse responds.
+                sleep(0.002)
         raise TimeoutError("HID feature query timed out")
 
 
@@ -203,9 +213,42 @@ def razer_viper(interface):
         raw = query(0x80)
         if raw is None:
             raise TimeoutError("Mouse did not return a current battery response")
-        charging = query(0x84)
+        try:
+            charging = query(0x84)
+        except OSError:
+            charging = None
         return [(interface.key, "Razer Viper V4 Pro", "mouse", round(raw * 100 / 255),
                  bool(charging) if charging in (0, 1) else None, "razer")]
+
+
+def razer_dock(interface):
+    with connect(interface) as port:
+        def query(group, command):
+            frame = queries.razer_frame(group, command, dock=True)
+
+            def decode(reply):
+                return queries.razer_dock_payload(reply, group, command)
+
+            return decode(port.feature(frame, lambda reply: decode(reply) is not None))
+
+        def unit_serial():
+            paired = query(0, 0xBF)
+            # Only this single connected Basilisk route is supported by the capture.
+            if paired != bytes.fromhex("02 01 00 e3 00 ff ff").ljust(31, b"\0"):
+                raise TimeoutError("Dock has no verified Basilisk V4 Pro route")
+            serial = query(0, 0x82)
+            if (not serial or not serial.isalnum() or len(set(serial.upper())) < 2
+                    or serial.upper().startswith(b"UNKWN")
+                    or serial.decode("ascii").casefold() == interface.serial.casefold()):
+                raise TimeoutError("Dock did not identify its paired mouse")
+            return serial
+
+        serial = unit_serial()
+        battery = query(7, 0x80)
+        if battery is None or battery[0] != 0 or unit_serial() != serial:
+            raise TimeoutError("Dock did not confirm its paired mouse battery")
+        return [(f"{interface.key}:00e3:{serial.hex()}", "Razer Basilisk V4 Pro", "mouse",
+                 round(battery[1] * 100 / 255), None, "razer")]
 
 
 def logitech(interface, short_interface):
@@ -259,9 +302,12 @@ def battery_reports():
         signature = interface.page, interface.usage, interface.input_size, interface.output_size
         if vid == 0x046D and pid in queries.LOGITECH and signature in {(0xFF00, 2, 20, 20), (0xFF00, 1, 7, 7)}:
             lightspeed[pid, interface.key][interface.usage] = interface
-        elif (vid == 0x1532 and pid in queries.RAZER_VIPER and number == 3
+        elif (vid == 0x1532 and number == 3
               and signature == (0x000C, 1, 0, 0) and interface.feature_size == 91):
-            yield from queries.read_receiver(f"Razer {pid:04x}", lambda: razer_viper(interface), _failed)
+            if pid in queries.RAZER_VIPER:
+                yield from queries.read_receiver(f"Razer {pid:04x}", lambda: razer_viper(interface), _failed)
+            elif pid == queries.RAZER_DOCK:
+                yield from queries.read_receiver(f"Razer {pid:04x}", lambda: razer_dock(interface), _failed)
         elif (vid == 0x0B05 and pid == queries.ROG_OMNI and number == 2 and interface.usage == 1
               and signature in {(0xFF02, 1, 64, 64), (0xFF01, 1, 64, 64), (0xFF00, 1, 64, 64)}):
             omni[interface.key][interface.page] = interface
