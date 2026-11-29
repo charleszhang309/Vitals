@@ -2,12 +2,15 @@
 
 import ctypes as c
 from ctypes import wintypes as w
+import logging
 import plistlib
 import subprocess
 from threading import Lock
 
 from mac_agent import keyboard_policy
 
+
+logger = logging.getLogger(__name__)
 
 PRESETS = {
     "desktop_left": {"windows": "ctrl+win+left", "macos": "ctrl+left"},
@@ -44,10 +47,21 @@ MAC_KEYS.update({"n": 45, "m": 46, "left": 123, "right": 124, "down": 125, "up":
                  "tab": 48, "enter": 36, "escape": 53, "space": 49, "backspace": 51,
                  "delete": 117, "home": 115, "end": 119, "pageup": 116, "pagedown": 121})
 MAC_KEYS.update({f"f{i}": code for i, code in enumerate((122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111), 1)})
-MAC_SYMBOLIC_PRESETS = {"show_desktop": 36, "spotlight": 64}
-MAC_SYMBOLIC_DEFAULTS = {
-    36: (MAC_KEYS["f11"], 0, "这台 Mac 未启用「显示桌面」快捷键"),
-    64: (MAC_KEYS["space"], MAC_MOD["cmd"], "这台 Mac 未启用 Spotlight 快捷键"),
+MAC_SYMBOLIC_HOTKEYS = {
+    32: ("mission_control", "调度中心"),
+    36: ("show_desktop", "显示桌面"),
+    64: ("spotlight", "聚焦搜索"),
+    79: ("desktop_left", "左侧桌面"),
+    81: ("desktop_right", "右侧桌面"),
+}
+MAC_SYMBOLIC_PRESETS = {preset: hotkey_id for hotkey_id, (preset, _) in MAC_SYMBOLIC_HOTKEYS.items()}
+MAC_NUMERIC_PAD = 0x200000
+MAC_SECONDARY_FN = 0x800000
+MAC_SYMBOLIC_MODIFIERS = 0x1E0000 | MAC_SECONDARY_FN
+MAC_KEY_FLAGS = {
+    **{MAC_KEYS[key]: MAC_SECONDARY_FN | MAC_NUMERIC_PAD for key in ("up", "down", "left", "right")},
+    **{MAC_KEYS[key]: MAC_SECONDARY_FN for key in ("home", "end", "pageup", "pagedown")},
+    **{MAC_KEYS[f"f{i}"]: MAC_SECONDARY_FN for i in range(1, 13)},
 }
 CG_EVENT_SOURCE_HID_SYSTEM_STATE = 1
 INPUT_LOCK = Lock()
@@ -127,40 +141,48 @@ def windows_input(modifiers, key, text):
 
 def mac_symbolic_hotkey(hotkey_id):
     """Return the effective macOS virtual keycode and Quartz modifier flags."""
-    keycode, flags, disabled = MAC_SYMBOLIC_DEFAULTS[hotkey_id]
+    preset, name = MAC_SYMBOLIC_HOTKEYS[hotkey_id]
+    modifiers, key = parse_hotkey(PRESETS[preset]["macos"])
+    default = MAC_KEYS[key], sum(MAC_MOD[modifier] for modifier in modifiers)
     result = subprocess.run(
         ["/usr/bin/defaults", "export", "com.apple.symbolichotkeys", "-"],
         capture_output=True, timeout=2,
     )
     # The preferences domain may not exist for a new account.
     if result.returncode != 0:
-        return keycode, flags
+        return default
     entry = plistlib.loads(result.stdout).get("AppleSymbolicHotKeys", {}).get(str(hotkey_id))
     if entry is None:
-        return keycode, flags
+        return default
     if entry.get("enabled") in (False, 0):
-        raise RuntimeError(disabled)
+        raise RuntimeError(f"这台 Mac 未启用「{name}」快捷键")
     parameters = entry.get("value", {}).get("parameters")
     if parameters and len(parameters) == 3:
         # The first parameter is the character code, which is layout dependent.
         _, code, mask = parameters
         if type(code) is int and 0 <= code < 65535 and type(mask) is int and 0 <= mask < 2**64:
-            return code, mask
-    return keycode, flags
+            return code, mask & MAC_SYMBOLIC_MODIFIERS
+    return default
 
 
 def mac_input(modifiers, key, text, *, symbolic_binding=None):
     quartz = c.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
     foundation = c.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+    quartz.CGEventSourceCreate.argtypes = [c.c_int32]
+    quartz.CGEventSourceCreate.restype = c.c_void_p
     quartz.CGEventCreateKeyboardEvent.argtypes = [c.c_void_p, c.c_uint16, c.c_bool]
     quartz.CGEventCreateKeyboardEvent.restype = c.c_void_p
     quartz.CGEventSetFlags.argtypes = [c.c_void_p, c.c_uint64]
     quartz.CGEventKeyboardSetUnicodeString.argtypes = [c.c_void_p, c.c_ulong, c.POINTER(c.c_uint16)]
     quartz.CGEventPost.argtypes = [c.c_uint32, c.c_void_p]
     foundation.CFRelease.argtypes = [c.c_void_p]
-    codes = mac_text_chunks(text_units(text)) if text is not None else (None,)
+    groups = mac_text_chunks(text_units(text)) if text is not None else (None,)
+    source = quartz.CGEventSourceCreate(CG_EVENT_SOURCE_HID_SYSTEM_STATE)
+    if not source:
+        raise RuntimeError("macOS 未接受桌面输入")
+    debug_events = [] if logger.isEnabledFor(logging.DEBUG) else None
 
-    def post(code, down, flags, group=None, source=None):
+    def post(code, down, flags, group=None):
         event = quartz.CGEventCreateKeyboardEvent(source, code, down)
         if not event:
             raise RuntimeError("macOS 未接受桌面输入")
@@ -169,40 +191,46 @@ def mac_input(modifiers, key, text, *, symbolic_binding=None):
             if group:
                 quartz.CGEventKeyboardSetUnicodeString(event, len(group), (c.c_uint16 * len(group))(*group))
             quartz.CGEventPost(0, event)
+            if debug_events is not None:
+                debug_events.append((code, flags, down))
         finally:
             foundation.CFRelease(event)
 
-    if symbolic_binding is not None:
-        quartz.CGEventSourceCreate.argtypes = [c.c_int32]
-        quartz.CGEventSourceCreate.restype = c.c_void_p
-        source = quartz.CGEventSourceCreate(CG_EVENT_SOURCE_HID_SYSTEM_STATE)
-        if not source:
-            raise RuntimeError("macOS 未接受桌面输入")
-        try:
-            code, flags = symbolic_binding
-            # Post one tap carrying its modifiers without holding modifier keys separately.
-            post(code, True, flags, source=source)
-            post(code, False, flags, source=source)
-        finally:
-            foundation.CFRelease(source)
-        return
-
-    pressed = []
-    flags = 0
+    code = MAC_KEYS[key] if key else 0
     try:
-        for modifier in modifiers:
-            flags |= MAC_MOD[modifier]
-            post(MAC_MOD_CODES[modifier], True, flags)
-            pressed.append(modifier)
-        for group in codes:
-            if group is not None:
-                keyboard_policy.require_enabled()
-            for down in (True, False):
-                post(MAC_KEYS[key] if key else 0, down, flags, group)
+        if symbolic_binding is not None or code in MAC_KEY_FLAGS:
+            if symbolic_binding is not None:
+                code, flags = symbolic_binding
+            else:
+                flags = sum(MAC_MOD[modifier] for modifier in modifiers)
+            # Both halves of a navigation or symbolic shortcut carry the effective flags.
+            flags |= MAC_KEY_FLAGS.get(code, 0)
+            post(code, True, flags)
+            post(code, False, flags)
+            return
+
+        pressed = []
+        flags = 0
+        try:
+            for modifier in modifiers:
+                flags |= MAC_MOD[modifier]
+                post(MAC_MOD_CODES[modifier], True, flags)
+                pressed.append(modifier)
+            for group in groups:
+                if group is not None:
+                    keyboard_policy.require_enabled()
+                post(code, True, flags, group)
+                post(code, False, flags, group)
+        finally:
+            for modifier in reversed(pressed):
+                flags &= ~MAC_MOD[modifier]
+                post(MAC_MOD_CODES[modifier], False, flags)
     finally:
-        for modifier in reversed(pressed):
-            flags &= ~MAC_MOD[modifier]
-            post(MAC_MOD_CODES[modifier], False, flags)
+        foundation.CFRelease(source)
+        # Keep log I/O out of the key-down/key-up interval.
+        if debug_events is not None:
+            for event in debug_events:
+                logger.debug("macOS keycode=%d flags=0x%X down=%s", *event)
 
 
 def dispatch_input(platform, *, audit_device="hub", audit_hub="local", shortcut=None, preset=None, text=None):

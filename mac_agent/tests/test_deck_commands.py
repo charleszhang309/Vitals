@@ -46,21 +46,26 @@ def symbolic_hotkeys_export(monkeypatch):
     return use
 
 
-@pytest.mark.parametrize(("fixture", "desktop", "spotlight"), [
-    ("enabled", (103, 0), (49, 1 << 20)),
-    ("missing", (103, 0), (49, 1 << 20)),
-    ("custom", (105, 1 << 18), (50, (1 << 20) | (1 << 17))),
+@pytest.mark.parametrize(("hotkey_id", "default", "custom"), [
+    (32, (126, 0x40000), (97, 0x80000)),
+    (36, (103, 0), (105, 0x40000)),
+    (64, (49, 0x100000), (50, 0x120000)),
+    (79, (123, 0x40000), (4, 0x880000)),
+    (81, (124, 0x40000), (37, 0x1E0000)),
 ])
-def test_symbolic_hotkeys_match_user_bindings(symbolic_hotkeys_export, fixture, desktop, spotlight):
+@pytest.mark.parametrize("fixture", ["enabled", "missing", "custom"])
+def test_symbolic_hotkeys_match_user_bindings(symbolic_hotkeys_export, fixture, hotkey_id, default, custom):
     run = symbolic_hotkeys_export(fixture)
-    assert desktop_input.mac_symbolic_hotkey(36) == desktop
-    assert desktop_input.mac_symbolic_hotkey(64) == spotlight
+    assert desktop_input.mac_symbolic_hotkey(hotkey_id) == (custom if fixture == "custom" else default)
     assert run.call_args.args[0] == ["/usr/bin/defaults", "export", "com.apple.symbolichotkeys", "-"]
 
 
 @pytest.mark.parametrize(("preset", "message"), [
+    ("mission_control", "这台 Mac 未启用「调度中心」快捷键"),
     ("show_desktop", "这台 Mac 未启用「显示桌面」快捷键"),
-    ("spotlight", "这台 Mac 未启用 Spotlight 快捷键"),
+    ("spotlight", "这台 Mac 未启用「聚焦搜索」快捷键"),
+    ("desktop_left", "这台 Mac 未启用「左侧桌面」快捷键"),
+    ("desktop_right", "这台 Mac 未启用「右侧桌面」快捷键"),
 ])
 def test_disabled_symbolic_hotkeys_do_not_post(symbolic_hotkeys_export, monkeypatch, preset, message):
     symbolic_hotkeys_export("disabled")
@@ -94,6 +99,33 @@ def test_symbolic_presets_post_one_tap_with_same_hid_source_and_audit_by_name(
     assert [call.args for call in quartz.CGEventPost.call_args_list] == [(0, 201), (0, 202)]
     assert [call.args for call in foundation.CFRelease.call_args_list] == [(201,), (202,), (101,)]
     audit.assert_called_once_with("local", "hub", {"preset": "spotlight"})
+
+
+@pytest.mark.parametrize(("shortcut", "code", "flags"), [
+    ("ctrl+up", 126, 0xA40000),
+    ("ctrl+left", 123, 0xA40000),
+    ("ctrl+right", 124, 0xA40000),
+    ("f11", 103, 0x800000),
+    ("shift+pageup", 116, 0x820000),
+])
+@pytest.mark.parametrize("symbolic", [False, True])
+def test_navigation_keys_keep_flags_in_both_events(monkeypatch, shortcut, code, flags, symbolic):
+    quartz, foundation = Mock(), Mock()
+    quartz.CGEventSourceCreate.return_value = 101
+    quartz.CGEventCreateKeyboardEvent.side_effect = [201, 202]
+    libraries = iter((quartz, foundation))
+    monkeypatch.setattr(desktop_input.c, "CDLL", lambda _: next(libraries))
+    modifiers, key = desktop_input.parse_hotkey(shortcut)
+    if symbolic:
+        native_modifiers = sum(desktop_input.MAC_MOD[modifier] for modifier in modifiers)
+        desktop_input.mac_input([], None, None, symbolic_binding=(code, native_modifiers))
+    else:
+        desktop_input.mac_input(modifiers, key, None)
+    quartz.CGEventSourceCreate.assert_called_once_with(1)
+    assert [call.args for call in quartz.CGEventCreateKeyboardEvent.call_args_list] == [
+        (101, code, True), (101, code, False),
+    ]
+    assert [call.args for call in quartz.CGEventSetFlags.call_args_list] == [(201, flags), (202, flags)]
 
 
 def test_text_stops_at_the_next_chunk_when_keyboard_control_is_disabled(monkeypatch):

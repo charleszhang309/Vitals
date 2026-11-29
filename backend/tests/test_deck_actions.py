@@ -29,13 +29,20 @@ def test_catalog_advertises_platforms_live_sources_and_url_field():
     assert fields["open_url"] == [{"id": "url", "name": "网址", "type": "url"}]
     assert fields["clipboard"] == []
     options = {option["value"]: option for option in fields["preset"][0]["options"]}
-    assert set(options) == set(PRESETS)
+    offered = {key: shortcuts for key, shortcuts in PRESETS.items() if key != "switch_app"}
+    assert set(options) == set(offered)
     assert {key: option["platforms"] for key, option in options.items()} == {
-        key: list(shortcuts) for key, shortcuts in PRESETS.items()
+        key: list(shortcuts) for key, shortcuts in offered.items()
     }
+    assert {key: option["shortcuts"] for key, option in options.items()} == offered
     assert options["task_manager"]["label"] == "任务管理器"
     assert options["spotlight"]["platforms"] == ["macos"]
     assert options["show_desktop"]["platforms"] == ["windows", "macos"]
+
+
+def test_legacy_switch_app_still_validates_in_saved_layout():
+    saved = Action.model_validate({"id": "preset", "params": {"preset": "switch_app"}})
+    assert parameters(saved.id, saved.params).preset == "switch_app"
 
 
 @pytest.mark.parametrize("action,params", [

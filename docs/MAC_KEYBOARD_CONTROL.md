@@ -27,3 +27,25 @@ The native menu works independently of the Hub. When keyboard control is off, it
 On macOS 27.3, Simplified Chinese System Settings uses **隐私与安全性 → 录屏与系统录音** for Screen & System Audio Recording, and displays **System & App Protection Override** in English.
 
 See the [macOS keyboard control warning](../README.md#macos-keyboard-control-advanced-opt-in) before enabling this feature. For a standalone LaunchAgent, see [the Mac agent instructions](../mac_agent/README.md#macos-键盘控制高级功能需主动开启).
+
+## Deck preset shortcuts
+
+The picker lists these platform defaults. On macOS, Mission Control, Show Desktop, Spotlight and both desktop navigation presets use the current System Settings binding when one is configured. An explicitly disabled binding returns HTTP 409.
+
+| Preset | Windows | macOS |
+| --- | --- | --- |
+| `desktop_left` | `ctrl+win+left` | `ctrl+left` |
+| `desktop_right` | `ctrl+win+right` | `ctrl+right` |
+| `snap_left` | `win+left` | — |
+| `snap_right` | `win+right` | — |
+| `new_desktop` | `ctrl+win+d` | — |
+| `close_desktop` | `ctrl+win+f4` | — |
+| `task_view` | `win+tab` | — |
+| `mission_control` | — | `ctrl+up` |
+| `switch_app` (existing layouts only) | — | `cmd+tab` |
+| `task_manager` | `ctrl+shift+escape` | — |
+| `snipping_tool` | `win+shift+s` | — |
+| `show_desktop` | `win+d` | `f11` |
+| `maximize_window` | `win+up` | — |
+| `spotlight` | — | `cmd+space` |
+| `screenshot_area` | — | `cmd+shift+4` |

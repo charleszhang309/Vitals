@@ -104,8 +104,8 @@ DESKTOP_PRESET_NAMES = {
 BUILTINS = {
     "hotkey": ("快捷键", Hotkey, [field("shortcut", "组合键", default="ctrl+shift+a")]),
     "preset": ("桌面预设", Preset, [field("preset", "预设", "select", default="desktop_left", options=[
-        {"value": key, "label": DESKTOP_PRESET_NAMES[key], "platforms": list(platforms)}
-        for key, platforms in PRESETS.items()
+        {"value": key, "label": DESKTOP_PRESET_NAMES[key], "platforms": list(shortcuts), "shortcuts": shortcuts}
+        for key, shortcuts in PRESETS.items() if key != "switch_app"
     ])]),
     "text": ("文本片段", Text, [field("text", "输入文本", "textarea")]),
     "open_url": ("打开网址", OpenUrl, [field("url", "网址", "url")]),
