@@ -53,6 +53,7 @@ try {
         '--add-data', "$(Join-Path $project 'plugins/davinci-resolve/plugin.py');plugins/davinci-resolve",
         '--collect-submodules', 'uvicorn', '--collect-submodules', 'winrt', '--collect-submodules', 'pycaw',
         '--hidden-import', 'caldav.davclient',
+        '--exclude-module', '_pytest', '--exclude-module', 'pytest',
         (Join-Path $PSScriptRoot 'sidecar_entry.py')
     )
     $sidecar = Join-Path $frozen 'vitals-hub'
