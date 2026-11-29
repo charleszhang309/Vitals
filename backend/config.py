@@ -253,12 +253,29 @@ class DeckWebhook(ConfigModel):
         return self
 
 
+class DeckFolder(ConfigModel):
+    id: str = Field(pattern=r"^[a-z0-9_-]{1,48}$")
+    name: str = Field(min_length=1, max_length=64)
+    path: str = Field(min_length=1, max_length=1024)
+
+    @field_validator("path")
+    @classmethod
+    def existing_directory(cls, value):
+        path = Path(value)
+        if not path.is_absolute() or not path.is_dir():
+            raise ValueError("自定义文件夹必须是已存在的绝对目录")
+        return str(path.resolve())
+
+
 class DeckConfig(ConfigModel):
+    folders: list[DeckFolder] = Field(default_factory=list, max_length=64)
     enabled_plugins: list[str] = Field(default_factory=list, max_length=64)
     webhooks: list[DeckWebhook] = Field(default_factory=list, max_length=32)
 
     @model_validator(mode="after")
     def validate_entries(self):
+        if len({item.id for item in self.folders}) != len(self.folders):
+            raise ValueError("自定义文件夹 ID 不可重复")
         if any(not re.fullmatch(r"(?:[a-z0-9][a-z0-9_-]{0,47}|_example)", item) for item in self.enabled_plugins):
             raise ValueError("Deck 插件 ID 无效")
         if len({item.id for item in self.webhooks}) != len(self.webhooks):
@@ -280,6 +297,7 @@ class Settings(ConfigModel):
     port: int = Field(default=3993, strict=True, ge=1, le=65535)
     upload_limit_mib: int = Field(default=50, strict=True, gt=0)
     sampling_mode: SamplingMode = "smart"
+    peripherals_vendor_hid: bool = Field(default=True, strict=True)
     lhm: LhmConfig = Field(default_factory=LhmConfig)
     task: TaskConfig = Field(default_factory=TaskConfig)
     alerts: AlertConfig = Field(default_factory=AlertConfig)

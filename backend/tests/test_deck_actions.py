@@ -24,12 +24,12 @@ def engine(platform="windows", *, agents=None, media=None, power=None):
 
 def test_catalog_advertises_platforms_live_sources_and_url_field():
     catalog = asyncio.run(engine().catalog())
-    assert catalog["live_sources"] == ["cpu", "gpu", "system", "focus", "ai"]
+    assert catalog["live_sources"] == ["cpu", "gpu", "system", "focus", "ai", "peripherals", "memory", "network"]
     fields = {action["id"]: action["parameters"] for action in catalog["actions"]}
     assert fields["open_url"] == [{"id": "url", "name": "网址", "type": "url"}]
     assert fields["clipboard"] == []
     options = {option["value"]: option for option in fields["preset"][0]["options"]}
-    offered = {key: shortcuts for key, shortcuts in PRESETS.items() if key != "switch_app"}
+    offered = {key: shortcuts for key, shortcuts in PRESETS.items() if key not in {"switch_app", "screenshot_area", "snipping_tool"}}
     assert set(options) == set(offered)
     assert {key: option["platforms"] for key, option in options.items()} == {
         key: list(shortcuts) for key, shortcuts in offered.items()

@@ -52,7 +52,7 @@ IMAGE_HEADERS = {
 
 
 def validate_icon_value(icon: str) -> str:
-    if LUCIDE_ICON.fullmatch(icon):
+    if LUCIDE_ICON.fullmatch(icon) or re.fullmatch(r"app:[a-z0-9]{8,64}", icon):
         return icon
     if icon.startswith(f"{ICON_URL}/") and ICON_FILENAME.fullmatch(icon[len(ICON_URL) + 1:]):
         return icon

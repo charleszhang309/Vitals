@@ -298,7 +298,11 @@ def backup_router(backups, identity):
 
     @router.get("/info")
     def info():
-        return identity
+        info = {**identity, "capabilities": [], "dnd": None}
+        if identity["platform"] == "macos":
+            from mac_agent import keyboard_policy, screenshot
+            info["permissions"] = {**keyboard_policy.status(), "screen_recording": screenshot.screen_recording_allowed()}
+        return info
 
     @router.get("/backup")
     def export():

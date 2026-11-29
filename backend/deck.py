@@ -1,6 +1,7 @@
 """Device Deck profiles, their global revision, and runtime API."""
 
 import asyncio
+import re
 from collections import deque
 from typing import Annotated, Literal
 
@@ -65,7 +66,8 @@ class Tile(Model):
     span: Literal[1, 2] = 1
     steps: list[Step] = Field(default_factory=list, max_length=8)
     page: Key | None = None
-    live: Literal["cpu", "gpu", "focus", "ai", "system"] | None = None
+    live: Literal["cpu", "gpu", "focus", "ai", "system", "peripherals", "memory", "network"] | None = None
+    live_source: str | None = Field(default=None, max_length=48)
     feedback: Feedback | None = None
 
     @field_validator("icon")
@@ -82,6 +84,12 @@ class Tile(Model):
 
     @model_validator(mode="after")
     def check_kind(self):
+        if self.live_source is not None and self.live == "ai" and self.live_source not in {
+            "auto", "codex", "claude", "deepseek", "openai", "anthropic", "vitals"
+        }:
+            raise ValueError("AI 用量来源无效")
+        if self.live_source is not None and self.live == "peripherals" and not re.fullmatch(r"[a-z0-9_-]{1,48}", self.live_source):
+            raise ValueError("外设标识无效")
         if self.kind in {"action", "toggle"}:
             valid = bool(self.steps) and not self.page and not self.live and (self.kind == "toggle" or not self.feedback)
         elif self.kind == "folder":
@@ -141,7 +149,7 @@ def default_layout():
         Scene(id="daily", title="日常", grid="3x2", tiles=[
             action("", "🔈", "mute", kind="toggle", color="blue"),
             action("", "⏱", "focus", {"action": "toggle"}, kind="toggle", color="teal"),
-            action("", "▣", "screenshot", color="slate"),
+            action("", "▣", "preset", {"preset": "region_screenshot"}, color="slate"),
             Tile(kind="live", live="cpu", icon="🌡", color="amber"),
             Tile(kind="live", live="ai", icon="✦", color="purple"),
             Tile(kind="folder", page="desktop", icon="▦", color="blue"),

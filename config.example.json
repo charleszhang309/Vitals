@@ -1,12 +1,14 @@
 {
   "deck": {
     "enabled_plugins": [],
-    "webhooks": []
+    "webhooks": [],
+    "folders": []
   },
   "host": "0.0.0.0",
   "port": 3993,
   "upload_limit_mib": 50,
   "sampling_mode": "smart",
+  "peripherals_vendor_hid": true,
   "launchers": [],
   "weather": {
     "city_name": "伦敦",

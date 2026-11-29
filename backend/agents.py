@@ -23,6 +23,8 @@ from starlette.responses import StreamingResponse
 
 from mac_agent.keyboard_policy import DISABLED, NOT_GRANTED
 from .command_limits import BurstLimit
+from .control_models import DisplayList
+from .inventory_models import Peripheral
 from mac_agent.deck_url import validate_url
 from .lyrics import metadata_track_id
 
@@ -42,6 +44,15 @@ DECK_CAPABILITY_ERRORS = {
     "open_url": "此设备不支持打开网址",
     "keep_awake": "此设备不支持保持唤醒",
     "clipboard_set": "此设备不支持剪贴板写入",
+}
+NATIVE_COMMAND_CAPABILITIES = {
+    "apps_sync": ("apps", "该设备不支持应用列表"),
+    "app_launch": ("app_launch", "该设备不支持启动应用"),
+    "brightness_get": ("brightness", "该设备不支持亮度控制"),
+    "brightness": ("brightness", "该设备不支持亮度控制"),
+    "appearance": ("appearance_toggle", "该设备不支持外观切换"),
+    "dnd": ("dnd_toggle", "该设备不支持勿扰模式"),
+    "open_folder": ("open_folder", "该设备不支持打开文件夹"),
 }
 DeviceId = Annotated[str, Path(pattern=DEVICE_PATTERN)]
 Digest = Annotated[str, StringConstraints(pattern=HASH_PATTERN)]
@@ -169,7 +180,10 @@ class Heartbeat(BaseModel):
     volume: Volume | None = None
     media: Media | None = None
     caffeinate: StrictBool | None = None
-    capabilities: list[Label] = Field(default_factory=list, max_length=16)
+    capabilities: list[Label] = Field(default_factory=list, max_length=32)
+    peripherals: list[Peripheral] = Field(default_factory=list, max_length=16)
+    appearance: Literal["light", "dark"] | None = None
+    dnd: StrictBool | None = None
 
 
 class EmptyPayload(BaseModel):
@@ -266,7 +280,7 @@ Command = Annotated[VolumeCommand | MuteCommand | AudioDeviceCommand | ButtonCom
 class CommandResult(EmptyPayload):
     ok: StrictBool
     message: str = Field(default="", max_length=500)
-    value: StrictBool | None = None
+    value: StrictBool | DisplayList | None = None
 
 
 class AliasChange(EmptyPayload):
@@ -505,6 +519,9 @@ class AgentRegistry:
                         raise HTTPException(409, DISABLED)
                     if permission.get("post_event") is False:
                         raise HTTPException(409, NOT_GRANTED)
+                native = NATIVE_COMMAND_CAPABILITIES.get(payload.action)
+                if native and native[0] not in device.snapshot.get("capabilities", ()):
+                    raise HTTPException(409, native[1])
                 if payload.action in DECK_CAPABILITY_ERRORS and payload.action not in device.snapshot["capabilities"]:
                     raise HTTPException(409, DECK_CAPABILITY_ERRORS[payload.action])
                 if payload.action == "deck_keyboard" and (
@@ -541,6 +558,13 @@ class AgentRegistry:
             if device.stream_wake is not None:
                 device.stream_wake.set()
             return queued
+
+    def require_delivery(self, device_id, cmd_id, action):
+        with self.lock:
+            device = self.devices.get(device_id)
+            command = device.commands.get(cmd_id) if device else None
+            if command is None or command.action != action or command.status(monotonic()) != "delivered":
+                raise HTTPException(404, "设备请求已失效")
 
     def require_screenshot_delivery(self, device_id, cmd_id):
         with self.lock:
@@ -617,6 +641,11 @@ class AgentRegistry:
             command = device.commands.get(cmd_id) if device else None
             if command is None or command.sent_at is None or command.action == "screenshot":
                 raise HTTPException(404, "找不到该设备的已下发指令")
+            if result.ok and command.action in {"brightness", "brightness_get"}:
+                if not isinstance(result.value, DisplayList):
+                    raise HTTPException(422, "显示器状态无效")
+            elif isinstance(result.value, DisplayList):
+                raise HTTPException(422, "设备指令结果无效")
             if command.result is not None and command.result != result:
                 raise HTTPException(409, "已记录该指令的结果")
             if command.result is None:

@@ -125,7 +125,10 @@ def test_macos_desktop_routes_confirm_sleep_and_dispatch_native_commands(tmp_pat
 
     async def verify():
         async with live_client(tmp_path / "data") as api:
-            assert (await api.get("/api/system/info")).json() == {"platform": "macos", "name": "Test Mac"}
+            info = (await api.get("/api/system/info")).json()
+            assert (info["platform"], info["name"]) == ("macos", "Test Mac")
+            assert isinstance(info["capabilities"], list)
+            assert set(info["permissions"]) == {"screen_recording", "post_event", "keyboard_control_enabled"}
             assert (await api.get("/api/control/power")).json()["modes"] == []
             assert (await api.post("/api/control/desktop", json={"action": "sleep"})).status_code == 409
             for action in ("display-off", "sleep", "caffeinate-toggle"):

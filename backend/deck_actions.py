@@ -18,6 +18,8 @@ from mac_agent import macos
 from .agents import (AudioDeviceCommand, ButtonCommand, ClipboardSetCommand, DeckKeyboardCommand,
                      KeepAwake, KeepAwakeCommand, MuteCommand, OpenUrl, OpenUrlCommand, VolumeCommand)
 from .config import load_settings
+from . import control_models as controls
+from .inventory_models import AppID
 from .deck_plugins import DeckPluginError
 from . import deck_windows
 from .launchers import launch_app
@@ -42,6 +44,10 @@ class Text(Arguments):
 
 class Id(Arguments):
     id: str = Field(min_length=1, max_length=64, pattern=r"^[a-z0-9][a-z0-9_-]*$")
+
+
+class LaunchApp(Arguments):
+    app_id: AppID
 
 
 class Webhook(Id):
@@ -95,6 +101,7 @@ def choice(identifier, name, choices, default=None):
 
 direction = choice("direction", "音频方向", [("output", "输出"), ("input", "输入")])
 DESKTOP_PRESET_NAMES = {
+    "region_screenshot": "截图",
     "desktop_left": "左侧桌面", "desktop_right": "右侧桌面", "snap_left": "窗口左分屏",
     "snap_right": "窗口右分屏", "new_desktop": "新建虚拟桌面", "close_desktop": "关闭虚拟桌面",
     "task_view": "任务视图", "mission_control": "调度中心", "switch_app": "切换应用",
@@ -105,7 +112,7 @@ BUILTINS = {
     "hotkey": ("快捷键", Hotkey, [field("shortcut", "组合键", default="ctrl+shift+a")]),
     "preset": ("桌面预设", Preset, [field("preset", "预设", "select", default="desktop_left", options=[
         {"value": key, "label": DESKTOP_PRESET_NAMES[key], "platforms": list(shortcuts), "shortcuts": shortcuts}
-        for key, shortcuts in PRESETS.items() if key != "switch_app"
+        for key, shortcuts in PRESETS.items() if key not in {"switch_app", "screenshot_area", "snipping_tool"}
     ])]),
     "text": ("文本片段", Text, [field("text", "输入文本", "textarea")]),
     "open_url": ("打开网址", OpenUrl, [field("url", "网址", "url")]),
@@ -125,6 +132,24 @@ BUILTINS = {
     "desktop": ("锁屏 / 息屏", Desktop, [choice("action", "动作", [("lock", "锁屏"), ("display_off", "关闭显示器")])]),
     "focus": ("专注计时", Focus, [choice("action", "动作", [("toggle", "开始 / 暂停"), ("start", "开始"), ("pause", "暂停"), ("reset", "重置")]),
                                field("minutes", "分钟", "integer", default=25, minimum=1, maximum=180)]),
+    "app": ("启动应用", LaunchApp, [field("app_id", "应用", "app")]),
+    "brightness": ("屏幕亮度", controls.Brightness, [
+        field("display", "显示器", "display", default="all"),
+        choice("mode", "模式", [("step", "步进"), ("set", "设置")]),
+        field("value", "亮度", "integer", default=10, minimum=-100, maximum=100),
+    ]),
+    "appearance": ("深浅色切换", controls.Appearance, [
+        choice("mode", "模式", [("toggle", "切换"), ("light", "浅色"), ("dark", "深色")]),
+    ]),
+    "dnd": ("勿扰模式", controls.Dnd, [
+        choice("mode", "模式", [("toggle", "切换"), ("on", "开启"), ("off", "关闭")]),
+    ]),
+    "app_volume": ("分应用音量", controls.AppVolume, [
+        field("app", "应用", "audio_app"), field("step", "音量变化", "integer", default=10, minimum=-100, maximum=100),
+    ]),
+    "app_mute": ("分应用静音", controls.AppMute, [field("app", "应用", "audio_app")]),
+    "window_topmost": ("窗口置顶", controls.WindowTopmost, [choice("mode", "模式", [("toggle", "切换")])]),
+    "open_folder": ("打开常用文件夹", controls.OpenFolder, [field("folder", "文件夹", "folder", default="downloads")]),
     "screenshot": ("看一眼屏幕", Arguments, []),
 }
 
@@ -157,9 +182,10 @@ async def execute_macro(steps, invoke, sleep=asyncio.sleep):
 
 
 class DeckActions:
-    def __init__(self, settings, config_path, platform, agents, power, media, plugins):
+    def __init__(self, settings, config_path, platform, agents, power, media, plugins, inventory=None):
         self.settings, self.config_path, self.platform = settings, config_path, platform
         self.agents, self.power, self.media, self.plugins = agents, power, media, plugins
+        self.inventory = inventory
         self.plugin_lock = asyncio.Lock()
         self.windows_awake = deck_windows.WindowsKeepAwake() if platform == "windows" else None
 
@@ -181,12 +207,13 @@ class DeckActions:
     async def catalog(self):
         settings = await asyncio.to_thread(self.settings_now)
         return {
-            "actions": [{"id": id_, "name": name, "parameters": fields} for id_, (name, _, fields) in BUILTINS.items()],
+            "actions": [{"id": id_, "name": name, "parameters": fields} for id_, (name, _, fields) in BUILTINS.items() if id_ != "screenshot"],
             "plugins": self.plugins.catalog(),
             "webhooks": [{ "id": entry.id, "name": entry.name, "method": entry.method } for entry in settings.deck.webhooks],
             "launchers": [entry.model_dump(exclude={"target"}) for entry in settings.launchers],
+            "folders": [{"id": folder.id, "name": folder.name} for folder in settings.deck.folders],
             "power_modes": list(settings.power_modes),
-            "live_sources": ["cpu", "gpu", "system", "focus", "ai"],
+            "live_sources": ["cpu", "gpu", "system", "focus", "ai", "peripherals", "memory", "network"],
         }
 
     async def audio(self, client, snapshot):
@@ -261,6 +288,14 @@ class DeckActions:
             raise HTTPException(422, detail) from None
         platform, remote = self.target(target)
         is_remote = remote is not None
+        if action_id == "app":
+            if self.inventory is None:
+                raise HTTPException(409, "该设备不支持启动应用")
+            await self.inventory.launch(target, args.app_id)
+            return {}
+        if action_id in {"brightness", "appearance", "dnd", "app_volume", "app_mute", "window_topmost", "open_folder"}:
+            from .native_control import execute
+            return await execute(self, action_id, args, target)
         if action_id in {"hotkey", "preset", "text"}:
             if action_id == "preset" and platform not in PRESETS[args.preset]:
                 raise HTTPException(409, "此平台不支持该桌面预设")

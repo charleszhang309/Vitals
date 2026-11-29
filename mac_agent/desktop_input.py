@@ -27,6 +27,7 @@ PRESETS = {
     "show_desktop": {"windows": "win+d", "macos": "f11"},
     "maximize_window": {"windows": "win+up"},
     "spotlight": {"macos": "cmd+space"},
+    "region_screenshot": {"windows": "win+shift+s", "macos": "cmd+shift+4"},
     "screenshot_area": {"macos": "cmd+shift+4"},
 }
 WIN_MOD = {"ctrl": 0xA2, "alt": 0xA4, "shift": 0xA0, "win": 0x5B, "cmd": 0x5B}
