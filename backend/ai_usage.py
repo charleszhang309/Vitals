@@ -13,6 +13,7 @@ import httpx
 from starlette.concurrency import run_in_threadpool
 
 from .ai_log_usage import LogUsage
+from .claude_quota import ClaudeQuota
 
 
 DAYS = 12 * 7
@@ -155,6 +156,7 @@ class AiUsage:
         self.settings = settings
         self.zone = zone
         self.local = local if local is not None else LogUsage()
+        self.claude_quota = ClaudeQuota()
         self.cloud = {}
         self.locks = {provider: asyncio.Lock() for provider in ("deepseek", "openai", "anthropic")}
 
@@ -176,6 +178,11 @@ class AiUsage:
         if source == "codex":
             quota = quota or {}
             result["quota"] = {"five_hour": quota.get("five_hour"), "seven_day": quota.get("seven_day")}
+        elif source == "claude":
+            result["quota"] = self.claude_quota.read()
+            if result["quota"]:
+                result["available"] = True
+                result["updated_at"] = now.isoformat(timespec="seconds")
         return result
 
     async def provider_source(self, provider, name, setting, client, now):
