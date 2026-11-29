@@ -1,5 +1,18 @@
 # Vitals Mac agent
 
+## macOS：更新后重新授权
+
+更新 ad-hoc 签名的桌面版后，先退出 Vitals。在「系统设置 → 隐私与安全性」中，分别到「录屏与系统录音」和「System & App Protection Override」移除旧条目，按需添加当前的 `/Applications/Vitals.app`。授权键盘控制前请阅读下方说明。重新打开 Vitals 后，在桌面设置确认权限。
+
+如果经常在自己的 Mac 上构建，可在仓库根目录创建签名身份并构建应用。
+
+```sh
+./desktop/scripts/create_signing_identity.sh
+./desktop/scripts/build_macos.sh
+```
+
+脚本会复用登录钥匙串中的 **Vitals Local Signing**，信任范围限于本用户的代码签名。macOS 可能要求确认信任设置，并允许 `codesign` 使用密钥。请将私钥保留在钥匙串中。首次改用该身份需要重新授权，后续本机构建继续使用同一个身份。独立 LaunchAgent 的权限仍由其虚拟环境中的 Python 可执行文件承担。
+
 ## macOS 键盘控制（高级功能，需主动开启）
 
 每台 Mac 的 Deck 键盘控制默认关闭。打包版可从菜单栏「Deck 键盘控制」打开本机桌面设置，完成风险确认后开启；已开启时，菜单项可直接关闭。开关控制快捷键、预设和文本输入。打开网址、保持唤醒和写入剪贴板均无需此授权。
@@ -8,7 +21,7 @@
 
 仅在可信网络启用。使用 **Tailscale Serve**，严禁使用 Funnel。将 Tailscale ACL 或授权规则限制为自己的设备，切勿共享主中心节点或配对 Token。仅通过 Serve 访问时，建议将 Hub 绑定到回环地址，关闭直接网络入口。[Tailscale Serve 文档](https://tailscale.com/docs/features/tailscale-serve)
 
-撤销打包版权限时，先在该 Mac 关闭「Deck 键盘控制」，再从「系统设置 → 隐私与安全性 → System & App Protection Override」移除 Vitals，或执行 `tccutil reset PostEvent org.vitals.desktop`。使用 ad-hoc 签名的版本每次更新后均须重新授权。按键调度日志位于 `~/Library/Logs/vitals-input.log`，单文件最大 1 MiB，保留一个轮转副本。文本片段仅记录长度。
+撤销打包版权限时，先在该 Mac 关闭「Deck 键盘控制」，再从「系统设置 → 隐私与安全性 → System & App Protection Override」移除 Vitals，或执行 `tccutil reset PostEvent org.vitals.desktop`。按键调度日志位于 `~/Library/Logs/vitals-input.log`，单文件最大 1 MiB，保留一个轮转副本。文本片段仅记录长度。
 
 独立 LaunchAgent 使用它的虚拟环境 Python 可执行文件作为系统授权条目。从仓库根目录用该 LaunchAgent 的 Python 执行：
 
@@ -25,7 +38,7 @@ mac_agent/.venv/bin/python -m mac_agent.keyboard_policy disable
 
 在 Vitals 桌面设置的「屏幕录制」中申请权限，再到「系统设置 → 隐私与安全性 → 录屏与系统录音」允许 Vitals 并重新打开应用。若系统没有弹出授权提示，申请按钮会打开该设置页。列表中没有 Vitals 时，可用添加按钮选择 `/Applications/Vitals.app`。控制页的截图只检查权限。
 
-每次更新 ad-hoc 签名版后都需重新授权。如果旧条目显示已开启但截图仍失败，先完全退出 Vitals，运行 `tccutil reset ScreenCapture org.vitals.desktop`，再重新打开 Vitals，从桌面设置申请授权。
+如果重新添加 Vitals 后截图仍失败，先完全退出 Vitals，运行 `tccutil reset ScreenCapture org.vitals.desktop`，再重新打开 Vitals，从桌面设置申请授权。
 
 在登录后的 Mac 会话运行。每 3 秒向 Vitals 上报 CPU、内存、磁盘、网速、内存占用最高的 5 个进程、电池、系统音量及 Music / Spotify 状态。每 30 秒同步选定的 Apple 提醒事项列表。
 

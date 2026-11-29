@@ -16,6 +16,19 @@ Unifies a customizable **Today Bento Dashboard**, real-time **Windows & macOS Ha
 
 </div>
 
+## macOS: Re-grant access after an update
+
+An ad-hoc signed update can leave the old Vitals entry enabled in System Settings. Quit Vitals, then open **System Settings → Privacy & Security**. In **Screen & System Audio Recording** and **System & App Protection Override**, remove the old Vitals entry and add the current `/Applications/Vitals.app` for each feature you use. Review the keyboard-control grant below before allowing it. Open Vitals again and check the permissions in its desktop settings.
+
+For repeated builds on your own Mac, create the identity and build from the repository root.
+
+```sh
+./desktop/scripts/create_signing_identity.sh
+./desktop/scripts/build_macos.sh
+```
+
+The script reuses **Vitals Local Signing** in your login keychain and trusts it for code signing in your account. macOS may ask you to approve the trust setting and let `codesign` use the key. Keep the private key in that keychain. Grant permissions once after switching to this identity, and use the same identity for subsequent local builds. Set `APPLE_SIGNING_IDENTITY=-` to request an ad-hoc build.
+
 ## macOS keyboard control (advanced, opt-in)
 
 Deck keyboard control starts **off** on each Mac. The bundled desktop settings require local consent to enable it, and the tray can turn it off directly. For a standalone agent, use the [local consent command](mac_agent/README.md#macos-键盘控制高级功能需主动开启). The switch controls Deck shortcuts, presets and text snippets. Opening URLs, keeping the Mac awake and copying to the clipboard work independently.
@@ -24,7 +37,7 @@ Deck keyboard control starts **off** on each Mac. The bundled desktop settings r
 
 Enable this only on trusted networks. Use **Tailscale Serve**, never Funnel. Restrict tailnet ACLs or grants to your own devices. Never share the Hub node or pairing token. For Serve-only deployments, bind the Hub to loopback to close direct network access. [Tailscale Serve](https://tailscale.com/docs/features/tailscale-serve)
 
-To revoke, turn off **Deck Keyboard Control** on that Mac first. Then remove Vitals in **System Settings → Privacy & Security → System & App Protection Override**, or run `tccutil reset PostEvent org.vitals.desktop`. Ad-hoc builds must be granted access again after every update. Keyboard dispatches are recorded in `~/Library/Logs/vitals-input.log` (1 MiB, one rotated copy). Text snippets are represented only by their length.
+To revoke, turn off **Deck Keyboard Control** on that Mac first. Then remove Vitals in **System Settings → Privacy & Security → System & App Protection Override**, or run `tccutil reset PostEvent org.vitals.desktop`. Keyboard dispatches are recorded in `~/Library/Logs/vitals-input.log` (1 MiB, one rotated copy). Text snippets are represented only by their length.
 
 
 ---
