@@ -23,6 +23,7 @@ def test_keyboard_gate_is_local_immediate_and_audit_redacts(tmp_path, monkeypatc
     monkeypatch.setattr(policy, "post_event", lambda: True)
     send = Mock()
     monkeypatch.setattr(desktop_input, "mac_input", send)
+    monkeypatch.setattr(desktop_input, "mac_symbolic_hotkey", lambda _: (49, 1 << 20))
     path = tmp_path / "Library/Preferences/org.vitals.desktop/keyboard-control.json"
     path.parent.mkdir(parents=True)
     for setting in [None, b'"true"\n', b"false\n", b"{}"]:
@@ -112,6 +113,7 @@ def test_audit_os_error_prevents_dispatch(tmp_path, monkeypatch):
     monkeypatch.setattr(policy, "require_enabled", lambda: None)
     send = Mock()
     monkeypatch.setattr(desktop_input, "mac_input", send)
+    monkeypatch.setattr(desktop_input, "mac_symbolic_hotkey", lambda _: (49, 1 << 20))
     monkeypatch.setattr(policy.os, "fchmod", Mock(side_effect=OSError("fixture denied")))
     with pytest.raises(RuntimeError, match="^无法写入键盘审计日志$"):
         desktop_input.dispatch_input("macos", preset="spotlight")

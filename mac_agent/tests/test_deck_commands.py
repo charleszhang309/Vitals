@@ -1,4 +1,6 @@
 from contextlib import closing
+from pathlib import Path
+import plistlib
 from queue import Queue
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -18,9 +20,7 @@ def test_new_presets_dispatch_on_supported_platforms(monkeypatch):
         ("windows", "task_manager", ["ctrl", "shift"], "escape"),
         ("windows", "snipping_tool", ["win", "shift"], "s"),
         ("windows", "show_desktop", ["win"], "d"),
-        ("macos", "show_desktop", ["cmd"], "f3"),
         ("windows", "maximize_window", ["win"], "up"),
-        ("macos", "spotlight", ["cmd"], "space"),
         ("macos", "screenshot_area", ["cmd", "shift"], "4"),
     ]:
         desktop_input.dispatch_input(platform, preset=preset)
@@ -30,6 +30,70 @@ def test_new_presets_dispatch_on_supported_platforms(monkeypatch):
     assert [desktop_input.MAC_KEYS[f"f{i}"] for i in range(1, 13)] == [
         0x7A, 0x78, 0x63, 0x76, 0x60, 0x61, 0x62, 0x64, 0x65, 0x6D, 0x67, 0x6F,
     ]
+
+
+@pytest.fixture
+def symbolic_hotkeys_export(monkeypatch):
+    fixtures = plistlib.loads((Path(__file__).parent / "fixtures" / "symbolic_hotkeys.plist").read_bytes())
+
+    def use(name):
+        run = Mock(return_value=SimpleNamespace(
+            returncode=0, stdout=plistlib.dumps({"AppleSymbolicHotKeys": fixtures[name]}),
+        ))
+        monkeypatch.setattr(desktop_input.subprocess, "run", run)
+        return run
+
+    return use
+
+
+@pytest.mark.parametrize(("fixture", "desktop", "spotlight"), [
+    ("enabled", (103, 0), (49, 1 << 20)),
+    ("missing", (103, 0), (49, 1 << 20)),
+    ("custom", (105, 1 << 18), (50, (1 << 20) | (1 << 17))),
+])
+def test_symbolic_hotkeys_match_user_bindings(symbolic_hotkeys_export, fixture, desktop, spotlight):
+    run = symbolic_hotkeys_export(fixture)
+    assert desktop_input.mac_symbolic_hotkey(36) == desktop
+    assert desktop_input.mac_symbolic_hotkey(64) == spotlight
+    assert run.call_args.args[0] == ["/usr/bin/defaults", "export", "com.apple.symbolichotkeys", "-"]
+
+
+@pytest.mark.parametrize(("preset", "message"), [
+    ("show_desktop", "这台 Mac 未启用「显示桌面」快捷键"),
+    ("spotlight", "这台 Mac 未启用 Spotlight 快捷键"),
+])
+def test_disabled_symbolic_hotkeys_do_not_post(symbolic_hotkeys_export, monkeypatch, preset, message):
+    symbolic_hotkeys_export("disabled")
+    send = Mock()
+    monkeypatch.setattr(desktop_input, "mac_input", send)
+    monkeypatch.setattr("mac_agent.keyboard_policy.require_enabled", lambda: None)
+    with pytest.raises(RuntimeError, match=f"^{message}$"):
+        desktop_input.dispatch_input("macos", preset=preset)
+    send.assert_not_called()
+
+
+def test_symbolic_presets_post_one_tap_with_same_hid_source_and_audit_by_name(
+    symbolic_hotkeys_export, monkeypatch,
+):
+    symbolic_hotkeys_export("custom")
+    quartz, foundation, audit = Mock(), Mock(), Mock()
+    quartz.CGEventSourceCreate.return_value = 101
+    quartz.CGEventCreateKeyboardEvent.side_effect = [201, 202]
+    libraries = iter((quartz, foundation))
+    monkeypatch.setattr(desktop_input.c, "CDLL", lambda _: next(libraries))
+    monkeypatch.setattr("mac_agent.keyboard_policy.require_enabled", lambda: None)
+    monkeypatch.setattr("mac_agent.keyboard_policy.audit", audit)
+    desktop_input.dispatch_input("macos", preset="spotlight")
+    quartz.CGEventSourceCreate.assert_called_once_with(1)
+    assert [call.args for call in quartz.CGEventCreateKeyboardEvent.call_args_list] == [
+        (101, 50, True), (101, 50, False),
+    ]
+    assert [call.args for call in quartz.CGEventSetFlags.call_args_list] == [
+        (201, (1 << 20) | (1 << 17)), (202, (1 << 20) | (1 << 17)),
+    ]
+    assert [call.args for call in quartz.CGEventPost.call_args_list] == [(0, 201), (0, 202)]
+    assert [call.args for call in foundation.CFRelease.call_args_list] == [(201,), (202,), (101,)]
+    audit.assert_called_once_with("local", "hub", {"preset": "spotlight"})
 
 
 def test_text_stops_at_the_next_chunk_when_keyboard_control_is_disabled(monkeypatch):

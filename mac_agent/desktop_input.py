@@ -2,6 +2,8 @@
 
 import ctypes as c
 from ctypes import wintypes as w
+import plistlib
+import subprocess
 from threading import Lock
 
 from mac_agent import keyboard_policy
@@ -19,7 +21,7 @@ PRESETS = {
     "switch_app": {"macos": "cmd+tab"},
     "task_manager": {"windows": "ctrl+shift+escape"},
     "snipping_tool": {"windows": "win+shift+s"},
-    "show_desktop": {"windows": "win+d", "macos": "cmd+f3"},
+    "show_desktop": {"windows": "win+d", "macos": "f11"},
     "maximize_window": {"windows": "win+up"},
     "spotlight": {"macos": "cmd+space"},
     "screenshot_area": {"macos": "cmd+shift+4"},
@@ -42,6 +44,12 @@ MAC_KEYS.update({"n": 45, "m": 46, "left": 123, "right": 124, "down": 125, "up":
                  "tab": 48, "enter": 36, "escape": 53, "space": 49, "backspace": 51,
                  "delete": 117, "home": 115, "end": 119, "pageup": 116, "pagedown": 121})
 MAC_KEYS.update({f"f{i}": code for i, code in enumerate((122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111), 1)})
+MAC_SYMBOLIC_PRESETS = {"show_desktop": 36, "spotlight": 64}
+MAC_SYMBOLIC_DEFAULTS = {
+    36: (MAC_KEYS["f11"], 0, "这台 Mac 未启用「显示桌面」快捷键"),
+    64: (MAC_KEYS["space"], MAC_MOD["cmd"], "这台 Mac 未启用 Spotlight 快捷键"),
+}
+CG_EVENT_SOURCE_HID_SYSTEM_STATE = 1
 INPUT_LOCK = Lock()
 
 
@@ -117,7 +125,31 @@ def windows_input(modifiers, key, text):
         raise RuntimeError("Windows 未接受桌面输入")
 
 
-def mac_input(modifiers, key, text):
+def mac_symbolic_hotkey(hotkey_id):
+    """Return the effective macOS virtual keycode and Quartz modifier flags."""
+    keycode, flags, disabled = MAC_SYMBOLIC_DEFAULTS[hotkey_id]
+    result = subprocess.run(
+        ["/usr/bin/defaults", "export", "com.apple.symbolichotkeys", "-"],
+        capture_output=True, timeout=2,
+    )
+    # The preferences domain may not exist for a new account.
+    if result.returncode != 0:
+        return keycode, flags
+    entry = plistlib.loads(result.stdout).get("AppleSymbolicHotKeys", {}).get(str(hotkey_id))
+    if entry is None:
+        return keycode, flags
+    if entry.get("enabled") in (False, 0):
+        raise RuntimeError(disabled)
+    parameters = entry.get("value", {}).get("parameters")
+    if parameters and len(parameters) == 3:
+        # The first parameter is the character code, which is layout dependent.
+        _, code, mask = parameters
+        if type(code) is int and 0 <= code < 65535 and type(mask) is int and 0 <= mask < 2**64:
+            return code, mask
+    return keycode, flags
+
+
+def mac_input(modifiers, key, text, *, symbolic_binding=None):
     quartz = c.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
     foundation = c.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
     quartz.CGEventCreateKeyboardEvent.argtypes = [c.c_void_p, c.c_uint16, c.c_bool]
@@ -128,8 +160,8 @@ def mac_input(modifiers, key, text):
     foundation.CFRelease.argtypes = [c.c_void_p]
     codes = mac_text_chunks(text_units(text)) if text is not None else (None,)
 
-    def post(code, down, flags, group=None):
-        event = quartz.CGEventCreateKeyboardEvent(None, code, down)
+    def post(code, down, flags, group=None, source=None):
+        event = quartz.CGEventCreateKeyboardEvent(source, code, down)
         if not event:
             raise RuntimeError("macOS 未接受桌面输入")
         try:
@@ -139,6 +171,21 @@ def mac_input(modifiers, key, text):
             quartz.CGEventPost(0, event)
         finally:
             foundation.CFRelease(event)
+
+    if symbolic_binding is not None:
+        quartz.CGEventSourceCreate.argtypes = [c.c_int32]
+        quartz.CGEventSourceCreate.restype = c.c_void_p
+        source = quartz.CGEventSourceCreate(CG_EVENT_SOURCE_HID_SYSTEM_STATE)
+        if not source:
+            raise RuntimeError("macOS 未接受桌面输入")
+        try:
+            code, flags = symbolic_binding
+            # Post one tap carrying its modifiers without holding modifier keys separately.
+            post(code, True, flags, source=source)
+            post(code, False, flags, source=source)
+        finally:
+            foundation.CFRelease(source)
+        return
 
     pressed = []
     flags = 0
@@ -172,10 +219,16 @@ def dispatch_input(platform, *, audit_device="hub", audit_hub="local", shortcut=
     if send is None:
         raise ValueError("此平台不支持桌面输入")
     with INPUT_LOCK:
+        binding = None
         if platform == "macos":
             keyboard_policy.require_enabled()
+            if preset in MAC_SYMBOLIC_PRESETS:
+                binding = mac_symbolic_hotkey(MAC_SYMBOLIC_PRESETS[preset])
             # Validate and redact before the native operation. Fail closed on an unwritable log.
             detail = ({"text_length": len(text)} if text is not None else
                       {"preset": preset} if preset is not None else {"hotkey": "+".join([*modifiers, key])})
             keyboard_policy.audit(audit_hub, audit_device, detail)
-        send(modifiers, key, text)
+        if binding is not None:
+            mac_input([], None, None, symbolic_binding=binding)
+        else:
+            send(modifiers, key, text)
