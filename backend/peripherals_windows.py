@@ -128,6 +128,25 @@ def classic_endpoints():
     return found
 
 
+def ble_endpoint(info):
+    from winrt.system import unbox_boolean, unbox_string
+    from winrt.windows.foundation import IPropertyValue
+
+    props = info.properties
+    try:
+        if not unbox_boolean(props[CONNECTED]):
+            return None
+        address = unbox_string(props[ADDRESS]).replace(":", "").replace("-", "").casefold()
+    except (KeyError, TypeError, OSError):
+        return None
+    if not re.fullmatch(r"[0-9a-f]{12}", address):
+        return None
+    category = None
+    with suppress(KeyError, AttributeError, TypeError, OSError):
+        category = props[LE_CATEGORY].as_(IPropertyValue).get_uint32()
+    return address, BluetoothEndpoint(info.name, category=category)
+
+
 async def ble_endpoints():
     from winrt.windows.devices.bluetooth import BluetoothConnectionStatus, BluetoothLEDevice
     from winrt.windows.devices.enumeration import DeviceInformation, DeviceInformationKind
@@ -137,13 +156,9 @@ async def ble_endpoints():
                                                    DeviceInformationKind.ASSOCIATION_ENDPOINT)
     samples = {}
     for info in found:
-        props = info.properties
-        if CONNECTED not in props or props[CONNECTED] is not True or ADDRESS not in props:
-            continue
-        address = str(props[ADDRESS]).replace(":", "").replace("-", "").casefold()
-        if re.fullmatch(r"[0-9a-f]{12}", address):
-            category = props[LE_CATEGORY] if LE_CATEGORY in props else None
-            samples[address] = info.id, BluetoothEndpoint(info.name, category=category)
+        if sample := ble_endpoint(info):
+            address, endpoint = sample
+            samples[address] = info.id, endpoint
     return samples
 
 

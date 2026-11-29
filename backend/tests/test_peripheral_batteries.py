@@ -1,5 +1,6 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -29,6 +30,20 @@ def test_pnp_battery_needs_a_current_connection_and_filters_non_peripherals():
     assert pnp_sample(endpoints, instance, "Hands-Free AG Audio", 80) is None
     sample = pnp_sample(endpoints, instance, "Headphones", 80)
     assert sample["connected"] is True and sample["last_seen"] >= NOW
+
+
+def test_ble_endpoint_unboxes_connected_address_and_category():
+    system = pytest.importorskip("winrt.system")
+    from backend.peripherals_windows import ADDRESS as AEP_ADDRESS, CONNECTED, LE_CATEGORY, ble_endpoint
+
+    props = {CONNECTED: system.box_boolean(True), AEP_ADDRESS: system.box_string("12:34:56:78:9A:BC"),
+             LE_CATEGORY: system.box_uint16(1)}
+    info = SimpleNamespace(name="Device", properties=props)
+    address, endpoint = ble_endpoint(info)
+    assert address == ADDRESS and endpoint.category == 1
+    assert not endpoint.visible(include_phones=False)
+    props[CONNECTED] = system.box_boolean(False)
+    assert ble_endpoint(info) is None
 
 
 def test_stale_and_explicitly_disconnected_samples_are_hidden():
