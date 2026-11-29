@@ -8,7 +8,6 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-from PIL import Image, features
 
 
 MAX_WIDTH = 2560
@@ -22,6 +21,8 @@ class ScreenRecordingDenied(RuntimeError):
 
 
 def compress_screen(image):
+    from PIL import Image, features
+
     if image.width > MAX_WIDTH:
         image.thumbnail((MAX_WIDTH, image.height), resample=Image.Resampling.LANCZOS)
     if image.height > MAX_HEIGHT:
@@ -76,6 +77,8 @@ def permission_main():
 
 
 def capture_mac():
+    from PIL import Image
+
     if not screen_recording_allowed():
         raise ScreenRecordingDenied(SCREEN_RECORDING_HELP)
     with TemporaryDirectory(prefix="vitals-screenshot-") as directory:

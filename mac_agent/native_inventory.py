@@ -15,7 +15,6 @@ import sys
 from threading import Lock
 from xml.parsers.expat import ExpatError
 
-from PIL import Image, ImageOps
 
 from .native import javascript, native
 
@@ -137,7 +136,9 @@ def scan_apps(roots: tuple[Path, ...] | None = None) -> tuple[InstalledApp, ...]
     return tuple(sorted(apps.values(), key=lambda app: (app.name.casefold(), app.id))[:MAX_APPS])
 
 
-def icon_source(path: Path) -> Image.Image | None:
+def icon_source(path: Path) -> "Image.Image | None":
+    from PIL import Image
+
     try:
         from AppKit import (NSBitmapImageRep, NSBitmapImageFileTypePNG, NSCompositingOperationCopy, NSDeviceRGBColorSpace,
                             NSGraphicsContext, NSMakeRect, NSWorkspace, NSZeroRect)
@@ -179,6 +180,8 @@ def icon_source(path: Path) -> Image.Image | None:
 
 
 def render_app_icon(app: InstalledApp) -> bytes | None:
+    from PIL import Image, ImageOps
+
     try:
         image = icon_source(app.path)
         if image is None:

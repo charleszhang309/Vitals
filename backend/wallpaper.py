@@ -6,7 +6,6 @@ from tempfile import NamedTemporaryFile
 from threading import Lock
 
 from fastapi import APIRouter, HTTPException, Request, Response
-from PIL import Image, ImageOps
 from starlette.concurrency import run_in_threadpool
 
 from .config import MIB
@@ -18,6 +17,8 @@ FORMATS = ["PNG", "JPEG", "WEBP"]
 
 
 def encode_wallpaper(data: bytearray) -> bytes:
+    from PIL import Image, ImageOps
+
     try:
         with Image.open(BytesIO(data), formats=FORMATS) as original:
             if getattr(original, "n_frames", 1) != 1 or original.width * original.height > MAX_PIXELS:

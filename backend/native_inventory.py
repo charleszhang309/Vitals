@@ -6,12 +6,14 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from io import BytesIO
+from tempfile import TemporaryFile
+from threading import Lock
 from time import monotonic
 from typing import Annotated
 from uuid import UUID
+from weakref import finalize
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
-from PIL import Image
 
 from .agents import DEVICE_PATTERN, DeviceId
 from .inventory_models import (App, AppID, AppLaunchCommand, Apps, AppsSyncCommand, AppsUpload,
@@ -19,7 +21,8 @@ from .inventory_models import (App, AppID, AppLaunchCommand, Apps, AppsSyncComma
 
 Target = Annotated[str, Query(pattern=DEVICE_PATTERN)]
 MAX_UPLOAD = MAX_APPS * (4 * ((MAX_ICON + 2) // 3) + 1500)
-MAX_CACHE = 64 * 1024 * 1024
+MAX_CACHE = 12 * 1024 * 1024
+MAX_ICON_FILES = 64 * 1024 * 1024
 SYNC_TIMEOUT = 40
 
 
@@ -28,6 +31,8 @@ def now():
 
 
 def png_256(data):
+    from PIL import Image
+
     if not data or len(data) > MAX_ICON:
         raise ValueError
     with Image.open(BytesIO(data), formats=["PNG"]) as image:
@@ -37,10 +42,39 @@ def png_256(data):
     return data
 
 
+class UploadedIcons:
+    """Anonymous, delete-on-close backing for a validated agent catalog."""
+    def __init__(self, encoded):
+        self.file = TemporaryFile()
+        self.lock = Lock()
+        self.index = {}
+        try:
+            for key, text in encoded.items():
+                icon = png_256(b64decode(text, validate=True))
+                self.index[key] = self.file.tell(), len(icon)
+                self.file.write(icon)
+            self.size = self.file.tell()
+            # A worker may still be reading an evicted catalog. Close after its last reader.
+            finalize(self, self.file.close)
+        except BaseException:
+            self.file.close()
+            raise
+
+    def get(self, key):
+        if key in self.index:
+            offset, length = self.index[key]
+            with self.lock:
+                self.file.seek(offset)
+                return self.file.read(length)
+        return None
+
+
 def decode_inventory(raw):
+    from PIL import Image
+
     try:
         upload = AppsUpload.model_validate_json(raw)
-        icons = {key: png_256(b64decode(data, validate=True)) for key, data in upload.icons.items()}
+        icons = UploadedIcons(upload.icons) if upload.icons else None
     except (OSError, ValueError, Image.DecompressionBombError):
         raise HTTPException(422, "应用列表或图标格式无效") from None
     return upload.apps, icons
@@ -49,7 +83,7 @@ def decode_inventory(raw):
 @dataclass
 class Snapshot:
     apps: Apps
-    icons: dict
+    icons: UploadedIcons | None
     deadline: float
     device: object = None
 
@@ -79,6 +113,8 @@ class NativeInventory:
             except ImportError:
                 pass
         self.snapshots = OrderedDict()
+        self.hot_icons = OrderedDict()
+        self.icon_bytes = 0
         self.refreshing = {}
         self.transfers = {}
         self.devices = Peripherals(devices=[], updated_at=now())
@@ -115,13 +151,25 @@ class NativeInventory:
 
     def store(self, target, apps, icons, device):
         apps = sorted((App.model_validate(app) for app in apps), key=lambda app: (app.name.casefold(), app.id))
-        snapshot = Snapshot(Apps(apps=apps[:MAX_APPS], refreshed_at=now()), icons, monotonic()+600, device)
+        self.evict(target)
+        snapshot = Snapshot(Apps(apps=apps[:MAX_APPS], refreshed_at=now()), icons or None, monotonic()+600, device)
         self.snapshots[target] = snapshot
         self.snapshots.move_to_end(target)
         while (len(self.snapshots) > 33 or
-               sum(len(data) for s in self.snapshots.values() for data in s.icons.values() if data) > MAX_CACHE):
-            self.snapshots.popitem(last=False)
+               sum(s.icons.size for s in self.snapshots.values() if s.icons) > MAX_ICON_FILES):
+            self.evict(next(iter(self.snapshots)))
         return snapshot.apps
+
+    def evict(self, target):
+        self.snapshots.pop(target, None)
+        for key in list(self.hot_icons):
+            if key[0] == target:
+                self.icon_bytes -= len(self.hot_icons.pop(key) or b"")
+
+    def expire(self):
+        for target, snapshot in list(self.snapshots.items()):
+            if snapshot.deadline <= monotonic():
+                self.evict(target)
 
     async def refresh(self, target, device):
         if target == "hub":
@@ -156,6 +204,7 @@ class NativeInventory:
         device = self.remote(target, "apps") if target != "hub" else None
         cached = self.snapshots.get(target)
         if not force and cached and cached.deadline > monotonic() and cached.device is device:
+            self.snapshots.move_to_end(target)
             return cached.apps
         task = self.refreshing.get(target)
         if task is None:
@@ -171,15 +220,27 @@ class NativeInventory:
         catalog = await self.apps(target)
         if app_id not in {app.id for app in catalog.apps}:
             raise HTTPException(404, "找不到该应用")
-        icons = self.snapshots[target].icons
-        if target == "hub" and app_id not in icons:
+        key = target, app_id
+        snapshot = self.snapshots.get(target)
+        if key in self.hot_icons:
+            self.hot_icons.move_to_end(key)
+            data = self.hot_icons[key]
+        else:
             try:
-                icons[app_id] = png_256(await asyncio.to_thread(self.native.app_icon, app_id))
+                if target == "hub":
+                    data = png_256(await asyncio.to_thread(self.native.app_icon, app_id))
+                else:
+                    data = await asyncio.to_thread(snapshot.icons.get, app_id) if snapshot and snapshot.icons else None
             except Exception:
-                icons[app_id] = None
-        if not icons.get(app_id):
+                data = None
+            if snapshot is not None and self.snapshots.get(target) is snapshot and key not in self.hot_icons:
+                self.hot_icons[key] = data
+                self.icon_bytes += len(data or b"")
+                while self.icon_bytes > MAX_CACHE:
+                    self.icon_bytes -= len(self.hot_icons.popitem(last=False)[1] or b"")
+        if not data:
             raise HTTPException(404, "该应用没有图标")
-        return icons[app_id]
+        return data
 
     async def launch(self, target, app_id):
         if target != "hub":
@@ -220,7 +281,11 @@ class NativeInventory:
 
     async def poll_peripherals(self):
         while True:
-            await self.peripherals("hub")
+            self.expire()
+            # Mac reads are demand-driven through peripherals(); Windows also needs discovery
+            # here to advertise newly connected battery-reporting devices to existing clients.
+            if self.platform == "windows":
+                await self.peripherals("hub")
             await asyncio.sleep(60)
 
     def pending(self, target, command):

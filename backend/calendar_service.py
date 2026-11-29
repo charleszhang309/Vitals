@@ -10,12 +10,10 @@ from time import monotonic
 from typing import Annotated
 from zoneinfo import ZoneInfo
 
-from caldav.lib import error as dav_error
 from fastapi import APIRouter, HTTPException, Request, Response
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 
-from .calendar_sources import CalDAVSource, ICSFeed, OAuthSource, log_calendar_failure
 
 
 logger = logging.getLogger(__name__)
@@ -89,9 +87,14 @@ class SourceState:
 
 class CalendarService:
     def __init__(self, config, zone: ZoneInfo):
+        self.zone = zone
+        self.sources = {}
+        if not config.sources:
+            return
+        from .calendar_sources import CalDAVSource, ICSFeed, OAuthSource
+
         types = {"icloud": CalDAVSource, "google": OAuthSource, "outlook": OAuthSource, "ics": ICSFeed}
         self.sources = {item.id: SourceState(types[item.type](item, zone)) for item in config.sources}
-        self.zone = zone
 
     def bounds(self, now):
         day = now.astimezone(self.zone).date()
@@ -114,6 +117,8 @@ class CalendarService:
             state.status = "live"
             state.updated_at = datetime.now(timezone.utc).isoformat()
         except Exception as error:
+            from .calendar_sources import log_calendar_failure
+
             log_calendar_failure(logger, state.config, "同步", error)
             state.status = "stale" if state.updated_at else "unavailable"
         state.range_day = start.date()
@@ -166,6 +171,9 @@ class CalendarService:
             await asyncio.sleep(SYNC_INTERVAL)
 
     async def write(self, client, source_id, payload=None, event_id=None):
+        from caldav.lib import error as dav_error
+        from .calendar_sources import log_calendar_failure
+
         state = self.sources.get(source_id)
         if state is None:
             raise HTTPException(404, "找不到这个日历来源")

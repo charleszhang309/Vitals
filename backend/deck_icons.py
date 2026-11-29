@@ -10,7 +10,6 @@ from xml.etree import ElementTree
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse
-from PIL import Image
 from python_multipart.exceptions import MultipartParseError
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
@@ -105,6 +104,8 @@ def normalize_svg(data: bytes) -> bytes:
 
 
 def read_image(data: bytes, filename: str) -> tuple[bytes, str]:
+    from PIL import Image
+
     extension = Path(filename).suffix.lower().removeprefix(".")
     if extension == "jpeg":
         extension = "jpg"

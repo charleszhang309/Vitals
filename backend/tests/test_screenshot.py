@@ -31,7 +31,7 @@ def make_client(platform="windows"):
 
 def test_windows_returns_primary_display_with_no_store(monkeypatch):
     grab = Mock(return_value=Image.new("RGB", (2880, 1800)))
-    monkeypatch.setattr("backend.screenshot.ImageGrab.grab", grab)
+    monkeypatch.setattr("PIL.ImageGrab.grab", grab)
 
     async def verify():
         _, client = make_client()

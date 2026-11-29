@@ -9,7 +9,6 @@ from typing import Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from PIL import Image, ImageGrab
 
 from mac_agent.screenshot import (
     MAX_BYTES, MAX_HEIGHT, MAX_WIDTH, SCREEN_RECORDING_HELP, ScreenRecordingDenied, capture_mac, compress_screen,
@@ -65,6 +64,8 @@ async def wait_for_capture(operation, cancellation, timeout):
 
 
 def valid_image(contents, format_name):
+    from PIL import Image
+
     try:
         with Image.open(BytesIO(contents), formats=[format_name]) as image:
             if image.width > MAX_WIDTH or image.height > MAX_HEIGHT or getattr(image, "is_animated", False):
@@ -100,6 +101,8 @@ def screenshot_router(registry, authenticate, platform):
 
     def local_capture():
         # ImageGrab may still be returning in its worker after the caller leaves.
+        from PIL import Image, ImageGrab
+
         if not local_capture_lock.acquire(blocking=False):
             raise screenshot_error(409, "正在截图，请稍候")
         try:

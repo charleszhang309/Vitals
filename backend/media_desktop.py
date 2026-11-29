@@ -20,7 +20,6 @@ from time import monotonic
 from uuid import uuid4
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Response
-from PIL import Image
 from starlette.concurrency import run_in_threadpool
 import uvicorn
 
@@ -69,6 +68,8 @@ def playback_snapshot(info, timeline, now):
 
 
 def convert_artwork(raw):
+    from PIL import Image
+
     target = BytesIO()
     with Image.open(BytesIO(raw)) as img:
         if img.width * img.height > 16_000_000:
@@ -152,6 +153,8 @@ class WindowsMedia:
                 # 部分播放器先发布曲名，再异步提供封面。
                 thumbnail = props.thumbnail
                 if thumbnail:
+                    from PIL import Image
+
                     entry.artwork_retry_at = monotonic() + 3
                     with suppress(*NATIVE_ERRORS, Image.DecompressionBombError):
                         entry.artwork = await wait_native(artwork_bytes(thumbnail), 0.75)

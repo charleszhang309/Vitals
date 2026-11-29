@@ -11,7 +11,6 @@ from pathlib import Path
 import subprocess
 from threading import Lock
 
-from PIL import Image
 import psutil
 
 
@@ -149,6 +148,8 @@ def focus(hwnd):
 
 def shell_icon(target):
     """IShellItemImageFactory handles both virtual AppsFolder items and shortcuts."""
+    from PIL import Image
+
     from uuid import UUID
     import comtypes
     class Bitmap(ct.Structure):

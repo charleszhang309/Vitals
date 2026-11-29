@@ -102,7 +102,8 @@ def test_screenshot_permission_error_reports_only_the_error_code(tmp_path, monke
 def test_compression_keeps_portrait_pixels_and_retries_only_above_six_mib(monkeypatch):
     calls = []
     assert screenshot.MAX_BYTES == 6 * 1024 * 1024
-    monkeypatch.setattr(screenshot.features, "check", lambda codec: codec == "webp")
+    from PIL import features
+    monkeypatch.setattr(features, "check", lambda codec: codec == "webp")
 
     def encode(image, stream, codec, **options):
         assert image.size == (400, 800)

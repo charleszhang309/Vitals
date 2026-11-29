@@ -42,6 +42,24 @@ def setup(native=None):
     return app, inventory, registry
 
 
+def test_evicted_icons_can_be_read_again_and_expired_catalog_releases_space(monkeypatch):
+    native = Mock()
+    other = {**APP, "id": "b2345678"}
+    native.list_apps.return_value = [APP, other]
+    native.app_icon.return_value = png()
+    monkeypatch.setattr("backend.native_inventory.MAX_CACHE", len(png()))
+    _, inventory, _ = setup(native)
+    async def scenario():
+        for app in (APP, other, APP):
+            assert await inventory.icon("hub", app["id"]) == png()
+            assert len(inventory.hot_icons) == 1
+        assert native.app_icon.call_count == 3
+        inventory.snapshots["hub"].deadline = 0
+        inventory.expire()
+        assert not inventory.snapshots and not inventory.hot_icons and inventory.icon_bytes == 0
+    asyncio.run(scenario())
+
+
 def snapshot(capabilities=("apps", "app_launch", "peripherals")):
     return Heartbeat(os="macos", name="Mac", timestamp=STAMP, capabilities=list(capabilities), peripherals=[DEVICE])
 
