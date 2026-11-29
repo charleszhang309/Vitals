@@ -243,7 +243,9 @@ class PrivateNetwork:
             await response(scope, receive, send)
 
 
-async def periodic(label, interval, action):
+async def periodic(label, interval, action, *, initial_delay=0):
+    if initial_delay:
+        await asyncio.sleep(initial_delay)
     while True:
         try:
             await asyncio.to_thread(action)
@@ -324,6 +326,8 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
                     asyncio.create_task(monitor.run(lhm_client, lambda: power.latest), name="metrics"),
                     asyncio.create_task(periodic("电源计划查询", 15, power.active_power), name="power"),
                     asyncio.create_task(periodic("中转站清理", 3600, store.cleanup), name="cleanup"),
+                    asyncio.create_task(periodic("数据库维护", 86400, lambda: backups.maintenance(
+                        idle=not monitor.subscribers), initial_delay=300), name="database-maintenance"),
                     asyncio.create_task(periodic("Agent 快照保存", PROFILE_INTERVAL, agents.flush_profiles), name="agent-profiles"),
                     asyncio.create_task(rate_history.sample(external_client, rate_pins), name="rate-snapshots"),
                 ]
@@ -359,7 +363,14 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
     app.include_router(scratchpad_router(store, settings.upload_limit_mib * MIB))
     app.include_router(wallpaper_router(data_dir, wallpaper_lock))
     app.include_router(backup_router(backups))
-    app.add_api_route("/api/system/info", features.info, methods=["GET"], tags=["system"])
+
+    @app.get("/api/system/info", tags=["system"])
+    async def info():
+        monitor = getattr(app.state, "monitor", None)
+        if monitor is not None:
+            monitor.note_local_request()
+        return await features.info()
+
     app.include_router(inventory_router(inventory, agent_auth))
     app.include_router(native_control_router(deck_actions))
     app.include_router(updates_router(identity["platform"], static_dir / "index.html"))

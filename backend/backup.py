@@ -11,13 +11,12 @@ import sqlite3
 import stat
 from tempfile import TemporaryDirectory, TemporaryFile
 from threading import Lock
-from time import monotonic, sleep
+from time import monotonic, sleep, time
 from uuid import uuid4
 from zipfile import BadZipFile, ZIP_DEFLATED, ZIP_STORED, ZipFile
 from zlib import error as CompressionError
 
 from fastapi import APIRouter, HTTPException, Request
-from PIL import Image
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
@@ -178,6 +177,51 @@ class Backups:
             raise
 
     def export(self):
+        with self.restore_lock:
+            return self._export()
+
+    def maintenance(self, *, idle):
+        """The service session owns this data directory. Never overlap a staged restore or export."""
+        if not self.restore_lock.acquire(blocking=False):
+            return
+        try:
+            if self.pending.exists():
+                return
+            with self.store.connect() as db:
+                db.execute("PRAGMA busy_timeout = 100")
+                now = int(time())
+                db.execute("DELETE FROM media_lyrics WHERE expires_at <= ?", (now,))
+                db.execute("DELETE FROM rate_snapshots WHERE hour < ?", (now // 3600 * 3600 - 48 * 3600,))
+                db.commit()
+                db.execute("PRAGMA optimize")
+                if idle:
+                    page_size = db.execute("PRAGMA page_size").fetchone()[0]
+                    free = db.execute("PRAGMA freelist_count").fetchone()[0] * page_size
+                    size = db.execute("PRAGMA page_count").fetchone()[0] * page_size
+                    if free >= max(64 * MIB, size // 4) and shutil.disk_usage(self.data_dir).free > 2 * size:
+                        db.execute("VACUUM")
+            if idle and self.data_dir.name == "data" and self.data_dir.parent.name == "org.vitals.desktop":
+                self.prune_upgrade_backups()
+        finally:
+            self.restore_lock.release()
+
+    def prune_upgrade_backups(self):
+        root = self.work.parent
+        check_local_path(root, directory=True)
+        backups = []
+        for path in root.iterdir():
+            match = re.fullmatch(r"pre-v\d+\.\d+\.\d+-(\d{8}-\d{6})", path.name)
+            if match:
+                try:
+                    check_local_path(path, directory=True)
+                except (ValueError, FileNotFoundError):
+                    continue
+                backups.append((match[1], path))
+        for _, path in sorted(backups, reverse=True)[3:]:
+            check_local_path(path, directory=True)
+            shutil.rmtree(path)
+
+    def _export(self):
         self.work.mkdir(mode=0o700, parents=True, exist_ok=True)
         directory = TemporaryDirectory(prefix="export-", dir=self.work)
         root = Path(directory.name)
@@ -230,6 +274,8 @@ class Backups:
             raise
 
     def stage(self, stream):
+        from PIL import Image
+
         self.work.mkdir(mode=0o700, parents=True, exist_ok=True)
         with self.restore_lock, TemporaryDirectory(prefix="restore-", dir=self.work) as directory:
             if self.pending.exists():
@@ -305,6 +351,8 @@ def backup_router(backups):
 
     @router.post("/backup/restore", status_code=202)
     async def restore(request: Request):
+        from PIL import Image
+
         kind = request.headers.get("content-type", "").partition(";")[0].strip().lower()
         if kind not in {"application/zip", "application/octet-stream", "multipart/form-data"}:
             raise HTTPException(415, "请上传 ZIP 备份")

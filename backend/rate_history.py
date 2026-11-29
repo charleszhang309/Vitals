@@ -1,12 +1,13 @@
 """日参考汇率与本地小时快照。"""
 
 import asyncio
-from collections import OrderedDict, defaultdict
+from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 import logging
 import math
 from time import monotonic, time
 from typing import Literal
+from weakref import WeakValueDictionary
 
 import httpx
 
@@ -22,7 +23,7 @@ class RateHistory:
         self.rates = rates
         self.connect = connect
         self.cache = OrderedDict()
-        self.locks = defaultdict(asyncio.Lock)
+        self.locks = WeakValueDictionary()
 
     def initialize(self):
         with self.connect() as db:
@@ -71,7 +72,10 @@ class RateHistory:
             return [{"time": (start + timedelta(days=i)).isoformat(), "rate": 1} for i in range(count)], "live"
 
         key = (base, target, window)
-        async with self.locks[base]:
+        lock = self.locks.get(base)
+        if lock is None:
+            self.locks[base] = lock = asyncio.Lock()
+        async with lock:
             expires, cached_day, previous, status = self.cache.get(key, (0, None, [], "unavailable"))
             if cached_day == end and monotonic() < expires:
                 self.cache.move_to_end(key)

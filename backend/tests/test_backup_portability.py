@@ -41,6 +41,35 @@ def archive_bytes(database, members=None):
     return output
 
 
+def test_maintenance_preserves_active_restore_and_keeps_three_recent_upgrade_backups(tmp_path):
+    from backend.rate_history import RateHistory
+
+    hub = fixture_hub(tmp_path / "org.vitals.desktop" / "data")
+    RateHistory(None, hub.store.connect).initialize()
+    hub.work.mkdir(parents=True)
+    root = hub.work.parent
+    for year in range(2022, 2027):
+        (root / f"pre-v3.3.1-{year}0101-120000").mkdir()
+    unrelated = root / "pre-v3.3.1-user-backup"
+    unrelated.mkdir()
+    with hub.store.connect() as db:
+        db.executemany("INSERT INTO media_lyrics VALUES(?,?,?)", [("expired","{}",0), ("keep","{}",10**11)])
+        db.execute("INSERT INTO rate_snapshots VALUES('USD','CAD',0,1)")
+    hub.pending.mkdir()
+    hub.maintenance(idle=True)
+    assert (root / "pre-v3.3.1-20220101-120000").is_dir()
+    hub.pending.rmdir()
+    with hub.restore_lock:
+        hub.maintenance(idle=True)
+    assert (root / "pre-v3.3.1-20220101-120000").is_dir()
+    hub.maintenance(idle=True)
+    assert sorted(p.name for p in root.glob("pre-v*")) == [
+        "pre-v3.3.1-20240101-120000", "pre-v3.3.1-20250101-120000", "pre-v3.3.1-20260101-120000", unrelated.name]
+    with hub.store.connect() as db:
+        assert [r[0] for r in db.execute("SELECT cache_key FROM media_lyrics")] == ["keep"]
+        assert db.execute("SELECT count(*) FROM rate_snapshots").fetchone()[0] == 0
+
+
 def test_export_copies_only_portable_columns_and_valid_icons(tmp_path):
     backups = fixture_hub(tmp_path / "source")
     with backups.store.connect() as db:
