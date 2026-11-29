@@ -1,6 +1,14 @@
 # Changelog
 
-## 3.2.2 (pre-release)
+## 3.3.0 (pre-release)
+
+Backend-first release for native app selection, peripheral batteries, display controls, per-app audio and Deck live tiles. The Hub reports device capabilities so clients can offer actions that the target supports. Existing Deck profiles continue to accept the legacy Screen Peek and screenshot presets.
+
+### macOS: re-grant after update
+
+Quit Vitals after updating an ad-hoc build. Remove the old Vitals app from **Screen & System Audio Recording** (录屏与系统录音), then add the updated app. If you use Deck keyboard control, repeat this for **System & App Protection Override**. Relaunch Vitals and check both grants. Local builders can sign both the app and its sidecar with their own persistent signing identity.
+
+## 3.2.2
 
 Mac-local keyboard consent and redacted dispatch auditing. The Hub now validates its own MagicDNS name and rate-limits Deck runs and agent queues.
 

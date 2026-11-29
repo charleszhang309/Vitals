@@ -16,6 +16,12 @@ Unifies a customizable **Today Bento Dashboard**, real-time **Windows & macOS Ha
 
 </div>
 
+## macOS: re-grant after update
+
+After installing an ad-hoc build, quit Vitals from the menu bar. In **System Settings → Privacy & Security**, remove the old Vitals entry from **Screen & System Audio Recording** and add the updated app from Applications. If you use Deck keyboard control, repeat this in **System & App Protection Override**. Relaunch Vitals and check the permission status before testing Screen Peek or a Deck shortcut. Only enable permissions for features you use. For local builds you can use your own persistent code-signing identity for both the app and its sidecar.
+
+Claude Code users can connect the local [quota status line](docs/CLAUDE_QUOTA.md) to show their five-hour and seven-day windows in the AI usage widget.
+
 ## macOS keyboard control (advanced, opt-in)
 
 Deck keyboard control starts **off** on each Mac. The bundled desktop settings require local consent to enable it, and the tray can turn it off directly. For a standalone agent, use the [local consent command](mac_agent/README.md#macos-键盘控制高级功能需主动开启). The switch controls Deck shortcuts, presets and text snippets. Opening URLs, keeping the Mac awake and copying to the clipboard work independently.
