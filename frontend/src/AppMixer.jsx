@@ -48,14 +48,26 @@ function useAppSessions(target, enabled) {
   return { sessions, error, change };
 }
 
-/** Per-app volume sliders and mute buttons. Active sessions first. */
-export default function AppMixer({ target = 'hub', enabled = true }) {
-  const { sessions, error, change } = useAppSessions(target, enabled);
+/**
+ * Per-app volume sliders and mute buttons, active sessions first.
+ * As a Control page `panel` it stays hidden until at least one app has an audio session,
+ * and keeps polling so it appears on its own once something plays.
+ */
+export default function AppMixer({ target = 'hub', enabled = true, panel = false, sessionsState }) {
+  const own = useAppSessions(target, enabled && !sessionsState);
+  const { sessions, error, change } = sessionsState ?? own;
   const shown = [...(sessions ?? [])].sort((a, b) => Number(b.active) - Number(a.active) || a.name.localeCompare(b.name));
+  if (panel) {
+    if (!sessions?.length) return null;
+    return <section className="surface panel app-mixer-panel" aria-labelledby="mixer-heading">
+      <div className="panel-header"><h2 id="mixer-heading">{t('应用音量')}</h2></div>
+      <AppMixer target={target} enabled={false} sessionsState={{ sessions, error, change }} />
+    </section>;
+  }
   return <div className="app-mixer">
     {sessions === null && !error && <p className="muted subtle-line" role="status">{t('正在读取应用音频…')}</p>}
     {sessions?.length === 0 && <p className="muted subtle-line">{t('当前没有应用在播放声音')}</p>}
-    {shown.length > 0 && <ul className="app-mixer-list" aria-label={t('分应用音量')}>
+    {shown.length > 0 && <ul className="app-mixer-list" aria-label={t('应用音量')}>
       {shown.map((item) => <li key={item.app} className="app-mixer-row" data-active={item.active}>
         <span className="app-mixer-name" title={item.app}>{item.name}</span>
         <IconButton label={item.muted ? t('取消静音 {p1}', { p1: item.name }) : t('静音 {p1}', { p1: item.name })}

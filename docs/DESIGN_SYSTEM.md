@@ -248,7 +248,7 @@ Features that depend on a host are shown only where that host supports them. `co
 ### Peripherals, App Mixer, screenshots
 
 - `Peripherals.jsx`: rows sort lowest first, with a kind icon on a tinted 32px tile, the name and kind (or L/R/Case), the percent and a 5px bar. The tone colors the icon tile, the bar, and the percent once it drops below 25%. The Overview card is **opt-in** (`optInCards`), even for saved preferences: 1×1 shows the two lowest in compact rows, 2×1 up to four.
-- `AppMixer.jsx`: one row per session (name · mute · slider · percent). Active sessions come first and inactive names are muted. Drag changes apply optimistically and are coalesced at 160ms. Below 440px the slider wraps to its own line.
+- `AppMixer.jsx` (labeled 「应用音量」/App Volume; actions 「应用音量」/「应用静音」): one row per session (name · mute · slider · percent). On the Control page it renders as a `panel` that stays hidden while no app has an audio session and appears on its own once one does. The Touch Strip dialog always shows, with an empty-state line. Active sessions come first and inactive names are muted. Drag changes apply optimistically and are coalesced at 160ms. Below 440px the slider wraps to its own line.
 - The screenshot dialog has a zoom toggle (header button or click the image): fit ↔ actual pixels, scrolling inside the preview so the dialog itself never widens.
 - **About:** desktop shells show their own version and platform via `app_info`, plus "Connected hub: vX · OS" when that differs (a remote-client Mac connected to a Windows hub).
 - **Bundled Mac settings:** a blue re-grant card (`#kb-regrant`) above the keyboard status appears when `keyboard_control_status.regrant_hint` is true. It gives the remove-and-re-add steps for both privacy panes.

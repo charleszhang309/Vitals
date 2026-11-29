@@ -23,6 +23,8 @@ const actionGroups = [
 /** The capability a target must report before an action is offered; unknown targets keep everything. */
 const actionCapabilities = { app: 'app_launch', brightness: 'brightness', appearance: 'appearance_toggle', dnd: 'dnd_toggle',
   app_volume: 'app_audio', app_mute: 'app_audio', window_topmost: 'window_topmost', open_folder: 'open_folder' };
+/** Frontend names for built-in actions whose catalog wording changed. */
+const actionNames = { app_volume: '应用音量', app_mute: '应用静音' };
 const builtinFolders = [['desktop', '桌面'], ['downloads', '下载'], ['documents', '文稿'], ['pictures', '图片'],
   ['music', '音乐'], ['videos', '视频'], ['home', '个人文件夹']];
 const aiProviders = [['auto', '自动'], ['codex', 'Codex'], ['claude', 'Claude Code'], ['deepseek', 'DeepSeek'],
@@ -165,7 +167,7 @@ function ActionFields({ action, catalog, audio, set, platform, target, onApp }) 
   const sessions = useTargetList(`/api/audio/apps?target=${targetId}`, Boolean(target) && ['app_volume', 'app_mute'].includes(action.id));
   const unsupported = (id) => actionCapabilities[id] && target && !supports(target, actionCapabilities[id]);
   const option = (item) => <option key={item.id} value={item.id} disabled={unsupported(item.id) && item.id !== action.id}>
-    {unsupported(item.id) ? t('{p1}（此设备不支持）', { p1: name(item.name) }) : name(item.name)}</option>;
+    {unsupported(item.id) ? t('{p1}（此设备不支持）', { p1: name(actionNames[item.id] ?? item.name) }) : name(actionNames[item.id] ?? item.name)}</option>;
   const plugins = (catalog?.plugins ?? []).filter((plugin) => plugin.enabled);
   const plugin = plugins.find((item) => item.id === action.params.plugin_id);
   const spec = action.id === 'plugin' ? plugin?.actions.find((item) => item.id === action.params.action_id)

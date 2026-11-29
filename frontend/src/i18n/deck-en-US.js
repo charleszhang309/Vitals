@@ -248,4 +248,6 @@ export default {
   "应用": "App",
   "深色": "Dark",
   "浅色": "Light",
+  '应用音量': 'App Volume',
+  '应用静音': 'App Mute',
 };
