@@ -8,10 +8,11 @@ from fastapi.testclient import TestClient
 import httpx
 import pytest
 
-from backend.ai import complete_text
+from backend.ai import AiState, DailyBriefing, complete_text
 from backend.ai_log_usage import LogUsage
 from backend.ai_usage import AiUsage, UsageLedger, usage_router
-from backend.config import AiUsageConfig, Settings
+from backend.config import AiUsageConfig, HealthConfig, Settings
+from backend.health import HealthStore
 from backend.main import create_app
 from backend.scratchpad import Scratchpad
 from backend.tests.test_stage10 import app_for, client_for
@@ -87,6 +88,70 @@ def test_vitals_counts_stream_usage_once_and_records_briefing(tmp_path, monkeypa
         assert vitals["weeks"][-1][-1] == {"date": response.json()["today"], "tokens": 155}
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("contents, cached, budgets", [
+    pytest.param(["", "  " + "briefing  " * 30], False, [1200, 2400], id="retry-saves"),
+    pytest.param(["", ""], True, [1200, 2400], id="retry-fails-with-cache"),
+    pytest.param(["", ""], False, [1200, 2400], id="retry-fails-without-cache"),
+    pytest.param([None], False, [1200], id="http-error"),
+])
+def test_daily_briefing_empty_completion_retry(tmp_path, monkeypatch, caplog, contents, cached, budgets):
+    store = Scratchpad(tmp_path)
+    store.initialize()
+    health = HealthStore(store.connect, HealthConfig())
+    health.initialize()
+    ledger = UsageLedger(store.connect)
+    ledger.initialize()
+    briefing = DailyBriefing(store, health, None, usage=ledger)
+    state = AiState(Settings(ai={"enabled": True, "api_key": "fixture-key", "model": "o3"}).ai, None)
+    now = datetime(2026, 1, 3, 12, tzinfo=timezone.utc)
+    day = now.date().isoformat()
+    previous = {"content": "saved briefing", "created_at": "2026-01-03T11:00:00+00:00"}
+    if cached:
+        briefing.save(day, **previous)
+    monkeypatch.setattr("backend.ai.monotonic", lambda: 100)
+    caplog.set_level("INFO", logger="backend.ai")
+    calls = []
+
+    def upstream(request):
+        index = len(calls)
+        calls.append(json.loads(request.content)["max_completion_tokens"])
+        content = contents[index]
+        if content is None:
+            return httpx.Response(502)
+        return httpx.Response(200, json={
+            "choices": [{"message": {"content": content}, "finish_reason": "stop" if content else "length"}],
+            "usage": {"total_tokens": 1200 if index == 0 else 1500},
+        })
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+            result = await briefing.get(client, state, refresh=cached, now=now)
+            if contents[-1]:
+                assert result["available"] is True
+                assert result["date"] == day
+                assert result["content"] == ("briefing " * 30)[:180]
+                assert briefing.cached(day) == {"content": result["content"], "created_at": result["created_at"]}
+                assert briefing.retry is None
+            else:
+                expected = {"available": True, "date": day, **previous, "refresh_failed": True} if cached else {
+                    "available": False,
+                }
+                assert result == expected
+                assert briefing.cached(day) == (previous if cached else None)
+                assert briefing.retry == (day, 160)
+                follow_up = await briefing.get(client, state, now=now)
+                assert follow_up == {key: value for key, value in expected.items() if key != "refresh_failed"}
+                error = "HTTPStatusError" if contents[-1] is None else "ValueError"
+                assert f"每日简报暂不可用（{error}）" in caplog.messages
+
+    asyncio.run(scenario())
+    assert calls == budgets
+    with store.connect() as db:
+        assert [tuple(row) for row in db.execute("SELECT kind, tokens FROM ai_token_usage ORDER BY tokens")] == (
+            [("briefing", 1200), ("briefing", 1500)] if len(contents) == 2 else []
+        )
 
 
 def test_cloud_usage_paginates_caches_and_distinguishes_balance(tmp_path):

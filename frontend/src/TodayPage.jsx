@@ -44,7 +44,8 @@ function DailyBriefing() {
     setBusy(true);
     setFeedback('');
     try {
-      const result = await request('/api/ai/briefing?refresh=1');
+      // The Hub may retry an empty reasoning-model reply once (two ~20 s attempts).
+      const result = await request('/api/ai/briefing?refresh=1', { timeoutMs: 50_000 });
       if (result.available) setData(result);
       if (!result.available || result.refresh_failed) setFeedback(t('暂时无法更新简报'));
     } catch {

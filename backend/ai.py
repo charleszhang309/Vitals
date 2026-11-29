@@ -285,7 +285,14 @@ async def vitals_context(request, health, weather, control, calendar=None):
     return context
 
 
-async def complete_text(client: httpx.AsyncClient, config: AiConfig, system: str, text: str, max_tokens: int, usage=None) -> str:
+class EmptyCompletion(ValueError):
+    pass
+
+
+async def complete_text(
+    client: httpx.AsyncClient, config: AiConfig, system: str, text: str, max_tokens: int, usage=None,
+    *, retryable_empty: bool = False,
+) -> str:
     response = await asyncio.wait_for(client.post(
         str(config.base_url).rstrip("/") + "/chat/completions",
         headers={"Authorization": f"Bearer {config.api_key.get_secret_value().strip()}"},
@@ -302,7 +309,8 @@ async def complete_text(client: httpx.AsyncClient, config: AiConfig, system: str
         await usage.record(completion.get("usage"), "briefing")
     value = completion["choices"][0]["message"]["content"]
     if not isinstance(value, str) or not value.strip():
-        raise ValueError("empty completion")
+        error = EmptyCompletion if retryable_empty else ValueError
+        raise error("empty completion")
     return value.strip()
 
 
@@ -362,9 +370,14 @@ class DailyBriefing:
                            "health_today": summary["totals"], "heart_rate_today": summary["heart_rate"]["today"]}
                 if self.calendar and self.calendar.sources:
                     context["agenda_today"] = self.calendar.agenda(requested)
-                system = await run_in_threadpool(load_system_prompt)
-                result = await complete_text(client, config, f"{system}\n\n{BRIEFING_SYSTEM}",
-                                             json.dumps(context, ensure_ascii=False), 240, self.usage)
+                system = f"{await run_in_threadpool(load_system_prompt)}\n\n{BRIEFING_SYSTEM}"
+                prompt = json.dumps(context, ensure_ascii=False)
+                try:
+                    result = await complete_text(client, config, system, prompt, 1200, self.usage,
+                                                 retryable_empty=True)
+                except EmptyCompletion:
+                    # Keep the usual ValueError and log entry if the retry is also empty.
+                    result = await complete_text(client, config, system, prompt, 2400, self.usage)
                 content = " ".join(result.split())[:180]
                 created_at = datetime.now(timezone.utc).isoformat()
                 await run_in_threadpool(self.save, day, content, created_at)
