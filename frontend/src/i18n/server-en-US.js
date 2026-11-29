@@ -380,6 +380,7 @@ export default {
   "请在这台 Mac 的「隐私与安全性 → 自动化」中允许 Vitals 控制 System Events。": "On that Mac, allow Vitals to control System Events in Privacy & Security → Automation.",
   "请在这台 Mac 配置用于切换勿扰模式的快捷指令。": "Set up a Shortcut on that Mac for toggling Do Not Disturb.",
   "无法确认屏幕亮度已设置": "Couldn't confirm the brightness change.",
+  '系统外观切换超时，请稍后重试': 'Changing the system appearance timed out. Please try again.',
 };
 
 const messagePatterns = [
