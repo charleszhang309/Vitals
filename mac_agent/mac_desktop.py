@@ -18,8 +18,10 @@ APPEARANCE_SCRIPTS = {
         'return dark mode\n'
         'end tell\nend tell'
     )
-    for mode, value in (("toggle", "not dark mode"), ("light", "false"), ("dark", "true"))
+    for mode, value in (("toggle", "not dark mode"), ("light", "false"), ("dark", "true"), ("probe", "dark mode"))
 }
+APPEARANCE_MODES = ("toggle", "light", "dark")
+APPEARANCE_TIMEOUT = "系统外观切换超时，请稍后重试"
 AUTOMATION_DENIED = "请在这台 Mac 的「隐私与安全性 → 自动化」中允许 Vitals 控制 System Events。"
 DND_UNAVAILABLE = "请在这台 Mac 配置用于切换勿扰模式的快捷指令。"
 FOLDER_KEY = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
@@ -64,8 +66,7 @@ def configured_shortcut(options):
 
 
 def read_appearance():
-    # Preferences provide a passive read. Only an explicit Deck action sends
-    # an Apple event that could bring up an Automation consent prompt.
+    # Heartbeats read appearance without sending an Apple event.
     try:
         prefs = plistlib.loads(native("/usr/bin/defaults", "export", "-g", "-", timeout=1).encode())
         if isinstance(prefs, dict):
@@ -75,18 +76,54 @@ def read_appearance():
     return None
 
 
-def change_appearance(mode):
-    if not isinstance(mode, str) or mode not in APPEARANCE_SCRIPTS:
-        raise ValueError("外观模式无效")
+def start_system_events():
+    deadline = monotonic() + 5
+    native("/usr/bin/open", "-gj", "-b", "com.apple.systemevents", timeout=5)
+    while (remaining := deadline - monotonic()) > 0:
+        try:
+            native("/usr/bin/pgrep", "-x", "System Events", timeout=min(0.25, remaining))
+            return
+        except (RuntimeError, subprocess.TimeoutExpired):
+            sleep(min(0.1, max(0, deadline - monotonic())))
+    raise RuntimeError(APPEARANCE_TIMEOUT)
+
+
+def apply_appearance(script):
     try:
-        result = apple(APPEARANCE_SCRIPTS[mode]).strip()
-    except RuntimeError as error:
+        start_system_events()
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(APPEARANCE_TIMEOUT) from None
+    except OSError:
+        raise RuntimeError("Mac 当前无法切换外观。") from None
+    try:
+        result = apple(script, timeout=10).strip()
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(APPEARANCE_TIMEOUT) from None
+    except (OSError, RuntimeError) as error:
         if "(-1743)" in str(error):
             raise RuntimeError(AUTOMATION_DENIED) from None
+        if "(-1712)" in str(error):
+            raise RuntimeError(APPEARANCE_TIMEOUT) from None
         raise RuntimeError("Mac 当前无法切换外观。") from None
     if result not in ("true", "false"):
         raise RuntimeError("无法读取 Mac 外观状态。")
     return "dark" if result == "true" else "light"
+
+
+def appearance_writable():
+    # Read and reapply the value in one fixed script so a readable preference
+    # alone never advertises write support.
+    try:
+        apply_appearance(APPEARANCE_SCRIPTS["probe"])
+    except PROBE_ERRORS:
+        return False
+    return True
+
+
+def change_appearance(mode):
+    if mode not in APPEARANCE_MODES:
+        raise ValueError("外观模式无效")
+    return apply_appearance(APPEARANCE_SCRIPTS[mode])
 
 
 def read_dnd():

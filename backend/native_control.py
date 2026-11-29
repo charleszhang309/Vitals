@@ -115,7 +115,13 @@ async def execute(engine, action, args, target):
             if action == "brightness_get":
                 return {"displays": []}
             raise HTTPException(409, UNAVAILABLE[cap])
-        result = await engine.remote(target, _REMOTE[action](payload=args))
+        command = _REMOTE[action](payload=args)
+        if platform == "macos" and action == "appearance":
+            # The agent can spend five seconds starting System Events and ten
+            # waiting for the AppleScript. Allow time to deliver its receipt.
+            result = await engine.remote(target, command, result_wait=18)
+        else:
+            result = await engine.remote(target, command)
     if action in ("brightness_get", "brightness"):
         try:
             return DisplayList.model_validate(result).model_dump()

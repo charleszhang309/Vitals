@@ -14,8 +14,8 @@ def native(*args: str, input_text: str | None = None, timeout: float = 3) -> str
     return result.stdout
 
 
-def apple(script: str, *args: str) -> str:
-    return native(OSASCRIPT, "-e", script, *args)
+def apple(script: str, *args: str, timeout: float = 3) -> str:
+    return native(OSASCRIPT, "-e", script, *args, timeout=timeout)
 
 
 def javascript(script: str, *args: str, timeout: float = 3) -> str:

@@ -232,7 +232,7 @@ class DeckActions:
                        if key.endswith("percent") else MuteCommand(action=prefix + "volume_mute", payload={"muted": value}))
             await self.remote(target, command, pace=False)
 
-    async def remote(self, target, command, *, wait=True, pace=True):
+    async def remote(self, target, command, *, wait=True, pace=True, result_wait=6):
         # Only retry admission. After enqueue succeeds the command may already
         # be executing, so retrying its dispatch could perform it twice.
         try:
@@ -251,7 +251,7 @@ class DeckActions:
             return
         identifier = UUID(receipt["id"])
         try:
-            for _ in range(60):
+            for _ in range(result_wait * 10):
                 status, result = self.agents.command_state(target, identifier)
                 if result is not None:
                     if result.ok:
