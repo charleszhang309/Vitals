@@ -41,6 +41,17 @@ def test_folders_are_local_existing_directories_with_unique_ids(tmp_path):
             DeckConfig(folders=entries)
 
 
+def test_folder_config_and_deck_action_accept_the_same_custom_ids(tmp_path):
+    for folder_id in ("studio", "0-kit_v2", "a" * 48):
+        folder = DeckConfig(folders=[{"id": folder_id, "name": "Studio", "path": str(tmp_path)}]).folders[0]
+        assert parameters("open_folder", {"folder": f"custom:{folder.id}"}).folder == f"custom:{folder_id}"
+    for folder_id in ("_studio", "-studio", "Studio", "a" * 49):
+        with pytest.raises(ValidationError):
+            DeckConfig(folders=[{"id": folder_id, "name": "Studio", "path": str(tmp_path)}])
+        with pytest.raises(ValueError):
+            parameters("open_folder", {"folder": f"custom:{folder_id}"})
+
+
 def test_legacy_heartbeat_and_extended_limits():
     payload = {"name": "test", "timestamp": datetime.now(timezone.utc), "os": "macos"}
     legacy = Heartbeat(**payload)

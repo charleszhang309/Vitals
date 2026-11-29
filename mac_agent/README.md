@@ -1,5 +1,18 @@
 # Vitals Mac agent
 
+## macOS：签名身份变更时重新授权
+
+从 ad-hoc 签名桌面版（macOS v3.2.2 及以前）升级到首个证书签名版时，请先退出 Vitals。在「系统设置 → 隐私与安全性」中，分别到「录屏与系统录音」和「System & App Protection Override」移除旧条目，按需添加当前的 `/Applications/Vitals.app`。授权键盘控制前请阅读下方说明。重新打开 Vitals 后，在桌面设置确认权限。后续使用同一签名身份的更新可以沿用这些授权。
+
+本机也可以使用自己的身份构建，从仓库根目录运行以下命令。
+
+```sh
+./desktop/scripts/create_signing_identity.sh
+./desktop/scripts/build_macos.sh
+```
+
+构建脚本会验证本机登录钥匙串中的 **Vitals Local Signing** 私钥不可导出，且签名权限仅授予 `codesign`。第一次安装用自己的身份签名的版本时，需要重新授权一次。独立 LaunchAgent 的权限仍由其虚拟环境中的 Python 可执行文件承担。
+
 ## macOS 键盘控制（高级功能，需主动开启）
 
 每台 Mac 的 Deck 键盘控制默认关闭。打包版可从菜单栏「Deck 键盘控制」打开本机桌面设置，完成风险确认后开启；已开启时，菜单项可直接关闭。开关控制快捷键、预设和文本输入。打开网址、保持唤醒和写入剪贴板均无需此授权。
@@ -8,7 +21,7 @@
 
 仅在可信网络启用。使用 **Tailscale Serve**，严禁使用 Funnel。将 Tailscale ACL 或授权规则限制为自己的设备，切勿共享主中心节点或配对 Token。仅通过 Serve 访问时，建议将 Hub 绑定到回环地址，关闭直接网络入口。[Tailscale Serve 文档](https://tailscale.com/docs/features/tailscale-serve)
 
-撤销打包版权限时，先在该 Mac 关闭「Deck 键盘控制」，再从「系统设置 → 隐私与安全性 → System & App Protection Override」移除 Vitals，或执行 `tccutil reset PostEvent org.vitals.desktop`。使用 ad-hoc 签名的版本每次更新后均须重新授权。按键调度日志位于 `~/Library/Logs/vitals-input.log`，单文件最大 1 MiB，保留一个轮转副本。文本片段仅记录长度。
+撤销打包版权限时，先在该 Mac 关闭「Deck 键盘控制」，再从「系统设置 → 隐私与安全性 → System & App Protection Override」移除 Vitals，或执行 `tccutil reset PostEvent org.vitals.desktop`。按键调度日志位于 `~/Library/Logs/vitals-input.log`，单文件最大 1 MiB，保留一个轮转副本。文本片段仅记录长度。
 
 独立 LaunchAgent 使用它的虚拟环境 Python 可执行文件作为系统授权条目。从仓库根目录用该 LaunchAgent 的 Python 执行：
 
@@ -25,11 +38,26 @@ mac_agent/.venv/bin/python -m mac_agent.keyboard_policy disable
 
 在 Vitals 桌面设置的「屏幕录制」中申请权限，再到「系统设置 → 隐私与安全性 → 录屏与系统录音」允许 Vitals 并重新打开应用。若系统没有弹出授权提示，申请按钮会打开该设置页。列表中没有 Vitals 时，可用添加按钮选择 `/Applications/Vitals.app`。控制页的截图只检查权限。
 
-每次更新 ad-hoc 签名版后都需重新授权。如果旧条目显示已开启但截图仍失败，先完全退出 Vitals，运行 `tccutil reset ScreenCapture org.vitals.desktop`，再重新打开 Vitals，从桌面设置申请授权。
+如果重新添加 Vitals 后截图仍失败，先完全退出 Vitals，运行 `tccutil reset ScreenCapture org.vitals.desktop`，再重新打开 Vitals，从桌面设置申请授权。
 
 在登录后的 Mac 会话运行。每 3 秒向 Vitals 上报 CPU、内存、磁盘、网速、内存占用最高的 5 个进程、电池、系统音量及 Music / Spotify 状态。每 30 秒同步选定的 Apple 提醒事项列表。
 
 新版中心端通过 SSE 实时下发指令。Mac 执行后立即回报结果，并单独上报变化的控制状态。切歌回报表示播放器已接收操作。新曲目由独立线程在播放器状态更新后上报，硬件仍每 3 秒采集一次。指令流断开时按 1、2、5 秒退避重连，心跳仍可接收排队中的指令。升级中心端和 Mac Agent 后启用实时通道。
+
+## macOS 勿扰快捷指令与自定义文件夹
+
+在受控的 Mac 上，可用 `~/Library/Application Support/org.vitals.desktop/macos-controls.json` 配置本机的勿扰快捷指令和文件夹。
+
+```json
+{
+  "dnd_shortcut": "Toggle Do Not Disturb",
+  "deck": {
+    "folders": [{"id": "projects", "path": "/absolute/path/to/projects"}]
+  }
+}
+```
+
+`dnd_shortcut` 对应在 macOS「快捷指令」中已创建的切换勿扰模式指令。设置为开启或关闭时，Vitals 会先检查当前状态，只在需要切换时运行该指令。远程自定义文件夹要求 Windows Hub 的 `deck.folders` 和受控 Mac 都配置同一个 ID。文件夹路径由各端在本机解析。
 
 ## 安装和配置
 

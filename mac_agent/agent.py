@@ -272,6 +272,8 @@ def process_commands(client, config, commands, directory, caffeinate, quick, pub
                 receipt["result"]["value"] = update["caffeinate"]
             elif action in {"brightness", "brightness_get"}:
                 receipt["result"]["value"] = update
+            elif action in {"appearance", "dnd"} and type(update["value"]) is bool:
+                receipt["result"]["value"] = update["value"]
         except FAILURES as exc:
             receipt["result"] = {"ok": False, "message": str(exc)[:500]}
         save_state(path, receipts)

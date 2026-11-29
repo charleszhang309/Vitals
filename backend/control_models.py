@@ -11,7 +11,8 @@ class ControlModel(BaseModel):
 
 DisplayId = Annotated[str, Field(pattern=r"^[a-zA-Z0-9_-]{1,64}$")]
 AppName = Annotated[str, Field(min_length=5, max_length=255, pattern=r'^[^/\\<>:"|?*\x00-\x1fA-Z]+\.exe$')]
-FolderId = Annotated[str, Field(pattern=r"^(desktop|downloads|documents|pictures|music|videos|home|custom:[a-z0-9][a-z0-9_-]{0,47})$")]
+CUSTOM_FOLDER_ID = r"[a-z0-9][a-z0-9_-]{0,47}"
+FolderId = Annotated[str, Field(pattern=rf"^(desktop|downloads|documents|pictures|music|videos|home|custom:{CUSTOM_FOLDER_ID})$")]
 Percent = Annotated[int, Field(ge=0, le=100)]
 
 

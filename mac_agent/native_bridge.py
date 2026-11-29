@@ -53,7 +53,7 @@ def dispatch(action, params, client, config, command_id):
     except ImportError:
         raise RuntimeError("此设备不支持该操作") from None
     if action == "apps_sync":
-        if params:
+        if params != {}:
             raise ValueError("应用同步参数无效")
         apps = sorted(native.list_apps(), key=lambda app: app["name"].casefold())[:500]
         icons = {}

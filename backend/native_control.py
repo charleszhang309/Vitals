@@ -60,14 +60,16 @@ def windows_capabilities():
     return caps
 
 
-def _local(engine, action, args):
-    folders = {}
-    if action == "open_folder" and args.folder.startswith("custom:"):
-        folders = {entry.id: str(entry.path) for entry in engine.settings_now().deck.folders}
-    if engine.platform == "macos" and action in _REMOTE:
+def _local(platform, action, args, folders):
+    if platform == "macos" and action in _REMOTE:
         from mac_agent import native_mac
-        return native_mac.execute(action, args.model_dump(), folders=folders)
-    if engine.platform != "windows":
+        try:
+            return native_mac.execute(action, args.model_dump(), folders=folders)
+        except (RuntimeError, ValueError) as error:
+            raise HTTPException(409, str(error)) from None
+    if platform != "windows":
+        if action == "brightness_get":
+            return {"displays": []}
         raise HTTPException(409, UNAVAILABLE[CAPABILITIES[action]])
     if action in ("brightness_get", "brightness"):
         return brightness_windows.brightness(args if action == "brightness" else None)
@@ -98,12 +100,20 @@ async def _native_call(method, *args, capability, **kwargs):
 
 
 async def execute(engine, action, args, target):
-    _, remote = engine.target(target)
+    platform, remote = engine.target(target)
     cap = CAPABILITIES[action]
+    folders = None
+    if action == "open_folder" and args.folder.startswith("custom:"):
+        settings = await asyncio.to_thread(engine.settings_now)
+        folders = {entry.id: str(entry.path) for entry in settings.deck.folders}
+        if args.folder.removeprefix("custom:") not in folders:
+            raise HTTPException(409, "找不到该文件夹")
     if remote is None:
-        result = await _native_call(_local, engine, action, args, capability=cap)
+        result = await _native_call(_local, platform, action, args, folders, capability=cap)
     else:
         if action not in _REMOTE or cap not in (remote.get("capabilities") or []):
+            if action == "brightness_get":
+                return {"displays": []}
             raise HTTPException(409, UNAVAILABLE[cap])
         result = await engine.remote(target, _REMOTE[action](payload=args))
     if action in ("brightness_get", "brightness"):

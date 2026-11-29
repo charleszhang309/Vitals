@@ -13,6 +13,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, SecretStr, TypeAdapter, field_validator, model_validator
 
+from .control_models import CUSTOM_FOLDER_ID
+
 
 ROOT = Path(__file__).resolve().parent.parent
 MIB = 1024**2
@@ -254,7 +256,7 @@ class DeckWebhook(ConfigModel):
 
 
 class DeckFolder(ConfigModel):
-    id: str = Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,47}$")
+    id: str = Field(pattern=rf"^{CUSTOM_FOLDER_ID}$")
     name: str = Field(min_length=1, max_length=64)
     path: str = Field(min_length=1, max_length=1024)
 

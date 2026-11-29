@@ -9,7 +9,7 @@ import httpx
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
-from backend.agents import AgentRegistry, Heartbeat
+from backend.agents import AgentRegistry, CommandResult, Heartbeat
 from backend.config import ROOT, Settings
 from backend.deck import Action, DeckStore, Step, WriteLayout, deck_router
 from backend.deck_actions import DeckActions, execute_macro
@@ -256,7 +256,7 @@ async def test_deck_audio_sets_both_channels_and_waits_for_remote_receipt(deck):
                 command = json.loads(event.split(b"data: ", 1)[1])
                 assert command["action"] == action and command["payload"] == payload
                 assert not task.done()
-                registry.result("test-mac", UUID(command["id"]), SimpleNamespace(ok=True))
+                registry.result("test-mac", UUID(command["id"]), CommandResult(ok=True))
             assert (await asyncio.wait_for(task, 1)).status_code == 204
         finally:
             if not task.done():
@@ -328,7 +328,7 @@ def test_remote_input_requires_capable_mac_and_waits_for_receipt():
         await asyncio.sleep(0)
         command = registry.heartbeat("test-mac", device)["commands"][0]
         assert command["payload"]["preset"] == "mission_control"
-        registry.result("test-mac", UUID(command["id"]), SimpleNamespace(ok=True))
+        registry.result("test-mac", UUID(command["id"]), CommandResult(ok=True))
         assert await asyncio.wait_for(task, 0.4) == {}
 
     asyncio.run(workflow())

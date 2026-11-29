@@ -264,12 +264,17 @@ impl Hub {
 
     #[cfg(target_os = "macos")]
     pub fn keyboard_control_status(&self) -> io::Result<crate::keyboard::Status> {
-        self.permission_status(
+        let status: crate::keyboard::Status = self.permission_status(
             "mac_agent.keyboard_policy",
             "desktop-keyboard-permission.log",
             "--keyboard-status",
             "status",
-        )
+        )?;
+        let screen_capture = self
+            .screen_capture_permission(false)
+            .ok()
+            .map(|status| status.allowed);
+        Ok(status.with_regrant_hint(screen_capture))
     }
 
     #[cfg(target_os = "macos")]

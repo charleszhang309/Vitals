@@ -16,9 +16,22 @@ Unifies a customizable **Today Bento Dashboard**, real-time **Windows & macOS Ha
 
 </div>
 
-## macOS: re-grant after update
+## macOS: Re-grant access when the signing identity changes
 
-After installing an ad-hoc build, quit Vitals from the menu bar. In **System Settings → Privacy & Security**, remove the old Vitals entry from **Screen & System Audio Recording** and add the updated app from Applications. If you use Deck keyboard control, repeat this in **System & App Protection Override**. Relaunch Vitals and check the permission status before testing Screen Peek or a Deck shortcut. Only enable permissions for features you use. For local builds you can use your own persistent code-signing identity for both the app and its sidecar.
+When you move from an ad-hoc release (macOS v3.2.2 or earlier) to the first identity-signed release, grant access once to the new Vitals. Quit Vitals and open **System Settings → Privacy & Security**. In **Screen & System Audio Recording** and **System & App Protection Override**, remove the old Vitals entry and add the current `/Applications/Vitals.app` for each feature you use. Review the keyboard-control grant below before allowing it. Open Vitals again and confirm the permissions in its desktop settings. Updates signed by the same identity can reuse these grants.
+
+### Local builds and public release signing
+
+To build locally with your own identity, run these commands from the repository root.
+
+```sh
+./desktop/scripts/create_signing_identity.sh
+./desktop/scripts/build_macos.sh
+```
+
+The script verifies a non-exportable **Vitals Local Signing** key in the local login keychain with `codesign` as its authorized signer. macOS may ask permission to restrict key access and trust the public certificate for code signing. Grant access once when you switch to your own signer. Set `APPLE_SIGNING_IDENTITY=-` to request an ad-hoc build.
+
+Public macOS releases should be built on the signing Mac with `APPLE_SIGNING_IDENTITY='Vitals Local Signing'`. Save and compare the public certificate's SHA-256 fingerprint across releases. Distribute the signed app and DMG. The embedded public certificate has only the common name `Vitals Local Signing`. The private key remains in the signing Mac's login keychain. Each macOS build checks the Mach-O files and frozen Python payloads for local build paths and the build account name.
 
 Claude Code users can connect the local [quota status line](docs/CLAUDE_QUOTA.md) to show their five-hour and seven-day windows in the AI usage widget.
 
@@ -30,7 +43,7 @@ Deck keyboard control starts **off** on each Mac. The bundled desktop settings r
 
 Enable this only on trusted networks. Use **Tailscale Serve**, never Funnel. Restrict tailnet ACLs or grants to your own devices. Never share the Hub node or pairing token. For Serve-only deployments, bind the Hub to loopback to close direct network access. [Tailscale Serve](https://tailscale.com/docs/features/tailscale-serve)
 
-To revoke, turn off **Deck Keyboard Control** on that Mac first. Then remove Vitals in **System Settings → Privacy & Security → System & App Protection Override**, or run `tccutil reset PostEvent org.vitals.desktop`. Ad-hoc builds must be granted access again after every update. Keyboard dispatches are recorded in `~/Library/Logs/vitals-input.log` (1 MiB, one rotated copy). Text snippets are represented only by their length.
+To revoke, turn off **Deck Keyboard Control** on that Mac first. Then remove Vitals in **System Settings → Privacy & Security → System & App Protection Override**, or run `tccutil reset PostEvent org.vitals.desktop`. Keyboard dispatches are recorded in `~/Library/Logs/vitals-input.log` (1 MiB, one rotated copy). Text snippets are represented only by their length.
 
 
 ---

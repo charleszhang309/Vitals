@@ -16,6 +16,29 @@ The shared contract starts at `d30ec16ee907f165f08b20e22899952e0e3a3e97`. The Wi
 | POST /api/audio/apps/{app} | 200 | Sent the session's already observed mute state. Response: `{"app":"<app>.exe","name":"<app>","percent":100,"muted":false,"active":true}`. |
 | POST /api/agents/{device_id}/apps/{cmd_id} | 503 | `{"detail":"尚未配置 Agent token"}` on the isolated Hub. A bearer-authenticated upload for a delivered apps_sync command returns 204 in the transport test. |
 
+## macOS hardware receipts
+
+Codex Mac captured these samples on macOS 27.3 at `121484b`. The Agent used a temporary test Hub. The macOS Hub was checked separately. Both tests left the production Hub on v3.2.2.
+
+```json
+{
+  "capabilities": ["screenshot", "deck_keyboard", "open_url", "keep_awake", "clipboard_set", "open_folder", "apps", "app_launch", "brightness", "appearance_toggle", "peripherals"],
+  "permissions": {"keyboard_control_enabled": true, "post_event": true, "screen_recording": true},
+  "appearance": "dark",
+  "dnd": false,
+  "peripherals": []
+}
+```
+
+| Check | Observed result |
+|---|---|
+| Mac Hub `GET /api/system/info` | HTTP 200. Permissions, appearance and DND matched the Agent sample. |
+| `GET /api/apps` and app icon | HTTP 200, 126 apps in 1,717 ms. An icon response was a 256×256 PNG, 34,924 bytes. |
+| Internal display brightness | Set 97% → 95%, confirmed the readback, then restored 97%. External DDC was untested on this setup. |
+| Screen Peek | HTTP 200, 2560×1655 WebP, 285,368 bytes, 955 ms. |
+
+The Mac could read `ioreg` and `system_profiler`. No battery-reporting peripheral was connected, and the AirPods and Magic accessory parsers were checked using fixtures. No Focus shortcut was configured, so the Agent omitted `dnd_toggle`. Real hardware verified appearance reads. Appearance changes and Automation denial were covered by mocked tests. In the desktop IPC response from `keyboard_control_status`, `regrant_hint` is a boolean. The first transition to **Vitals Local Signing** may require re-granting permissions. See the [macOS signing instructions](../README.md#macos-re-grant-access-when-the-signing-identity-changes).
+
 ## Integration notes
 
 - New Deck actions are `app`, `brightness`, `appearance`, `dnd`, `app_volume`, `app_mute`, `window_topmost` and `open_folder`. The catalog contains the parameter schemas and folder IDs/names. Configured folder paths stay on the host.
@@ -35,3 +58,11 @@ The shared contract starts at `d30ec16ee907f165f08b20e22899952e0e3a3e97`. The Wi
 | Inventory | 应用列表包含重复或无效的标识 · 应用列表或图标格式无效 · 该设备不支持应用列表 · 该设备不支持外设电量 · 该设备不支持启动应用 · 无法读取应用列表 · 远程应用列表同步失败 · 远程应用列表同步超时 · 找不到该应用 · 该应用没有图标 · 应用同步请求已失效 · 设备正在上传应用列表 · 应用列表同步繁忙，请稍后重试 · 应用列表超过大小限制 · 应用列表上传超时 |
 | Controls | 该设备不支持调节屏幕亮度 · 该设备不支持切换系统外观 · 该设备不支持切换勿扰模式 · 该设备不支持打开文件夹 · 该设备不支持窗口置顶 · 该设备不支持分应用音量 · 该应用当前没有播放音频 · 显示器未接受亮度设置 · 找不到可调节的显示器 · 找不到该文件夹 · 没有可置顶的前台窗口 · 无法更改当前窗口的置顶状态 · 设备返回的显示器信息无效 |
 | Validation and Agent dispatch | 自定义文件夹必须是已存在的绝对目录 · 自定义文件夹 ID 不可重复 · AI 用量来源无效 · 外设标识无效 · 亮度百分比必须为 0 到 100 · 至少设置音量或静音状态 · 设备请求已失效 · 显示器状态无效 · 设备指令结果无效 · 此设备不支持该操作 · 应用同步参数无效 · 应用标识无效 · 该设备不支持亮度控制 · 该设备不支持外观切换 · 该设备不支持勿扰模式 |
+
+| macOS condition | Exact string |
+|---|---|
+| Automation denied (HTTP 409) | 请在这台 Mac 的「隐私与安全性 → 自动化」中允许 Vitals 控制 System Events。 |
+| DND shortcut missing | 请在这台 Mac 配置用于切换勿扰模式的快捷指令。 |
+| Brightness change unconfirmed | 无法确认屏幕亮度已设置 |
+| Invalid custom folder | 自定义文件夹必须是已存在的绝对目录 |
+| Invalid app list or icon | 应用列表或图标格式无效 |
