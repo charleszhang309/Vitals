@@ -12,7 +12,6 @@ from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 
 import httpx
-from PIL import Image
 
 from .native import apple, javascript
 
@@ -134,6 +133,8 @@ def spotify_artwork(url):
 
 
 def extract_artwork(raw, allow_download):
+    from PIL import Image
+
     if raw["source"] == "music" and raw.get("identity"):
         with TemporaryDirectory(prefix="vitals-cover-") as directory:
             target = Path(directory) / "cover"
@@ -163,7 +164,14 @@ class Playback:
         self.track_id = self.artwork_version = self.artwork = None
 
     def sample(self):
-        track, raw = read_playback()
+        # Cocoa reports running applications without sending Apple Events or launching a player.
+        try:
+            from AppKit import NSRunningApplication
+            running = any(NSRunningApplication.runningApplicationsWithBundleIdentifier_(bundle)
+                          for bundle in ("com.apple.Music", "com.spotify.client"))
+        except (ImportError, AttributeError):
+            running = True
+        track, raw = read_playback() if running else (None, None)
         if track is None:
             self.track_id = self.artwork_version = self.artwork = None
             return None
@@ -171,6 +179,8 @@ class Playback:
             self.track_id = track["track_id"]
             self.artwork_version = self.artwork = None
             if self.track_id:
+                from PIL import Image
+
                 try:
                     self.artwork = extract_artwork(raw, self.allow_download)
                 except (httpx.HTTPError, OSError, RuntimeError, ValueError, subprocess.TimeoutExpired,

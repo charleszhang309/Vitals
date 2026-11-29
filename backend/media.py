@@ -141,8 +141,10 @@ class MacMediaBridge(MediaBridge):
     artwork_content_type = "image/jpeg"
 
     def __init__(self):
+        from mac_agent.macos import AudioInventory
         from mac_agent.playback import Playback
 
+        self.audio_inventory = AudioInventory()
         self.playback = Playback()
         self.lock = Lock()
         self.last_state = None
@@ -225,10 +227,14 @@ class MacMediaBridge(MediaBridge):
             result[devices] = [{"id": key, "name": item["name"]} for key, item in cls._audio_ids(data, devices).items()]
         return result
 
-    async def volume(self, client):
+    def _read_volume(self):
         from mac_agent.macos import read_optional, volume
 
-        return self._public_volume(await asyncio.to_thread(read_optional, "desktop volume", volume))
+        with self.lock:
+            return self._public_volume(read_optional("desktop volume", lambda: volume(self.audio_inventory)))
+
+    async def volume(self, client):
+        return await asyncio.to_thread(self._read_volume)
 
     def _set_volume(self, change):
         from mac_agent.macos import execute_command, volume
@@ -267,6 +273,9 @@ def media_router(bridge, lyrics: LyricsCache, agents=None):
     router = APIRouter(prefix="/api/media", tags=["media"])
 
     def local(request):
+        monitor = getattr(request.app.state, "monitor", None)
+        if monitor is not None:
+            monitor.note_local_request()
         return getattr(request.app.state, "media_client", None)
 
     async def selected(request, session_id):

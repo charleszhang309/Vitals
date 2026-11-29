@@ -54,6 +54,9 @@ class CoreAudio:
         is_muted = self.read(device, "mute", "outp", C.c_uint32())
         return {"percent": round(level * 100), "muted": bool(is_muted)}
 
+    def default_devices(self):
+        return tuple(self.read(1, selector, "glob", C.c_uint32()) for selector in ("dOut", "dIn "))
+
     def input_mute(self, *, muted=None):
         device = self.read(1, "dIn ", "glob", C.c_uint32())
         address = PropertyAddress(fourcc("mute"), fourcc("inpt"), 0)

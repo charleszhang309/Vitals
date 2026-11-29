@@ -20,9 +20,12 @@ class NativeSnapshot:
         with self.lock:
             return dict(self.fields)
 
-    def collect(self, stopped):
+    def collect(self, stopped, viewing=lambda: True):
         next_probe = next_batteries = 0
         while not stopped.is_set():
+            if next_probe and not viewing():
+                stopped.wait(5)
+                continue
             now = monotonic()
             changes = {}
             if now >= next_probe:

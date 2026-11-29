@@ -106,13 +106,29 @@ def read_input_mute():
     return read_optional("input mute", lambda: core_audio().input_mute())
 
 
-def volume() -> dict | None:
+class AudioInventory:
+    """Keep expensive device listings until defaults change or the short TTL expires."""
+    def __init__(self):
+        self.key = self.rows = None
+        self.expires = 0
+
+    def devices(self, tool):
+        defaults = read_optional("default audio devices", lambda: core_audio().default_devices())
+        key = (tool, defaults)
+        now = monotonic()
+        if self.rows is None or key != self.key or now >= self.expires:
+            self.rows = tuple(audio_device_snapshot(tool, direction) for direction in ("output", "input"))
+            self.expires = now + (30 if defaults is not None else 3)
+            self.key = key
+        return self.rows
+
+
+def volume(inventory=None) -> dict | None:
     raw_settings = read_optional("volume settings", lambda: apple("get volume settings")) or ""
     settings = parse_volume(raw_settings)
     input_percent, input_muted = parse_input_volume(raw_settings), read_input_mute()
     tool = audio_tool()
-    selected, devices = audio_device_snapshot(tool, "output")
-    input_selected, inputs = audio_device_snapshot(tool, "input")
+    (selected, devices), (input_selected, inputs) = (inventory or AudioInventory()).devices(tool)
     if not devices and None in settings.values() and not inputs and input_percent is None and input_muted is None:
         return None
     return {**settings, "device_id": selected, "devices": devices, "input_device_id": input_selected,
@@ -386,10 +402,23 @@ class Sampler:
         self.battery_health = {}
         self.battery_expires = 0
         self.previous_net = None
+        self.cpu_cores = {"physical_cores": psutil.cpu_count(logical=False), "logical_cores": psutil.cpu_count()}
+        self.audio_inventory = AudioInventory()
+        self.details_at = float("-inf")
+        self.details = {}
         self.cpu_name = read_optional("CPU name", lambda: native("/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string").strip())
         psutil.cpu_percent()
 
-    def sample_hardware(self):
+    def sample_idle(self):
+        """Keep cheap counters live. The publisher retains the last detailed snapshot."""
+        memory = psutil.virtual_memory()
+        return {
+            "cpu": {"name": self.cpu_name, **self.cpu_cores, "usage_percent": psutil.cpu_percent()},
+            "memory": {"used_bytes": memory.total - memory.available, "available_bytes": memory.available,
+                       "total_bytes": memory.total, "percent": memory.percent},
+        }
+
+    def sample_hardware(self, *, detail_interval=3):
         net = psutil.net_io_counters()
         now = monotonic()
         sent_rate = received_rate = None
@@ -399,27 +428,26 @@ class Sampler:
                 sent_rate = round(max(0, net.bytes_sent - previous.bytes_sent) / (now - sampled_at), 1)
                 received_rate = round(max(0, net.bytes_recv - previous.bytes_recv) / (now - sampled_at), 1)
         self.previous_net = (net, now) if net is not None else None
-        memory = psutil.virtual_memory()
-        battery = read_optional("battery", lambda: parse_battery(native(PMSET, "-g", "batt")))
-        if battery is not None:
-            if now >= self.battery_expires:
-                self.battery_health = battery_details()
-                self.battery_expires = now + 300
-            battery.update(self.battery_health)
+        if now - self.details_at >= detail_interval:
+            battery = read_optional("battery", lambda: parse_battery(native(PMSET, "-g", "batt")))
+            if battery is not None:
+                if now >= self.battery_expires:
+                    self.battery_health = battery_details()
+                    self.battery_expires = now + 300
+                battery.update(self.battery_health)
+            self.details = {"battery": battery, "top_processes": top_memory_processes(), "interfaces": active_interfaces()}
+            self.details_at = now
         return {
-            "cpu": {"name": self.cpu_name, "physical_cores": psutil.cpu_count(logical=False),
-                    "logical_cores": psutil.cpu_count(), "usage_percent": psutil.cpu_percent()},
-            "memory": {"used_bytes": memory.total - memory.available, "available_bytes": memory.available,
-                       "total_bytes": memory.total, "percent": memory.percent},
-            "top_processes": top_memory_processes(),
+            **self.sample_idle(),
+            "top_processes": self.details["top_processes"],
             "disks": self.disks.read(),
             "network": {"total_upload_bytes": net.bytes_sent if net else None,
                         "total_download_bytes": net.bytes_recv if net else None,
                         "upload_bytes_per_sec": sent_rate, "download_bytes_per_sec": received_rate,
-                        "interfaces": active_interfaces()},
-            "battery": battery,
+                        "interfaces": self.details["interfaces"]},
+            "battery": self.details["battery"],
         }
 
     def sample(self):
-        return {**self.sample_hardware(), "volume": read_optional("volume", volume),
+        return {**self.sample_hardware(), "volume": read_optional("volume", lambda: volume(self.audio_inventory)),
                 "media": read_optional("media", self.playback.sample)}

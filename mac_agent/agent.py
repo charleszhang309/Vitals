@@ -20,7 +20,6 @@ from uuid import UUID
 
 import httpx
 import psutil
-from PIL import Image
 
 if __package__ in ("", None):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -61,6 +60,8 @@ class SnapshotPublisher:
         self.generation = 0
         self.changed = {}
         self.native = native_bridge.NativeSnapshot()
+        self.live = True
+        self.interval = HEARTBEAT_SECONDS
 
     def revision(self):
         with self.lock:
@@ -73,7 +74,7 @@ class SnapshotPublisher:
 
     def _post(self):
         native = self.native.latest()
-        response = self.client.post(self.path + "/heartbeat", json={
+        response = self.client.post(self.path + "/heartbeat", headers={"X-Vitals-Adaptive": "1"}, json={
             **native,
             "name": self.device_name, "os": "macos",
             "timestamp": datetime.now(timezone.utc).isoformat(), **self.snapshot,
@@ -81,6 +82,8 @@ class SnapshotPublisher:
             "capabilities": ["screenshot", "deck_keyboard", "open_url", "keep_awake", "clipboard_set", *native["capabilities"]],
         })
         response.raise_for_status()
+        self.live = response.headers.get("X-Vitals-Sample-Detail") != "idle"
+        self.interval = 25 if not self.live and response.headers.get("X-Vitals-Sample-Interval") == "25" else HEARTBEAT_SECONDS
         reply = response.json()
         commands = reply["commands"]
         if not isinstance(commands, list):
@@ -98,9 +101,9 @@ class SnapshotPublisher:
                     snapshot[field] = self.snapshot[field]
             if self.caffeinate is not None:
                 snapshot["caffeinate"] = self.caffeinate.active()
-            self.snapshot = snapshot
+            self.snapshot.update(snapshot)
             needs_artwork = self._post()
-            version = (snapshot.get("media") or {}).get("artwork_version")
+            version = (self.snapshot.get("media") or {}).get("artwork_version")
         if needs_artwork and artwork is not None:
             contents = artwork.bytes_for(version)
             if contents:
@@ -126,7 +129,7 @@ class SnapshotPublisher:
             self._post()
 
 
-def command_events(lines):
+def command_events(lines, refresh_hint=None):
     event = None
     data = []
     for line in lines:
@@ -140,6 +143,8 @@ def command_events(lines):
                     if isinstance(command, dict):
                         yield command
             event, data = None, []
+        elif line == ": keepalive" and refresh_hint is not None:
+            refresh_hint.set()
         elif not line.startswith(":"):
             field, separator, value = line.partition(":")
             if separator and field == "event":
@@ -148,7 +153,7 @@ def command_events(lines):
                 data.append(value.removeprefix(" "))
 
 
-def listen_commands(config, stopped, inbox):
+def listen_commands(config, stopped, inbox, refresh_hint=None):
     path = f"/api/agents/{config.device_id}/commands/stream"
     retry = 0
     with config.client(timeout=httpx.Timeout(5, read=26)) as client:
@@ -161,7 +166,7 @@ def listen_commands(config, stopped, inbox):
                         raise ValueError("指令流响应格式不正确")
                     connected_at = monotonic()
                     logger.info("SSE 指令流已连接")
-                    for command in command_events(response.iter_lines()):
+                    for command in command_events(response.iter_lines(), refresh_hint):
                         if stopped.is_set():
                             return
                         logger.debug("SSE 收到指令 %s", command.get("id"))
@@ -170,6 +175,8 @@ def listen_commands(config, stopped, inbox):
             except (httpx.HTTPError, ValueError) as exc:
                 # Older or restarting centers continue dispatching via heartbeat.
                 logger.debug("指令流暂不可用（%s）", type(exc).__name__)
+            if refresh_hint is not None:
+                refresh_hint.set()
             if connected_at is not None and monotonic() - connected_at >= STREAM_KEEPALIVE_SECONDS:
                 retry = 0
             stopped.wait(STREAM_BACKOFF[retry])
@@ -177,6 +184,8 @@ def listen_commands(config, stopped, inbox):
 
 
 def process_screenshot(client, device_id, command_id, payload):
+    from PIL import Image
+
     try:
         if payload != {} or str(UUID(command_id)) != command_id:
             return
@@ -210,7 +219,10 @@ def process_screenshot(client, device_id, command_id, payload):
 def process_commands(client, config, commands, directory, caffeinate, quick, publisher, media_refresh):
     path = directory / "command-receipts.json"
     now = time()
-    receipts = {key: value for key, value in load_state(path, {}).items() if now - value["time"] < RECEIPT_TTL}
+    stored = load_state(path, {})
+    receipts = {key: value for key, value in stored.items() if now - value["time"] < RECEIPT_TTL}
+    if len(stored) != len(receipts):
+        save_state(path, receipts)
     def send_clipboard():
         push(client)
         notify("push")
@@ -304,20 +316,25 @@ def command_worker(client, config, directory, caffeinate, stopped, inbox, quick,
             logger.warning("处理指令失败：%s", exc)
 
 
-def hardware_heartbeats(publisher, sampler, listener, stopped):
-    next_sample = monotonic()
+def hardware_heartbeats(publisher, sampler, listener, stopped, refresh_hint):
     while not stopped.is_set():
-        if next_sample <= monotonic():
-            next_sample = monotonic() + HEARTBEAT_SECONDS
+        started = monotonic()
+        refresh_hint.clear()
+        live = publisher.live
         try:
             revision = publisher.revision()
-            snapshot = sampler.sample()
+            snapshot = sampler.sample() if live else sampler.sample_idle()
             publisher.hardware(snapshot, revision, sampler.playback)
             if listener.ident is None and not stopped.is_set():
                 listener.start()
         except FAILURES as exc:
             logger.warning("心跳失败：%s", exc)
-        stopped.wait(max(0, next_sample - monotonic()))
+            publisher.interval = HEARTBEAT_SECONDS
+        if not live and publisher.live:
+            continue
+        next_sample = started + publisher.interval
+        wait = refresh_hint if publisher.interval > HEARTBEAT_SECONDS else stopped
+        wait.wait(max(0, next_sample - monotonic()))
 
 
 def refresh_media(publisher, requested, stopped):
@@ -351,7 +368,8 @@ def sync_reminders(config, directory, stopped):
 def run_agent(config, directory, stopped):
     sampler = Sampler()
     inbox, media_refresh = Queue(), Event()
-    listener = Thread(target=listen_commands, args=(config, stopped, inbox), name="vitals-command-stream", daemon=True)
+    refresh_hint = Event()
+    listener = Thread(target=listen_commands, args=(config, stopped, inbox, refresh_hint), name="vitals-command-stream", daemon=True)
     # AppleScript must run on the main thread. Warm the scripting engine so
     # the first wall-clock delay is paid at startup instead of on a command.
     quick = QuickControls()
@@ -362,14 +380,15 @@ def run_agent(config, directory, stopped):
     with (closing(Caffeinate()) as caffeinate, config.client(timeout=3) as client,
           ThreadPoolExecutor(max_workers=4) as workers):
         publisher = SnapshotPublisher(client, config, caffeinate, inbox)
-        workers.submit(publisher.native.collect, stopped)
-        workers.submit(hardware_heartbeats, publisher, sampler, listener, stopped)
+        workers.submit(publisher.native.collect, stopped, lambda: publisher.live)
+        workers.submit(hardware_heartbeats, publisher, sampler, listener, stopped, refresh_hint)
         workers.submit(refresh_media, publisher, media_refresh, stopped)
         workers.submit(sync_reminders, config, directory, stopped)
         try:
             command_worker(client, config, directory, caffeinate, stopped, inbox, quick, publisher, media_refresh)
         finally:
             stopped.set()
+            refresh_hint.set()
             media_refresh.set()
 
 
@@ -400,9 +419,14 @@ def main() -> int:
     modes.add_argument("--check-config", action="store_true", help="校验配置，不联网")
     modes.add_argument("--desktop-stdio", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--debug", action="store_true")
+    parser.add_argument("--log-file", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
+    handlers = None
+    if args.log_file:
+        from logging.handlers import RotatingFileHandler
+        handlers = [RotatingFileHandler(args.log_file, maxBytes=5 * 1024 * 1024, backupCount=1, encoding="utf-8")]
     logging.basicConfig(level=logging.DEBUG if args.debug else logging.INFO,
-                        format="%(asctime)s %(levelname)s %(message)s")
+                        format="%(asctime)s %(levelname)s %(message)s", handlers=handlers)
     # HTTP client debug traces add no information needed for routine agent diagnostics.
     logging.getLogger("httpcore").setLevel(logging.WARNING)
     logging.getLogger("httpx").setLevel(logging.WARNING)

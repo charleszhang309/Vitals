@@ -52,6 +52,7 @@ class SystemSampler:
         self.cpu_identity = {"name": system_cpu_name(), "physical_cores": psutil.cpu_count(logical=False),
                              "logical_cores": psutil.cpu_count()}
         self.details_at = -math.inf
+        self.details_interval = 6
         self.processes = []
         self.interfaces = []
 
@@ -80,7 +81,7 @@ class SystemSampler:
                     "download_bytes_per_sec": round(max(0, net.bytes_recv - previous.bytes_recv) / elapsed, 1),
                 }
         self.previous_net = (net, now) if net is not None else None
-        if now - self.details_at >= 6:
+        if now - self.details_at >= self.details_interval:
             self.processes = top_memory_processes()
             self.interfaces = active_interfaces()
             self.details_at = now
@@ -118,9 +119,10 @@ class MacSystemSampler:
         from mac_agent.macos import Sampler
 
         self.native = Sampler()
+        self.details_interval = 3
 
     def sample(self) -> Snapshot:
-        sample = self.native.sample_hardware()
+        sample = self.native.sample_hardware(detail_interval=self.details_interval)
         swap = psutil.swap_memory()
         sample["cpu"].update(temperature_c=None, power_w=None)
         sample["memory"].update(top_processes=sample.pop("top_processes"), virtual={
@@ -538,6 +540,7 @@ class Monitor:
         self.subscribers: dict[asyncio.Queue[Snapshot], float] = {}
         self.sampling_mode = settings.sampling_mode
         self.sampling_changed = asyncio.Event()
+        self.local_demand_until = -math.inf
         self.notifications: asyncio.Queue[Snapshot] = asyncio.Queue(maxsize=64)
         self.lhm_retry_at: float | None = None
 
@@ -547,7 +550,25 @@ class Monitor:
             return REALTIME_INTERVAL
         if self.sampling_mode == "eco":
             return ECO_INTERVAL
-        return min(self.subscribers.values(), default=IDLE_INTERVAL)
+        interval = min(self.subscribers.values(), default=IDLE_INTERVAL)
+        if monotonic() < self.local_demand_until:
+            return min(interval, ECO_INTERVAL)
+        return interval
+
+    def note_local_request(self):
+        if self.identity["platform"] == "macos":
+            now = monotonic()
+            if now >= self.local_demand_until:
+                self.sampling_changed.set()
+            self.local_demand_until = now + 8
+
+    def detail_interval(self):
+        if self.identity["platform"] == "macos":
+            level = min(self.subscribers.values(), default=IDLE_INTERVAL)
+            if level == REALTIME_INTERVAL:
+                return 3
+            return 15 if level < IDLE_INTERVAL or monotonic() < self.local_demand_until else 30
+        return 6 if self.subscribers else 60
 
     def set_sampling_mode(self, mode: SamplingMode):
         if self.sampling_mode != mode:
@@ -613,6 +634,7 @@ class Monitor:
         while True:
             started = monotonic()
             try:
+                self.system.details_interval = self.detail_interval()
                 results = await asyncio.gather(asyncio.to_thread(self.system.sample), self.read_lhm(client), return_exceptions=True)
                 sample, hardware = results
                 if isinstance(sample, BaseException):

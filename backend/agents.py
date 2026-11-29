@@ -16,7 +16,6 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from PIL import Image
 from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field, IPvAnyAddress, StrictBool, StringConstraints, ValidationError
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import StreamingResponse
@@ -313,11 +312,15 @@ class Device:
     commands: dict[UUID, AgentCommand] = field(default_factory=dict)
     artwork: tuple[str, bytes] | None = None
     stream_wake: asyncio.Event | None = None
+    stream_loop: asyncio.AbstractEventLoop | None = None
+    refresh_requested: bool = False
     profile_dirty: bool = False
+    viewed_until: float = float("-inf")
+    heartbeat_timeout: float = OFFLINE_AFTER
     rate: BurstLimit = field(default_factory=lambda: BurstLimit(40))
 
     def online(self, now):
-        return now - self.heartbeat_at <= OFFLINE_AFTER
+        return now - self.heartbeat_at <= self.heartbeat_timeout
 
     def claim(self, now, minimum_age=0):
         # 由注册表持锁调用，SSE 和心跳共用同一份下发状态。
@@ -418,7 +421,7 @@ class AgentRegistry:
                 wake, device.stream_wake = device.stream_wake, None
                 return wake
 
-    def heartbeat(self, device_id, snapshot):
+    def heartbeat(self, device_id, snapshot, *, cadence_headers=None):
         if device_id == HUB_DEVICE_ID:
             raise HTTPException(422, "设备 ID hub 保留给本机")
         network_info = snapshot.network_info
@@ -444,6 +447,13 @@ class AgentRegistry:
                     raise HTTPException(409, "Agent 设备数量已达上限")
                 device = self.devices[device_id] = Device(snapshot, seen, now)
             device.snapshot, device.last_seen, device.heartbeat_at = snapshot, seen, now
+            device.heartbeat_timeout = OFFLINE_AFTER
+            if cadence_headers is not None:
+                viewed = now < device.viewed_until
+                interval = 3 if viewed or device.stream_wake is None else 25
+                cadence_headers["X-Vitals-Sample-Interval"] = str(interval)
+                cadence_headers["X-Vitals-Sample-Detail"] = "live" if viewed else "idle"
+                device.heartbeat_timeout = interval + 12
             device.profile_dirty = True
             minimum_age = STREAM_FALLBACK_DELAY if device.stream_wake is not None else 0
             commands = list(device.claim(now, minimum_age))
@@ -486,9 +496,16 @@ class AgentRegistry:
                 return device.artwork
         raise HTTPException(404, "该曲目暂无封面")
 
-    def list(self):
+    def list(self, *, viewed_target="hub"):
         with self.lock:
             now = monotonic()
+            for device_id, device in self.devices.items():
+                if viewed_target is None or device_id == viewed_target:
+                    if (now >= device.viewed_until and device.heartbeat_timeout > OFFLINE_AFTER
+                            and device.stream_wake is not None and device.stream_loop is not None):
+                        device.refresh_requested = True
+                        device.stream_loop.call_soon_threadsafe(device.stream_wake.set)
+                    device.viewed_until = now + 8
             return [
                 {"device_id": device_id, "name": self._aliases.get(device_id, device.snapshot["name"]), "os": device.snapshot["os"],
                  "snapshot": self.public_snapshot(device), "last_seen": device.last_seen.isoformat(), "online": device.online(now),
@@ -607,6 +624,7 @@ class AgentRegistry:
             if device.stream_wake is not None:
                 device.stream_wake.set()
             device.stream_wake = wake
+            device.stream_loop = asyncio.get_running_loop()
 
         try:
             loop = asyncio.get_running_loop()
@@ -623,6 +641,13 @@ class AgentRegistry:
                     if device.stream_wake is not wake:
                         return
                     command = next(device.claim(monotonic()), None)
+                    refresh = device.refresh_requested and command is None
+                    if refresh:
+                        device.refresh_requested = False
+                if refresh:
+                    keepalive_at = loop.time() + KEEPALIVE_SECONDS
+                    yield b": keepalive\n\n"
+                    continue
                 if command is not None:
                     yield f"event: command\ndata: {json.dumps(command, ensure_ascii=False)}\n\n".encode()
                     continue
@@ -634,6 +659,8 @@ class AgentRegistry:
             with self.lock:
                 if device.stream_wake is wake:
                     device.stream_wake = None
+                    device.stream_loop = None
+                    device.refresh_requested = False
 
     def result(self, device_id, cmd_id, result):
         with self.lock:
@@ -664,9 +691,9 @@ def agents_router(registry, authenticate):
     router = APIRouter(prefix="/api/agents", tags=["agents"])
 
     @router.get("")
-    def list_agents(response: Response):
+    def list_agents(request: Request, response: Response):
         response.headers["Cache-Control"] = "no-store"
-        return {"devices": registry.list()}
+        return {"devices": registry.list(viewed_target=request.headers.get("X-Vitals-Viewed-Device"))}
 
     @router.get("/aliases")
     def aliases(response: Response):
@@ -684,11 +711,14 @@ def agents_router(registry, authenticate):
             wake.set()
 
     @router.post("/{device_id}/heartbeat", dependencies=[Depends(authenticate)])
-    def heartbeat(device_id: DeviceId, payload: Heartbeat):
-        return registry.heartbeat(device_id, payload)
+    def heartbeat(device_id: DeviceId, payload: Heartbeat, request: Request, response: Response):
+        adaptive = request.headers.get("X-Vitals-Adaptive") == "1"
+        return registry.heartbeat(device_id, payload, cadence_headers=response.headers if adaptive else None)
 
     @router.post("/{device_id}/artwork", status_code=204, dependencies=[Depends(authenticate)])
     async def upload_artwork(device_id: DeviceId, request: Request, version: Annotated[str, Query(pattern=HASH_PATTERN)]):
+        from PIL import Image
+
         if request.headers.get("content-type", "").split(";", 1)[0].lower() != "image/jpeg":
             raise HTTPException(415, "封面必须使用 image/jpeg")
         data = bytearray()

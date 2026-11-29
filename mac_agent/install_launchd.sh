@@ -42,14 +42,12 @@ with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as output:
     try:
         plistlib.dump({
             "Label": label,
-            "ProgramArguments": [python, "-u", str(Path(directory) / "agent.py"), "--config", config],
+            "ProgramArguments": [python, "-u", str(Path(directory) / "agent.py"), "--config", config, "--log-file", log],
             "WorkingDirectory": directory,
             "LimitLoadToSessionType": "Aqua",
             "RunAtLoad": True,
             "KeepAlive": True,
             "ThrottleInterval": 10,
-            "StandardOutPath": log,
-            "StandardErrorPath": log,
         }, output)
         output.flush()
         Path(output.name).replace(target)
