@@ -29,7 +29,7 @@ def capabilities():
         "apps": native_inventory.apps_available,
         "app_launch": can_launch,
         "brightness": mac_display.brightness_available,
-        "appearance_toggle": lambda: mac_desktop.read_appearance() is not None,
+        "appearance_toggle": mac_desktop.appearance_writable,
         "dnd_toggle": lambda: (Path("/usr/bin/shortcuts").is_file()
                                and mac_desktop.configured_shortcut(mac_desktop.local_options()) is not None),
         "peripherals": lambda: mac_peripherals.sample_peripherals() is not None,

@@ -198,3 +198,19 @@ def test_remote_deck_actions_use_target_capabilities_and_receipt(action, args, c
         assert await asyncio.wait_for(task, 1) == expected
 
     asyncio.run(run())
+
+
+def test_mac_appearance_can_receive_a_409_after_the_normal_command_wait(monkeypatch):
+    registry = AgentRegistry()
+    actions = engine(agents=registry)
+    device = Heartbeat(name="test", os="macos", timestamp=datetime.now(timezone.utc),
+                       capabilities=["appearance_toggle"])
+    registry.heartbeat("test-mac", device)
+    message = "系统外观切换超时，请稍后重试"
+    results = iter([("delivered", None)] * 65 + [("failed", CommandResult(ok=False, message=message))])
+    monkeypatch.setattr(registry, "command_state", lambda *_: next(results))
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(actions.invoke(Action(id="appearance", params={"mode": "toggle"}), "test-mac", None))
+    assert (exc.value.status_code, exc.value.detail) == (409, message)

@@ -16,6 +16,11 @@ pub struct Status {
 
 impl Status {
     pub fn with_regrant_hint(mut self, screen_capture: Option<bool>) -> Self {
+        #[cfg(debug_assertions)]
+        if std::env::var("VITALS_DEBUG_REGRANT_HINT").as_deref() == Ok("1") {
+            self.regrant_hint = true;
+            return self;
+        }
         static BUILD_ID: OnceLock<Option<String>> = OnceLock::new();
         if let (Some(build_id), Ok(preference)) = (BUILD_ID.get_or_init(app_build_id), preference())
         {

@@ -1,7 +1,8 @@
 import json
 import plistlib
+import subprocess
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -22,16 +23,61 @@ def test_appearance_pref_is_passive_and_missing_style_is_light(monkeypatch):
     run.assert_called_with("/usr/bin/defaults", "export", "-g", "-", timeout=1)
 
 
-def test_appearance_uses_fixed_script_and_surfaces_automation_denial(monkeypatch):
-    apple = Mock(side_effect=["true\n", RuntimeError("not authorized (-1743)")])
-    monkeypatch.setattr(mac_desktop, "apple", apple)
+def test_appearance_launches_system_events_before_running_the_fixed_script(monkeypatch):
+    native_calls = Mock()
+    native_calls.native.return_value = ""
+    native_calls.apple.return_value = "true\n"
+    monkeypatch.setattr(mac_desktop, "native", native_calls.native)
+    monkeypatch.setattr(mac_desktop, "apple", native_calls.apple)
+    monkeypatch.setattr(mac_desktop, "monotonic", lambda: 0)
     assert mac_desktop.change_appearance("toggle") == "dark"
-    apple.assert_called_once_with(mac_desktop.APPEARANCE_SCRIPTS["toggle"])
-    with pytest.raises(RuntimeError, match="自动化"):
-        mac_desktop.change_appearance("light")
     with pytest.raises(ValueError, match="外观模式无效"):
         mac_desktop.change_appearance("dark; anything")
+    assert native_calls.mock_calls == [
+        call.native("/usr/bin/open", "-gj", "-b", "com.apple.systemevents", timeout=5),
+        call.native("/usr/bin/pgrep", "-x", "System Events", timeout=0.25),
+        call.apple(mac_desktop.APPEARANCE_SCRIPTS["toggle"], timeout=10),
+    ]
+
+
+@pytest.mark.parametrize(("failure", "message"), [
+    (RuntimeError("not authorized (-1743)"), mac_desktop.AUTOMATION_DENIED),
+    (subprocess.TimeoutExpired("osascript", 10), "系统外观切换超时，请稍后重试"),
+    (RuntimeError("Apple event timed out (-1712)"), "系统外观切换超时，请稍后重试"),
+])
+def test_appearance_failure_uses_a_localized_mac_hub_409(monkeypatch, failure, message):
+    import asyncio
+
+    from fastapi import HTTPException
+
+    from backend.control_models import Appearance
+    from backend.native_control import execute
+
+    monkeypatch.setattr(mac_desktop, "native", Mock(return_value=""))
+    monkeypatch.setattr(mac_desktop, "apple", Mock(side_effect=failure))
+    engine = SimpleNamespace(target=lambda _: ("macos", None))
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(execute(engine, "appearance", Appearance(mode="light"), "hub"))
+    assert (exc.value.status_code, exc.value.detail) == (409, message)
+
+
+def test_appearance_capability_requires_a_successful_noop_write(monkeypatch):
+    from mac_agent import native_mac
+
+    monkeypatch.setattr(native_mac.native_inventory, "apps_available", lambda: False)
+    monkeypatch.setattr(native_mac.mac_display, "brightness_available", lambda: False)
+    monkeypatch.setattr(native_mac.mac_peripherals, "sample_peripherals", lambda: None)
+    monkeypatch.setattr(mac_desktop, "local_options", lambda: {})
+    monkeypatch.setattr(mac_desktop, "read_appearance", lambda: "light")
+    monkeypatch.setattr(mac_desktop, "native", Mock(return_value=""))
+    apple = Mock(side_effect=[RuntimeError("not authorized (-1743)"), "false\n"])
+    monkeypatch.setattr(mac_desktop, "apple", apple)
+    assert "appearance_toggle" not in native_mac.capabilities()
+    assert "appearance_toggle" in native_mac.capabilities()
     assert apple.call_count == 2
+    for request in apple.call_args_list:
+        assert "set dark mode to dark mode" in request.args[0]
+        assert request.kwargs == {"timeout": 10}
 
 
 @pytest.mark.parametrize(("records", "expected"), [
