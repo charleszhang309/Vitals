@@ -1132,6 +1132,9 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 }
 .monitor-dialog .modal-close:is(:hover, :focus-visible) { background: rgb(var(--surface-rgb) / .9); }
 .monitor-dialog .page-meta { margin-bottom: 13px; }
+.keyboard-entry .keyboard-entry-state { color: var(--muted); font-weight: 650; }
+.keyboard-entry .keyboard-entry-state[data-state="needs-grant"] { color: var(--amber-text); }
+.keyboard-entry > .button { justify-self: start; }
 .quick-control-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
 .quick-control-row > .button { min-height: 36px; white-space: nowrap; padding-inline: 8px; font-size: 13px; }
 .quick-control-row .cancel-shutdown:disabled { color: var(--muted); }

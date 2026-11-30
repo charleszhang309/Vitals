@@ -76,6 +76,7 @@ pub struct DesktopModeView {
     mode: Selection,
     remote_url: String,
     has_token: bool,
+    device_id: Option<String>,
 }
 
 pub struct SettingsStore {
@@ -123,11 +124,20 @@ impl SettingsStore {
     }
 
     pub fn mode_view(&self) -> DesktopModeView {
-        let view = self.view();
+        let settings = self.settings.lock().unwrap();
+        let mode = settings
+            .as_ref()
+            .map_or(Selection::Hub, |settings| settings.role);
+        let remote = settings
+            .as_ref()
+            .and_then(|settings| settings.remote.as_ref());
         DesktopModeView {
-            mode: view.role.unwrap_or_default(),
-            remote_url: view.url,
-            has_token: view.has_token,
+            mode,
+            remote_url: remote.map_or_else(String::new, |remote| remote.url.clone()),
+            has_token: remote.is_some(),
+            device_id: remote
+                .filter(|_| mode == Selection::Remote)
+                .map(|remote| remote.device_id.clone()),
         }
     }
 

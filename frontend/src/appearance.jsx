@@ -9,7 +9,7 @@ import { clockStyles } from './Clock.jsx';
 import { DeviceDot, HUB_DEVICE_ID } from './RemoteDevice.jsx';
 import { AboutSettings, useReleaseUpdates } from './AboutSettings.jsx';
 import SamplingModeSettings from './SamplingModeSettings.jsx';
-import { DockSetting } from './DesktopChrome.jsx';
+import { DockSetting, KeyboardControlEntry } from './DesktopChrome.jsx';
 import { useI18n } from './i18n/index.jsx';
 import { SectionBoundary } from './ErrorBoundary.jsx';
 import { lazyWithRetry } from './lazyWithRetry.js';
@@ -628,6 +628,7 @@ export function AppearanceDialog({ appearance, onClose, ai, telemetry, deviceSet
             <DesktopModeSettings />
             <DesktopLaunchAtLogin />
             <DockSetting />
+            <KeyboardControlEntry hub={deviceSettings.hub} devices={deviceSettings.devices} />
             <SystemStatus telemetry={telemetry} platform={deviceSettings.hub.platform} />
             <SamplingModeSettings />
             <DeviceSettings {...deviceSettings} />

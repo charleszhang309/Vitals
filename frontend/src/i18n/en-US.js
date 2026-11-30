@@ -951,4 +951,9 @@ export default {
   "已关闭": "Off",
   "在这台 Mac 的 Vitals 菜单中开启「Deck 键盘控制」": "On that Mac, turn on \"Deck Keyboard Control\" in the Vitals menu.",
   "在这台 Mac 的 Vitals 桌面设置中查看授权步骤": "On that Mac, open Vitals desktop settings for the permission steps.",
+  "已开启，等待 macOS 授权": "On, waiting for macOS permission",
+  "未知": "Unknown",
+  "出于安全考虑，只能在这台 Mac 的桌面设置中开启或关闭。": "For security, this can only be turned on or off in this Mac's desktop settings.",
+  "在桌面设置中管理": "Manage in desktop settings",
+  "无法打开桌面设置。": "Couldn't open desktop settings.",
 };

@@ -325,6 +325,18 @@ fn app_info(
     }))
 }
 
+#[cfg(target_os = "macos")]
+#[tauri::command]
+fn open_keyboard_settings(
+    window: WebviewWindow,
+    active: tauri::State<'_, DashboardOrigin>,
+    scope: CommandScope<String>,
+) -> Result<(), &'static str> {
+    require_dashboard(&window, &active, &scope)?;
+    open_window_with_keyboard_section(window.app_handle(), SETTINGS_WINDOW, true);
+    Ok(())
+}
+
 #[tauri::command]
 fn get_desktop_mode(
     window: WebviewWindow,
@@ -1204,6 +1216,8 @@ fn main() {
             save_desktop_settings,
             desktop_window_action,
             app_info,
+            #[cfg(target_os = "macos")]
+            open_keyboard_settings,
             get_desktop_mode,
             set_desktop_mode,
             restart_desktop_hub,
@@ -1253,6 +1267,57 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dashboard_preferences_allow_opening_keyboard_settings() {
+        let dashboard = include_str!("../permissions/desktop-preferences.toml");
+        let mut commands = dashboard
+            .lines()
+            .find_map(|line| line.strip_prefix("commands.allow = "))
+            .unwrap()
+            .trim_matches(['[', ']'])
+            .split(',')
+            .map(str::trim);
+        assert!(commands.any(|command| command == "\"open_keyboard_settings\""));
+    }
+
+    #[test]
+    fn desktop_mode_view_reports_device_id_only_in_remote_mode() {
+        let home = tempfile::tempdir().unwrap();
+        let (store, _) = SettingsStore::load(home.path());
+        let mut device_id = None;
+        store
+            .apply(
+                Selection::Remote,
+                "https://hub.example.test/",
+                "fixture-token",
+                |role| {
+                    let Role::Remote(remote) = role else {
+                        panic!("expected remote mode");
+                    };
+                    device_id = Some(remote.device_id);
+                    Ok(())
+                },
+            )
+            .unwrap();
+
+        let view = serde_json::to_value(store.mode_view()).unwrap();
+        assert_eq!(
+            view,
+            serde_json::json!({
+                "mode": "remote",
+                "remote_url": "https://hub.example.test/",
+                "has_token": true,
+                "device_id": device_id.unwrap(),
+            })
+        );
+
+        store.apply(Selection::Hub, "", "", |_| Ok(())).unwrap();
+        let view = serde_json::to_value(store.mode_view()).unwrap();
+        assert_eq!(view["mode"], "hub");
+        assert_eq!(view["has_token"], true);
+        assert_eq!(view.get("device_id"), Some(&serde_json::Value::Null));
+    }
 
     #[test]
     fn mac_permission_commands_are_only_granted_to_the_bundled_settings_window() {

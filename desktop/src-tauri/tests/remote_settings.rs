@@ -40,8 +40,12 @@ fn remote_url_requires_an_https_origin_and_keeps_token_private() {
     assert!(!serde_json::to_string(&store.view())
         .unwrap()
         .contains("private-test-token"));
+    let mut view = serde_json::to_value(store.mode_view()).unwrap();
+    // The agent's device ID is generated per install; it is not a secret.
+    assert!(view["device_id"].as_str().is_some_and(|id| id.starts_with("mac-")));
+    view.as_object_mut().unwrap().remove("device_id");
     assert_eq!(
-        serde_json::to_value(store.mode_view()).unwrap(),
+        view,
         serde_json::json!({
             "mode": "remote", "remote_url": "https://example.test/", "has_token": true,
         })

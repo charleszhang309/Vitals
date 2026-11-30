@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
-import { Copy, Minus, Square, X } from 'lucide-react';
+import { Copy, Keyboard, Minus, Square, X } from 'lucide-react';
 import { t } from './i18n/messages.js';
+import { Button } from './ui.jsx';
 
 export const desktopPlatform = window.__VITALS_DESKTOP_PLATFORM__;
 const invoke = window.__TAURI__?.core?.invoke;
@@ -38,6 +39,46 @@ export default function DesktopChrome() {
       onClick={() => invoke?.('desktop_window_action', { action }).then((value) => {
         if (action === 'toggle_maximize') setMaximized(Boolean(value));
       }).catch(() => {})}><Icon size={15} aria-hidden="true" /></button>)}
+  </div>;
+}
+
+/** Read-only state of this Mac's Deck keyboard control, from what it reports to the Hub. */
+export function keyboardControlState(permissions) {
+  if (permissions?.keyboard_control_enabled === false) return 'off';
+  if (permissions?.keyboard_control_enabled !== true) return 'unknown';
+  return permissions.post_event === false ? 'needs-grant' : 'on';
+}
+
+const keyboardStateLabels = { on: '已开启', off: '已关闭', 'needs-grant': '已开启，等待 macOS 授权', unknown: '未知' };
+
+/**
+ * Mac desktop only. The switch stays in the bundled desktop settings window (v3.2.2 local-consent rule):
+ * this network-served page shows the reported state and opens that window, it never changes the setting.
+ */
+export function KeyboardControlEntry({ hub, devices }) {
+  const [mode, setMode] = useState(null);
+  const [error, setError] = useState('');
+  useEffect(() => {
+    if (desktopPlatform !== 'macos' || !invoke) return undefined;
+    let active = true;
+    invoke('get_desktop_mode').then((value) => { if (active) setMode(value); }).catch(() => {});
+    return () => { active = false; };
+  }, []);
+  if (!mode) return null;
+  const self = mode.mode === 'hub' ? hub : devices?.find((device) => device.device_id === mode.device_id);
+  const state = keyboardControlState(self?.snapshot?.permissions ?? self?.permissions);
+  return <div className="settings-switches keyboard-entry">
+    <div className="settings-row">
+      <span>{t('Deck 键盘控制')}</span>
+      <span className="keyboard-entry-state" data-state={state}>{t(keyboardStateLabels[state])}</span>
+    </div>
+    <p className="muted">{t('出于安全考虑，只能在这台 Mac 的桌面设置中开启或关闭。')}</p>
+    <Button onClick={async () => {
+      setError('');
+      try { await invoke('open_keyboard_settings'); }
+      catch { setError(t('无法打开桌面设置。')); }
+    }}><Keyboard size={16} aria-hidden="true" />{t('在桌面设置中管理')}</Button>
+    {error && <p className="feedback error" role="alert">{error}</p>}
   </div>;
 }
 
