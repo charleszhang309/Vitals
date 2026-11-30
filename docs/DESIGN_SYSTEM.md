@@ -276,7 +276,7 @@ Every text input, select and textarea uses the well recipe: `--well` background,
 
 ### Modals and forms
 
-- Standard dialog: default `.modal` (480px wide). Detail dialog: `className="overview-dialog detail-dialog"` (695px, or 850px for weather and health). Fullscreen: `.monitor-dialog`, `.clock-dialog`, `.now-playing-dialog`.
+- Standard dialog: default `.modal` (480px wide). Detail dialog: `className="overview-dialog detail-dialog"` (695px, or 850px for weather and health). Fullscreen: `.monitor-dialog`, `.clock-dialog`, `.now-playing-dialog`. In `.monitor-dialog` the title scrolls away with the content and only the close button floats (fixed, round, translucent surface with blur). Don't add a sticky opaque header bar; it covers cards while scrolling. The body drops `backdrop-filter`, which would otherwise make it the containing block for the fixed button.
 - Forms: `.widget-form` with `<label>` wrapping the text and the input. Paired fields use `.widget-form-pair`, which collapses at 370px. Inputs are at least 38px tall and use `font-size: 16px` on touch (prevents iOS zoom).
 - Settings rows: `.settings-row` (label left, control right; wraps when it holds a `Segmented`). Switches use `<input type="checkbox" role="switch" className="toggle-switch">`.
 

@@ -1117,11 +1117,20 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 }
 .monitor-dialog .modal-body.surface {
   min-height: 100%; border: 0; border-radius: 0; background: var(--background); box-shadow: none;
+  /* Opaque page: no blur needed, and a backdrop-filter would pin the fixed close button to the scrolling body. */
+  -webkit-backdrop-filter: none; backdrop-filter: none;
   padding: max(15px, env(safe-area-inset-top, 0px)) max(14px, env(safe-area-inset-right, 0px))
     max(20px, env(safe-area-inset-bottom, 0px)) max(14px, env(safe-area-inset-left, 0px));
 }
 .monitor-content, .monitor-dialog .modal-header { max-width: 1350px; margin-inline: auto; }
-.monitor-dialog .modal-header { position: sticky; z-index: 2; top: env(safe-area-inset-top, 0px); background: var(--background); }
+/* The title scrolls away with the content; only the close button floats, so no opaque bar covers the cards. */
+.monitor-dialog .modal-close {
+  position: fixed; z-index: 2;
+  top: max(15px, env(safe-area-inset-top, 0px)); right: max(14px, env(safe-area-inset-right, 0px));
+  width: 42px; height: 42px; border-radius: 50%; border: 1px solid var(--border);
+  background: rgb(var(--surface-rgb) / .72); -webkit-backdrop-filter: blur(16px); backdrop-filter: blur(16px);
+}
+.monitor-dialog .modal-close:is(:hover, :focus-visible) { background: rgb(var(--surface-rgb) / .9); }
 .monitor-dialog .page-meta { margin-bottom: 13px; }
 .quick-control-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
 .quick-control-row > .button { min-height: 36px; white-space: nowrap; padding-inline: 8px; font-size: 13px; }
