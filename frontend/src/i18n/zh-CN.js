@@ -4,4 +4,5 @@ export default {
   'language.auto': '跟随系统',
   'language.switch': '切换语言',
   'month.short': '{month}月',
+  '电源模式·静音': '静音',
 };

@@ -3,6 +3,7 @@
 mod autostart;
 #[cfg(any(test, target_os = "macos"))]
 mod dock;
+mod downloads;
 #[cfg(target_os = "macos")]
 mod keyboard;
 mod language;
@@ -935,7 +936,14 @@ fn allow_dashboard_ipc(app: &AppHandle, origin: &Url, registered: &mut HashSet<S
             "allow-desktop-window-action",
             vec![origin.clone()],
             Vec::<String>::new(),
-        );
+        )
+        .permission_scoped(
+            "allow-reveal-download",
+            vec![origin.clone()],
+            Vec::<String>::new(),
+        )
+        .permission("core:event:allow-listen")
+        .permission("core:event:allow-unlisten");
     if let Err(error) = app.add_capability(capability) {
         eprintln!("Could not add Vitals dashboard permissions: {error}");
     } else {
@@ -979,6 +987,8 @@ impl DashboardNavigation {
 fn build_main_window(app: &AppHandle, url: WebviewUrl) -> tauri::Result<WebviewWindow> {
     let navigation_origin = app.state::<DashboardOrigin>().inner().clone();
     let popup_origin = navigation_origin.clone();
+    let download_origin = navigation_origin.clone();
+    let downloads = downloads::Downloads::default();
     let builder = WebviewWindowBuilder::new(app, MAIN_WINDOW, url)
         .title("Vitals")
         .inner_size(1280.0, 820.0)
@@ -987,6 +997,7 @@ fn build_main_window(app: &AppHandle, url: WebviewUrl) -> tauri::Result<WebviewW
         .on_navigation(move |url| {
             is_bundled_page(url, "/index.html") || is_allowed_origin(&navigation_origin, url)
         })
+        .on_download(move |webview, event| downloads.handle(&webview, event, &download_origin))
         .on_new_window(move |url, _| {
             let same_origin = is_allowed_origin(&popup_origin, &url);
             if same_origin || known_external_link(&url) {
@@ -1215,6 +1226,7 @@ fn main() {
             read_desktop_settings,
             save_desktop_settings,
             desktop_window_action,
+            downloads::reveal_download,
             app_info,
             #[cfg(target_os = "macos")]
             open_keyboard_settings,

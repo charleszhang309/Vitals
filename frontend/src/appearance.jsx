@@ -14,6 +14,7 @@ import { useI18n } from './i18n/index.jsx';
 import { SectionBoundary } from './ErrorBoundary.jsx';
 import { lazyWithRetry } from './lazyWithRetry.js';
 import AiInstructionsSetting from './AiInstructions.jsx';
+import PowerModeSettings from './PowerModeSettings.jsx';
 
 const HostSetup = lazyWithRetry(() => import('./HostSetup.jsx'), 'HostSetup');
 
@@ -424,7 +425,7 @@ function SystemStatus({ telemetry, platform }) {
   </dl>;
 }
 
-function DeviceNameRow({ device, alias, busy, onRename, onRemove }) {
+function DeviceNameRow({ device, hubVersion, alias, busy, onRename, onRemove }) {
   const [draft, setDraft] = useState(alias ?? '');
   useEffect(() => setDraft(alias ?? ''), [alias]);
   const isHub = device.device_id === HUB_DEVICE_ID;
@@ -441,6 +442,13 @@ function DeviceNameRow({ device, alias, busy, onRename, onRemove }) {
       <small className="muted"><DeviceDot online={device.online} />{isHub ? t('本机 · {p1}', { p1: status }) : status}
         {lastSeen && ` · ${lastSeen}`}
       </small>
+      {!isHub && (device.agent_version || device.agent_outdated) && <small className="muted settings-agent-version">
+        {device.agent_version && <span>{t('代理 v{p1}', { p1: device.agent_version })}</span>}
+        {device.agent_outdated && <span className="agent-version-badge"
+          title={hubVersion ? t('请在这台设备上更新 Vitals 到 v{p1}', { p1: hubVersion }) : undefined}>
+          {t('版本低于 Hub')}
+        </span>}
+      </small>}
     </div>
     <div className="settings-device-actions">
       <input aria-label={t('{p1} 的昵称', { p1: device.name })} maxLength={64} value={draft} placeholder={reportedName}
@@ -451,7 +459,7 @@ function DeviceNameRow({ device, alias, busy, onRename, onRemove }) {
   </form>;
 }
 
-function DeviceSettings({ hub, devices, aliases, defaultDevice, error, onDefault, onRename, onRemove }) {
+function DeviceSettings({ hub, hubVersion, devices, aliases, defaultDevice, error, onDefault, onRename, onRemove }) {
   const [pendingRemoval, setPendingRemoval] = useState(null);
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState('');
@@ -480,7 +488,7 @@ function DeviceSettings({ hub, devices, aliases, defaultDevice, error, onDefault
       </select>
     </label>
     <div className="settings-device-list">
-      {entries.map((device) => <DeviceNameRow key={device.device_id} device={device} busy={busy}
+      {entries.map((device) => <DeviceNameRow key={device.device_id} device={device} hubVersion={hubVersion} busy={busy}
         alias={aliases[device.device_id]} onRename={(id, alias) => mutate(() => onRename(id, alias))}
         onRemove={(item) => { setFeedback(''); setPendingRemoval(item); }} />)}
     </div>
@@ -550,7 +558,7 @@ function BackupSettings() {
   </section>;
 }
 
-export function AppearanceDialog({ appearance, onClose, ai, telemetry, deviceSettings, initialCategory, onOpenWizard, wizardOpen }) {
+export function AppearanceDialog({ appearance, onClose, ai, telemetry, deviceSettings, initialCategory, onOpenWizard, wizardOpen, onPowerSlotsSaved }) {
   const input = useRef(null);
   const [category, setCategory] = useState(initialCategory);
   const [hostConfig, setHostConfig] = useState(null);
@@ -627,6 +635,7 @@ export function AppearanceDialog({ appearance, onClose, ai, telemetry, deviceSet
           {category === 'scratchpad' && <CleanupSettings />}
           {category === 'system' && <div className="settings-fields">
             <DesktopModeSettings />
+            {deviceSettings.hub.platform === 'windows' && <PowerModeSettings onSaved={onPowerSlotsSaved} />}
             <DesktopLaunchAtLogin />
             <DockSetting />
             <KeyboardControlEntry hub={deviceSettings.hub} devices={deviceSettings.devices} loading={deviceSettings.loading} />

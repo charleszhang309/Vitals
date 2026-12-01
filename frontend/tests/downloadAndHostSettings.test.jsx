@@ -1,0 +1,174 @@
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { beforeEach, expect, it, vi } from 'vitest';
+import { AppearanceDialog } from '../src/appearance.jsx';
+import DownloadToast from '../src/DownloadToast.jsx';
+import { PowerCard } from '../src/HostControls.jsx';
+import PowerModeSettings from '../src/PowerModeSettings.jsx';
+import ScratchpadPage from '../src/ScratchpadPage.jsx';
+import { request, sendJson } from '../src/api.js';
+import { I18nProvider } from '../src/i18n/index.jsx';
+import { setLocale } from '../src/i18n/messages.js';
+
+vi.mock('../src/api.js', async (importOriginal) => ({
+  ...await importOriginal(), request: vi.fn(), sendJson: vi.fn(),
+}));
+
+beforeEach(() => {
+  setLocale('en-US');
+  vi.stubGlobal('__TAURI__', undefined);
+  vi.mocked(request).mockReset().mockResolvedValue({});
+  vi.mocked(sendJson).mockReset();
+});
+
+it('announces the latest desktop download, routes reveal through IPC and unregisters on unmount', async () => {
+  const unlisten = vi.fn();
+  const listen = vi.fn().mockResolvedValue(unlisten);
+  const invoke = vi.fn().mockResolvedValue(null);
+  vi.stubGlobal('__TAURI__', { event: { listen }, core: { invoke } });
+  const { unmount } = render(<><dialog open aria-label="Backup" /><DownloadToast /></>);
+  const [event, finish, options] = listen.mock.calls[0];
+  expect(event).toBe('vitals://download-finished');
+  expect(options.target).toEqual({ kind: 'Webview', label: 'main' });
+
+  const path = '/Users/fixture/Downloads/backup.zip';
+  act(() => finish({ payload: { file_name: 'backup.zip', path, success: true } }));
+  expect(within(screen.getByRole('dialog', { name: 'Backup' })).getByRole('status').textContent)
+    .toBe('Saved to Downloads: backup.zip');
+  expect(screen.getByTitle('backup.zip')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Show in folder' }));
+  expect(invoke).toHaveBeenCalledWith('reveal_download', { path });
+
+  act(() => finish({ payload: { file_name: 'report.pdf', path: null, success: false } }));
+  expect(screen.getByRole('alert').textContent).toBe('Download failed: report.pdf');
+  expect(screen.queryByRole('button', { name: 'Show in folder' })).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Dismiss download notice' }));
+  expect(screen.queryByRole('alert')).toBeNull();
+  await act(async () => {});
+  unmount();
+  expect(unlisten).toHaveBeenCalledOnce();
+});
+
+it('pauses the download timer on hover and focus, then uses the remaining time', () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+  try {
+    const listen = vi.fn().mockResolvedValue(() => {});
+    vi.stubGlobal('__TAURI__', { event: { listen } });
+    const { unmount } = render(<DownloadToast />);
+    const [, finish] = listen.mock.calls[0];
+    act(() => finish({ payload: { file_name: 'log.zip', success: true } }));
+    const close = screen.getByRole('button', { name: 'Dismiss download notice' });
+    const toast = close.closest('.download-toast');
+    act(() => vi.advanceTimersByTime(2000));
+    fireEvent.pointerOver(toast);
+    act(() => vi.advanceTimersByTime(6000));
+    expect(screen.getByRole('status')).toBeTruthy();
+    act(() => close.focus());
+    fireEvent.pointerOut(toast, { relatedTarget: document.body });
+    act(() => vi.advanceTimersByTime(6000));
+    expect(screen.getByRole('status')).toBeTruthy();
+    act(() => close.blur());
+    act(() => vi.advanceTimersByTime(3999));
+    expect(screen.getByRole('status')).toBeTruthy();
+    act(() => vi.advanceTimersByTime(1));
+    expect(screen.queryByRole('status')).toBeNull();
+    unmount();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+const entry = (id, pinned, text) => ({ id, pinned, text, kind: 'text', created_at: '2026-12-01T00:00:00Z' });
+
+it('previews Scratchpad cleanup, submits only on confirmation and refreshes the pinned list', async () => {
+  const pinned = entry(1, true, 'Pinned card');
+  const unpinned = entry(2, false, 'Loose card');
+  let cleared = false;
+  vi.mocked(request).mockImplementation(async (path) => {
+    if (path === '/api/scratchpad/clear/preview') return { count: 1, bytes: 1024 };
+    if (path === '/api/scratchpad/clear') {
+      cleared = true;
+      return { deleted: 1, freed_bytes: 1024 };
+    }
+    return cleared ? [pinned] : [pinned, unpinned];
+  });
+  render(<I18nProvider><ScratchpadPage /></I18nProvider>);
+  const toolbar = screen.getByRole('button', { name: 'Clear' });
+  await waitFor(() => expect(toolbar.disabled).toBe(false));
+  fireEvent.click(toolbar);
+  const dialog = within(await screen.findByRole('dialog', { name: 'Clear Scratchpad' }));
+  expect(dialog.getByText(/free about 1 KiB/)).toBeTruthy();
+  expect(cleared).toBe(false);
+  fireEvent.click(dialog.getByRole('button', { name: 'Clear' }));
+  expect(await screen.findByText('Cards cleared: 1')).toBeTruthy();
+  expect(request).toHaveBeenCalledWith('/api/scratchpad/clear', { method: 'POST' });
+  await waitFor(() => expect(toolbar.disabled).toBe(true));
+  expect(screen.getByText('Pinned card')).toBeTruthy();
+});
+
+it('shows a Scratchpad clear error inside the confirmation and omits the size for text', async () => {
+  vi.mocked(request).mockImplementation(async (path) => {
+    if (path.endsWith('/preview')) return { count: 1, bytes: 0 };
+    if (path.endsWith('/clear')) throw new Error('The file is in use.');
+    return [entry(1, false, 'Loose card')];
+  });
+  render(<I18nProvider><ScratchpadPage /></I18nProvider>);
+  const toolbar = screen.getByRole('button', { name: 'Clear' });
+  await waitFor(() => expect(toolbar.disabled).toBe(false));
+  fireEvent.click(toolbar);
+  const dialog = within(await screen.findByRole('dialog', { name: 'Clear Scratchpad' }));
+  expect(dialog.getByText(/delete all unpinned cards \(1\)/)).toBeTruthy();
+  expect(dialog.queryByText(/free about/)).toBeNull();
+  fireEvent.click(dialog.getByRole('button', { name: 'Clear' }));
+  expect((await dialog.findByRole('alert')).textContent).toBe('The file is in use.');
+});
+
+const slots = { silent: 'eco', balanced: 'standard', performance: null };
+const plans = [{ guid: 'eco', name: 'Eco', active: false }, { guid: 'standard', name: 'Standard', active: true }];
+
+it('saves a hidden power slot as null alongside the other assignments', async () => {
+  vi.mocked(request).mockResolvedValue({ plans, slots, overlay: { supported: false } });
+  vi.mocked(sendJson).mockResolvedValue({ slots: { ...slots, silent: null } });
+  const onSaved = vi.fn();
+  render(<PowerModeSettings onSaved={onSaved} />);
+  const silent = await screen.findByRole('combobox', { name: 'Silent' });
+  expect(within(silent).getByRole('option', { name: 'Standard (current)' })).toBeTruthy();
+  expect(silent.value).toBe('eco');
+  fireEvent.change(silent, { target: { value: '' } });
+  expect(sendJson).toHaveBeenCalledWith('PUT', '/api/control/power/slots', { ...slots, silent: null });
+  await waitFor(() => expect(onSaved).toHaveBeenCalledOnce());
+  expect(silent.value).toBe('');
+});
+
+it('uses the Windows slider note for a single plan with overlay support', async () => {
+  vi.mocked(request).mockResolvedValue({ plans: [plans[1]], slots, overlay: { supported: true, active: 'balanced' } });
+  render(<PowerModeSettings />);
+  expect(await screen.findByText(/uses the Windows 11 power mode slider/)).toBeTruthy();
+  expect(screen.queryByRole('combobox')).toBeNull();
+});
+
+it('shows the actual unmatched power plan and omits unconfigured slot buttons', () => {
+  render(<PowerCard controller={{ data: { name: 'Vendor Turbo', mode: null, modes: ['balanced'], vendor_managed_hint: true } }} />);
+  expect(screen.getByText('Current power plan: Vendor Turbo')).toBeTruthy();
+  expect(screen.getByText(/Armoury Crate or Lenovo Vantage/)).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Balanced' })).toBeTruthy();
+  expect(screen.queryByRole('button', { name: 'Performance' })).toBeNull();
+});
+
+it('shows remote agent versions and uses the hub version in the outdated tooltip', () => {
+  const deviceSettings = {
+    hub: { device_id: 'hub', platform: 'macos', name: 'Local hub', online: true },
+    hubVersion: '3.4.0', aliases: {}, defaultDevice: 'hub',
+    devices: [
+      { device_id: 'old', name: 'Older Mac', online: true, snapshot: { name: 'Older Mac' },
+        agent_version: '3.3.0', agent_outdated: true },
+      { device_id: 'unknown', name: 'Unknown Mac', online: true, snapshot: { name: 'Unknown Mac' },
+        agent_version: null, agent_outdated: false },
+    ],
+  };
+  render(<I18nProvider><AppearanceDialog appearance={{ preferences: {}, updates: {} }} telemetry={{}} initialCategory="system"
+    deviceSettings={deviceSettings} onClose={() => {}} /></I18nProvider>);
+  expect(screen.getByText('Agent v3.3.0')).toBeTruthy();
+  expect(screen.getByTitle('Update Vitals to v3.4.0 on this device.').textContent).toBe('Older than hub');
+  expect(screen.queryByText('Agent vnull')).toBeNull();
+  expect(request.mock.calls.some(([path]) => path === '/api/control/power/plans')).toBe(false);
+});

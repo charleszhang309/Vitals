@@ -174,6 +174,8 @@ export default memo(function ScratchpadPage({ aiEnabled = false }) {
   const [activeImage, setActiveImage] = useState(null);
   const [activeDocument, setActiveDocument] = useState(null);
   const [notice, setNotice] = useState(null);
+  const [clearDialog, setClearDialog] = useState(null);
+  const [loadingClearPreview, setLoadingClearPreview] = useState(false);
   const [busy, setBusy] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [reload, setReload] = useState(0);
@@ -209,23 +211,49 @@ export default memo(function ScratchpadPage({ aiEnabled = false }) {
     };
   }, [reload]);
 
-  const change = useCallback(async (action, pendingText) => {
+  useEffect(() => {
+    if (!notice?.transient) return undefined;
+    const timer = window.setTimeout(() => setNotice((current) => current === notice ? null : current), 6000);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
+
+  const change = useCallback(async (action, pendingText, onError) => {
     if (changing.current) return;
     changing.current = true;
     revision.current += 1;
     setBusy(true);
-    setNotice({ text: pendingText });
+    setNotice(pendingText ? { text: pendingText } : null);
     try {
-      await action();
-      setNotice(null);
+      setNotice(await action() ?? null);
     } catch (error) {
-      setNotice({ error: true, text: error.message });
+      if (onError) onError(error);
+      else setNotice({ error: true, text: error.message });
     } finally {
       changing.current = false;
       setBusy(false);
       setReload((value) => value + 1);
     }
   }, []);
+
+  async function previewClear() {
+    setLoadingClearPreview(true);
+    try {
+      setClearDialog({ preview: await request(`${SCRATCHPAD}/clear/preview`) });
+    } catch (error) {
+      setClearDialog({ error: error.message });
+    } finally {
+      setLoadingClearPreview(false);
+    }
+  }
+
+  function clearUnpinned() {
+    setClearDialog((current) => ({ ...current, error: null }));
+    change(async () => {
+      const { deleted } = await request(`${SCRATCHPAD}/clear`, { method: 'POST' });
+      setClearDialog(null);
+      return { text: t('已清理 {p1} 张卡片', { p1: deleted }), transient: true };
+    }, null, (error) => setClearDialog((current) => ({ ...current, error: error.message })));
+  }
 
   function saveText(event) {
     event.preventDefault();
@@ -303,10 +331,17 @@ export default memo(function ScratchpadPage({ aiEnabled = false }) {
 
   const textTitle = t('文本');
   const visibleItems = useMemo(() => filterScratchpadItems(items ?? [], query, textTitle), [items, query, textTitle]);
+  const clearPreview = clearDialog?.preview;
+  const closeClear = () => { if (!changing.current) setClearDialog(null); };
 
   return (
     <>
-      <div className="page-heading"><h1>{t('中转站')}</h1></div>
+      <div className="page-heading"><h1>{t('中转站')}</h1>
+        <Button className="quiet-button" aria-haspopup="dialog" onClick={previewClear}
+          disabled={busy || loadingClearPreview || !items?.some((item) => !item.pinned)}>
+          <Trash2 size={16} aria-hidden="true" />{t('清理')}
+        </Button>
+      </div>
       <form onSubmit={saveText} className={`surface composer${dragging ? ' drop-active' : ''}`}
         onDragEnter={(event) => {
           if (!Array.from(event.dataTransfer.types).includes('Files')) return;
@@ -359,6 +394,21 @@ export default memo(function ScratchpadPage({ aiEnabled = false }) {
         </>
       )}
       <AnimatePresence>
+        {clearDialog && <SectionBoundary key="clear" overlay onBack={closeClear}>
+          <Modal id="clear-scratchpad" title={t('清理中转站')} className="scratch-clear-dialog" onClose={closeClear}>
+            {clearPreview && <p>{clearPreview.bytes > 0
+              ? t('将删除 {p1} 张未固定的卡片，释放约 {p2}。固定的卡片会保留，此操作无法撤销。',
+                { p1: clearPreview.count, p2: bytes(clearPreview.bytes) })
+              : t('将删除 {p1} 张未固定的卡片。固定的卡片会保留，此操作无法撤销。', { p1: clearPreview.count })}</p>}
+            {clearDialog.error && <p className="feedback error" role="alert">{clearDialog.error}</p>}
+            <div className="quick-confirm-actions">
+              <Button className="quiet-button" onClick={closeClear} disabled={busy}>{t('取消')}</Button>
+              <Button className="primary-button danger-button" onClick={clearUnpinned} disabled={busy || !clearPreview?.count}>
+                {busy ? t('正在清理…') : t('清理')}
+              </Button>
+            </div>
+          </Modal>
+        </SectionBoundary>}
         {activeImage && <SectionBoundary key="image" overlay resetKeys={[activeImage.id]} onBack={() => setActiveImage(null)}>
           <Modal id="image-preview" title={activeImage.filename} className="preview-dialog" onClose={() => setActiveImage(null)}>
             <img className="preview-image" src={fileUrl(activeImage.id)} alt={activeImage.filename} />

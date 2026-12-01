@@ -148,6 +148,20 @@
 .settings-fields { gap: var(--space-lg); }
 .settings-row { gap: var(--space-sm) var(--space-md); min-height: 38px; }
 .settings-row > span { font-weight: 620; }
+.power-mode-settings .settings-row { flex-wrap: wrap; }
+.power-mode-settings .settings-row > select { flex: 0 1 60%; min-width: 0; }
+.power-mode-settings :is(.muted, .feedback), .power-card .power-current,
+.scratch-clear-dialog p { min-width: 0; overflow-wrap: anywhere; }
+.power-mode-settings > p { margin: 0; }
+.settings-device-identity .settings-agent-version { flex-wrap: wrap; overflow-wrap: anywhere; }
+.settings-agent-version > span { min-width: 0; }
+.agent-version-badge {
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  color: var(--amber-text);
+  background: var(--amber-fill);
+  font-weight: 650;
+}
 .settings-device-row, .host-calendar-source { border-radius: var(--radius-md); }
 .overview-settings-card { min-height: 46px; }
 @media (width < 680px) {

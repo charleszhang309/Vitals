@@ -8,7 +8,7 @@ import ScreenshotControl from './ScreenshotControl.jsx';
 import { Button, DetailLink, IconButton, Modal, Segmented } from './ui.jsx';
 import useResource from './useOverviewResource.js';
 
-const powerModes = [{ value: 'silent', get label() { return t('静音'); } }, { value: 'balanced', get label() { return t('平衡'); } }, { value: 'performance', get label() { return t('性能'); } }];
+const powerModes = [{ value: 'silent', get label() { return t('电源模式·静音'); } }, { value: 'balanced', get label() { return t('平衡'); } }, { value: 'performance', get label() { return t('性能'); } }];
 const powerPath = '/api/control/power';
 
 export function usePowerControls(enabled) {
@@ -23,7 +23,8 @@ export function usePowerControls(enabled) {
       setFeedback('');
       try {
         const result = await postJson(powerPath, { mode });
-        replace({ ...data, mode: result.mode, guid: result.guid, name: null });
+        replace({ ...data, mode: result.mode, guid: result.guid,
+          name: result.guid === data?.guid ? data.name : null, vendor_managed_hint: false });
         if (result.fan_control?.status === 'failed') setFeedback(result.fan_control.message);
       } catch (error) {
         setFeedback(error.message);
@@ -38,12 +39,17 @@ export function usePowerControls(enabled) {
 export function PowerCard({ controller }) {
   const id = useId();
   const { data, busy, feedback, error, retry, select } = controller;
-  const options = powerModes.map((mode) => ({ ...mode, disabled: !data?.modes?.includes(mode.value) }));
+  const options = powerModes.filter((mode) => data?.modes?.includes(mode.value));
   return <section className="surface panel power-card" aria-labelledby={id}>
     <div className="panel-header"><h2 id={id}>{t('电源模式')}</h2>
       {!data && error && <IconButton label={t('重试电源计划查询')} onClick={retry}><RotateCw size={16} /></IconButton>}
     </div>
-    <Segmented id={id} label={t('电源模式')} options={options} value={data?.mode} onChange={select} disabled={busy} />
+    {options.length > 0 && <Segmented id={id} label={t('电源模式')} options={options} value={data?.mode} onChange={select} disabled={busy} />}
+    {data?.name && !options.some(({ value }) => value === data.mode) &&
+      <p className="subtle-line power-current">{t('当前电源计划：{p1}', { p1: data.name })}</p>}
+    {data?.vendor_managed_hint && <p className="muted subtle-line power-current">
+      {t('当前模式可能由厂商软件管理（如 Armoury Crate、联想 Vantage）。')}
+    </p>}
     {(!data && !error) && <p className="muted subtle-line" role="status">{t('正在读取电源模式…')}</p>}
     {(feedback || error) && <p className="feedback error" role="alert">{feedback || error}</p>}
   </section>;

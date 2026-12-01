@@ -19,6 +19,7 @@ import { controlDevice, HUB_DEVICE_ID, reportedDevices, viewedDevice, viewedDevi
 import { request, sendJson } from './api.js';
 import { useI18n } from './i18n/index.jsx';
 import DesktopChrome, { desktopPlatform, dragDesktop } from './DesktopChrome.jsx';
+import DownloadToast from './DownloadToast.jsx';
 import { SectionBoundary } from './ErrorBoundary.jsx';
 import { lazyWithRetry } from './lazyWithRetry.js';
 import './desktopChrome.css';
@@ -88,6 +89,7 @@ export default function App() {
   const hostUpdated = useHostUpdate();
   const immersiveView = deckOpen ? 'deck' : clockOpen ? 'clock' : view === 'control' && playerOpen ? 'player' : null;
   const appearance = useAppearance(immersiveView);
+  const updateAvailable = appearance.preferences.autoUpdateCheck && appearance.updates?.result?.has_update;
   const { widgets, cardOrder, cardWidths, defaultDevice } = appearance.preferences;
   const watchAgents = deckOpen || view === 'control' || monitorOpen || settings ||
     (view === 'today' && defaultDevice !== HUB_DEVICE_ID && (widgets.host !== false || widgets.media !== false));
@@ -163,7 +165,7 @@ export default function App() {
 
   async function removeDevice(id) {
     await request(`/api/agents/${encodeURIComponent(id)}`, { method: 'DELETE' });
-    agents.replace({ devices: (agents.data?.devices ?? []).filter((item) => item.device_id !== id) });
+    agents.replace({ ...agents.data, devices: (agents.data?.devices ?? []).filter((item) => item.device_id !== id) });
     aliasResource.replace({ aliases: Object.fromEntries(Object.entries(aliases).filter(([key]) => key !== id)) });
     if (defaultDevice === id) appearance.update('defaultDevice', HUB_DEVICE_ID);
     if (selectedDevice === id) chooseDevice(HUB_DEVICE_ID);
@@ -230,7 +232,11 @@ export default function App() {
               <HeaderClock onOpen={() => setClockOpen(true)} />
               {ai.settings?.enabled && <IconButton label={t('打开 Vitals AI')} className="ai-trigger" aria-haspopup="dialog"
                 onClick={() => setChat(true)}><Sparkles size={21} /></IconButton>}
-              <IconButton label={t('个性化设置')} onClick={() => openSettings('appearance')} aria-haspopup="dialog"><Settings size={21} /></IconButton>
+              <IconButton label={t('个性化设置') + (updateAvailable ? t('（有新版本）') : '')}
+                className="header-settings-button" onClick={() => openSettings('appearance')} aria-haspopup="dialog">
+                <Settings size={21} aria-hidden="true" />
+                {updateAvailable && <span className="header-update-dot" aria-hidden="true" />}
+              </IconButton>
             </div>
           </div>
           <DesktopChrome />
@@ -270,7 +276,9 @@ export default function App() {
           {settings && <SectionBoundary key="settings" overlay onBack={closeSettings}>
             <AppearanceDialog appearance={appearance} ai={ai} telemetry={telemetry}
               initialCategory={settingsCategory} onOpenWizard={() => setWizardOpen(true)} wizardOpen={wizardOpen}
+              onPowerSlotsSaved={power.retry}
               deviceSettings={{ hub, devices, aliases, defaultDevice, error: agents.error || aliasResource.error,
+                hubVersion: agents.data?.hub_version,
                 loading: agents.data == null && !agents.error,
                 onRename: renameDevice, onRemove: removeDevice,
                 onDefault: (id) => { appearance.update('defaultDevice', id); chooseDevice(null); } }}
@@ -293,6 +301,7 @@ export default function App() {
           </SectionBoundary>}
         </AnimatePresence>
         <FocusNotice notice={focusTimer.notice} clockOpen={clockOpen} />
+        {desktopPlatform && <DownloadToast />}
       </AppearanceFrame>
     </MotionConfig>
   );

@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "allow-reveal-download"
+description = "Reveal a file inside the Downloads folder from the active dashboard."
+commands.allow = ["reveal_download"]
