@@ -1,0 +1,100 @@
+.alert-settings, .alert-threshold, .monitor-alert-grid > .alert-history {
+  min-width: 0;
+}
+.alert-thresholds {
+  padding-top: var(--space-sm);
+  border-top: 1px solid var(--border);
+}
+.alert-threshold .settings-row {
+  flex-wrap: wrap;
+}
+.alert-threshold .settings-row > :first-child {
+  flex: 1 1 8rem;
+}
+.alert-threshold-value {
+  display: flex;
+  align-items: center;
+  gap: var(--space-xs);
+  margin-inline-start: auto;
+}
+.alert-threshold-value input {
+  width: 5.75rem;
+  min-width: 0;
+  min-height: 34px;
+  padding: 3px 6px;
+  border: 1px solid var(--well-border);
+  border-radius: var(--radius-sm);
+  background: var(--well);
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--text) 5%, transparent);
+  font: inherit;
+  text-align: end;
+}
+.alert-threshold-value input:focus-visible {
+  outline: none;
+  border-color: var(--blue);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--blue) 22%, transparent);
+}
+.alert-threshold-value input[aria-invalid="true"] {
+  border-color: var(--error);
+}
+.alert-threshold-value > span {
+  min-width: 2rem;
+  font-weight: 400;
+}
+.alert-threshold .feedback, .alert-settings > p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.monitor-alert-grid {
+  margin-top: var(--space-md);
+}
+.monitor-alert-grid > .alert-history {
+  grid-column: 1 / -1;
+}
+.alert-history-day + .alert-history-day {
+  margin-top: var(--space-md);
+}
+.alert-history-day h3 {
+  margin: 0;
+  font-size: var(--text-caption);
+  font-weight: 650;
+}
+.alert-history-day ul {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+.alert-history-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: start;
+  gap: var(--space-sm);
+  padding-block: var(--space-sm);
+}
+.alert-history-row + .alert-history-row {
+  border-top: 1px solid var(--border);
+}
+.alert-history-icon {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: var(--radius-sm);
+  color: var(--error);
+  background: color-mix(in srgb, var(--red) 12%, var(--surface));
+}
+.alert-history-icon[data-tone="amber"] {
+  color: var(--amber-text);
+  background: var(--amber-fill);
+}
+.alert-history-copy {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.alert-history-copy p {
+  margin: 2px 0 0;
+}
+.alert-history-row > time {
+  font-size: var(--text-caption);
+  white-space: nowrap;
+}

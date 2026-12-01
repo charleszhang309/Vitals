@@ -97,7 +97,8 @@ class Transfer:
 
 
 class NativeInventory:
-    def __init__(self, platform, agents, vendor_hid=True, include_phones=False):
+    def __init__(self, platform, agents, vendor_hid=True, include_phones=False, *, on_peripherals=None):
+        self.on_peripherals = on_peripherals
         self.agents = agents
         self.vendor_hid = vendor_hid
         self.include_phones = include_phones
@@ -274,6 +275,8 @@ class NativeInventory:
                 except Exception:
                     self.devices = Peripherals(devices=[], updated_at=now())
                 self.devices_deadline = monotonic()+60
+                if self.on_peripherals is not None:
+                    await self.on_peripherals(target, self.devices.devices)
         return self.devices.model_copy(update={"devices": list(live_peripherals(self.devices.devices))})
 
     def has_peripherals(self):

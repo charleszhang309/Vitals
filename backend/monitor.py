@@ -10,6 +10,7 @@ from pathlib import Path
 import platform
 import re
 import socket
+import sqlite3
 import sys
 from time import monotonic
 from typing import Any
@@ -18,7 +19,8 @@ from urllib.parse import quote
 import httpx
 import psutil
 
-from .config import GIB, MIB, SamplingMode, Settings, WebhookConfig
+from .config import AlertConfig, GIB, MIB, SamplingMode, Settings, WebhookConfig
+from .inventory_models import Peripheral, live_peripherals
 
 
 logger = logging.getLogger(__name__)
@@ -39,6 +41,14 @@ GPU_KINDS = {
 }
 IDLE_JOB = {"state": "idle", "source": None, "started_at": None, "completed_at": None}
 Snapshot = dict[str, Any]
+
+
+class AlertEvent(dict):
+    """An alert with a history target kept outside the notification payload."""
+
+    def __init__(self, kind: str, title: str, message: str, timestamp: str, target: str):
+        super().__init__(type=kind, title=title, message=message, timestamp=timestamp)
+        self.target = target
 
 
 def utc_now() -> str:
@@ -433,8 +443,18 @@ class Rules:
         self.missing_since: float | None = None
         self.job: Snapshot = IDLE_JOB.copy()
         self.last_alerts: dict[str, Snapshot] = {}
-        self.last_alert_times: dict[tuple[str, str], float] = {}
+        self.last_alert_times: dict[tuple[str, ...], float] = {}
+        self.battery_latched: set[tuple[str, str]] = set()
         self.previous_sample: float | None = None
+
+    def set_alerts(self, config: AlertConfig):
+        changed = {
+            kind for kind in ("cpu_temperature", "gpu_temperature")
+            if (getattr(config, f"{kind}_c") != getattr(self.alerts, f"{kind}_c")
+                or getattr(config.enabled, kind) != getattr(self.alerts.enabled, kind))
+        }
+        self.hot_since = {key: since for key, since in self.hot_since.items() if key[0] not in changed}
+        self.alerts = config
 
     def evaluate(self, sample: Snapshot, cpu_temperatures: dict[str, float], now: float,
                  *, expected_interval: float = REALTIME_INTERVAL) -> list[Snapshot]:
@@ -489,11 +509,12 @@ class Rules:
 
         hot = {
             ("cpu_temperature", device): value for device, value in cpu_temperatures.items()
-            if value > self.alerts.cpu_temperature_c
+            if self.alerts.enabled.cpu_temperature and value > self.alerts.cpu_temperature_c
         }
         hot.update({
             ("gpu_temperature", gpu["id"]): gpu["temperature_c"] for gpu in sample["gpus"]
-            if gpu["temperature_c"] is not None and gpu["temperature_c"] > self.alerts.gpu_temperature_c
+            if self.alerts.enabled.gpu_temperature and gpu["temperature_c"] is not None
+            and gpu["temperature_c"] > self.alerts.gpu_temperature_c
         })
         self.hot_since = {key: self.hot_since.get(key, now) for key in hot}
         for kind, title in (("cpu_temperature", "CPU 温度告警"), ("gpu_temperature", "GPU 温度告警")):
@@ -505,7 +526,8 @@ class Rules:
 
         low_disks = {
             disk["mountpoint"]: f"{disk['mountpoint']} 剩余 {disk['free_bytes'] / GIB:.2f} GiB"
-            for disk in sample["disks"] if disk["free_bytes"] < self.alerts.disk_free_gib * GIB
+            for disk in sample["disks"]
+            if self.alerts.enabled.disk_space and disk["free_bytes"] < self.alerts.disk_free_gib * GIB
         }
         self.add_alert(events, "disk_space", "磁盘空间告警", low_disks, timestamp, now)
         sample["task"] = self.job
@@ -516,26 +538,44 @@ class Rules:
     def event(kind: str, title: str, message: str, timestamp: str) -> Snapshot:
         return {"type": kind, "title": title, "message": message, "timestamp": timestamp}
 
+    def claim_alert(self, key: tuple[str, ...], now: float) -> bool:
+        last = self.last_alert_times.get(key)
+        if last is not None and now - last < self.alerts.cooldown_seconds:
+            return False
+        self.last_alert_times[key] = now
+        return True
+
     def add_alert(self, events: list[Snapshot], kind: str, title: str, targets: dict[str, str], timestamp: str, now: float):
-        messages = []
-        for target, message in targets.items():
-            key = (kind, target)
-            last = self.last_alert_times.get(key)
-            if last is None or now - last >= self.alerts.cooldown_seconds:
-                self.last_alert_times[key] = now
-                messages.append(message)
-        if messages:
-            event = self.event(kind, title, "，".join(messages), timestamp)
+        ready = {target: message for target, message in targets.items() if self.claim_alert((kind, target), now)}
+        if ready:
+            event = AlertEvent(kind, title, "，".join(ready.values()), timestamp, ", ".join(ready))
             self.last_alerts[kind] = event
             events.append(event)
 
+    def evaluate_peripherals(self, device_id: str, peripherals: list[Peripheral], timestamp: str,
+                             now: float) -> list[AlertEvent]:
+        events = []
+        kind = "peripheral_battery"
+        threshold = self.alerts.peripheral_battery_percent
+        for row in peripherals:
+            key = (device_id, row.id)
+            battery = row.battery
+            if row.charging or (battery is not None and battery >= threshold + 5):
+                self.battery_latched.discard(key)
+            elif (self.alerts.enabled.peripheral_battery and battery is not None and battery <= threshold
+                  and key not in self.battery_latched and self.claim_alert((kind, *key), now)):
+                self.battery_latched.add(key)
+                events.append(AlertEvent(kind, "外设低电量告警", f"{row.name} 电量 {battery}%", timestamp, row.id))
+        return events
+
 
 class Monitor:
-    def __init__(self, settings: Settings, identity=None):
+    def __init__(self, settings: Settings, identity=None, *, alert_store=None):
         self.settings = settings
         self.identity = identity if identity is not None else host_identity()
         self.system = MacSystemSampler() if self.identity["platform"] == "macos" else SystemSampler()
         self.rules = Rules(settings)
+        self.alert_store = alert_store
         self.latest: Snapshot | None = None
         self.subscribers: dict[asyncio.Queue[Snapshot], float] = {}
         self.sampling_mode = settings.sampling_mode
@@ -647,12 +687,7 @@ class Monitor:
                     sample["power"] = power_snapshot()
                 events = self.rules.evaluate(sample, temperatures, monotonic(), expected_interval=expected_interval)
                 self.publish(sample)
-                if self.settings.webhook.kind != "disabled":
-                    for event in events:
-                        try:
-                            self.notifications.put_nowait(event)
-                        except asyncio.QueueFull:
-                            logger.warning("通知队列已满，跳过事件 %s", event["type"])
+                await self.record_and_notify(events, "hub")
             except Exception:
                 logger.exception("本轮硬件采集失败")
             # 以本轮开始时间为基准，订阅或模式变化只重算下一轮的等待时间。
@@ -668,6 +703,25 @@ class Monitor:
                     await asyncio.wait_for(self.sampling_changed.wait(), timeout=delay)
                 except asyncio.TimeoutError:
                     pass
+
+    async def on_peripherals(self, device_id: str, rows: list[Peripheral]):
+        events = self.rules.evaluate_peripherals(device_id, list(live_peripherals(rows)), utc_now(), monotonic())
+        await self.record_and_notify(events, device_id)
+
+    async def record_and_notify(self, events: list[Snapshot], device_id: str):
+        alerts = [event for event in events if isinstance(event, AlertEvent)]
+        if alerts and self.alert_store is not None:
+            try:
+                await asyncio.to_thread(self.alert_store.record_alerts, alerts, device_id)
+            except sqlite3.Error:
+                logger.exception("无法写入告警历史")
+                events = [event for event in events if not isinstance(event, AlertEvent)]
+        if self.settings.webhook.kind != "disabled":
+            for event in events:
+                try:
+                    self.notifications.put_nowait(event)
+                except asyncio.QueueFull:
+                    logger.warning("通知队列已满，跳过事件 %s", event["type"])
 
     async def send_notifications(self, client: httpx.AsyncClient):
         config = self.settings.webhook

@@ -1,7 +1,7 @@
 import { getLocale, t } from './i18n/messages.js';
 import { Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { AnimatePresence } from 'framer-motion';
-import { Activity, ArrowDown, ArrowUp, Download, ImagePlus, Inbox, Info, LayoutGrid, Palette, RotateCcw, ServerCog, Sparkles, Upload } from 'lucide-react';
+import { Activity, ArrowDown, ArrowUp, BellRing, Download, ImagePlus, Inbox, Info, LayoutGrid, Palette, RotateCcw, ServerCog, Sparkles, Upload } from 'lucide-react';
 import { httpUrl, request, sendJson } from './api.js';
 import { Button, IconButton, Modal, Segmented } from './ui.jsx';
 import { defaultCardOrder, orderedCards, overviewStrips, readCardOrder, readCardWidths, readOverviewWidgets } from './overviewCards.js';
@@ -15,6 +15,7 @@ import { SectionBoundary } from './ErrorBoundary.jsx';
 import { lazyWithRetry } from './lazyWithRetry.js';
 import AiInstructionsSetting from './AiInstructions.jsx';
 import PowerModeSettings from './PowerModeSettings.jsx';
+import AlertSettings from './AlertSettings.jsx';
 
 const HostSetup = lazyWithRetry(() => import('./HostSetup.jsx'), 'HostSetup');
 
@@ -30,6 +31,7 @@ const baseCategories = [
   { id: 'overview', get label() { return t('今日概览'); }, Icon: LayoutGrid },
   { id: 'scratchpad', get label() { return t('中转站'); }, Icon: Inbox },
   { id: 'ai', get label() { return t('AI 助手'); }, Icon: Sparkles },
+  { id: 'alerts', get label() { return t('告警'); }, Icon: BellRing },
   { id: 'system', get label() { return t('系统状态'); }, Icon: Activity },
 ];
 
@@ -633,6 +635,7 @@ export function AppearanceDialog({ appearance, onClose, ai, telemetry, deviceSet
           </div>}
           {category === 'overview' && <OverviewSettings appearance={appearance} />}
           {category === 'scratchpad' && <CleanupSettings />}
+          {category === 'alerts' && <AlertSettings />}
           {category === 'system' && <div className="settings-fields">
             <DesktopModeSettings />
             {deviceSettings.hub.platform === 'windows' && <PowerModeSettings onSaved={onPowerSlotsSaved} />}

@@ -25,6 +25,7 @@ from starlette.responses import JSONResponse
 from websockets.exceptions import ConnectionClosed
 
 from .agents import PROFILE_INTERVAL, AgentRegistry, agents_router, require_agent_token
+from .alerts import alerts_router
 from .ai import AiState, DailyBriefing, ai_router
 from .ai_tools import AiTools
 from .ai_usage import AiUsage, UsageLedger, usage_router
@@ -291,8 +292,14 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
     deck = DeckStore(store.connect)
     plugin_path = (config_path.parent if config_path else ROOT) / "plugins"
     plugins = DeckPluginRegistry(plugin_path, settings.deck.enabled_plugins)
+
+    async def on_peripherals(device_id, rows):
+        monitor = getattr(app.state, "monitor", None)
+        if monitor is not None:
+            await monitor.on_peripherals(device_id, rows)
+
     inventory = NativeInventory(identity["platform"], agents, vendor_hid=settings.peripherals_vendor_hid,
-                                include_phones=settings.peripherals_include_phones)
+                                include_phones=settings.peripherals_include_phones, on_peripherals=on_peripherals)
     features = HostFeatures(identity, inventory)
     deck_actions = DeckActions(settings, config_path, identity["platform"], agents, power, media, plugins, inventory)
     plugin_manager = DeckPluginManager(plugins, data_dir, ROOT / "plugins", store.connect)
@@ -314,7 +321,7 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
     async def lifespan(app: FastAPI):
         with backups.session(), media_session():
             await asyncio.to_thread(initialize_data)
-            monitor = Monitor(settings, identity)
+            monitor = Monitor(settings, identity, alert_store=store)
             app.state.monitor = monitor
             async with (httpx.AsyncClient(trust_env=False) as lhm_client, httpx.AsyncClient() as external_client,
                         httpx.AsyncClient(trust_env=False, timeout=4.5) as media_client):
@@ -361,6 +368,7 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
     app.include_router(launchers_router(config_path, settings.launchers, identity["platform"]))
     app.include_router(screenshot_router(agents, agent_auth, identity["platform"]))
     app.include_router(scratchpad_router(store, settings.upload_limit_mib * MIB))
+    app.include_router(alerts_router(store, settings, config_path))
     app.include_router(wallpaper_router(data_dir, wallpaper_lock))
     app.include_router(backup_router(backups))
 
@@ -377,7 +385,7 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
     app.include_router(health_router(health))
     app.include_router(weather_router(weather))
     app.include_router(calendar_router(calendar))
-    app.include_router(agents_router(agents, agent_auth))
+    app.include_router(agents_router(agents, agent_auth, on_peripherals))
     app.include_router(life_router(life, agent_auth))
     app.include_router(rates_router(rates, rate_pins, rate_history))
     app.include_router(expenses_router(expenses))

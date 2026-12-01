@@ -698,7 +698,7 @@ def agent_is_outdated(version: str | None) -> bool:
         return False
 
 
-def agents_router(registry, authenticate):
+def agents_router(registry, authenticate, on_peripherals=None):
     router = APIRouter(prefix="/api/agents", tags=["agents"])
 
     @router.get("")
@@ -723,9 +723,13 @@ def agents_router(registry, authenticate):
             wake.set()
 
     @router.post("/{device_id}/heartbeat", dependencies=[Depends(authenticate)])
-    def heartbeat(device_id: DeviceId, payload: Heartbeat, request: Request, response: Response):
+    async def heartbeat(device_id: DeviceId, payload: Heartbeat, request: Request, response: Response):
         adaptive = request.headers.get("X-Vitals-Adaptive") == "1"
-        return registry.heartbeat(device_id, payload, cadence_headers=response.headers if adaptive else None)
+        result = await run_in_threadpool(
+            registry.heartbeat, device_id, payload, cadence_headers=response.headers if adaptive else None)
+        if on_peripherals is not None and payload.peripherals:
+            await on_peripherals(device_id, payload.peripherals)
+        return result
 
     @router.post("/{device_id}/artwork", status_code=204, dependencies=[Depends(authenticate)])
     async def upload_artwork(device_id: DeviceId, request: Request, version: Annotated[str, Query(pattern=HASH_PATTERN)]):

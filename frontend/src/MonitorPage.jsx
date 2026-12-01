@@ -1,7 +1,7 @@
 import { t } from './i18n/messages.js';
 import { Suspense, useState } from 'react';
 import { AnimatePresence } from 'framer-motion';
-import { Activity, Battery, Cpu, Gpu, MemoryStick, Wifi, HardDrive, Fan, ArrowDown, ArrowUp, TriangleAlert } from 'lucide-react';
+import { Activity, Battery, Cpu, Gpu, MemoryStick, Wifi, HardDrive, Fan, ArrowDown, ArrowUp } from 'lucide-react';
 import { bytes, duration, measure, number, rate, rateText, time } from './format.js';
 import { DetailLink, Modal, ProgressBar, Segmented } from './ui.jsx';
 import HardwareDetails from './HardwareDetails.jsx';
@@ -9,6 +9,7 @@ import { PowerCard } from './HostControls.jsx';
 import { batteryNote, DevicePicker, RemoteHardware } from './RemoteDevice.jsx';
 import { ChartBoundary } from './ErrorBoundary.jsx';
 import { lazyWithRetry } from './lazyWithRetry.js';
+import AlertHistory from './AlertHistory.jsx';
 
 const TrendChart = lazyWithRetry(() => import('./TrendChart.jsx'), 'TrendChart');
 const trendModes = [{ value: 'usage', get label() { return t('占用'); } }, { value: 'temperature', get label() { return t('温度'); } }];
@@ -41,24 +42,15 @@ function TaskCard({ sample }) {
   const status = { idle: t('空闲'), running: t('高负载运行中'), completed: t('已完工') };
   const elapsed = task && duration(task.started_at, task.completed_at ?? sample.timestamp);
   const device = task?.source === 'cpu' ? 'CPU' : (sample?.gpus.find((gpu) => gpu.id === task?.source)?.name ?? task?.source);
-  const alerts = [...(sample?.last_alerts ?? [])].sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp));
   return (
     <section className="surface panel task-card" aria-labelledby="task-heading">
-      <div className="panel-header"><h2 id="task-heading">{t('任务与告警')}</h2></div>
+      <div className="panel-header"><h2 id="task-heading">{t('任务状态')}</h2></div>
       <div className="task-summary flex flex-wrap items-center gap-2">
         <span className={`state-dot ${task?.state === 'running' ? 'live-dot pulse' : task?.state === 'completed' ? 'live-dot' : ''}`} aria-hidden="true" />
         <span className={task?.state === 'completed' ? 'completed' : ''}>{status[task?.state] ?? t('等待任务状态')}</span>
         {elapsed && <span className="muted numeric">{elapsed}</span>}
       </div>
       {device && <p className="muted task-device">{device}</p>}
-      <div className="alert-area">
-        {alerts.length ? <ul className="alerts">
-          {alerts.map((alert) => <li key={`${alert.type}-${alert.timestamp}`} className={alert.type === 'disk_space' ? 'alert warning' : 'alert critical'}>
-            <TriangleAlert size={17} aria-hidden="true" />
-            <div><div className="alert-heading"><strong>{t(alert.title)}</strong><time className="numeric" dateTime={alert.timestamp}>{time(alert.timestamp)}</time></div><p>{t(alert.message)}</p></div>
-          </li>)}
-        </ul> : <p className="muted">{sample ? t('暂无告警') : t('等待监控数据')}</p>}
-      </div>
     </section>
   );
 }
@@ -161,13 +153,14 @@ function HostMonitor({ telemetry, platform, dark, power }) {
   );
 }
 
-export default function MonitorPage({ telemetry, dark, power, onClose, hub, devices, device, onDevice }) {
+export default function MonitorPage({ telemetry, dark, power, onClose, hub, devices, device, onDevice, refreshSignal }) {
   return <Modal id="full-monitor" title={t('硬件监控')} className={device ? 'detail-dialog remote-monitor-dialog' : 'monitor-dialog'} onClose={onClose}>
     <div className="monitor-content">
       <DevicePicker id="monitor-device" hub={hub} devices={devices} device={device} onChange={onDevice} />
       {device?.snapshot && <RemoteHardware device={device} />}
       {device && !device.snapshot && <p className="feedback" role="status">{t('设备状态暂不可用')}</p>}
       {!device && <HostMonitor telemetry={telemetry} platform={hub.platform} dark={dark} power={power} />}
+      <div className="monitor-grid monitor-alert-grid"><AlertHistory refreshSignal={refreshSignal} /></div>
     </div>
   </Modal>;
 }

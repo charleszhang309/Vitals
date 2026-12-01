@@ -11,7 +11,7 @@ from typing import Literal
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import BaseModel, ConfigDict, Field, HttpUrl, SecretStr, TypeAdapter, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, HttpUrl, SecretStr, StrictBool, TypeAdapter, field_validator, model_validator
 
 from .control_models import CUSTOM_FOLDER_ID
 
@@ -50,12 +50,21 @@ class TaskConfig(ConfigModel):
         return self
 
 
+class AlertEnabled(ConfigModel):
+    cpu_temperature: StrictBool = True
+    gpu_temperature: StrictBool = True
+    disk_space: StrictBool = True
+    peripheral_battery: StrictBool = True
+
+
 class AlertConfig(ConfigModel):
     cpu_temperature_c: float = Field(default=90, gt=0)
     gpu_temperature_c: float = Field(default=90, gt=0)
-    temperature_seconds: float = Field(default=30, gt=0)
+    temperature_seconds: float = Field(default=30, ge=0)
     disk_free_gib: float = Field(default=15, ge=0)
+    peripheral_battery_percent: float = Field(default=20, ge=5, le=50)
     cooldown_seconds: float = Field(default=1800, gt=0)
+    enabled: AlertEnabled = Field(default_factory=AlertEnabled)
 
 
 class WebhookConfig(ConfigModel):
@@ -389,6 +398,18 @@ def save_ai_preferences(path: Path, updates: dict[str, bool]) -> AiConfig:
     preferences = {name: value for name, value in updates.items()
                    if name in {"enabled", "include_vitals_context"}}
     return update_settings_file(path, lambda document, _: document.setdefault("ai", {}).update(preferences)).ai
+
+
+def save_alert_settings(path: Path, updates: dict) -> AlertConfig:
+    enabled = updates.get("enabled", {})
+
+    def update(document, _):
+        alerts = document.setdefault("alerts", {})
+        alerts.update({name: value for name, value in updates.items() if name != "enabled"})
+        if enabled:
+            alerts.setdefault("enabled", {}).update(enabled)
+
+    return update_settings_file(path, update).alerts
 
 
 def save_power_slots(path: Path, slots: dict[str, UUID | None]) -> dict[str, PowerMode]:

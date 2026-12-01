@@ -60,7 +60,14 @@
     "gpu_temperature_c": 90,
     "temperature_seconds": 30,
     "disk_free_gib": 15,
-    "cooldown_seconds": 1800
+    "peripheral_battery_percent": 20,
+    "cooldown_seconds": 1800,
+    "enabled": {
+      "cpu_temperature": true,
+      "gpu_temperature": true,
+      "disk_space": true,
+      "peripheral_battery": true
+    }
   },
   "webhook": {
     "kind": "disabled",

@@ -464,6 +464,7 @@ const messagePatterns = [
   [/^(MacBook|Windows) · (\d+) 分钟后关机$/, '$1 · Shut down in $2 min'],
   [/^已切换到(.+)模式$/, 'Switched to $1 mode.'],
   [/^(.+) 负载已持续回落。$/, '$1 load has remained below the task threshold.'],
+  [/^(.+) 电量 (\d+)%$/, '$1 battery: $2%'],
   [/^内[置建]显示器 (\d+)$/, 'Built-in display $1'],
   [/^外接显示器 (\d+)$/, 'External display $1'],
   [/^这台 Mac 未启用「(.+)」快捷键$/, 'The "$1" shortcut isn\'t enabled on this Mac.'],

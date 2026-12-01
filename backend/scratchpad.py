@@ -24,7 +24,7 @@ from starlette.formparsers import MultiPartException, MultiPartParser
 from starlette.requests import ClientDisconnect
 from starlette.responses import StreamingResponse
 
-from .monitor import utc_now
+from .monitor import AlertEvent, utc_now
 
 
 logger = logging.getLogger(__name__)
@@ -117,6 +117,18 @@ class Scratchpad:
         with self.connect() as db:
             db.execute("PRAGMA journal_mode = WAL")
             db.execute("BEGIN IMMEDIATE")
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS alert_history (
+                    id INTEGER PRIMARY KEY,
+                    kind TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    message TEXT NOT NULL,
+                    target TEXT NOT NULL,
+                    device_id TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+            """)
+            db.execute("CREATE INDEX IF NOT EXISTS alert_history_created_at ON alert_history(created_at)")
             db.execute("""
                 CREATE TABLE IF NOT EXISTS scratchpad (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -287,11 +299,46 @@ class Scratchpad:
                     freed += row["size_bytes"] or 0
         return {"deleted": len(rows), "freed_bytes": freed}
 
+    def record_alerts(self, alerts: list[AlertEvent], device_id: str):
+        with self.connect() as db:
+            db.executemany("""INSERT INTO alert_history (kind, title, message, target, device_id, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)""",
+                           [(event["type"], event["title"], event["message"], event.target,
+                             device_id, event["timestamp"]) for event in alerts])
+
+    def alert_history(self, days: int, limit: int):
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="milliseconds")
+        with self.connect() as db:
+            rows = db.execute("""SELECT id, kind, title, message, target, device_id, created_at
+                FROM alert_history WHERE created_at >= ? ORDER BY created_at DESC, id DESC LIMIT ?""", (cutoff, limit))
+            return [dict(row) for row in rows]
+
+    def clear_alert_history(self):
+        with self.connect() as db:
+            db.execute("DELETE FROM alert_history")
+
+    def recent_alert_summary(self, now: datetime):
+        now = now.astimezone(timezone.utc)
+        cutoff = (now - timedelta(days=1)).isoformat(timespec="milliseconds")
+        with self.connect() as db:
+            rows = db.execute("""
+                SELECT kind, count, message AS latest_message FROM (
+                    SELECT kind, message, created_at, id, COUNT(*) OVER (PARTITION BY kind) AS count,
+                        ROW_NUMBER() OVER (PARTITION BY kind ORDER BY created_at DESC, id DESC) AS rank
+                    FROM alert_history WHERE created_at BETWEEN ? AND ?
+                ) WHERE rank = 1 ORDER BY created_at DESC, id DESC LIMIT 5
+            """, (cutoff, now.isoformat(timespec="milliseconds")))
+            return [dict(row) for row in rows]
+
     def cleanup(self, now: datetime | None = None) -> int:
+        now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        alert_cutoff = (now - timedelta(days=30)).isoformat(timespec="milliseconds")
+        with self.connect() as db:
+            db.execute("DELETE FROM alert_history WHERE created_at < ?", (alert_cutoff,))
         days = self.retention_days()
         if days is None:
             return 0
-        cutoff = ((now or datetime.now(timezone.utc)) - timedelta(days=days)).isoformat(timespec="milliseconds")
+        cutoff = (now - timedelta(days=days)).isoformat(timespec="milliseconds")
         with self.connect() as db:
             ids = [row[0] for row in db.execute("SELECT id FROM scratchpad WHERE pinned = 0 AND created_at < ?", (cutoff,))]
         removed = 0

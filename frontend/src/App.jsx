@@ -293,7 +293,7 @@ export default function App() {
             </Suspense>
           </SectionBoundary>}
           {monitorOpen && <SectionBoundary key="monitor" overlay onBack={() => setMonitorOpen(false)}>
-            <MonitorPage telemetry={telemetry} dark={dark} power={power} hub={hub}
+            <MonitorPage telemetry={telemetry} dark={dark} power={power} hub={hub} refreshSignal={agents.data}
               onClose={() => setMonitorOpen(false)} devices={onlineDevices} device={device} onDevice={chooseDevice} />
           </SectionBoundary>}
           {clockOpen && <SectionBoundary key="clock" overlay onBack={() => setClockOpen(false)}>
