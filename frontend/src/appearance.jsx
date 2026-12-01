@@ -628,7 +628,7 @@ export function AppearanceDialog({ appearance, onClose, ai, telemetry, deviceSet
             <DesktopModeSettings />
             <DesktopLaunchAtLogin />
             <DockSetting />
-            <KeyboardControlEntry hub={deviceSettings.hub} devices={deviceSettings.devices} />
+            <KeyboardControlEntry hub={deviceSettings.hub} devices={deviceSettings.devices} loading={deviceSettings.loading} />
             <SystemStatus telemetry={telemetry} platform={deviceSettings.hub.platform} />
             <SamplingModeSettings />
             <DeviceSettings {...deviceSettings} />

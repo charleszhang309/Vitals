@@ -271,6 +271,7 @@ export default function App() {
             <AppearanceDialog appearance={appearance} ai={ai} telemetry={telemetry}
               initialCategory={settingsCategory} onOpenWizard={() => setWizardOpen(true)} wizardOpen={wizardOpen}
               deviceSettings={{ hub, devices, aliases, defaultDevice, error: agents.error || aliasResource.error,
+                loading: agents.data == null && !agents.error,
                 onRename: renameDevice, onRemove: removeDevice,
                 onDefault: (id) => { appearance.update('defaultDevice', id); chooseDevice(null); } }}
               onClose={closeSettings} />

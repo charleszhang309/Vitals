@@ -49,13 +49,13 @@ export function keyboardControlState(permissions) {
   return permissions.post_event === false ? 'needs-grant' : 'on';
 }
 
-const keyboardStateLabels = { on: '已开启', off: '已关闭', 'needs-grant': '已开启，等待 macOS 授权', unknown: '未知' };
+const keyboardStateLabels = { on: '已开启', off: '已关闭', 'needs-grant': '已开启，等待 macOS 授权', unknown: '未知', loading: '读取中…' };
 
 /**
  * Mac desktop only. The switch stays in the bundled desktop settings window (v3.2.2 local-consent rule):
  * this network-served page shows the reported state and opens that window, it never changes the setting.
  */
-export function KeyboardControlEntry({ hub, devices }) {
+export function KeyboardControlEntry({ hub, devices, loading = false }) {
   const [mode, setMode] = useState(null);
   const [error, setError] = useState('');
   useEffect(() => {
@@ -66,7 +66,8 @@ export function KeyboardControlEntry({ hub, devices }) {
   }, []);
   if (!mode) return null;
   const self = mode.mode === 'hub' ? hub : devices?.find((device) => device.device_id === mode.device_id);
-  const state = keyboardControlState(self?.snapshot?.permissions ?? self?.permissions);
+  // /api/agents 未返回前没有可判断的数据，显示"读取中"而不是"未知"。
+  const state = loading ? 'loading' : keyboardControlState(self?.snapshot?.permissions ?? self?.permissions);
   return <div className="settings-switches keyboard-entry">
     <div className="settings-row">
       <span>{t('Deck 键盘控制')}</span>
