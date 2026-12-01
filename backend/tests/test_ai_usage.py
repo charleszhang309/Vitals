@@ -132,14 +132,16 @@ def test_daily_briefing_empty_completion_retry(tmp_path, monkeypatch, caplog, co
                 assert result["available"] is True
                 assert result["date"] == day
                 assert result["content"] == ("briefing " * 30)[:180]
-                assert briefing.cached(day) == {"content": result["content"], "created_at": result["created_at"]}
+                saved = briefing.cached(day)
+                assert saved["content"] == result["content"] and saved["created_at"] == result["created_at"]
+                assert json.loads(saved["health_fingerprint"])["sleep_minutes"] is None
                 assert briefing.retry is None
             else:
                 expected = {"available": True, "date": day, **previous, "refresh_failed": True} if cached else {
                     "available": False,
                 }
                 assert result == expected
-                assert briefing.cached(day) == (previous if cached else None)
+                assert briefing.cached(day) == ({**previous, "health_fingerprint": None} if cached else None)
                 assert briefing.retry == (day, 160)
                 follow_up = await briefing.get(client, state, now=now)
                 assert follow_up == {key: value for key, value in expected.items() if key != "refresh_failed"}

@@ -6,7 +6,7 @@ from zoneinfo import ZoneInfo
 import httpx
 import pytest
 
-from backend.ai_tools import SKILLS, allowed_writes
+from backend.ai_tools import AiTools, SKILLS, allowed_writes
 from backend.config import HealthConfig, Settings
 from backend.health import HealthStore
 from backend.life import LifeStore
@@ -79,6 +79,28 @@ def test_registered_skills_reject_out_of_contract_arguments(tool, args):
     from pydantic import ValidationError
     with pytest.raises(ValidationError):
         SKILLS[tool].schema.model_validate_json(json.dumps(args))
+
+
+@pytest.mark.parametrize("prompt, allowed", [
+    ("How did I sleep last night?", True),
+    ("How long have I slept?", True),
+    ("How much time was I sleeping?", True),
+    ("How was my rest?", True),
+    ("How long was my nap?", True),
+    ("When was my bedtime?", True),
+    ("What time did I wake up?", True),
+    ("When did I say I woke up?", True),
+    ("我昨晚睡眠怎么样？", True),
+    ('Translate "sleep" to French.', False),
+    ("Tell me something interesting.", False),
+])
+def test_health_tool_intent_accepts_english_sleep_questions(prompt, allowed):
+    tools = AiTools(None, None, None, None, None, None, None, None)
+    tools.get_health_comparison = AsyncMock(return_value={"today": {}})
+    result, confirmation = asyncio.run(tools.invoke(None, "get_health_comparison", "{}", prompt, set(), set()))
+    assert result["ok"] is allowed
+    assert confirmation is None
+    assert tools.get_health_comparison.await_count == int(allowed)
 
 
 def test_chat_executes_fragmented_tools_and_persists_final_answer(tmp_path):

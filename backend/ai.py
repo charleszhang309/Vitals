@@ -19,6 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import StreamingResponse
 
+from .ai_instructions import AgentInstructions
 from .ai_tools import AiTools, HostArgs, SKILLS, allowed_writes
 from .config import AiConfig, WebhookConfig, save_ai_preferences
 from .control import PowerControl
@@ -33,7 +34,6 @@ LABELS = {"静音": "silent", "平衡": "balanced", "性能": "performance"}
 MODE = re.compile(r"(?:(?:请\s*)?(?:(?:把|将)\s*)?(?:电源模式\s*)?(?:切换到|切换至|切换为|切到|设为|设置为)\s*)?"
                   r"(静音|平衡|性能|[a-z][a-z0-9_-]{0,31})(?:模式)?")
 DELAY = re.compile(r"(?:请\s*)?([0-9]{1,4})\s*分钟\s*后\s*关机")
-AGENT_PATH = Path(__file__).with_name("agent.md")
 SCRATCHPAD_ACTION = r"(?:整理|总结|概括|归纳|汇总|梳理|查看|查阅|读一读|读一下|看一眼|看看|看一下|看)"
 SCRATCHPAD_REQUEST = r"(?:请|麻烦)?(?:你)?(?:能不能|能否|能|可不可以|可以)?(?:帮我|给我)?"
 SCRATCHPAD_RECORDS = (r"(?:中转站|暂存箱)(?:里(?:面)?的?|的)?"
@@ -57,14 +57,8 @@ BRIEFING_SYSTEM = ("根据天气、昨晚睡眠与今天的健康摘要写一则
                    "只返回正文，不加标题、列表或 Markdown。使用可用的数据，缺项可略过，不猜测数字或诊断健康。")
 
 
-def load_system_prompt():
-    try:
-        persona = AGENT_PATH.read_text(encoding="utf-8-sig").strip()
-    except FileNotFoundError:
-        return BASE_SYSTEM
-    except (OSError, UnicodeError):
-        logger.warning("未能读取 agent.md，使用 Vitals 默认回复规则。")
-        return BASE_SYSTEM
+def load_system_prompt(instructions):
+    persona = instructions.effective().strip()
     return f"{BASE_SYSTEM}\n\n{persona}" if persona else BASE_SYSTEM
 
 
@@ -87,6 +81,11 @@ class AiPreferences(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     enabled: bool = False
     include_vitals_context: bool = True
+
+
+class InstructionsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    content: str
 
 
 class AiState:
@@ -257,13 +256,19 @@ async def chat_rounds(request, config, messages, tools, prompt, parts, usage=Non
 
 
 async def vitals_context(request, health, weather, control, calendar=None):
+    now = datetime.now(timezone.utc)
+    local_now = now.astimezone(health.zone if health else None)
     health_data = {}
     if health is not None:
-        summary = await run_in_threadpool(health.summary)
+        summary = await run_in_threadpool(health.summary, now)
         if summary["available"]:
             sleep = summary.get("sleep") or {}
+            start = sleep.get("start") or sleep.get("in_bed_start")
+            end = sleep.get("end") or sleep.get("in_bed_end")
             health_data = {"date": summary["date"], "totals": summary["totals"], "latest": summary["latest"],
-                           "heart_rate": summary["heart_rate"]["today"], "sleep_minutes": sleep.get("total_minutes")}
+                           "heart_rate": summary["heart_rate"]["today"], "sleep_minutes": sleep.get("total_minutes"),
+                           "sleep_start": datetime.fromisoformat(start).astimezone(health.zone).isoformat() if start else None,
+                           "sleep_end": datetime.fromisoformat(end).astimezone(health.zone).isoformat() if end else None}
     snapshot = getattr(getattr(request.app.state, "monitor", None), "latest", None) or {}
     cpu, memory = snapshot.get("cpu", {}), snapshot.get("memory", {})
     hardware = {"time": snapshot.get("timestamp"), "cpu_percent": cpu.get("usage_percent"),
@@ -277,8 +282,7 @@ async def vitals_context(request, health, weather, control, calendar=None):
         forecast = {"city": result.get("city_name"), "status": result.get("status"),
                     "current": (result.get("data") or {}).get("current"),
                     "us_aqi": ((result.get("air_quality") or {}).get("data") or {}).get("us_aqi")}
-    now = datetime.now(timezone.utc)
-    context = {"current_time": now.astimezone(health.zone if health else None).isoformat(timespec="minutes"),
+    context = {"current_time": local_now.isoformat(timespec="minutes"), "today_date": local_now.date().isoformat(),
                "weather": forecast, "health": health_data, "hardware": hardware}
     if calendar and calendar.sources:
         context["agenda_today"] = calendar.agenda(now)
@@ -333,19 +337,32 @@ class DailyBriefing:
         self.weather = weather
         self.calendar = calendar
         self.usage = usage
+        self.instructions = AgentInstructions(store)
         self.lock = asyncio.Lock()
         self.retry = None
 
     def cached(self, day):
         with self.store.connect() as db:
-            row = db.execute("SELECT content, created_at FROM ai_briefings WHERE date = ?", (day,)).fetchone()
+            row = db.execute("SELECT content, created_at, health_fingerprint FROM ai_briefings WHERE date = ?", (day,)).fetchone()
         return dict(row) if row else None
 
-    def save(self, day, content, created_at):
+    def save(self, day, content, created_at, health_fingerprint=None):
         with self.store.connect() as db:
-            db.execute("""INSERT INTO ai_briefings(date, content, created_at) VALUES (?, ?, ?)
-                ON CONFLICT(date) DO UPDATE SET content = excluded.content, created_at = excluded.created_at""",
-                       (day, content, created_at))
+            db.execute("""INSERT INTO ai_briefings(date, content, created_at, health_fingerprint) VALUES (?, ?, ?, ?)
+                ON CONFLICT(date) DO UPDATE SET content = excluded.content, created_at = excluded.created_at,
+                    health_fingerprint = excluded.health_fingerprint""",
+                       (day, content, created_at, health_fingerprint))
+
+    @staticmethod
+    def has_new_health(previous, current):
+        try:
+            known = json.loads(previous) if previous is not None else None
+        except (ValueError, TypeError):
+            known = None
+        if not isinstance(known, dict):
+            return current["sleep_minutes"] is not None
+        # 指标首次出现时更新，日内累计值变化无需反复生成。
+        return any(value is not None and known.get(key) is None for key, value in current.items())
 
     async def get(self, client, state, refresh=False, now=None):
         if not self.health:
@@ -357,20 +374,28 @@ class DailyBriefing:
             if not config.available or not config.include_vitals_context:
                 return {"available": False}
             cached = await run_in_threadpool(self.cached, day)
-            if cached and (not refresh or datetime.fromisoformat(cached["created_at"]) >= requested):
-                return {"available": True, "date": day, **cached}
-            if not refresh and self.retry and self.retry[0] == day and monotonic() < self.retry[1]:
+            previous = cached.pop("health_fingerprint") if cached else None
+            fallback = {"available": True, "date": day, **cached} if cached else {"available": False}
+            cooling_down = not refresh and self.retry and self.retry[0] == day and monotonic() < self.retry[1]
+            if cooling_down and not cached:
                 return {"available": False}
             try:
                 summary = await run_in_threadpool(self.health.summary, requested)
+                sleep_minutes = await run_in_threadpool(self.health.last_night_minutes, requested)
+                totals, heart_rate = summary["totals"], summary["heart_rate"]["today"]
+                fingerprint = {"sleep_minutes": sleep_minutes, "heart_rate_today": heart_rate, **totals}
+                if cached and not self.has_new_health(previous, fingerprint):
+                    if not refresh or datetime.fromisoformat(cached["created_at"]) >= requested:
+                        return fallback
+                if cooling_down:
+                    return {**fallback, "refresh_failed": True}
                 forecast = await self.weather.summary(client) if self.weather else {}
                 weather_data = (forecast.get("data") or {}).get("current") if forecast.get("status") == "live" else None
-                sleep_minutes = await run_in_threadpool(self.health.last_night_minutes, requested)
                 context = {"date": day, "weather": weather_data, "sleep_minutes": sleep_minutes,
-                           "health_today": summary["totals"], "heart_rate_today": summary["heart_rate"]["today"]}
+                           "health_today": totals, "heart_rate_today": heart_rate}
                 if self.calendar and self.calendar.sources:
                     context["agenda_today"] = self.calendar.agenda(requested)
-                system = f"{await run_in_threadpool(load_system_prompt)}\n\n{BRIEFING_SYSTEM}"
+                system = f"{await run_in_threadpool(load_system_prompt, self.instructions)}\n\n{BRIEFING_SYSTEM}"
                 prompt = json.dumps(context, ensure_ascii=False)
                 try:
                     result = await complete_text(client, config, system, prompt, 1200, self.usage,
@@ -380,11 +405,11 @@ class DailyBriefing:
                     result = await complete_text(client, config, system, prompt, 2400, self.usage)
                 content = " ".join(result.split())[:180]
                 created_at = datetime.now(timezone.utc).isoformat()
-                await run_in_threadpool(self.save, day, content, created_at)
+                await run_in_threadpool(self.save, day, content, created_at, json.dumps(fingerprint, separators=(",", ":")))
             except (*COMPLETION_ERRORS, sqlite3.Error) as error:
                 self.retry = (day, monotonic() + 60)
                 logger.info("每日简报暂不可用（%s）", type(error).__name__)
-                return {"available": True, "date": day, **cached, "refresh_failed": True} if cached else {"available": False}
+                return {**fallback, "refresh_failed": True} if cached else fallback
             self.retry = None
             return {"available": True, "date": day, "content": content, "created_at": created_at}
 
@@ -412,7 +437,8 @@ class DailyBriefing:
         if await run_in_threadpool(self.bark_attempted, day):
             return
         briefing = await self.get(client, state, now=now)
-        if not briefing["available"] or not state.config.available or not state.config.include_vitals_context:
+        if (not briefing["available"] or briefing.get("refresh_failed")
+                or not state.config.available or not state.config.include_vitals_context):
             return
         stamp = utc_now()
         if await run_in_threadpool(self.claim_bark, day, stamp):
@@ -451,6 +477,7 @@ async def execute_command(control: PowerControl, command: str) -> dict:
 def ai_router(state: AiState, store: Scratchpad, control: PowerControl, briefing: DailyBriefing, tools: AiTools) -> APIRouter:
     router = APIRouter(prefix="/api/ai", tags=["ai"])
     history = ChatHistory(store)
+    instructions = briefing.instructions
     health, weather = briefing.health, briefing.weather
     generation = asyncio.Lock()
 
@@ -465,6 +492,18 @@ def ai_router(state: AiState, store: Scratchpad, control: PowerControl, briefing
     @router.patch("/settings")
     def update_settings(payload: AiPreferences):
         return state.update(payload.model_dump(exclude_unset=True))
+
+    @router.get("/instructions")
+    def get_instructions():
+        return instructions.get()
+
+    @router.put("/instructions")
+    def save_instructions(payload: InstructionsRequest):
+        return instructions.save(payload.content)
+
+    @router.delete("/instructions")
+    def reset_instructions():
+        return instructions.reset()
 
     @router.get("/briefing")
     async def daily_briefing(request: Request, response: Response, refresh: bool = False):
@@ -508,7 +547,7 @@ def ai_router(state: AiState, store: Scratchpad, control: PowerControl, briefing
                     config = state.require()
                     context = await vitals_context(request, health, weather, control, briefing.calendar) if config.include_vitals_context else {}
                     previous = await run_in_threadpool(history.messages, 12)
-                    system = await run_in_threadpool(load_system_prompt)
+                    system = await run_in_threadpool(load_system_prompt, instructions)
                     english = request.headers.get("accept-language", "").split(",", 1)[0].lower().startswith("en")
                     if english:
                         system += "\n本次回复使用简洁英文。保留引用内容的原文。"
@@ -544,7 +583,7 @@ def ai_router(state: AiState, store: Scratchpad, control: PowerControl, briefing
     async def analyze(payload: AnalyzeRequest, request: Request):
         config = state.require()
         content = await run_in_threadpool(store.get_text, payload.id)
-        system_prompt = await run_in_threadpool(load_system_prompt)
+        system_prompt = await run_in_threadpool(load_system_prompt, instructions)
         return {"result": await analyze_text(request.app.state.external_client, config, content, system_prompt)}
 
     @router.post("/command")

@@ -23,7 +23,7 @@ PORTABLE_COLUMNS = {
     "scratchpad": "id kind text filename size_bytes mime_type storage_key created_at pinned",
     "scratchpad_settings": "id retention_days",
     "ai_messages": "id role content created_at",
-    "ai_briefings": "date content created_at bark_attempted_at",
+    "ai_briefings": "date content created_at bark_attempted_at health_fingerprint",
     "ai_token_usage": "recorded_at kind tokens",
     "media_lyrics": "cache_key payload expires_at",
     "agent_profiles": "device_id alias snapshot last_seen",

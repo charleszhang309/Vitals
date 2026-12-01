@@ -143,10 +143,13 @@ class Scratchpad:
                 date TEXT PRIMARY KEY,
                 content TEXT NOT NULL,
                 created_at TEXT NOT NULL,
-                bark_attempted_at TEXT
+                bark_attempted_at TEXT,
+                health_fingerprint TEXT
             )""")
-            if "bark_attempted_at" not in {row["name"] for row in db.execute("PRAGMA table_info(ai_briefings)")}:
-                db.execute("ALTER TABLE ai_briefings ADD COLUMN bark_attempted_at TEXT")
+            briefing_columns = {row["name"] for row in db.execute("PRAGMA table_info(ai_briefings)")}
+            for column in ("bark_attempted_at", "health_fingerprint"):
+                if column not in briefing_columns:
+                    db.execute(f"ALTER TABLE ai_briefings ADD COLUMN {column} TEXT")
             db.execute("""CREATE TABLE IF NOT EXISTS media_lyrics (
                 cache_key TEXT PRIMARY KEY,
                 payload TEXT NOT NULL,

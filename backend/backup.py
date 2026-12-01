@@ -22,8 +22,9 @@ from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 from starlette.responses import FileResponse
 
-from .config import GIB, MIB
+from .ai_instructions import MAX_INSTRUCTIONS_BYTES, OVERRIDE_NAME, read_override
 from .backup_database import copy_portable_database, retain_local_plugin_settings
+from .config import GIB, MIB
 from .deck_icons import ICON_FILENAME, MAX_ICON_BYTES, read_image
 from .scratchpad import check_local_path
 
@@ -246,9 +247,13 @@ class Backups:
                             raise HTTPException(413, "备份超过文件大小上限")
                         output.write(path, name)
 
-                    if len(uploads) + 2 > ENTRY_LIMIT:
+                    instructions = self.data_dir / OVERRIDE_NAME
+                    customized = read_override(instructions) is not None
+                    if len(uploads) + 2 + customized > ENTRY_LIMIT:
                         raise HTTPException(413, "备份文件数超出上限")
                     add(target, "app.db", MEMBER_LIMIT)
+                    if customized:
+                        add(instructions, OVERRIDE_NAME, MAX_INSTRUCTIONS_BYTES)
                     for key, size in uploads.items():
                         add(self.store.attachment_path(key), f"uploads/{key}", MEMBER_LIMIT, size)
                     icons = self.data_dir / "deck_icons"
@@ -308,13 +313,16 @@ def extract_backup(archive, target):
         kind = stat.S_IFMT(entry.external_attr >> 16)
         directory = name in {"uploads/", "deck_icons/"} and kind in (0, stat.S_IFDIR)
         icon = name.startswith("deck_icons/") and ICON_FILENAME.fullmatch(name[len("deck_icons/"):])
-        regular = (name in {"app.db", "wallpaper.webp"} or UPLOAD.fullmatch(name) or icon) and kind in (0, stat.S_IFREG)
+        regular = (name in {"app.db", "wallpaper.webp", OVERRIDE_NAME}
+                   or UPLOAD.fullmatch(name) or icon) and kind in (0, stat.S_IFREG)
         if (name in seen or entry.orig_filename != name or not (directory or regular)
                 or entry.external_attr & stat.FILE_ATTRIBUTE_REPARSE_POINT
                 or entry.flag_bits & 1 or entry.compress_type not in (ZIP_STORED, ZIP_DEFLATED)):
             raise ValueError("备份包包含不允许的路径、重复项或文件类型")
         seen.add(name)
         limit = MAX_ICON_BYTES if icon else WALLPAPER_LIMIT if name == "wallpaper.webp" else MEMBER_LIMIT
+        if name == OVERRIDE_NAME:
+            limit = MAX_INSTRUCTIONS_BYTES
         total += entry.file_size
         if entry.file_size > limit or total > ARCHIVE_LIMIT:
             raise HTTPException(413, "解压大小超过备份上限")
@@ -333,6 +341,8 @@ def extract_backup(archive, target):
                 raise ValueError("备份成员不完整")
     if "app.db" not in seen:
         raise ValueError("备份包缺少 app.db")
+    if OVERRIDE_NAME in seen:
+        read_override(target / OVERRIDE_NAME)
 
 
 class BodyTooLarge(MultiPartException):

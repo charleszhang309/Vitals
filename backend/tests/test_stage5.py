@@ -26,6 +26,13 @@ def data(metric, units, *samples):
     return {"name": metric, "units": units, "data": list(samples)}
 
 
+def ingest_late_sleep(health):
+    health.ingest({"data": {"metrics": [
+        data("sleep_analysis", "hr", {"date": "2026-11-25T12:30:00Z", "sleepStart": "2026-11-25T03:30:00Z",
+             "sleepEnd": "2026-11-25T12:30:00Z", "totalSleep": 7}),
+    ]}}, 2)
+
+
 class Clock(datetime):
     instant = datetime(2026, 11, 25, 4, 30, tzinfo=timezone.utc)
 
@@ -40,17 +47,22 @@ class BriefingTests(IsolatedAsyncioTestCase):
             store = Scratchpad(Path(directory))
             store.initialize()
             health = HealthStore(store.connect, HealthConfig(timezone="America/Toronto"))
+            health.initialize()
             state = AiState(Settings(ai={"enabled": True, "api_key": "fixture-key"}).ai, None)
             webhook = WebhookConfig(kind="bark", daily_briefing_time="08:00",
                                     bark_url_template="https://bark.test/fixture-key/{title}/{body}")
             day = "2026-11-25"
             at_eight = datetime(2026, 11, 25, 13, 0, tzinfo=timezone.utc)
             calls = []
+            completions = []
 
             def provider(request):
-                self.assertEqual(request.url.host, "bark.test")
-                calls.append(request.url.path)
-                return httpx.Response(200, json={"code": 200})
+                if request.url.host == "bark.test":
+                    calls.append(request.url.path)
+                    return httpx.Response(200, json={"code": 200})
+                context = json.loads(json.loads(request.content)["messages"][-1]["content"])
+                completions.append(context["sleep_minutes"])
+                return httpx.Response(200, json={"choices": [{"message": {"content": "已收到睡眠数据。"}}]})
 
             briefing = DailyBriefing(store, health, None)
             briefing.save(day, "今天的测试简报。", at_eight.isoformat())
@@ -61,14 +73,85 @@ class BriefingTests(IsolatedAsyncioTestCase):
                 await briefing.bark_if_due(external, state, webhook, now=at_eight)
                 self.assertEqual(calls, [])
                 state.update({"include_vitals_context": True})
+                ingest_late_sleep(health)
                 await asyncio.gather(*(briefing.bark_if_due(external, state, webhook, now=at_eight) for _ in range(2)))
-                self.assertEqual(calls, ["/fixture-key/明日香的每日简报/今天的测试简报。"])
+                self.assertEqual(completions, [420])
+                self.assertEqual(calls, ["/fixture-key/明日香的每日简报/已收到睡眠数据。"])
                 briefing.save(day, "刷新后的测试简报。", (at_eight + timedelta(minutes=2)).isoformat())
                 store.initialize()
                 restarted = DailyBriefing(store, health, None)
                 await restarted.bark_if_due(external, state, webhook, now=at_eight + timedelta(minutes=4))
                 self.assertEqual(len(calls), 1)
                 self.assertEqual(restarted.cached(day)["content"], "刷新后的测试简报。")
+
+    async def test_late_health_refreshes_once_per_new_field(self):
+        with TemporaryDirectory() as directory:
+            store = Scratchpad(Path(directory))
+            store.initialize()
+            health = HealthStore(store.connect, HealthConfig(timezone="America/Toronto"))
+            health.initialize()
+            state = AiState(Settings(ai={"enabled": True, "api_key": "fixture-key"}).ai, None)
+            briefing = DailyBriefing(store, health, None)
+            early = datetime(2026, 11, 25, 5, 18, tzinfo=timezone.utc)
+            later = early + timedelta(hours=10)
+            contexts = []
+
+            def provider(request):
+                context = json.loads(json.loads(request.content)["messages"][-1]["content"])
+                contexts.append(context)
+                return httpx.Response(200, json={"choices": [{"message": {"content": f"简报 {len(contexts)}"}}]})
+
+            async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as client:
+                first = await briefing.get(client, state, now=early)
+                self.assertEqual(await briefing.get(client, state, now=early), first)
+                self.assertEqual(len(contexts), 1)
+                self.assertIsNone(contexts[0]["sleep_minutes"])
+                ingest_late_sleep(health)
+                updated, concurrent = await asyncio.gather(*(briefing.get(client, state, now=later) for _ in range(2)))
+                self.assertEqual(updated["content"], "简报 2")
+                self.assertEqual(updated, concurrent)
+                self.assertEqual(contexts[-1]["sleep_minutes"], 420)
+                self.assertEqual(await briefing.get(client, state, now=later), updated)
+
+                health.ingest({"data": {"metrics": [
+                    data("step_count", "count", {"date": "2026-11-25T14:00:00Z", "qty": 0}),
+                ]}}, 2)
+                with_steps = await briefing.get(client, state, now=later)
+                self.assertEqual(with_steps["content"], "简报 3")
+                self.assertEqual(contexts[-1]["health_today"]["step_count"], 0)
+                self.assertEqual(await briefing.get(client, state, now=later), with_steps)
+                health.ingest({"data": {"metrics": [
+                    data("step_count", "count", {"date": "2026-11-25T15:00:00Z", "qty": 700}),
+                ]}}, 2)
+                self.assertEqual(await briefing.get(client, state, now=later), with_steps)
+                self.assertEqual(len(contexts), 3)
+
+    async def test_legacy_briefing_refreshes_only_when_sleep_is_available(self):
+        with TemporaryDirectory() as directory:
+            store = Scratchpad(Path(directory))
+            with store.connect() as db:
+                db.execute("""CREATE TABLE ai_briefings (date TEXT PRIMARY KEY, content TEXT NOT NULL,
+                    created_at TEXT NOT NULL, bark_attempted_at TEXT)""")
+                db.execute("INSERT INTO ai_briefings VALUES (?, ?, ?, NULL)",
+                           ("2026-11-25", "旧简报", "2026-11-25T05:18:00+00:00"))
+            store.initialize()
+            health = HealthStore(store.connect, HealthConfig(timezone="America/Toronto"))
+            health.initialize()
+            state = AiState(Settings(ai={"enabled": True, "api_key": "fixture-key"}).ai, None)
+            briefing = DailyBriefing(store, health, None)
+            now = datetime(2026, 11, 25, 15, tzinfo=timezone.utc)
+            health.ingest({"data": {"metrics": [
+                data("step_count", "count", {"date": "2026-11-25T14:00:00Z", "qty": 800}),
+            ]}}, 2)
+            provider = Mock(return_value=httpx.Response(200, json={"choices": [{"message": {"content": "新简报"}}]}))
+            async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as client:
+                self.assertEqual((await briefing.get(client, state, now=now))["content"], "旧简报")
+                provider.assert_not_called()
+                ingest_late_sleep(health)
+                updated = await briefing.get(client, state, now=now)
+                self.assertEqual(updated["content"], "新简报")
+                self.assertEqual(await briefing.get(client, state, now=now), updated)
+                provider.assert_called_once()
 
     async def test_daily_cache_refresh_local_rollover_and_privacy_switch(self):
         with TemporaryDirectory() as directory:

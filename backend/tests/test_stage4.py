@@ -165,7 +165,7 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
                     return httpx.Response(200, content=b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n')
                 return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
 
-            with patch("backend.ai.AGENT_PATH", agent_file):
+            with patch("backend.ai_instructions.AGENT_PATH", agent_file):
                 async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as external, local_client(app) as client:
                     app.state.external_client = external
                     agent_file.write_text("Persona v1", encoding="utf-8")
@@ -182,6 +182,61 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
                     await client.post("/api/ai/analyze", json={"id": note["id"]})
                     self.assertNotIn("Persona v3", calls[-1])
             self.assertFalse(settings.ai.model_copy(update={"base_url": Settings(ai={"base_url": "https://example.com/v1"}).ai.base_url}).configured)
+
+    async def test_instructions_round_trip_and_next_chat_prompt(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            Scratchpad(root).initialize()
+            default_file = root / "bundled-agent.md"
+            default = "内置指令\n"
+            default_file.write_bytes(default.encode("utf-8"))
+            settings = Settings(ai={"enabled": True, "api_key": "test-key", "include_vitals_context": False})
+            app = create_app(settings, root)
+            prompts = []
+
+            def provider(request):
+                prompts.append(json.loads(request.content)["messages"][0]["content"])
+                return httpx.Response(200, content=b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n')
+
+            route = "/api/ai/instructions"
+            defaults = {"content": default, "customized": False, "default_content": default, "max_bytes": 32 * 1024}
+            with patch("backend.ai_instructions.AGENT_PATH", default_file):
+                async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as external, local_client(app) as client:
+                    app.state.external_client = external
+                    self.assertEqual((await client.get(route)).json(), defaults)
+                    await client.post("/api/ai/chat", json={"message": "Hello"})
+                    self.assertIn(default.strip(), prompts[-1])
+                    custom = "自定义指令\r\n"
+                    cross_site = {"Origin": "https://elsewhere.test", "Sec-Fetch-Site": "cross-site"}
+                    self.assertEqual((await client.put(route, json={"content": custom}, headers=cross_site)).status_code, 403)
+                    saved = {**defaults, "content": custom, "customized": True}
+                    self.assertEqual((await client.put(route, json={"content": custom})).json(), saved)
+                    self.assertEqual((await client.get(route)).json(), saved)
+                    await client.post("/api/ai/chat", json={"message": "Hello again"})
+                    self.assertIn(custom.strip(), prompts[-1])
+                    self.assertNotIn(default.strip(), prompts[-1])
+                    self.assertEqual((await client.delete(route)).json(), defaults)
+                    self.assertEqual((await client.get(route)).json(), defaults)
+                    await client.post("/api/ai/chat", json={"message": "Hello once more"})
+                    self.assertIn(default.strip(), prompts[-1])
+                    self.assertNotIn(custom.strip(), prompts[-1])
+
+    async def test_instructions_validate_utf8_size_and_nonblank_content(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            Scratchpad(root).initialize()
+            app = create_app(Settings(), root)
+            route = "/api/ai/instructions"
+            async with local_client(app) as client:
+                max_bytes = (await client.get(route)).json()["max_bytes"]
+                limit = "睡" * (max_bytes // 3) + "a" * (max_bytes % 3)
+                saved = await client.put(route, json={"content": limit})
+                self.assertEqual(saved.status_code, 200)
+                self.assertEqual(saved.json()["content"], limit)
+                for value in ("", "\n \t\u3000", limit + "睡"):
+                    with self.subTest(length=len(value)):
+                        self.assertEqual((await client.put(route, json={"content": value})).status_code, 422)
+                self.assertEqual((await client.get(route)).json(), saved.json())
 
     async def test_provider_error_and_missing_credentials_do_not_create_history(self):
         with TemporaryDirectory() as folder:
@@ -209,14 +264,19 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
             root = Path(folder)
             store = Scratchpad(root)
             store.initialize()
-            health = HealthStore(store.connect, HealthConfig())
+            health = HealthStore(store.connect, HealthConfig(timezone="America/Toronto"))
             health.initialize()
+            health.ingest({"data": {"metrics": [{"name": "sleep_analysis", "units": "hr", "data": [{
+                "date": "2026-11-24T12:00:00Z", "sleepStart": "2026-11-24T03:00:00Z",
+                "sleepEnd": "2026-11-24T12:00:00Z", "totalSleep": 7,
+            }]}]}}, 2)
             history = ChatHistory(store)
             for index in range(28):
                 history.save(f"q{index}", f"a{index}")
             self.assertEqual(len(history.messages()), 50)
             self.assertEqual(history.messages()[0]["content"], "q3")
-            app = create_app(Settings(ai={"enabled": True, "api_key": "test-key"}), root)
+            app = create_app(Settings(ai={"enabled": True, "api_key": "test-key"},
+                                      health={"timezone": "America/Toronto"}), root)
             app.state.monitor = SimpleNamespace(latest={"cpu": {"usage_percent": 42, "temperature_c": 51},
                 "network": {"interfaces": [{"addresses": ["secret-address"]}]}, "gpus": [], "memory": {"percent": 60}})
 
@@ -228,12 +288,21 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(snapshot["role"], "user")
                 self.assertIn('"cpu_percent": 42', snapshot["content"])
                 self.assertNotIn("secret-address", snapshot["content"])
+                context = json.loads(snapshot["content"].split("\n", 1)[1])
+                self.assertEqual(context["today_date"], "2026-11-25")
+                self.assertEqual(context["health"]["date"], "2026-11-25")
+                self.assertEqual(context["health"]["sleep_start"], "2026-11-23T22:00:00-05:00")
+                self.assertEqual(context["health"]["sleep_end"], "2026-11-24T07:00:00-05:00")
+                self.assertEqual(context["health"]["sleep_minutes"], 420)
+                self.assertNotIn("stages", context["health"])
                 self.assertEqual(len(messages), 15)
                 return httpx.Response(200, content=b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n')
 
             async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as external, local_client(app) as client:
                 app.state.external_client = external
-                reply = await client.post("/api/ai/chat", json={"message": "context"})
+                with patch("backend.ai.datetime", wraps=datetime) as clock:
+                    clock.now.return_value = datetime(2026, 11, 26, 2, tzinfo=timezone.utc)
+                    reply = await client.post("/api/ai/chat", json={"message": "context"})
                 self.assertIn("event: done", reply.text)
 
 

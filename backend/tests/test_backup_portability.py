@@ -12,6 +12,7 @@ from fastapi import HTTPException
 from PIL import Image
 import pytest
 
+from backend.ai_instructions import OVERRIDE_NAME
 from backend.backup import Backups
 from backend.deck import DeckStore, MAX_PROFILES, WriteLayout
 from backend.deck_plugin_manager import initialize_plugin_tables
@@ -72,11 +73,16 @@ def test_maintenance_preserves_active_restore_and_keeps_three_recent_upgrade_bac
 
 def test_export_copies_only_portable_columns_and_valid_icons(tmp_path):
     backups = fixture_hub(tmp_path / "source")
+    instructions = "自定义说明\r\n".encode("utf-8")
+    (backups.data_dir / OVERRIDE_NAME).write_bytes(instructions)
+    fingerprint = '{"sleep_minutes":420}'
     with backups.store.connect() as db:
         db.execute("ALTER TABLE habits ADD COLUMN private_setting TEXT")
         db.execute("INSERT INTO habits VALUES(5,'walk','fixture-private-column')")
         db.execute("CREATE TABLE unrelated (value)")
         db.execute("INSERT INTO unrelated VALUES('fixture-unlisted-table')")
+        db.execute("""INSERT INTO ai_briefings(date, content, created_at, bark_attempted_at, health_fingerprint)
+            VALUES ('2026-11-25', '简报', '2026-11-25T10:00:00Z', '2026-11-25T10:01:00Z', ?)""", (fingerprint,))
     image = BytesIO()
     Image.new("RGB", (2, 2)).save(image, format="PNG")
     data = image.getvalue()
@@ -88,7 +94,8 @@ def test_export_copies_only_portable_columns_and_valid_icons(tmp_path):
     response = backups.export()
     try:
         with ZipFile(response.path) as archive:
-            assert set(archive.namelist()) == {"app.db", "deck_icons/" + name}
+            assert set(archive.namelist()) == {"app.db", "deck_icons/" + name, OVERRIDE_NAME}
+            assert archive.read(OVERRIDE_NAME) == instructions
             database = archive.read("app.db")
             assert all(value not in database for value in (
                 b"fixture-manager-key", b"fixture-password", b"fixture-private-column", b"fixture-unlisted-table",
@@ -103,7 +110,10 @@ def test_export_copies_only_portable_columns_and_valid_icons(tmp_path):
             target.stage(stream)
         with target.restore_on_startup():
             assert (target.data_dir / "deck_icons" / name).read_bytes() == data
+            assert (target.data_dir / OVERRIDE_NAME).read_bytes() == instructions
             with target.store.connect() as db:
+                row = db.execute("SELECT bark_attempted_at, health_fingerprint FROM ai_briefings").fetchone()
+                assert tuple(row) == ("2026-11-25T10:01:00Z", fingerprint)
                 initialize_plugin_tables(db)
                 assert not db.execute("SELECT * FROM deck_plugin_management").fetchall()
     finally:

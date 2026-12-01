@@ -135,8 +135,9 @@ NON_ACTION = re.compile(r"不要|不用|无需|别(?:执行|关|锁|调|写|添�
 QUOTES = re.compile(r"```[\s\S]*?```|“[^”]*”|「[^」]*」|『[^』]*』|\"[^\"]*\"|`[^`]*`")
 
 
-def direct_intent(prompt):
-    return "".join(QUOTES.sub("", unicodedata.normalize("NFKC", prompt)).casefold().split())
+def direct_intent(prompt, *, keep_spaces=False):
+    words = QUOTES.sub(" " if keep_spaces else "", unicodedata.normalize("NFKC", prompt)).casefold().split()
+    return (" " if keep_spaces else "").join(words)
 
 
 def allowed_writes(prompt):
@@ -204,7 +205,10 @@ class AiTools:
             "list_todos": r"待办|提醒事项|任务|todo",
         }
         if name in private_reads and not re.search(private_reads[name], direct_intent(prompt)):
-            return {"ok": False, "error": "请在聊天中明确请求读取这类资料"}, None
+            if name != "get_health_comparison" or not re.search(
+                r"\b(?:sleep|slept|sleeping|rest|nap|bedtime|woke|wake)\b", direct_intent(prompt, keep_spaces=True)
+            ):
+                return {"ok": False, "error": "请在聊天中明确请求读取这类资料"}, None
         try:
             args = skill.schema.model_validate_json(raw)
             if getattr(args, "device", None) == "windows" and getattr(request.app.state, "host_platform", None) == "macos":
