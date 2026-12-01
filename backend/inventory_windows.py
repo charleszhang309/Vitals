@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 from io import BytesIO
 import json
+import ntpath
 import os
 from pathlib import Path
 import subprocess
@@ -18,6 +19,29 @@ START_MENU = r"""
 $ErrorActionPreference='Stop'
 [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
 $apps = @(Get-StartApps | ForEach-Object { @{id=$_.AppID; name=$_.Name} })
+# Packaged apps often have no shortcut. Resolve only manifest-declared executables.
+$packaged = @{}
+$families = @{}
+foreach ($item in $apps) {
+    if ($item.id -like '*!*') {
+        $packaged[$item.id] = $item
+        $families[($item.id -split '!', 2)[0]] = $true
+    }
+}
+if ($packaged.Count -and (Get-Command Get-AppxPackage -ErrorAction SilentlyContinue)) {
+    foreach ($package in Get-AppxPackage -ErrorAction SilentlyContinue) {
+        if (!$families.ContainsKey($package.PackageFamilyName)) { continue }
+        try {
+            $manifest = Get-AppxPackageManifest -Package $package -ErrorAction Stop
+            foreach ($app in $manifest.Package.Applications.Application) {
+                $id = $package.PackageFamilyName + '!' + $app.Id
+                if ($packaged.ContainsKey($id) -and $app.Executable -like '*.exe') {
+                    $packaged[$id]['foreground'] = [IO.Path]::GetFileName($app.Executable)
+                }
+            }
+        } catch {}
+    }
+}
 $shell = New-Object -ComObject WScript.Shell
 $links = @(foreach ($root in @([Environment]::GetFolderPath('Programs'),[Environment]::GetFolderPath('CommonPrograms'))) {
     if ($root -and [IO.Directory]::Exists($root)) {
@@ -52,6 +76,7 @@ class Entry:
     aumid: str = ""
     link: str = ""
     exe: str = ""
+    foreground: str = ""
 
     @property
     def id(self):
@@ -84,7 +109,7 @@ def start_entries(raw):
             link = by_name.pop(name.casefold())[0]
             entries.append(Entry(name, aumid, link.link, link.exe))
         else:
-            entries.append(Entry(name, aumid))
+            entries.append(Entry(name, aumid, foreground=item.get("foreground", "")))
     entries.extend(entry for group in by_name.values() for entry in group)
     return {app.id: app for app in sorted(entries, key=lambda e: (e.name.casefold(), e.id))[:500]}
 
@@ -216,6 +241,7 @@ class WindowsInventory:
         with self.lock:
             self.entries = entries
         return [{"id": app.id, "name": app.name[:200],
+                 "foreground_id": name if (name := ntpath.basename(app.exe or app.foreground).lower()) and len(name) <= 128 else None,
                  "running": bool(windows.get(app.exe.casefold()) or windows.get(app.aumid.casefold()))}
                 for app in entries.values()]
 

@@ -305,7 +305,7 @@ class NativeInventory:
 def inventory_router(inventory, authenticate):
     router = APIRouter(tags=["inventory"])
 
-    @router.get("/api/apps", response_model=Apps)
+    @router.get("/api/apps", response_model=Apps, response_model_exclude_none=True)
     async def apps(target: Target = "hub", refresh: bool = False):
         return await inventory.apps(target, refresh)
 

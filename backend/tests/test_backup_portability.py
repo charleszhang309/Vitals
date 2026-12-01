@@ -148,6 +148,8 @@ def test_deck_profiles_and_global_revision_survive_restore(tmp_path, legacy):
     deck.initialize()
     layout = deck.read()["layout"]
     layout.scenes[0].title = "Main display"
+    layout.auto_switch = False
+    layout.scenes[0].auto_apps = ["code.exe", "com.microsoft.VSCode"]
     deck.write(WriteLayout(revision=0, layout=layout))
     target = fixture_hub(tmp_path / "target")
     if legacy:
@@ -169,6 +171,8 @@ def test_deck_profiles_and_global_revision_survive_restore(tmp_path, legacy):
         restored = DeckStore(target.store.connect)
         assert restored.read()["layout"].scenes[0].title == "Main display"
         view = restored.read("mac")
+        assert view["layout"].auto_switch is False
+        assert view["layout"].scenes[0].auto_apps == ["code.exe", "com.microsoft.VSCode"]
         assert view["revision"] == (1 if legacy else 2)
         assert view["profiles"] == (["hub"] if legacy else ["hub", "mac"])
         assert view["source"] == ("hub" if legacy else "mac")

@@ -55,7 +55,8 @@ class InstalledApp:
     path: Path
 
     def public(self) -> dict:
-        return {"id": self.id, "name": self.name, "running": self.running}
+        return {"id": self.id, "name": self.name, "running": self.running,
+                "foreground_id": self.bundle_id if len(self.bundle_id) <= 128 else None}
 
 
 _apps_by_id: dict[str, InstalledApp] = {}

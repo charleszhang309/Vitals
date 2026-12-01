@@ -18,17 +18,18 @@ export function usePeripherals(target, enabled = true) {
 }
 
 /** Installed apps on a host. The hub caches for 10 minutes; `rescan` asks it to look again. */
-function useApps(target) {
+export function useApps(target, enabled = true) {
   const [state, setState] = useState({ apps: null, error: '', loading: true });
   const [version, setVersion] = useState(0);
   useEffect(() => {
+    if (!enabled) return;
     const controller = new AbortController();
     setState((current) => ({ ...current, error: '', loading: true }));
     request(`/api/apps?target=${encodeURIComponent(target)}${version ? '&refresh=1' : ''}`, { signal: controller.signal, timeoutMs: 45_000 })
       .then((result) => setState({ apps: result.apps ?? [], error: '', loading: false }))
       .catch((error) => { if (!controller.signal.aborted) setState({ apps: null, error: error.message, loading: false }); });
     return () => controller.abort();
-  }, [target, version]);
+  }, [target, version, enabled]);
   return { ...state, rescan: () => setVersion((value) => value + 1) };
 }
 
@@ -42,11 +43,17 @@ function AppIcon({ target, app }) {
 
 /** Searchable list of the target host's installed apps; one tap returns the app. */
 export function AppPicker({ target, targetName, onPick, onClose }) {
+  const inventory = useApps(target);
+  return <AppPickerList {...{ target, targetName, onPick, onClose, inventory }} />;
+}
+
+export function AppPickerList({ target, targetName, onPick, onClose, inventory, identities = false, foreground, conflict }) {
   const id = useId();
-  const { apps, error, loading, rescan } = useApps(target);
+  const { apps, error, loading, rescan } = inventory;
   const [query, setQuery] = useState('');
   const search = useDeferredValue(query.trim().toLocaleLowerCase());
-  const shown = (apps ?? []).filter((app) => !search || app.name.toLocaleLowerCase().includes(search));
+  const matches = (name, identity) => [name, identity].some((value) => value?.toLocaleLowerCase().includes(search));
+  const shown = (apps ?? []).filter((app) => (!identities || app.foreground_id) && matches(app.name, app.foreground_id));
   return <Modal id={id} title={t('选择 {p1} 上的应用', { p1: targetName })} className="app-picker" onClose={onClose}
     headerActions={<IconButton label={t('重新扫描应用')} disabled={loading} onClick={rescan}>
       <RefreshCw size={17} aria-hidden="true" /></IconButton>}>
@@ -55,6 +62,12 @@ export function AppPicker({ target, targetName, onPick, onClose }) {
       <input type="search" autoFocus placeholder={t('搜索应用')} aria-label={t('搜索应用')} value={query}
         onChange={(event) => setQuery(event.target.value)} />
     </label>
+    {foreground && matches(foreground.name, foreground.app) && <div>
+      <strong>{t('当前前台应用')}</strong>
+      <ul className="app-picker-list"><li><button type="button" onClick={() => onPick({ name: foreground.name, foreground_id: foreground.app })}>
+        {foreground.name}</button></li></ul>
+    </div>}
+    {conflict && <p className="feedback error" role="alert">{conflict}</p>}
     {error ? <p className="feedback error" role="alert">{t(error)}</p>
       : loading && !apps ? <p className="muted app-picker-state" role="status">{t('正在读取应用列表…')}</p>
       : !shown.length ? <p className="muted app-picker-state" role="status">{t(apps?.length ? '没有匹配的应用' : '这台设备没有可启动的应用')}</p>

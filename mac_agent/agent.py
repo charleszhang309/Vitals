@@ -9,7 +9,7 @@ import logging
 import os
 from pathlib import Path
 import plistlib
-from queue import Empty, Queue
+from queue import Empty
 import re
 import signal
 import socket
@@ -35,6 +35,7 @@ from mac_agent.reminders import sync_once
 from mac_agent.screenshot import ScreenRecordingDenied, capture_mac
 from mac_agent.state import load_state, save_state, single_instance, state_directory
 from mac_agent.version import APP_VERSION
+from mac_agent.foreground import MainInbox, observe
 
 HEARTBEAT_SECONDS = 3
 REMINDERS_SECONDS = 30
@@ -322,10 +323,10 @@ def process_commands(client, config, commands, directory, caffeinate, quick, pub
         report(command_id, receipt)
 
 
-def command_worker(client, config, directory, caffeinate, stopped, inbox, quick, publisher, media_refresh):
+def command_worker(client, config, directory, caffeinate, stopped, inbox, quick, publisher, media_refresh, receive=None):
     while not stopped.is_set():
         try:
-            commands = inbox.get(timeout=HEARTBEAT_SECONDS)
+            commands = (receive or inbox.get)(timeout=HEARTBEAT_SECONDS)
         except Empty:
             commands = []
         if stopped.is_set():
@@ -387,7 +388,7 @@ def sync_reminders(config, directory, stopped):
 
 def run_agent(config, directory, stopped):
     sampler = Sampler()
-    inbox, media_refresh = Queue(), Event()
+    inbox, media_refresh = MainInbox(), Event()
     refresh_hint = Event()
     listener = Thread(target=listen_commands, args=(config, stopped, inbox, refresh_hint), name="vitals-command-stream", daemon=True)
     # AppleScript must run on the main thread. Warm the scripting engine so
@@ -405,7 +406,17 @@ def run_agent(config, directory, stopped):
         workers.submit(refresh_media, publisher, media_refresh, stopped)
         workers.submit(sync_reminders, config, directory, stopped)
         try:
-            command_worker(client, config, directory, caffeinate, stopped, inbox, quick, publisher, media_refresh)
+            with ThreadPoolExecutor(max_workers=1) as sender:
+                pending = None
+
+                def publish(value):
+                    nonlocal pending
+                    if pending is not None:
+                        pending.cancel()
+                    pending = sender.submit(publisher.control, {"foreground_app": value})
+
+                with observe(inbox, publish) as receive:
+                    command_worker(client, config, directory, caffeinate, stopped, inbox, quick, publisher, media_refresh, receive)
         finally:
             stopped.set()
             refresh_hint.set()

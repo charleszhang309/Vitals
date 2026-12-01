@@ -73,7 +73,8 @@ def test_mac_hub_lists_and_launches_by_opaque_id(tmp_path, monkeypatch):
             refreshed = await client.get("/api/apps", params={"refresh": True})
             assert initial.status_code == 200
             assert cached.json() == initial.json()
-            assert refreshed.json()["apps"] == [{"id": APP_ID, "name": "Demo", "running": True}]
+            assert refreshed.json()["apps"] == [{"id": APP_ID, "name": "Demo", "running": True,
+                                                 "foreground_id": "org.example.app"}]
             assert datetime.fromisoformat(refreshed.json()["refreshed_at"]).utcoffset() is not None
             assert scan.call_count == 2
             icon = await client.get("/api/apps/icon", params={"id": APP_ID})

@@ -1,6 +1,7 @@
 """Device Deck profiles, their global revision, and runtime API."""
 
 import asyncio
+import json
 import re
 from collections import deque
 from typing import Annotated, Literal
@@ -21,6 +22,7 @@ GRIDS = {"3x2": 6, "4x3": 12, "5x3": 15, "6x3": 18}
 PALETTES = ("slate", "blue", "teal", "green", "amber", "pink", "purple", "red")
 Key = Annotated[str, StringConstraints(pattern=r"^[a-zA-Z0-9_-]{1,48}$")]
 DeviceKey = Annotated[str, StringConstraints(pattern=DEVICE_PATTERN)]
+AutoApp = Annotated[str, StringConstraints(min_length=1, max_length=128, pattern=r"^[^/\\:\x00-\x1f]+$")]
 REVISION_CONFLICT = "Deck 已在另一台设备修改，请重新载入后再保存"
 MAX_PROFILES = 32
 MAX_LAYOUT_BYTES = 256 * 1024
@@ -103,10 +105,21 @@ class Tile(Model):
 
 class Scene(Model):
     id: Key
+    icon: str = Field(default="", max_length=16)
+    color: Literal[PALETTES] = "slate"
+    auto_apps: list[AutoApp] = Field(default_factory=list, max_length=16)
     title: str = Field(min_length=1, max_length=32)
     grid: Literal[tuple(GRIDS)] = "4x3"
     folder: bool = False
     tiles: list[Tile | None] = Field(default_factory=list, max_length=18)
+
+    @field_validator("auto_apps")
+    @classmethod
+    def normalize_apps(cls, apps):
+        normalized = [app.lower() if app.lower().endswith(".exe") else app for app in apps]
+        if any(not app.strip() or app != app.strip() or len(app) > 128 for app in normalized):
+            raise ValueError("Invalid app identity")
+        return normalized
 
     @model_validator(mode="after")
     def capacity(self):
@@ -121,11 +134,15 @@ class Scene(Model):
 
 
 class Layout(Model):
+    auto_switch: bool = True
     version: Literal[1] = 1
     scenes: list[Scene] = Field(min_length=1, max_length=16)
 
     @model_validator(mode="after")
     def scene_links(self):
+        apps = [app for scene in self.scenes for app in scene.auto_apps]
+        if len(apps) != len(set(apps)):
+            raise ValueError("Duplicate foreground app")
         ids = {scene.id for scene in self.scenes}
         if len(ids) != len(self.scenes) or all(scene.folder for scene in self.scenes):
             raise ValueError("Deck 至少需要一个独立场景")
@@ -216,7 +233,8 @@ def seed_deck_profiles(db):
 class DeckStore:
     def __init__(self, connect):
         self.connect = connect
-        self.condition = asyncio.Condition()
+        self.changed = asyncio.Event()
+        self.foreground = {}
         self.notified_revision = 0
 
     def initialize(self):
@@ -273,19 +291,38 @@ class DeckStore:
             return self.resolved(db, device)
 
     async def publish(self, revision):
-        async with self.condition:
-            self.notified_revision = max(self.notified_revision, revision)
-            self.condition.notify_all()
+        self.notified_revision = max(self.notified_revision, revision)
+        self.wake()
 
-    async def events(self):
+    def wake(self):
+        self.changed.set()
+        self.changed = asyncio.Event()
+
+    def set_foreground(self, device, value):
+        if self.foreground.get(device) == value:
+            return
+        if value is None:
+            self.foreground.pop(device, None)
+        else:
+            self.foreground[device] = value
+        self.wake()
+
+    async def events(self, device=None):
         revision = (await asyncio.to_thread(self.read))["revision"]
         yield f"data: {revision}\n\n"
+        last_app = object()
         while True:
-            try:
-                async with self.condition:
-                    await asyncio.wait_for(self.condition.wait_for(lambda: self.notified_revision > revision), 20)
-                    revision = self.notified_revision
+            changed = self.changed
+            if self.notified_revision > revision:
+                revision = self.notified_revision
                 yield f"data: {revision}\n\n"
+            value = self.foreground.get(device)
+            if device is not None and value != last_app:
+                last_app = value
+                payload = json.dumps({"device": device, "foreground_app": value})
+                yield f"event: foreground\ndata: {payload}\n\n"
+            try:
+                await asyncio.wait_for(changed.wait(), 20)
             except asyncio.TimeoutError:
                 yield ": keepalive\n\n"
 
@@ -354,9 +391,9 @@ def deck_router(store: DeckStore, actions: DeckActions):
         return document
 
     @router.get("/events")
-    async def events():
-        return StreamingResponse(store.events(), media_type="text/event-stream",
-                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+    async def events(device: DeviceKey | None = None):
+        return StreamingResponse(store.events(device), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
 
     @router.get("/catalog")
     async def catalog(response: Response):

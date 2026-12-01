@@ -32,6 +32,7 @@ class AppLaunchCommand(InventoryModel):
 
 
 class App(InventoryModel):
+    foreground_id: str | None = Field(default=None, max_length=128, pattern=r"^[^/\\:\x00-\x1f]+$")
     id: AppID
     name: Name
     running: StrictBool

@@ -127,6 +127,7 @@ def test_macos_desktop_routes_confirm_sleep_and_dispatch_native_commands(tmp_pat
         async with live_client(tmp_path / "data") as api:
             info = (await api.get("/api/system/info")).json()
             assert (info["platform"], info["name"]) == ("macos", "Test Mac")
+            assert info["foreground_app"] is None
             assert isinstance(info["capabilities"], list)
             assert set(info["permissions"]) == {"screen_recording", "post_event", "keyboard_control_enabled"}
             assert (await api.get("/api/control/power")).json()["modes"] == []

@@ -348,9 +348,16 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
                     workers.append(asyncio.create_task(expenses.run_bark(external_client, settings.webhook), name="subscription-bark"))
                 if settings.webhook.kind == "bark" and settings.webhook.daily_briefing_time:
                     workers.append(asyncio.create_task(briefing.run_bark(external_client, ai_state, settings.webhook), name="daily-briefing-bark"))
+                observer = None
+                if sys.platform == "win32" and identity["platform"] == "windows":
+                    from .foreground_windows import WindowsForeground
+                    observer = WindowsForeground(asyncio.get_running_loop(), lambda value: deck.set_foreground("hub", value))
+                    observer.start()
                 try:
                     yield
                 finally:
+                    if observer:
+                        observer.close()
                     for worker in workers:
                         worker.cancel()
                     await asyncio.gather(*workers, return_exceptions=True)
@@ -373,11 +380,12 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
     app.include_router(backup_router(backups))
 
     @app.get("/api/system/info", tags=["system"])
-    async def info():
+    async def info(response: Response):
+        response.headers["Cache-Control"] = "no-store"
         monitor = getattr(app.state, "monitor", None)
         if monitor is not None:
             monitor.note_local_request()
-        return await features.info()
+        return {**await features.info(), "foreground_app": deck.foreground.get("hub")}
 
     app.include_router(inventory_router(inventory, agent_auth))
     app.include_router(native_control_router(deck_actions))
@@ -385,7 +393,7 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
     app.include_router(health_router(health))
     app.include_router(weather_router(weather))
     app.include_router(calendar_router(calendar))
-    app.include_router(agents_router(agents, agent_auth, on_peripherals))
+    app.include_router(agents_router(agents, agent_auth, on_peripherals, deck.set_foreground))
     app.include_router(life_router(life, agent_auth))
     app.include_router(rates_router(rates, rate_pins, rate_history))
     app.include_router(expenses_router(expenses))

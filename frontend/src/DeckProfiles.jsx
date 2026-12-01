@@ -9,7 +9,7 @@ import { t } from './i18n/messages.js';
  * Everything that changes the layout lands in the editor as a draft; nothing is
  * saved until the user presses Save.
  */
-export default function DeckProfiles({ close, device, sources, status, supported, busy, onExport, onImport, onClone, onReset }) {
+export default function DeckProfiles({ close, device, sources, status, supported, busy, autoSwitch, onAutoSwitch, onExport, onImport, onClone, onReset }) {
   const id = useId();
   const [source, setSource] = useState(sources[0]?.device_id ?? '');
   const [confirmReset, setConfirmReset] = useState(false);
@@ -23,6 +23,8 @@ export default function DeckProfiles({ close, device, sources, status, supported
         : t('此设备拥有独立布局，切换目标主机时会自动切换。')}
     </p>
 
+    <label className="deck-field deck-folder-field"><input type="checkbox" checked={autoSwitch} disabled={busy}
+      onChange={(event) => onAutoSwitch(event.target.checked)} /><span>{t('根据前台应用自动切换场景')}</span></label>
     <section className="deck-profile-section" aria-labelledby={`${id}-file`}>
       <h3 id={`${id}-file`}>{t('导入 / 导出')}</h3>
       <p>{t('导出为 JSON 备份，或导入 JSON 后在编辑器中检查再保存。')}</p>

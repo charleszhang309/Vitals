@@ -165,7 +165,13 @@ class MacPermissions(BaseModel):
     screen_recording: StrictBool | None = None
 
 
+class ForegroundApp(BaseModel):
+    app: Annotated[str, StringConstraints(min_length=1, max_length=128, pattern=r"^[^/\\:\x00-\x1f]+$")]
+    name: Label
+
+
 class Heartbeat(BaseModel):
+    foreground_app: ForegroundApp | None = Field(default=None, exclude=True)
     permissions: MacPermissions | None = None
     name: Label
     os: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=32)]
@@ -311,6 +317,7 @@ class Device:
     snapshot: dict
     last_seen: datetime
     heartbeat_at: float
+    foreground_app: dict | None = None
     commands: dict[UUID, AgentCommand] = field(default_factory=dict)
     artwork: tuple[str, bytes] | None = None
     stream_wake: asyncio.Event | None = None
@@ -427,6 +434,7 @@ class AgentRegistry:
         if device_id == HUB_DEVICE_ID:
             raise HTTPException(422, "设备 ID hub 保留给本机")
         network_info = snapshot.network_info
+        foreground = snapshot.foreground_app
         snapshot = snapshot.model_dump(mode="json")
         if network_info and network_info.interfaces:
             network = snapshot["network"]
@@ -449,6 +457,7 @@ class AgentRegistry:
                     raise HTTPException(409, "Agent 设备数量已达上限")
                 device = self.devices[device_id] = Device(snapshot, seen, now)
             device.snapshot, device.last_seen, device.heartbeat_at = snapshot, seen, now
+            device.foreground_app = foreground.model_dump() if foreground else None
             device.heartbeat_timeout = OFFLINE_AFTER
             if cadence_headers is not None:
                 viewed = now < device.viewed_until
@@ -510,7 +519,7 @@ class AgentRegistry:
                     device.viewed_until = now + 8
             return [
                 {"device_id": device_id, "name": self._aliases.get(device_id, device.snapshot["name"]), "os": device.snapshot["os"],
-                 "agent_version": device.snapshot.get("agent_version"),
+                 "foreground_app": device.foreground_app, "agent_version": device.snapshot.get("agent_version"),
                  "agent_outdated": agent_is_outdated(device.snapshot.get("agent_version")),
                  "snapshot": self.public_snapshot(device), "last_seen": device.last_seen.isoformat(), "online": device.online(now),
                  "commands": [{"id": str(identifier), "action": command.action, "status": command.status(now),
@@ -698,7 +707,7 @@ def agent_is_outdated(version: str | None) -> bool:
         return False
 
 
-def agents_router(registry, authenticate, on_peripherals=None):
+def agents_router(registry, authenticate, on_peripherals=None, on_foreground=None):
     router = APIRouter(prefix="/api/agents", tags=["agents"])
 
     @router.get("")
@@ -719,6 +728,8 @@ def agents_router(registry, authenticate, on_peripherals=None):
     @router.delete("/{device_id}", status_code=204)
     async def remove(device_id: DeviceId):
         wake = await run_in_threadpool(registry.remove, device_id)
+        if on_foreground:
+            on_foreground(device_id, None)
         if wake is not None:
             wake.set()
 
@@ -727,6 +738,9 @@ def agents_router(registry, authenticate, on_peripherals=None):
         adaptive = request.headers.get("X-Vitals-Adaptive") == "1"
         result = await run_in_threadpool(
             registry.heartbeat, device_id, payload, cadence_headers=response.headers if adaptive else None)
+        if on_foreground:
+            with registry.lock:
+                on_foreground(device_id, registry.devices[device_id].foreground_app)
         if on_peripherals is not None and payload.peripherals:
             await on_peripherals(device_id, payload.peripherals)
         return result

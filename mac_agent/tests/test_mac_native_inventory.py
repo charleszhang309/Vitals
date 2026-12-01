@@ -55,7 +55,7 @@ def test_catalog_and_icon_use_opaque_ids_and_size_limited_png(tmp_path, monkeypa
     monkeypatch.setattr(inventory, "icon_source", lambda path: source if path == app else None)
 
     app_id = sha256(b"org.example.app").hexdigest()
-    assert inventory.list_apps() == [{"id": app_id, "name": "App", "running": False}]
+    assert inventory.list_apps() == [{"id": app_id, "name": "App", "running": False, "foreground_id": "org.example.app"}]
     icon = inventory.icon_for_app_id(app_id)
     assert 0 < len(icon) <= 65536
     with Image.open(BytesIO(icon)) as image:

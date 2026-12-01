@@ -1047,6 +1047,28 @@ div.deck-key[data-empty="true"] .deck-key-empty-plus { display: none; }
 }
 
 /* Editors */
+.deck-brand { position: relative; }
+.deck-brand:has(.deck-auto-chip) h1 { visibility: hidden; }
+.deck-auto-chip {
+  display: block;
+  line-height: 32px;
+  position: absolute;
+  inset-inline-end: 0;
+  max-width: calc(100% - 44px);
+  padding-inline: 7px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.deck-auto-settings { flex-basis: 100%; min-width: 0; }
+.deck-scene-icon { color: var(--deck-accent); }
+.deck-zen-auto { display: block; max-width: 40vw; line-height: 32px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.deck-rule-chips { display: flex; flex-wrap: wrap; gap: var(--space-xs); }
+.deck-rule-chips button { max-width: 100%; overflow-wrap: anywhere; }
+.deck-template-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr)); gap: var(--space-sm); }
+.deck-template-grid button { display: grid; justify-items: start; white-space: normal; text-align: start; }
+.deck-toolbar-actions [aria-pressed="true"] { color: var(--link); background: var(--deck-control-hover); }
+
 .deck-editor, .deck-scene-editor {
   border-radius: 20px;
   padding: 15px;

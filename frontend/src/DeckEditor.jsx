@@ -1,19 +1,20 @@
 import { useEffect, useRef, useState } from 'react';
 import { ArrowDown, ArrowUp, ImagePlus, LayoutGrid, Plus, Sparkles, Trash2, X } from 'lucide-react';
-import { Button, IconButton, Segmented } from './ui.jsx';
+import { Button, IconButton, Modal, Segmented } from './ui.jsx';
 import { httpUrl, request } from './api.js';
 import { getLocale, t } from './i18n/messages.js';
 import { CUSTOM_ICON_RE, DECK_ICON_KEYS, DECK_ICONS } from './deckIcons.js';
 import { fitsDeckGrid, grids } from './deckLayout.js';
 import { liveLabels, presetLabels } from './deckTiles.jsx';
-import { AppPicker, appIconUrl, usePeripherals, useTargetList } from './deckApps.jsx';
+import { AppPicker, AppPickerList, appIconUrl, useApps, usePeripherals, useTargetList } from './deckApps.jsx';
+import { appKey, templates } from './deckTemplates.js';
 import { supports } from './controlDevice.js';
 
 export { liveLabels };
 
 export const palettes = ['slate', 'blue', 'teal', 'green', 'amber', 'pink', 'purple', 'red'];
 const typeLabels = { action: '触发键', toggle: '开关键', live: '实时信息键', folder: '文件夹 / 切页' };
-const actionGroups = [
+export const actionGroups = [
   ['常用', ['app', 'open_url', 'launcher', 'hotkey', 'text']],
   ['桌面与窗口', ['preset', 'window_topmost', 'open_folder', 'desktop', 'screenshot', 'keep_awake', 'clipboard']],
   ['显示与外观', ['brightness', 'appearance', 'dnd']],
@@ -383,7 +384,24 @@ export function TileEditor({ tile, set, onClose, onRemove, scenes, scene, ensure
   </aside>;
 }
 
-export function SceneEditor({ scene, set, add, remove, hasFolder, canAdd, canRemove }) {
+export function SceneEditor({ scene, set, add, remove, hasFolder, canAdd, canRemove, layout, target, foreground }) {
+  const [picker, setPicker] = useState(null);
+  const [conflict, setConflict] = useState('');
+  const [pickedNames, setPickedNames] = useState({});
+  const apps = scene.auto_apps ?? [];
+  const discovery = supports(target, 'apps');
+  const inventory = useApps(target.device_id, discovery && (Boolean(picker) || apps.length > 0));
+  function pick(app) {
+    const id = appKey(app.foreground_id);
+    const owner = layout.scenes.find((item) => item.id !== scene.id && item.auto_apps?.some((key) => appKey(key) === id));
+    if (owner) {
+      setConflict(t('已在“{p1}”场景中使用', { p1: t(owner.title) }));
+      return;
+    }
+    if (!apps.includes(id) && apps.length < 16) set({ ...scene, auto_apps: [...apps, id] });
+    setPickedNames((names) => ({ ...names, [id]: app.name }));
+    setPicker(null);
+  }
   return <div className="deck-scene-editor surface">
     <label className="deck-field"><span>{t('场景名称')}</span><input maxLength={32} value={scene.title}
       onChange={(event) => set({ ...scene, title: event.target.value })} /></label>
@@ -396,7 +414,29 @@ export function SceneEditor({ scene, set, add, remove, hasFolder, canAdd, canRem
     </select></label>
     <label className="deck-field deck-folder-field"><input type="checkbox" checked={scene.folder}
       disabled={!scene.folder && !canRemove} onChange={(event) => set({ ...scene, folder: event.target.checked })} /><span>{t('仅在文件夹中显示')}</span></label>
-    <Button disabled={!canAdd} onClick={add}><Plus size={15} />{t('新建场景')}</Button>
+    <Button disabled={!canAdd} onClick={() => add()}><Plus size={15} />{t('新建场景')}</Button>
+    <Button disabled={!canAdd} onClick={() => setPicker('templates')}><LayoutGrid size={15} />{t('从模板新建场景')}</Button>
     {canRemove && <Button onClick={remove}><Trash2 size={15} />{t(hasFolder ? '删除场景及其入口' : '删除场景')}</Button>}
+    <section className="deck-auto-settings">
+      <strong>{t('前台应用自动切换')}</strong>
+      <p>{t('这些应用在目标设备前台时，Deck 自动切到此场景。')}</p>
+      <div className="deck-rule-chips">{apps.map((id) => {
+        const name = inventory.apps?.find((item) => item.foreground_id === id)?.name ?? pickedNames[id]
+          ?? (foreground?.app === id ? foreground.name : id);
+        return <button className="deck-folder-crumb" key={id} type="button" aria-label={t('移除 {p1}', { p1: name })}
+          onClick={() => set({ ...scene, auto_apps: apps.filter((app) => app !== id) })}>{name} ×</button>;
+      })}<Button disabled={apps.length >= 16} onClick={() => { setConflict(''); setPicker('apps'); }}>{t('添加应用')}</Button></div>
+    </section>
+    {picker === 'apps' && <AppPickerList identities target={target.device_id} targetName={target.name}
+      inventory={discovery ? inventory : { ...inventory, loading: false, apps: [] }}
+      foreground={foreground} conflict={conflict} onPick={pick} onClose={() => setPicker(null)} />}
+    {picker === 'templates' && <Modal id="deck-template-picker" title={t('从模板新建场景')} onClose={() => setPicker(null)}>
+      <div className="deck-template-grid">{templates.map((template) => <Button key={template.title}
+        disabled={!canAdd || Boolean(template.launch && discovery && inventory.loading && !inventory.apps)}
+        onClick={() => { add(template, inventory.apps ?? []); setPicker(null); }}>
+        <span aria-hidden="true">{template.icon}</span><strong>{t(template.title)}</strong>
+        <small>{t(template.launch && discovery && inventory.loading && !inventory.apps ? '正在读取应用列表…' : template.description)}</small>
+      </Button>)}</div>
+    </Modal>}
   </div>;
 }
