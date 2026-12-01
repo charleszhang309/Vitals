@@ -16,10 +16,15 @@ REPOSITORY = "https://github.com/charleszhang309/Vitals"
 RELEASES_URL = f"{REPOSITORY}/releases"
 LATEST_RELEASE_API = "https://api.github.com/repos/charleszhang309/Vitals/releases/latest"
 RELEASE_TTL = 15 * 60
+SEMVER_NUMBER = r"(0|[1-9][0-9]*)"
+SEMVER_PAIR = rf"{SEMVER_NUMBER}\.{SEMVER_NUMBER}"
+SEMVER_CORE = rf"{SEMVER_PAIR}\.{SEMVER_NUMBER}"
 SEMVER = re.compile(
-    r"v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+    rf"v?{SEMVER_CORE}"
     r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
 )
+STABLE_TAG = re.compile(rf"v?{SEMVER_PAIR}")
+ASSET_BUILD = re.compile(rf"^Vitals_({SEMVER_CORE})_")
 ARCH = re.compile(r"(?<![a-z0-9])(arm64|aarch64|amd64|x86_64|x64|i[3-6]86|x86|universal)(?![a-z0-9])")
 
 
@@ -61,20 +66,41 @@ def choose_download(assets, host_platform, fallback):
     return max(candidates, default=(None, fallback), key=lambda item: item[0])[1]
 
 
+def stable_build_version(version, assets):
+    builds = set()
+    if isinstance(assets, list):
+        for asset in assets:
+            name = asset.get("name") if isinstance(asset, dict) else None
+            match = ASSET_BUILD.match(name) if isinstance(name, str) else None
+            if match:
+                builds.add(match[1])
+    if len(builds) != 1:
+        raise ValueError("stable release assets must agree on a single build version")
+    build, = builds
+    if build.rsplit(".", 1)[0] != version:
+        raise ValueError("stable release asset build does not match the tag")
+    return build
+
+
 def release_details(document, host_platform):
-    result = {"current_version": APP_VERSION, "latest_version": None, "has_update": False,
+    result = {"current_version": APP_VERSION, "latest_version": None, "latest_build": None, "has_update": False,
               "release_url": RELEASES_URL, "notes": "", "download_url": RELEASES_URL}
     if document is None:
         return result
     tag = document.get("tag_name")
-    latest = semver_key(tag)
+    assets = document.get("assets")
+    build = tag
+    if isinstance(tag, str) and STABLE_TAG.fullmatch(tag):
+        build = stable_build_version(tag.removeprefix("v"), assets)
+    latest = semver_key(build)
     page = document.get("html_url")
     if isinstance(page, str) and page.lower().startswith(f"{RELEASES_URL.lower()}/tag/"):
         result["release_url"] = page
     notes = document.get("body")
-    result.update(latest_version=tag.removeprefix("v"), has_update=latest > semver_key(APP_VERSION),
+    result.update(latest_version=tag.removeprefix("v"), latest_build=build.removeprefix("v"),
+                  has_update=latest > semver_key(APP_VERSION),
                   notes=notes[:16_000] if isinstance(notes, str) else "",
-                  download_url=choose_download(document.get("assets"), host_platform, result["release_url"]))
+                  download_url=choose_download(assets, host_platform, result["release_url"]))
     return result
 
 

@@ -6,7 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend.main import create_app
-from backend.updates import APP_VERSION
+from backend.updates import APP_VERSION, release_details
 
 
 REPO = "https://github.com/charleszhang309/Vitals"
@@ -77,16 +77,56 @@ def test_update_checks_semver_selects_platform_asset_and_caches(tmp_path, monkey
     assert client.get("/api/system/version").json() == {"version": current, "build_id": None, "platform": platform, "desktop": False}
     for _ in range(2):
         assert client.get("/api/system/update/check").json() == {
-            "current_version": current, "latest_version": "3.1.10", "has_update": True,
+            "current_version": current, "latest_version": "3.1.10", "latest_build": "3.1.10", "has_update": True,
             "release_url": page, "notes": "Update notes", "download_url": f"{base}/{asset}" if asset else page,
         }
     assert calls == ["https://api.github.com/repos/charleszhang309/Vitals/releases/latest"]
 
 
+@pytest.mark.parametrize(("current", "has_update"), [("3.5.10", True), ("3.5.11", False)])
+def test_update_compares_stable_asset_build_to_current_version(tmp_path, monkeypatch, current, has_update):
+    monkeypatch.setattr("backend.updates.APP_VERSION", current)
+    release = {"tag_name": "v3.5", "assets": [
+        {"name": "Vitals_3.5.11_aarch64.dmg"},
+        {"name": "Vitals_3.5.11_x64-setup.exe"},
+        {"name": "vitals_3.5.10_x64-setup.exe"},
+        {"name": "checksums.txt"},
+    ]}
+    client = mock_client(tmp_path, lambda _: httpx.Response(200, json=release))
+    response = client.get("/api/system/update/check")
+    assert response.status_code == 200
+    result = response.json()
+    assert result["latest_version"] == "3.5"
+    assert result["latest_build"] == "3.5.11"
+    assert result["has_update"] is has_update
+
+
+def test_release_details_resolves_v3_4_assets():
+    release = {"tag_name": "v3.4", "assets": [
+        {"name": "Vitals_3.4.0_aarch64.dmg"},
+        {"name": "Vitals_3.4.0_x64-setup.exe"},
+        {"name": "Vitals_3.4.0_x64_en-US.msi"},
+    ]}
+    assert release_details(release, "windows")["latest_build"] == "3.4.0"
+
+
+@pytest.mark.parametrize("asset_names", [
+    ["checksums.txt", "Vitals_3.5.011_x64-setup.exe"],
+    ["Vitals_3.5.11_aarch64.dmg", "Vitals_3.5.12_x64-setup.exe"],
+    ["Vitals_3.4.11_x64-setup.exe"],
+])
+def test_release_details_rejects_invalid_stable_assets(asset_names):
+    release = {"tag_name": "v3.5", "assets": [{"name": name} for name in asset_names]}
+    with pytest.raises(ValueError):
+        release_details(release, "windows")
+
+
 @pytest.mark.parametrize("tag", [f"v{APP_VERSION}+build.5", f"v{APP_VERSION}-rc.10", "v1.99.99"])
 def test_update_does_not_offer_equal_or_older_versions(tmp_path, tag):
     client = mock_client(tmp_path, lambda _: httpx.Response(200, json={"tag_name": tag, "assets": []}))
-    assert client.get("/api/system/update/check").json()["has_update"] is False
+    result = client.get("/api/system/update/check").json()
+    assert result["has_update"] is False
+    assert result["latest_build"] == tag.removeprefix("v")
 
 
 def test_update_distinguishes_no_release_from_github_failure(tmp_path):
@@ -94,6 +134,7 @@ def test_update_distinguishes_no_release_from_github_failure(tmp_path):
     result = no_release.get("/api/system/update/check")
     assert result.status_code == 200
     assert result.json()["latest_version"] is None
+    assert result.json()["latest_build"] is None
     unavailable = mock_client(tmp_path, lambda _: httpx.Response(429))
     assert unavailable.get("/api/system/update/check").status_code == 502
 
