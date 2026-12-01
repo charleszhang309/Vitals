@@ -121,7 +121,7 @@ def test_release_details_rejects_invalid_stable_assets(asset_names):
         release_details(release, "windows")
 
 
-@pytest.mark.parametrize("tag", [f"v{APP_VERSION}+build.5", f"v{APP_VERSION}-rc.10", "v1.99.99"])
+@pytest.mark.parametrize("tag", [f"v{APP_VERSION}+build.5", "v0.9.0-rc.10", "v1.99.99"])
 def test_update_does_not_offer_equal_or_older_versions(tmp_path, tag):
     client = mock_client(tmp_path, lambda _: httpx.Response(200, json={"tag_name": tag, "assets": []}))
     result = client.get("/api/system/update/check").json()

@@ -73,6 +73,18 @@ if (!$SidecarOnly) {
     Push-Location $desktop
     try {
         Invoke-Step $npm @('ci')
-        Invoke-Step $npm @('run', 'tauri', '--', 'build', '--', '--locked')
+        # MSI versions must be numeric: a beta X.Y.Z-beta.N ships as MSI X.Y.Z.N (stable stays X.Y.Z).
+        $appVersion = (Get-Content -Raw -LiteralPath (Join-Path $desktop 'src-tauri/tauri.conf.json') | ConvertFrom-Json).version
+        $buildArgs = @('run', 'tauri', '--', 'build')
+        if ($appVersion -match '^(\d+\.\d+\.\d+)-beta\.(\d+)$') {
+            $msiConfig = Join-Path $build 'msi-version.json'
+            New-Item -ItemType Directory -Force -Path $build | Out-Null
+            @{ bundle = @{ windows = @{ wix = @{ version = "$($Matches[1]).$($Matches[2])" } } } } |
+                ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $msiConfig -Encoding utf8
+            $buildArgs += @('--config', $msiConfig)
+        } elseif ($appVersion -notmatch '^\d+\.\d+\.\d+$') {
+            throw "Unsupported app version for Windows installers: $appVersion"
+        }
+        Invoke-Step $npm ($buildArgs + @('--', '--locked'))
     } finally { Pop-Location }
 }
