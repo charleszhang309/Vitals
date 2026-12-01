@@ -26,6 +26,7 @@ from .control_models import DisplayList
 from .inventory_models import Peripheral, live_peripherals
 from mac_agent.deck_url import validate_url
 from .lyrics import metadata_track_id
+from . import updates
 
 
 OFFLINE_AFTER = 15
@@ -169,6 +170,7 @@ class Heartbeat(BaseModel):
     name: Label
     os: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=32)]
     timestamp: AwareDatetime
+    agent_version: Annotated[str, StringConstraints(max_length=32)] | None = None
     battery: Battery | None = None
     cpu: CPU | None = None
     memory: Memory | None = None
@@ -508,6 +510,8 @@ class AgentRegistry:
                     device.viewed_until = now + 8
             return [
                 {"device_id": device_id, "name": self._aliases.get(device_id, device.snapshot["name"]), "os": device.snapshot["os"],
+                 "agent_version": device.snapshot.get("agent_version"),
+                 "agent_outdated": agent_is_outdated(device.snapshot.get("agent_version")),
                  "snapshot": self.public_snapshot(device), "last_seen": device.last_seen.isoformat(), "online": device.online(now),
                  "commands": [{"id": str(identifier), "action": command.action, "status": command.status(now),
                                **(command.result.model_dump(exclude_none=True) if command.result else {}),
@@ -687,13 +691,21 @@ class AgentStreamResponse(StreamingResponse):
             await super().stream_response(send)
 
 
+def agent_is_outdated(version: str | None) -> bool:
+    try:
+        return updates.semver_key(version) < updates.semver_key(updates.APP_VERSION)
+    except ValueError:
+        return False
+
+
 def agents_router(registry, authenticate):
     router = APIRouter(prefix="/api/agents", tags=["agents"])
 
     @router.get("")
     def list_agents(request: Request, response: Response):
         response.headers["Cache-Control"] = "no-store"
-        return {"devices": registry.list(viewed_target=request.headers.get("X-Vitals-Viewed-Device"))}
+        return {"devices": registry.list(viewed_target=request.headers.get("X-Vitals-Viewed-Device")),
+                "hub_version": updates.APP_VERSION}
 
     @router.get("/aliases")
     def aliases(response: Response):

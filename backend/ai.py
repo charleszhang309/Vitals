@@ -22,7 +22,7 @@ from starlette.responses import StreamingResponse
 from .ai_instructions import AgentInstructions
 from .ai_tools import AiTools, HostArgs, SKILLS, allowed_writes
 from .config import AiConfig, WebhookConfig, save_ai_preferences
-from .control import PowerControl
+from .control import OVERLAY_MODES, PowerControl
 from .monitor import Rules, send_webhook, utc_now
 from .scratchpad import Scratchpad
 
@@ -466,7 +466,7 @@ async def execute_command(control: PowerControl, command: str) -> dict:
     match = MODE.fullmatch(command)
     if match:
         name = LABELS.get(match[1], match[1])
-        if name in control.settings.power_modes:
+        if name in OVERLAY_MODES or name in control.settings.power_modes:
             result = await run_in_threadpool(control.set_power, name)
             description = next((label for label, key in LABELS.items() if key == name), name)
             warning = result["fan_control"].get("message")

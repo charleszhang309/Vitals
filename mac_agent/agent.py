@@ -8,6 +8,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import plistlib
 from queue import Empty, Queue
 import re
 import signal
@@ -33,6 +34,7 @@ from mac_agent.quick_controls import QuickControls, ScriptError
 from mac_agent.reminders import sync_once
 from mac_agent.screenshot import ScreenRecordingDenied, capture_mac
 from mac_agent.state import load_state, save_state, single_instance, state_directory
+from mac_agent.version import APP_VERSION
 
 HEARTBEAT_SECONDS = 3
 REMINDERS_SECONDS = 30
@@ -48,11 +50,28 @@ FAILURES = (httpx.HTTPError, OSError, RuntimeError, ValueError, TypeError, KeyEr
 logger = logging.getLogger(__name__)
 
 
+def app_version() -> str:
+    if getattr(sys, "frozen", False):
+        # The packaged agent runs as Vitals.app/Contents/MacOS/vitals-hub.
+        contents = Path(sys.executable).parent.parent
+        try:
+            with (contents / "Info.plist").open("rb") as stream:
+                info = plistlib.load(stream)
+            if isinstance(info, dict):
+                version = info.get("CFBundleShortVersionString")
+                if isinstance(version, str) and 0 < len(version) <= 32:
+                    return version
+        except (OSError, ValueError, plistlib.InvalidFileException):
+            pass
+    return APP_VERSION
+
+
 class SnapshotPublisher:
     def __init__(self, client, config, caffeinate, inbox):
         self.client = client
         self.path = f"/api/agents/{config.device_id}"
         self.device_name = config.device_name
+        self.agent_version = app_version()
         self.caffeinate = caffeinate
         self.inbox = inbox
         self.snapshot = {}
@@ -78,6 +97,7 @@ class SnapshotPublisher:
             **native,
             "name": self.device_name, "os": "macos",
             "timestamp": datetime.now(timezone.utc).isoformat(), **self.snapshot,
+            "agent_version": self.agent_version,
             "permissions": {**keyboard_policy.status(), "screen_recording": screenshot.screen_recording_allowed()},
             "capabilities": ["screenshot", "deck_keyboard", "open_url", "keep_awake", "clipboard_set", *native["capabilities"]],
         })

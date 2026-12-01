@@ -1,0 +1,149 @@
+import ctypes
+from types import SimpleNamespace
+from unittest.mock import Mock
+from uuid import UUID
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+import pytest
+
+from backend import control
+from backend.config import Settings, load_settings, update_settings_file
+
+
+BALANCED = "381b4222-f694-41f0-9685-ff5bb260df2e"
+CUSTOM = "e32f284b-858e-4df8-8efb-e93f3af90b42"
+EFFICIENCY = UUID("961cc777-2547-4f9d-8174-7d86181b8a7a")
+BALANCED_PLAN = f"Power Scheme GUID: {BALANCED} (Balanced) *"
+CUSTOM_PLAN = f"Power Scheme GUID: {CUSTOM} (Bitsum Highest Performance (custom))"
+UNSUPPORTED = {"supported": False, "active": None}
+
+
+def power_client(controller):
+    app = FastAPI()
+    app.include_router(control.control_router(controller))
+    return TestClient(app)
+
+
+@pytest.mark.parametrize("output, names", [
+    (f"Existing Power Schemes\r\n-------------------\r\n{BALANCED_PLAN}\r\n{CUSTOM_PLAN}",
+     ["Balanced", "Bitsum Highest Performance (custom)"]),
+    (f"现有电源计划\n电源计划 GUID: {BALANCED.upper()} （平衡） *\n電源プラン GUID: {CUSTOM} (ゲーム（高速）)",
+     ["平衡", "ゲーム（高速）"]),
+])
+def test_parse_power_plans_with_localized_names(output, names):
+    assert control.parse_power_plans(output) == [
+        {"guid": BALANCED, "name": names[0], "active": True},
+        {"guid": CUSTOM, "name": names[1], "active": False},
+    ]
+
+
+def test_power_slots_validate_and_persist_without_losing_fan_profiles(tmp_path, monkeypatch):
+    path = tmp_path / "settings.json"
+
+    def seed(document, defaults):
+        modes = {name: mode.model_dump(mode="json") for name, mode in defaults.power_modes.items()}
+        modes["silent"]["fan_profile"] = "quiet.json"
+        modes["custom"] = {"guid": CUSTOM}
+        document.update(host="localhost", power_modes=modes)
+
+    original = update_settings_file(path, seed)
+    monkeypatch.setattr(control, "powercfg", Mock(return_value=f"{BALANCED_PLAN}\n{CUSTOM_PLAN}"))
+    monkeypatch.setattr(control, "overlay_state", lambda: (UNSUPPORTED, None))
+    controller = control.PowerControl(original, config_path=path)
+    slots = {"silent": None, "balanced": BALANCED, "performance": CUSTOM}
+    with power_client(controller) as client:
+        before = path.read_bytes()
+        rejected = client.put("/api/control/power/slots", json={**slots, "silent": str(UUID(int=1))})
+        assert rejected.status_code == 422
+        assert path.read_bytes() == before
+        assert client.put("/api/control/power/slots", json=slots).json() == {"slots": slots}
+        assert client.get("/api/control/power/plans").json() == {
+            "plans": control.parse_power_plans(f"{BALANCED_PLAN}\n{CUSTOM_PLAN}"),
+            "overlay": UNSUPPORTED, "slots": slots,
+        }
+        status = client.get("/api/control/power").json()
+        assert status["modes"] == ["balanced", "performance", "custom"]
+        assert client.post("/api/control/power", json={"mode": "silent"}).status_code == 400
+    saved = load_settings(path)
+    assert saved.host == "localhost"
+    assert saved.power_modes["silent"].guid is None
+    assert saved.power_modes["silent"].fan_profile.name == "quiet.json"
+    assert saved.power_modes["performance"].guid == saved.power_modes["custom"].guid == UUID(CUSTOM)
+
+
+@pytest.mark.parametrize("single_plan, supported, target, via", [
+    (True, True, "silent", "overlay"),
+    (True, False, "balanced", "plan"),
+    (False, True, "balanced", "plan"),
+    (False, False, "balanced", "plan"),
+])
+def test_set_power_uses_overlay_only_for_one_plan_with_native_support(monkeypatch, single_plan, supported, target, via):
+    active = UUID(int=0)
+
+    def get_overlay(pointer):
+        ctypes.memmove(pointer, active.bytes_le, 16)
+        return 0
+
+    def set_overlay(pointer):
+        nonlocal active
+        active = UUID(bytes_le=ctypes.string_at(pointer, 16))
+        return 0
+
+    setter = Mock(side_effect=set_overlay)
+    dll = SimpleNamespace(PowerGetEffectiveOverlayScheme=Mock(side_effect=get_overlay))
+    if supported:
+        dll.PowerSetActiveOverlayScheme = setter
+    monkeypatch.setattr(control, "os", SimpleNamespace(name="nt"))
+    monkeypatch.setattr(control.ctypes, "WinDLL", Mock(return_value=dll), raising=False)
+    plans = BALANCED_PLAN if single_plan else f"{BALANCED_PLAN}\n{CUSTOM_PLAN}"
+    powercfg = Mock(side_effect=lambda command, *args: plans if command == "/list" else BALANCED_PLAN)
+    monkeypatch.setattr(control, "powercfg", powercfg)
+
+    with power_client(control.PowerControl(Settings())) as client:
+        assert client.post("/api/control/power", json={"mode": target}).json() == {
+            "guid": BALANCED, "mode": target, "via": via, "fan_control": {"status": "skipped"},
+        }
+        response = client.get("/api/control/power").json()
+    expected_overlay = {"supported": True, "active": "best_efficiency" if via == "overlay" else "balanced"}
+    assert response == {
+        "guid": BALANCED, "name": "Balanced", "mode": target,
+        "modes": ["silent", "balanced", "performance"],
+        "overlay": expected_overlay if supported else UNSUPPORTED, "vendor_managed_hint": False,
+    }
+    if via == "overlay":
+        setter.assert_called_once()
+        assert active == EFFICIENCY
+        assert all(call.args[0] != "/setactive" for call in powercfg.call_args_list)
+    else:
+        setter.assert_not_called()
+        powercfg.assert_any_call("/setactive", BALANCED)
+
+
+def test_active_power_names_unmapped_vendor_plan(monkeypatch):
+    monkeypatch.setattr(control, "powercfg", Mock(return_value=CUSTOM_PLAN))
+    monkeypatch.setattr(control, "overlay_state", lambda: (UNSUPPORTED, None))
+    with power_client(control.PowerControl(Settings())) as client:
+        assert client.get("/api/control/power").json() == {
+            "guid": CUSTOM, "name": "Bitsum Highest Performance (custom)", "mode": None,
+            "modes": ["silent", "balanced", "performance"], "overlay": UNSUPPORTED,
+            "vendor_managed_hint": True,
+        }
+
+
+def test_power_endpoints_keep_non_windows_behavior(monkeypatch):
+    monkeypatch.setattr(control, "os", SimpleNamespace(name="posix"))
+    slots = {"silent": None, "balanced": None, "performance": None}
+    with power_client(control.PowerControl(Settings())) as client:
+        assert client.get("/api/control/power").status_code == 503
+        assert client.get("/api/control/power/plans").status_code == 503
+        assert client.put("/api/control/power/slots", json=slots).status_code == 503
+        assert client.post("/api/control/power", json={"mode": "balanced"}).status_code == 503
+    with power_client(control.MacPowerControl(Settings())) as client:
+        assert client.get("/api/control/power").json() == {
+            "guid": None, "name": None, "mode": None, "modes": [],
+            "overlay": UNSUPPORTED, "vendor_managed_hint": False,
+        }
+        assert client.get("/api/control/power/plans").status_code == 503
+        assert client.put("/api/control/power/slots", json=slots).status_code == 503
+        assert client.post("/api/control/power", json={"mode": "balanced"}).status_code == 409

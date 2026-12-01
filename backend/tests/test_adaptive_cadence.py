@@ -8,6 +8,35 @@ from fastapi.testclient import TestClient
 from backend.agents import AgentRegistry, Heartbeat, agents_router
 from backend.config import Settings
 from backend.monitor import Monitor
+from backend.scratchpad import Scratchpad
+
+
+def test_agent_versions_accept_legacy_and_unknown_heartbeats_and_survive_restart(tmp_path, monkeypatch):
+    monkeypatch.setattr("backend.updates.APP_VERSION", "3.4.0")
+    store = Scratchpad(tmp_path)
+    store.initialize()
+    registry = AgentRegistry(store.connect)
+    app = FastAPI()
+    app.include_router(agents_router(registry, lambda: None))
+    heartbeat = {"name": "Mac", "os": "macos", "timestamp": datetime.now(timezone.utc).isoformat()}
+    versions = {"legacy": None, "unknown": "nightly", "older": "3.3.9",
+                "prerelease": "v3.4.0-rc.1", "equal": "3.4.0+build.1", "newer": "3.4.1"}
+    with TestClient(app) as client:
+        for device, version in versions.items():
+            payload = heartbeat if version is None else {**heartbeat, "agent_version": version}
+            assert client.post(f"/api/agents/{device}/heartbeat", json=payload).json() == {"commands": []}
+        assert client.post("/api/agents/too-long/heartbeat", json={
+            **heartbeat, "agent_version": "x" * 33,
+        }).status_code == 422
+        response = client.get("/api/agents").json()
+    assert response["hub_version"] == "3.4.0"
+    assert {row["device_id"]: row["agent_version"] for row in response["devices"]} == versions
+    assert {row["device_id"] for row in response["devices"] if row["agent_outdated"]} == {"older", "prerelease"}
+
+    registry.flush_profiles()
+    restored = AgentRegistry(store.connect)
+    restored.restore_profiles()
+    assert {row["device_id"]: row["agent_version"] for row in restored.list()} == versions
 
 
 def test_mac_hub_uses_most_active_visible_client_and_local_http_lease():

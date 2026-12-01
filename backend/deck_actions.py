@@ -212,7 +212,7 @@ class DeckActions:
             "webhooks": [{ "id": entry.id, "name": entry.name, "method": entry.method } for entry in settings.deck.webhooks],
             "launchers": [entry.model_dump(exclude={"target"}) for entry in settings.launchers],
             "folders": [{"id": folder.id, "name": folder.name} for folder in settings.deck.folders],
-            "power_modes": list(settings.power_modes),
+            "power_modes": [name for name, mode in settings.power_modes.items() if mode.guid is not None],
             "live_sources": ["cpu", "gpu", "system", "focus", "ai", "peripherals", "memory", "network"],
         }
 

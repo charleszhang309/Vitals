@@ -420,12 +420,23 @@ class ControlTests(unittest.TestCase):
             controller = PowerControl(settings, sensor_file=target)
             silent = str(settings.power_modes["silent"].guid)
             performance = str(settings.power_modes["performance"].guid)
-            with patch("backend.control.powercfg", return_value=f"Power Scheme GUID: {silent}") as power:
+            active = silent
+
+            def run_powercfg(command, *args):
+                if command == "/list":
+                    return "\n".join(f"Power Scheme GUID: {mode.guid} ({name})"
+                                     for name, mode in settings.power_modes.items())
+                if command == "/getactivescheme":
+                    return f"Power Scheme GUID: {active} (Current plan)"
+                self.assertEqual((command, *args), ("/setactive", str(settings.power_modes["balanced"].guid)))
+
+            with patch("backend.control.powercfg", side_effect=run_powercfg), patch(
+                    "backend.control.overlay_state", return_value=({"supported": False, "active": None}, None)):
                 self.assertEqual(controller.active_power()["mode"], "silent")
                 self.assertEqual(target.read_text(encoding="ascii"), "30\n")
                 self.assertEqual(controller.set_power("balanced")["fan_control"]["status"], "sensor_updated")
                 self.assertEqual(target.read_text(encoding="ascii"), "45\n")
-                power.return_value = f"Power Scheme GUID: {performance}"
+                active = performance
                 self.assertEqual(controller.active_power()["mode"], "performance")
                 self.assertEqual(target.read_text(encoding="ascii"), "0\n")
 

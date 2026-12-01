@@ -268,6 +268,25 @@ class Scratchpad:
         if not self._delete(item_id):
             raise HTTPException(404, "中转站记录不存在")
 
+    def clear_preview(self) -> dict:
+        """Count unpinned rows and their stored attachment bytes. Text counts as zero bytes."""
+        with self.connect() as db:
+            count, size = db.execute("""
+                SELECT COUNT(*), COALESCE(SUM(CASE WHEN kind = 'file' THEN size_bytes END), 0)
+                FROM scratchpad WHERE pinned = 0
+            """).fetchone()
+        return {"count": count, "bytes": size}
+
+    def clear(self) -> dict:
+        freed = 0
+        with self._deletion_transaction() as (db, tombstones):
+            rows = db.execute("SELECT id, kind, storage_key, size_bytes FROM scratchpad WHERE pinned = 0").fetchall()
+            for row in rows:
+                self._delete_row(db, row, tombstones)
+                if row["kind"] == "file":
+                    freed += row["size_bytes"] or 0
+        return {"deleted": len(rows), "freed_bytes": freed}
+
     def cleanup(self, now: datetime | None = None) -> int:
         days = self.retention_days()
         if days is None:
@@ -286,37 +305,48 @@ class Scratchpad:
         return removed
 
     def _delete(self, item_id: int, cutoff: str | None = None, days: int | None = None) -> bool:
+        with self._deletion_transaction() as (db, tombstones):
+            row = db.execute("SELECT id, kind, storage_key, pinned, created_at FROM scratchpad WHERE id = ?", (item_id,)).fetchone()
+            if row is None:
+                return False
+            if cutoff is not None:
+                active = db.execute("SELECT retention_days FROM scratchpad_settings WHERE id = 1").fetchone()[0]
+                if active != days or row["pinned"] or row["created_at"] >= cutoff:
+                    return False
+            self._delete_row(db, row, tombstones)
+        return True
+
+    @contextmanager
+    def _deletion_transaction(self):
         with self.files_lock:
-            original = tombstone = None
+            tombstones = []
             try:
                 with self.connect() as db:
                     db.execute("BEGIN IMMEDIATE")
-                    row = db.execute("SELECT kind, storage_key, pinned, created_at FROM scratchpad WHERE id = ?", (item_id,)).fetchone()
-                    if row is None:
-                        return False
-                    if cutoff is not None:
-                        active = db.execute("SELECT retention_days FROM scratchpad_settings WHERE id = 1").fetchone()[0]
-                        if active != days or row["pinned"] or row["created_at"] >= cutoff:
-                            return False
-                    if row["kind"] == "file":
-                        original = self.attachment_path(row["storage_key"])
-                        destination = self.attachment_path(row["storage_key"], ".deleting")
-                        try:
-                            tombstone = original.rename(destination)
-                        except FileNotFoundError:
-                            pass
-                        except PermissionError as error:
-                            raise HTTPException(409, "文件正在使用或无法移动，请稍后重试") from error
-                    elif row["kind"] != "text" or row["storage_key"] is not None:
-                        raise HTTPException(409, "中转站记录无效")
-                    db.execute("DELETE FROM scratchpad WHERE id = ?", (item_id,))
-            except sqlite3.Error:
-                if tombstone is not None:
-                    tombstone.replace(original)
+                    yield db, tombstones
+            except Exception:
+                for original, tombstone in tombstones:
+                    try:
+                        tombstone.replace(original)
+                    except OSError:
+                        logger.warning("暂存文件恢复失败，将在下次启动时重试: %s", tombstone.name)
                 raise
-            if tombstone is not None:
+            for _, tombstone in tombstones:
                 self.remove_file(tombstone)
-            return True
+
+    def _delete_row(self, db, row, tombstones):
+        if row["kind"] == "file":
+            original = self.attachment_path(row["storage_key"])
+            destination = self.attachment_path(row["storage_key"], ".deleting")
+            try:
+                tombstones.append((original, original.rename(destination)))
+            except FileNotFoundError:
+                pass
+            except PermissionError as error:
+                raise HTTPException(409, "文件正在使用或无法移动，请稍后重试") from error
+        elif row["kind"] != "text" or row["storage_key"] is not None:
+            raise HTTPException(409, "中转站记录无效")
+        db.execute("DELETE FROM scratchpad WHERE id = ?", (row["id"],))
 
 
 class FileStream(StreamingResponse):
@@ -402,6 +432,9 @@ def scratchpad_router(store: Scratchpad, limit: int) -> APIRouter:
     @router.get("")
     def list_items():
         return store.list_items()
+
+    router.add_api_route("/clear/preview", store.clear_preview, methods=["GET"])
+    router.add_api_route("/clear", store.clear, methods=["POST"])
 
     @router.get("/settings")
     def cleanup_settings():

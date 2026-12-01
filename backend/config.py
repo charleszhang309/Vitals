@@ -86,7 +86,7 @@ class WebhookConfig(ConfigModel):
 
 
 class PowerMode(ConfigModel):
-    guid: UUID
+    guid: UUID | None
     fan_profile: Path | None = None
 
     @field_validator("fan_profile")
@@ -389,3 +389,13 @@ def save_ai_preferences(path: Path, updates: dict[str, bool]) -> AiConfig:
     preferences = {name: value for name, value in updates.items()
                    if name in {"enabled", "include_vitals_context"}}
     return update_settings_file(path, lambda document, _: document.setdefault("ai", {}).update(preferences)).ai
+
+
+def save_power_slots(path: Path, slots: dict[str, UUID | None]) -> dict[str, PowerMode]:
+    def update(document, previous):
+        modes = {name: mode.model_dump(mode="json") for name, mode in previous.power_modes.items()}
+        for name, guid in slots.items():
+            modes.setdefault(name, {})["guid"] = str(guid) if guid is not None else None
+        document["power_modes"] = modes
+
+    return update_settings_file(path, update).power_modes

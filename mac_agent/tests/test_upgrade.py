@@ -4,7 +4,7 @@ from queue import Queue
 from threading import Event, Thread
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import httpx
 
@@ -161,6 +161,26 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual(waits, [1, 2, 5, 1, 2])
         self.assertEqual(inbox.get_nowait(), [{"id": "wake", "action": "media_next"}])
         self.assertTrue(all(request.headers["Authorization"] == "Bearer fixture" for request in attempts))
+
+    def test_heartbeat_reports_the_packaged_app_version(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        client = Mock()
+        client.post.return_value.headers = {}
+        client.post.return_value.json.return_value = {"commands": []}
+        config = SimpleNamespace(device_id="macbook", device_name="MacBook")
+        with TemporaryDirectory() as folder:
+            contents = Path(folder) / "Vitals.app" / "Contents"
+            contents.mkdir(parents=True)
+            (contents / "Info.plist").write_bytes(plistlib.dumps({"CFBundleShortVersionString": "7.8.9"}))
+            with patch.object(agent.sys, "frozen", True, create=True), patch.object(
+                    agent.sys, "executable", str(contents / "MacOS" / "vitals-hub")):
+                publisher = agent.SnapshotPublisher(client, config, None, Queue())
+                publisher._post()
+        self.assertEqual(client.post.call_args.kwargs["json"]["agent_version"], "7.8.9")
+        with patch.object(agent.sys, "frozen", False, create=True):
+            self.assertEqual(agent.app_version(), agent.APP_VERSION)
 
     def test_hardware_publication_does_not_roll_back_a_concurrent_control_update(self):
         sent = []

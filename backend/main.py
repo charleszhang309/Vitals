@@ -274,7 +274,7 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
     rate_pins = RatePins(store.connect, settings.finance)
     rate_history = RateHistory(rates, store.connect)
     sensor_file = data_dir / "fancontrol-mode.sensor" if settings.fancontrol_mode_sensor else None
-    power = MacPowerControl(settings) if macos else PowerControl(settings, sensor_file=sensor_file)
+    power = MacPowerControl(settings) if macos else PowerControl(settings, sensor_file=sensor_file, config_path=config_path)
     weather = Weather(settings.weather)
     ai_state = AiState(settings.ai, config_path)
     usage_ledger = UsageLedger(store.connect)

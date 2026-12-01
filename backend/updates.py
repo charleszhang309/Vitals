@@ -10,8 +10,8 @@ from time import monotonic
 from fastapi import APIRouter, HTTPException, Request, Response
 import httpx
 
+from mac_agent.version import APP_VERSION
 
-APP_VERSION = "3.4.0"
 REPOSITORY = "https://github.com/charleszhang309/Vitals"
 RELEASES_URL = f"{REPOSITORY}/releases"
 LATEST_RELEASE_API = "https://api.github.com/repos/charleszhang309/Vitals/releases/latest"

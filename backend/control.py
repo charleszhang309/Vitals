@@ -1,6 +1,7 @@
 """通过配置白名单切换 Windows 电源计划和可选的风扇配置。"""
 
 import asyncio
+import ctypes
 from datetime import datetime, timedelta, timezone
 import logging
 import os
@@ -16,19 +17,34 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
-from .config import ROOT, Settings
+from .config import ROOT, Settings, save_power_slots
 from .monitor import Rules, send_webhook, utc_now
 
 
 logger = logging.getLogger(__name__)
 GUID = re.compile(r"\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b", re.IGNORECASE)
+SCHEME_NAME = re.compile(r"\s*(?:\((.*)\)|（(.*)）)\s*(\*)?\s*")
 FAN_MODE_FLOORS = {"silent": 30, "balanced": 45, "performance": 0}
+OVERLAY_MODES = {"silent": "best_efficiency", "balanced": "balanced", "performance": "best_performance"}
+OVERLAY_GUIDS = {
+    "best_efficiency": UUID("961cc777-2547-4f9d-8174-7d86181b8a7a"),
+    "balanced": UUID(int=0),
+    "best_performance": UUID("ded574b5-45a0-4f42-8737-46345c09c238"),
+}
+OVERLAY_NAMES = {guid: name for name, guid in OVERLAY_GUIDS.items()}
 DESKTOP_ACTIONS = {"lock", "display-off", "probe"}
 
 
 class ModeRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     mode: str = Field(min_length=1, max_length=32)
+
+
+class PowerSlots(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    silent: UUID | None
+    balanced: UUID | None
+    performance: UUID | None
 
 
 class DesktopRequest(BaseModel):
@@ -78,14 +94,31 @@ def dispatch_desktop(action: str):
     raise HTTPException(503, "桌面会话未响应，请确认 Windows 已登录且桌面控制任务可用")
 
 
-def parse_active_scheme(output: str) -> tuple[UUID, str | None]:
+def parse_schemes(output: str):
     for line in output.splitlines():
         match = GUID.search(line)
         if match:
             # Windows 的前缀会本地化，使用 GUID 定位计划名。
-            name = re.fullmatch(r"\s*(?:\((.*)\)|（(.*)）)\s*", line[match.end():])
-            return UUID(match[0]), (name[1] if name[1] is not None else name[2]) if name else None
+            name = SCHEME_NAME.fullmatch(line[match.end():])
+            yield UUID(match[0]), (name[1] if name[1] is not None else name[2]) if name else None, bool(name and name[3])
+
+
+def parse_active_scheme(output: str) -> tuple[UUID, str | None]:
+    for guid, name, _ in parse_schemes(output):
+        return guid, name
     raise ValueError("powercfg 输出中没有 GUID")
+
+
+def parse_power_plans(output: str) -> list[dict]:
+    return [{"guid": str(guid), "name": name, "active": active}
+            for guid, name, active in parse_schemes(output) if name is not None]
+
+
+def power_plans() -> list[dict]:
+    plans = parse_power_plans(powercfg("/list"))
+    if not plans:
+        raise HTTPException(502, "无法解析 Windows 电源计划列表")
+    return plans
 
 
 def powercfg(*args: str) -> str:
@@ -104,6 +137,42 @@ def powercfg(*args: str) -> str:
         logger.warning("powercfg %s 失败: %s", args[0], getattr(error, "stderr", None) or error)
         raise HTTPException(503, "Windows 电源计划命令失败，请检查 GUID 和运行权限") from error
     return result.stdout
+
+
+class OverlayGUID(ctypes.Structure):
+    _fields_ = [("data1", ctypes.c_uint32), ("data2", ctypes.c_uint16),
+                ("data3", ctypes.c_uint16), ("data4", ctypes.c_ubyte * 8)]
+
+
+def overlay_state() -> tuple[dict, object | None]:
+    unsupported = {"supported": False, "active": None}
+    if os.name != "nt":
+        return unsupported, None
+    try:
+        dll = ctypes.WinDLL("powrprof.dll")
+        get_overlay = getattr(dll, "PowerGetEffectiveOverlaySchemeId", None)
+        if get_overlay is None:
+            get_overlay = dll.PowerGetEffectiveOverlayScheme
+        set_overlay = dll.PowerSetActiveOverlayScheme
+    except (AttributeError, OSError):
+        return unsupported, None
+
+    for function in (get_overlay, set_overlay):
+        function.argtypes = [ctypes.POINTER(OverlayGUID)]
+        function.restype = ctypes.c_uint32
+    guid = OverlayGUID()
+    if get_overlay(ctypes.byref(guid)) != 0:
+        return unsupported, None
+    active = OVERLAY_NAMES.get(UUID(bytes_le=bytes(guid)))
+    return {"supported": True, "active": active}, set_overlay
+
+
+def set_power_overlay(set_overlay, name: str):
+    guid = OverlayGUID.from_buffer_copy(OVERLAY_GUIDS[name].bytes_le)
+    status = set_overlay(ctypes.byref(guid))
+    if status != 0:
+        logger.warning("Windows 电源模式切换失败: %s", status)
+        raise HTTPException(503, "Windows 未能切换电源模式")
 
 
 def dispatch_fan_profile(exe: Path | None, profile: Path | None) -> dict[str, str]:
@@ -161,14 +230,46 @@ def update_fan_mode_sensor(path: Path, mode: str | None) -> dict[str, str]:
 
 
 class PowerControl:
-    def __init__(self, settings: Settings, sensor_file: Path | None = None):
+    def __init__(self, settings: Settings, sensor_file: Path | None = None, config_path: Path | None = None):
         self.settings = settings
         self.sensor_file = sensor_file
+        self.config_path = config_path
         self.lock = Lock()
         self.desktop_lock = Lock()
         self.latest: dict | None = None
         self.shutdown_at: datetime | None = None
         self.shutdown_task: asyncio.Task | None = None
+
+    def _slots(self):
+        return {name: self.settings.power_modes[name].guid if name in self.settings.power_modes else None
+                for name in OVERLAY_MODES}
+
+    def _power_status(self, guid, name, mode, overlay):
+        return {"guid": str(guid), "name": name, "mode": mode, "overlay": overlay,
+                "modes": [key for key, preset in self.settings.power_modes.items() if preset.guid is not None],
+                "vendor_managed_hint": mode is None and not overlay["supported"]}
+
+    def list_power_plans(self):
+        with self.lock:
+            plans = power_plans()
+            overlay, _ = overlay_state()
+            return {"plans": plans, "overlay": overlay, "slots": self._slots()}
+
+    def set_power_slots(self, request: PowerSlots):
+        with self.lock:
+            available = {plan["guid"] for plan in power_plans()}
+            slots = request.model_dump()
+            for name, guid in slots.items():
+                if guid is not None and str(guid) not in available:
+                    raise HTTPException(422, f"电源档位 {name} 指定的计划不存在")
+            if self.config_path is None:
+                raise HTTPException(409, "此服务未指定配置文件，无法保存电源档位")
+            try:
+                self.settings.power_modes = save_power_slots(self.config_path, slots)
+            except OSError as error:
+                raise HTTPException(503, "无法保存电源档位，请检查配置文件") from error
+            self.latest = None
+            return {"slots": self._slots()}
 
     def active_power(self):
         with self.lock:
@@ -179,23 +280,45 @@ class PowerControl:
                 raise HTTPException(502, "无法解析 Windows 电源计划") from error
             modes = self.settings.power_modes
             matching = next((key for key, preset in modes.items() if preset.guid == guid), None)
-            self.latest = {"guid": str(guid), "name": name, "mode": matching, "modes": list(modes)}
+            overlay, _ = overlay_state()
+            plans = power_plans() if name is None or overlay["supported"] and overlay["active"] is not None else []
+            if name is None:
+                name = next((plan["name"] for plan in plans if plan["guid"] == str(guid)), None)
+                if name is None:
+                    raise HTTPException(502, "无法读取当前 Windows 电源计划名称")
+            if len(plans) == 1 and overlay["active"] is not None:
+                matching = next(key for key, value in OVERLAY_MODES.items() if value == overlay["active"])
+            self.latest = self._power_status(guid, name, matching, overlay)
             if self.sensor_file is not None:
                 update_fan_mode_sensor(self.sensor_file, matching)
             return self.latest
 
     def set_power(self, mode: str):
-        preset = self.settings.power_modes.get(mode)
-        if preset is None:
-            raise HTTPException(400, "未配置该电源模式")
         with self.lock:
-            powercfg("/setactive", str(preset.guid))
-            self.latest = {"guid": str(preset.guid), "name": None, "mode": mode, "modes": list(self.settings.power_modes)}
+            plans = power_plans()
+            overlay, set_overlay = overlay_state()
+            preset = self.settings.power_modes.get(mode)
+            if len(plans) == 1 and set_overlay is not None and mode in OVERLAY_MODES:
+                plan = plans[0]
+                set_power_overlay(set_overlay, OVERLAY_MODES[mode])
+                overlay, _ = overlay_state()
+                via = "overlay"
+            else:
+                if preset is None or preset.guid is None:
+                    raise HTTPException(400, "未配置该电源模式")
+                guid = str(preset.guid)
+                plan = next((plan for plan in plans if plan["guid"] == guid), None)
+                if plan is None:
+                    raise HTTPException(409, "此电源模式对应的计划不存在")
+                powercfg("/setactive", guid)
+                overlay, _ = overlay_state()
+                via = "plan"
+            self.latest = self._power_status(plan["guid"], plan["name"], mode, overlay)
             if self.sensor_file is not None:
                 fan = update_fan_mode_sensor(self.sensor_file, mode)
             else:
-                fan = dispatch_fan_profile(self.settings.fancontrol_exe, preset.fan_profile)
-        return {"guid": str(preset.guid), "mode": mode, "fan_control": fan}
+                fan = dispatch_fan_profile(self.settings.fancontrol_exe, preset.fan_profile if preset else None)
+        return {"guid": plan["guid"], "mode": mode, "fan_control": fan, "via": via}
 
     def confirmed_host_action(self, action: str):
         if action not in {"lock", "display_off", "display_lock", "sleep"}:
@@ -263,7 +386,8 @@ class MacPowerControl(PowerControl):
 
         super().__init__(settings)
         self.awake = Caffeinate()
-        self.latest = {"guid": None, "name": None, "mode": None, "modes": []}
+        self.latest = {"guid": None, "name": None, "mode": None, "modes": [],
+                       "overlay": {"supported": False, "active": None}, "vendor_managed_hint": False}
 
     def active_power(self):
         return self.latest
@@ -297,6 +421,8 @@ class MacPowerControl(PowerControl):
 def control_router(control: PowerControl) -> APIRouter:
     router = APIRouter(prefix="/api/control", tags=["control"])
     router.add_api_route("/power", control.active_power, methods=["GET"])
+    router.add_api_route("/power/plans", control.list_power_plans, methods=["GET"])
+    router.add_api_route("/power/slots", control.set_power_slots, methods=["PUT"])
 
     @router.post("/power")
     def set_power(request: ModeRequest):

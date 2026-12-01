@@ -96,7 +96,7 @@ def test_delete_only_offline_devices_and_clear_profile(tmp_path, monkeypatch):
 
         restarted = agent_app(tmp_path)
         async with restarted.router.lifespan_context(restarted), client_for_app(restarted) as api:
-            assert (await api.get("/api/agents")).json() == {"devices": []}
+            assert (await api.get("/api/agents")).json()["devices"] == []
             assert (await api.post(AGENT + "/heartbeat", json=SNAPSHOT, headers=AUTH)).json() == {"commands": []}
             device = (await api.get("/api/agents")).json()["devices"][0]
             assert device["name"] == "MacBook" and device["online"]
@@ -113,7 +113,7 @@ def test_heartbeat_authorization_and_server_offline_clock(tmp_path, monkeypatch)
         async with client_for(tmp_path, token=None) as client:
             assert (await client.post(AGENT + "/heartbeat", json=SNAPSHOT, headers=AUTH)).status_code == 503
         async with client_for(tmp_path) as client:
-            assert (await client.get("/api/agents")).json() == {"devices": []}
+            assert (await client.get("/api/agents")).json()["devices"] == []
             for headers in ({}, {"Authorization": "Basic fixture-agent-token"}, {"Authorization": "Bearer wrong"}):
                 rejected = await client.post(AGENT + "/heartbeat", json=SNAPSHOT, headers=headers)
                 assert rejected.status_code == 401
