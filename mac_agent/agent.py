@@ -2,7 +2,7 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, nullcontext
 from datetime import datetime, timezone
 import json
 import logging
@@ -29,13 +29,14 @@ from mac_agent.api import CONFIG_PATH, Config
 from mac_agent import keyboard_policy, screenshot, native_bridge
 from mac_agent.clipboard import notify, push
 from mac_agent.macos import Caffeinate, Sampler, execute_command
-from mac_agent.playback import MEDIA_ACTIONS, read_playback
+from mac_agent.playback import MEDIA_ACTIONS
+from mac_agent.native import osascript_per_minute
 from mac_agent.quick_controls import QuickControls, ScriptError
 from mac_agent.reminders import sync_once
 from mac_agent.screenshot import ScreenRecordingDenied, capture_mac
 from mac_agent.state import load_state, save_state, single_instance, state_directory
 from mac_agent.version import APP_VERSION
-from mac_agent.foreground import MainInbox, observe
+from mac_agent.foreground import MainInbox, observe, observe_controls
 
 HEARTBEAT_SECONDS = 3
 REMINDERS_SECONDS = 30
@@ -68,7 +69,7 @@ def app_version() -> str:
 
 
 class SnapshotPublisher:
-    def __init__(self, client, config, caffeinate, inbox):
+    def __init__(self, client, config, caffeinate, inbox, playback=None):
         self.client = client
         self.path = f"/api/agents/{config.device_id}"
         self.device_name = config.device_name
@@ -76,6 +77,7 @@ class SnapshotPublisher:
         self.caffeinate = caffeinate
         self.inbox = inbox
         self.snapshot = {}
+        self.playback = playback
         self.lock = Lock()
         self.generation = 0
         self.changed = {}
@@ -87,12 +89,9 @@ class SnapshotPublisher:
         with self.lock:
             return self.generation
 
-    def media_identity(self):
-        with self.lock:
-            media = self.snapshot.get("media") or {}
-            return media.get("track_id"), media.get("status")
-
     def _post(self):
+        if self.playback is not None:
+            self.snapshot["media"] = self.playback.current()
         native = self.native.latest()
         response = self.client.post(self.path + "/heartbeat", headers={"X-Vitals-Adaptive": "1"}, json={
             **native,
@@ -105,6 +104,9 @@ class SnapshotPublisher:
         response.raise_for_status()
         self.live = response.headers.get("X-Vitals-Sample-Detail") != "idle"
         self.interval = 25 if not self.live and response.headers.get("X-Vitals-Sample-Interval") == "25" else HEARTBEAT_SECONDS
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug("Heartbeat live=%s interval=%ds osascript_per_minute=%d",
+                         self.live, self.interval, osascript_per_minute())
         reply = response.json()
         commands = reply["commands"]
         if not isinstance(commands, list):
@@ -237,7 +239,8 @@ def process_screenshot(client, device_id, command_id, payload):
         pass
 
 
-def process_commands(client, config, commands, directory, caffeinate, quick, publisher, media_refresh):
+def process_commands(client, config, commands, directory, caffeinate, quick, publisher, media_refresh,
+                     invalidate_volume=None):
     path = directory / "command-receipts.json"
     now = time()
     stored = load_state(path, {})
@@ -314,6 +317,8 @@ def process_commands(client, config, commands, directory, caffeinate, quick, pub
         if receipt["result"]["ok"] and action in REFRESH_ACTIONS:
             try:
                 if update is not None:
+                    if "volume" in update and invalidate_volume is not None:
+                        invalidate_volume()
                     publisher.control(update)
                 elif action in MEDIA_ACTIONS:
                     media_refresh.set()
@@ -323,7 +328,8 @@ def process_commands(client, config, commands, directory, caffeinate, quick, pub
         report(command_id, receipt)
 
 
-def command_worker(client, config, directory, caffeinate, stopped, inbox, quick, publisher, media_refresh, receive=None):
+def command_worker(client, config, directory, caffeinate, stopped, inbox, quick, publisher, media_refresh, receive=None,
+                   invalidate_volume=None):
     while not stopped.is_set():
         try:
             commands = (receive or inbox.get)(timeout=HEARTBEAT_SECONDS)
@@ -332,7 +338,8 @@ def command_worker(client, config, directory, caffeinate, stopped, inbox, quick,
         if stopped.is_set():
             break
         try:
-            process_commands(client, config, commands, directory, caffeinate, quick, publisher, media_refresh)
+            process_commands(client, config, commands, directory, caffeinate, quick, publisher, media_refresh,
+                             invalidate_volume)
         except FAILURES as exc:
             logger.warning("处理指令失败：%s", exc)
 
@@ -358,20 +365,13 @@ def hardware_heartbeats(publisher, sampler, listener, stopped, refresh_hint):
         wait.wait(max(0, next_sample - monotonic()))
 
 
-def refresh_media(publisher, requested, stopped):
+def refresh_media(publisher, playback, requested, stopped):
     while not stopped.is_set():
         if not requested.wait(1) or stopped.is_set():
             continue
         requested.clear()
-        previous = publisher.media_identity()
-        deadline = monotonic() + 0.65
         try:
-            while not stopped.is_set():
-                media, _ = read_playback()
-                identity = (media["track_id"], media["status"]) if media else (None, None)
-                if identity != previous or monotonic() >= deadline:
-                    publisher.control({"media": media})
-                    break
+            publisher.control({"media": playback.sample(force=True)})
         except FAILURES as exc:
             logger.warning("播放状态即时心跳失败：%s", exc)
 
@@ -400,10 +400,10 @@ def run_agent(config, directory, stopped):
         logger.debug("AppleScript 预热失败：%s", exc)
     with (closing(Caffeinate()) as caffeinate, config.client(timeout=3) as client,
           ThreadPoolExecutor(max_workers=4) as workers):
-        publisher = SnapshotPublisher(client, config, caffeinate, inbox)
+        publisher = SnapshotPublisher(client, config, caffeinate, inbox, sampler.playback)
         workers.submit(publisher.native.collect, stopped, lambda: publisher.live)
         workers.submit(hardware_heartbeats, publisher, sampler, listener, stopped, refresh_hint)
-        workers.submit(refresh_media, publisher, media_refresh, stopped)
+        workers.submit(refresh_media, publisher, sampler.playback, media_refresh, stopped)
         workers.submit(sync_reminders, config, directory, stopped)
         try:
             with ThreadPoolExecutor(max_workers=1) as sender:
@@ -415,8 +415,20 @@ def run_agent(config, directory, stopped):
                         pending.cancel()
                     pending = sender.submit(publisher.control, {"foreground_app": value})
 
+                def publish_volume():
+                    try:
+                        value = sampler.sample_volume(force=True)
+                        if value is not None:
+                            publisher.control({"volume": value})
+                    except FAILURES as exc:
+                        logger.warning("Audio notification refresh failed (%s)", type(exc).__name__)
+
                 with observe(inbox, publish) as receive:
-                    command_worker(client, config, directory, caffeinate, stopped, inbox, quick, publisher, media_refresh, receive)
+                    controls = (observe_controls(sampler, media_refresh.set, lambda: sender.submit(publish_volume))
+                                if receive is not None else nullcontext())
+                    with controls:
+                        command_worker(client, config, directory, caffeinate, stopped, inbox, quick, publisher,
+                                       media_refresh, receive, sampler.invalidate_volume)
         finally:
             stopped.set()
             refresh_hint.set()

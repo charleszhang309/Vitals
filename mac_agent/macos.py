@@ -1,6 +1,7 @@
 """Read Mac telemetry and execute the fixed set of Vitals commands."""
 
 from functools import lru_cache
+import ctypes as C
 from ipaddress import ip_address, ip_network
 import json
 import logging
@@ -14,7 +15,7 @@ from time import monotonic
 
 import psutil
 
-from .core_audio import CoreAudio
+from .core_audio import AudioPropertyError, CoreAudio, OutputListener
 from .deck_url import validate_url
 from .desktop_input import dispatch_input
 from .native import apple, javascript, native
@@ -123,10 +124,28 @@ class AudioInventory:
         return self.rows
 
 
-def volume(inventory=None) -> dict | None:
-    raw_settings = read_optional("volume settings", lambda: apple("get volume settings")) or ""
-    settings = parse_volume(raw_settings)
-    input_percent, input_muted = parse_input_volume(raw_settings), read_input_mute()
+def input_level():
+    audio = core_audio()
+    device = audio.read(1, "dIn ", "glob", C.c_uint32())
+    for elements in ((0,), (1, 2)):
+        levels = []
+        for element in elements:
+            try:
+                levels.append(audio.read(device, "volm", "inpt", C.c_float(), element))
+            except AudioPropertyError:
+                continue
+        if levels:
+            return round(100 * sum(levels) / len(levels))
+
+
+def volume(inventory=None, settings=None) -> dict | None:
+    if settings is None:
+        raw_settings = read_optional("volume settings", lambda: apple("get volume settings")) or ""
+        settings = parse_volume(raw_settings)
+        input_percent = parse_input_volume(raw_settings)
+    else:
+        input_percent = read_optional("input volume", input_level)
+    input_muted = read_input_mute()
     tool = audio_tool()
     (selected, devices), (input_selected, inputs) = (inventory or AudioInventory()).devices(tool)
     if not devices and None in settings.values() and not inputs and input_percent is None and input_muted is None:
@@ -404,6 +423,10 @@ class Sampler:
         self.previous_net = None
         self.cpu_cores = {"physical_cores": psutil.cpu_count(logical=False), "logical_cores": psutil.cpu_count()}
         self.audio_inventory = AudioInventory()
+        self.audio_lock = Lock()
+        self.output_listener = None
+        self.cached_volume = None
+        self.volume_expires = 0
         self.details_at = float("-inf")
         self.details = {}
         self.cpu_name = read_optional("CPU name", lambda: native("/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string").strip())
@@ -448,6 +471,36 @@ class Sampler:
             "battery": self.details["battery"],
         }
 
+    def watch_audio(self, changed):
+        with self.audio_lock:
+            self.output_listener = OutputListener(core_audio(), changed)
+            # Arm the default-device listener even if the initial device has fixed volume.
+            self._read_volume()
+
+    def stop_audio(self):
+        with self.audio_lock:
+            if self.output_listener:
+                self.output_listener.close()
+                self.output_listener = None
+
+    def _read_volume(self):
+        settings = None
+        if self.output_listener:
+            settings = read_optional("output listener", self.output_listener.snapshot)
+        self.cached_volume = volume(self.audio_inventory, settings)
+        self.volume_expires = monotonic() + (30 if settings is not None else 0)
+        return self.cached_volume
+
+    def sample_volume(self, *, force=False):
+        with self.audio_lock:
+            if not force and monotonic() < self.volume_expires:
+                return self.cached_volume
+            return self._read_volume()
+
+    def invalidate_volume(self):
+        with self.audio_lock:
+            self.volume_expires = 0
+
     def sample(self):
-        return {**self.sample_hardware(), "volume": read_optional("volume", lambda: volume(self.audio_inventory)),
-                "media": read_optional("media", self.playback.sample)}
+        return {**self.sample_hardware(), "volume": read_optional("volume", self.sample_volume),
+                "media": self.playback.sample()}

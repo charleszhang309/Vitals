@@ -1,6 +1,77 @@
 """NSWorkspace notifications on the same main run loop that dispatches AppleScript."""
 from contextlib import contextmanager
+from functools import lru_cache
+import logging
 from queue import Empty, Queue
+
+logger = logging.getLogger(__name__)
+PLAYER_NOTIFICATIONS = ("com.apple.Music.playerInfo", "com.spotify.client.PlaybackStateChanged")
+
+
+@lru_cache(maxsize=1)
+def player_observer_class():
+    import objc
+    from Foundation import NSObject
+
+    class VitalsPlayerObserver(NSObject):
+        @objc.typedSelector(b"v@:@")
+        def playbackChanged_(self, note):
+            self.changed()
+
+    return VitalsPlayerObserver
+
+
+@contextmanager
+def observe_controls(sampler, media_changed, audio_changed):
+    """Use the foreground run loop. No HAL or Cocoa callback waits for HTTP."""
+    from Foundation import NSOperationQueue, NSTimer
+
+    timers = {}
+    closed = False
+    queue = NSOperationQueue.mainQueue()
+
+    def debounce(field, deliver):
+        if closed:
+            return
+        if field in timers:
+            timers.pop(field).invalidate()
+
+        def fire(_):
+            timers.pop(field, None)
+            deliver()
+
+        timers[field] = NSTimer.scheduledTimerWithTimeInterval_repeats_block_(0.15, False, fire)
+
+    observer = center = None
+    try:
+        try:
+            from Foundation import NSDistributedNotificationCenter
+            center = NSDistributedNotificationCenter.defaultCenter()
+            observer = player_observer_class().alloc().init()
+            observer.changed = lambda: debounce("media", media_changed)
+            for name in PLAYER_NOTIFICATIONS:
+                center.addObserver_selector_name_object_(observer, "playbackChanged:", name, None)
+            sampler.playback.observing = True
+        except Exception as exc:
+            # PyObjC maps native registration exceptions to bridge-specific exception classes.
+            if observer is not None:
+                center.removeObserver_(observer)
+                observer = None
+            logger.debug("Playback notifications unavailable (%s)", type(exc).__name__)
+        try:
+            sampler.watch_audio(lambda: queue.addOperationWithBlock_(lambda: debounce("volume", audio_changed)))
+        except (OSError, AttributeError, RuntimeError, TypeError, ValueError) as exc:
+            sampler.stop_audio()
+            logger.debug("CoreAudio notifications unavailable (%s)", type(exc).__name__)
+        yield
+    finally:
+        closed = True
+        sampler.stop_audio()
+        sampler.playback.observing = False
+        if observer is not None:
+            center.removeObserver_(observer)
+        for timer in timers.values():
+            timer.invalidate()
 
 
 class MainInbox(Queue):

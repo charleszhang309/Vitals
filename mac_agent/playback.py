@@ -1,5 +1,6 @@
 """Read the active desktop player and cache its resized artwork."""
 
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from hashlib import sha256
 from io import BytesIO
@@ -9,11 +10,13 @@ from math import isfinite
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
+from threading import Lock
+from time import monotonic
 from urllib.parse import urlsplit
 
 import httpx
 
-from .native import apple, javascript
+from .native import NativeCommandError, apple, javascript
 
 logger = logging.getLogger(__name__)
 MEDIA_ACTIONS = {"media_play_pause": "playpause", "media_next": "nextTrack", "media_previous": "previousTrack"}
@@ -23,16 +26,27 @@ MEDIA_SCRIPT = """
 function read(getter, fallback) {
     try { return getter() ?? fallback; } catch (_) { return fallback; }
 }
+function reason(err, fallback) {
+    return err.errorNumber === -1743 || /-1743|not authorized|not permitted/i.test(String(err))
+        ? "permission_denied" : fallback;
+}
 function run(args) {
+    ObjC.import("AppKit");
+    let failure = null;
     const players = [
         ["com.apple.Music", "Apple Music", "music"],
         ["com.spotify.client", "Spotify", "spotify"]
     ].flatMap(([id, player, source]) => {
-        const app = read(() => Application(id), null);
-        if (!app || !app.running()) return [];
-        const status = read(() => app.playerState(), "unknown");
-        if (status === "unknown") return [];
-        return [{app, player, source, status}];
+        if (!$.NSRunningApplication.runningApplicationsWithBundleIdentifier(id).count) return [];
+        try {
+            const app = Application(id);
+            const status = app.playerState();
+            if (!["playing", "paused", "stopped"].includes(status)) throw Error("Unknown state");
+            return [{app, player, source, status}];
+        } catch (err) {
+            failure = reason(err, "script_error");
+            return [];
+        }
     });
     const target = args[1] ? players.find(p => p.source === args[1]) :
         players.find(p => p.status === "playing") || players.find(p => p.status === "paused") || players[0];
@@ -54,13 +68,18 @@ function run(args) {
         }
         return;
     }
+    if (failure && (!target || target.status !== "playing")) return JSON.stringify({failure});
     if (!target) return "null";
     const {app, player, source, status} = target;
     const result = {player, source, status};
     if (status === "playing" || status === "paused") {
         const track = app.currentTrack;
-        result.title = read(() => track.name(), "");
-        result.artist = read(() => track.artist(), "");
+        try {
+            result.title = track.name() ?? "";
+            result.artist = track.artist() ?? "";
+        } catch (err) {
+            return JSON.stringify({failure: reason(err, "incomplete_metadata")});
+        }
         result.album = read(() => track.album(), "");
         result.identity = read(() => source === "music" ? track.persistentID() : track.id(), "");
         result.position = read(() => app.playerPosition(), null);
@@ -111,9 +130,79 @@ def normalize_track(raw):
     return track
 
 
+@dataclass(frozen=True)
+class ActiveTrack:
+    track: dict
+    raw: dict
+
+
+@dataclass(frozen=True)
+class ConfirmedStopped:
+    pass
+
+
+@dataclass(frozen=True)
+class ReadFailed:
+    reason: str
+
+
 def read_playback():
-    raw = json.loads(javascript(MEDIA_SCRIPT))
-    return (normalize_track(raw), raw) if raw is not None else (None, None)
+    try:
+        raw = json.loads(javascript(MEDIA_SCRIPT))
+        if isinstance(raw, dict) and raw.get("failure") in ("script_error", "permission_denied", "incomplete_metadata"):
+            return ReadFailed(raw["failure"])
+        if raw is None or raw["status"] == "stopped":
+            return ConfirmedStopped()
+        if raw["status"] not in ("playing", "paused"):
+            return ReadFailed("script_error")
+        track = normalize_track(raw)
+        if not (track["title"].strip() or track["artist"].strip()):
+            return ReadFailed("incomplete_metadata")
+        return ActiveTrack(track, raw)
+    except subprocess.TimeoutExpired:
+        return ReadFailed("timeout")
+    except NativeCommandError as exc:
+        denied = any(token in exc.stderr.lower() for token in ("-1743", "not authorized", "not permitted"))
+        return ReadFailed("permission_denied" if denied else "script_error")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return ReadFailed("script_error")
+
+
+class MediaHold:
+    def __init__(self):
+        self.track = None
+        self.sampled_at = 0
+        self.failure_since = None
+        self.stops = 0
+
+    def current(self, now):
+        if self.failure_since is not None and now - self.failure_since > 30:
+            self.track = None
+        if not self.track or self.track["status"] != "playing" or self.track["position_seconds"] is None:
+            return self.track
+        position = self.track["position_seconds"] + now - self.sampled_at
+        duration = self.track["duration_seconds"]
+        return {**self.track, "position_seconds": round(min(position, duration) if duration else position, 3),
+                "updated_at": datetime.now(timezone.utc).isoformat()}
+
+    def apply(self, result, now, duration_ms):
+        self.current(now)
+        outcome = result.reason if isinstance(result, ReadFailed) else type(result).__name__
+        logger.debug("Playback read %s duration_ms=%d", outcome, duration_ms)
+        if isinstance(result, ReadFailed):
+            if self.failure_since is None:
+                logger.info("Playback read failed reason=%s duration_ms=%d", result.reason, duration_ms)
+                self.failure_since = now
+            self.stops = 0
+        else:
+            self.failure_since = None
+            if isinstance(result, ActiveTrack):
+                self.track, self.sampled_at, self.stops = result.track, now, 0
+            else:
+                self.stops += 1
+                if self.stops >= 2 or not self.track or self.track["status"] != "playing":
+                    self.track = None
+        return self.current(now)
 
 
 def spotify_artwork(url):
@@ -162,19 +251,42 @@ class Playback:
     def __init__(self, *, allow_download=True):
         self.allow_download = allow_download
         self.track_id = self.artwork_version = self.artwork = None
+        self.hold = MediaHold()
+        self.lock = Lock()
+        self.hold_lock = Lock()
+        self.observing = False
+        self.next_read = 0
 
-    def sample(self):
+    def current(self):
+        with self.hold_lock:
+            return self.hold.current(monotonic())
+
+    def sample(self, *, force=False):
+        with self.lock:
+            start = monotonic()
+            if self.observing and not force and start < self.next_read:
+                return self.current()
+            result = self._read()
+            now = monotonic()
+            if isinstance(result, ActiveTrack):
+                self._artwork(result.track, result.raw)
+            with self.hold_lock:
+                media = self.hold.apply(result, now, (now - start) * 1000)
+            self.next_read = now + (15 if media and media["status"] == "playing" else 60)
+            return media
+
+    def _read(self):
         # Cocoa reports running applications without sending Apple Events or launching a player.
         try:
             from AppKit import NSRunningApplication
             running = any(NSRunningApplication.runningApplicationsWithBundleIdentifier_(bundle)
                           for bundle in ("com.apple.Music", "com.spotify.client"))
-        except (ImportError, AttributeError):
+        except Exception:
+            # The running-app shortcut is optional. Let JXA determine the authoritative state.
             running = True
-        track, raw = read_playback() if running else (None, None)
-        if track is None:
-            self.track_id = self.artwork_version = self.artwork = None
-            return None
+        return read_playback() if running else ConfirmedStopped()
+
+    def _artwork(self, track, raw):
         if track["track_id"] != self.track_id:
             self.track_id = track["track_id"]
             self.artwork_version = self.artwork = None
@@ -189,7 +301,7 @@ class Playback:
                 if self.artwork:
                     self.artwork_version = sha256(self.track_id.encode() + self.artwork).hexdigest()
         track["artwork_version"] = self.artwork_version
-        return track
 
     def bytes_for(self, version):
-        return self.artwork if version is not None and version == self.artwork_version else None
+        with self.lock:
+            return self.artwork if version is not None and version == self.artwork_version else None
