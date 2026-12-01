@@ -9,6 +9,7 @@ const messages = chinese ? {
   starting: remote ? '正在打开远程 Vitals。' : '正在等待本机服务。',
   stopped: remote ? '远程模式已停止。' : '本机服务已停止。',
   failed: '本机服务启动失败，请重试。',
+  'version-mismatch': '本机服务与桌面应用版本不匹配。请重新安装 Vitals。',
   occupied: '服务端口已被占用，释放端口后可重试。',
   unconfigured: '请检查桌面模式设置。',
   startingButton: '正在启动…',
@@ -20,6 +21,7 @@ const messages = chinese ? {
   starting: remote ? 'Opening remote Vitals.' : 'Waiting for the local service.',
   stopped: remote ? 'Remote mode is stopped.' : 'The local service is stopped.',
   failed: 'The local service could not start. Try again.',
+  'version-mismatch': 'The local service and desktop app have different versions. Please reinstall Vitals.',
   occupied: 'The service port is in use. Free the port and try again.',
   unconfigured: 'Check the desktop mode settings.',
   startingButton: 'Starting…',
@@ -36,10 +38,10 @@ function show(message, starting = false) {
 }
 
 const current = params.get('status');
-const initial = ['starting', 'stopped', 'failed', 'occupied', 'unconfigured'].includes(current)
+const initial = ['starting', 'stopped', 'failed', 'version-mismatch', 'occupied', 'unconfigured'].includes(current)
   ? current : 'starting';
 show(messages[initial], initial === 'starting');
-button.hidden = initial === 'unconfigured';
+button.hidden = initial === 'unconfigured' || initial === 'version-mismatch';
 settings.textContent = messages.settings;
 
 button.addEventListener('click', async () => {

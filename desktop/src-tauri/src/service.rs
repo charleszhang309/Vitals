@@ -19,6 +19,8 @@ pub enum Status {
     Stopped,
     Occupied,
     Failed,
+    #[cfg(windows)]
+    VersionMismatch,
     Unconfigured,
 }
 
@@ -36,9 +38,101 @@ enum Probe {
     Vitals(Option<String>),
 }
 
+struct HubStartup {
+    instance: String,
+    deadline: Instant,
+    #[cfg(windows)]
+    retried: bool,
+}
+
+#[cfg(windows)]
+#[derive(Debug, PartialEq, Eq)]
+enum VersionDecision {
+    Pending,
+    Ready,
+    Restart,
+    Reinstall,
+}
+
+#[cfg(windows)]
+fn version_decision(desktop: &str, hub: Option<&str>, retried: bool) -> VersionDecision {
+    match hub {
+        None => VersionDecision::Pending,
+        Some(hub) if hub == desktop => VersionDecision::Ready,
+        Some(_) if !retried => VersionDecision::Restart,
+        Some(_) => VersionDecision::Reinstall,
+    }
+}
+
+#[cfg(windows)]
+struct HubJob {
+    handle: std::os::windows::io::OwnedHandle,
+    assignment_warned: bool,
+}
+
+#[cfg(windows)]
+impl HubJob {
+    fn new() -> io::Result<Self> {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::System::JobObjects::{
+            CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+
+        // Default security attributes give the desktop a non-inheritable handle.
+        let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let configured = unsafe {
+            SetInformationJobObject(
+                handle.as_raw_handle(),
+                JobObjectExtendedLimitInformation,
+                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of_val(&limits) as u32,
+            )
+        };
+        if configured == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            handle,
+            assignment_warned: false,
+        })
+    }
+
+    fn assign(&mut self, child: &Child, home: &Path) {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+
+        let assigned =
+            unsafe { AssignProcessToJobObject(self.handle.as_raw_handle(), child.as_raw_handle()) };
+        if assigned == 0 && !self.assignment_warned {
+            self.assignment_warned = true;
+            log_hub_warning(
+                home,
+                &format!(
+                    "Could not assign Vitals hub to the desktop job: {}",
+                    io::Error::last_os_error()
+                ),
+            );
+        }
+    }
+}
+
 const LOG_LIMIT: u64 = 5 * 1024 * 1024;
 // A final chunk from a stopping child can arrive after its successor starts.
 static LOG_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(windows)]
+fn log_hub_warning(home: &Path, warning: &str) {
+    let message = format!("WARNING: {warning}\n");
+    eprint!("{message}");
+    let _ = append_log(&home.join("desktop-hub.log"), message.as_bytes(), LOG_LIMIT);
+}
 
 fn append_log(path: &Path, mut bytes: &[u8], limit: u64) -> io::Result<()> {
     let _guard = LOG_WRITE.lock().unwrap_or_else(|error| error.into_inner());
@@ -108,7 +202,10 @@ pub struct Hub {
     dev_project: Option<PathBuf>,
     port: u16,
     child: Option<Child>,
-    starting: Option<(String, Instant)>,
+    starting: Option<HubStartup>,
+    // The supervisor owns this handle through every start, stop and restart.
+    #[cfg(windows)]
+    job: Option<HubJob>,
 }
 
 #[cfg(target_os = "macos")]
@@ -141,6 +238,14 @@ impl Hub {
             Err(std::env::VarError::NotPresent) => 3993,
             Err(error) => return Err(error.into()),
         };
+        #[cfg(windows)]
+        let job = match HubJob::new() {
+            Ok(job) => Some(job),
+            Err(error) => {
+                log_hub_warning(&home, &format!("Could not create Vitals hub job: {error}"));
+                None
+            }
+        };
         Ok(Self {
             home,
             sidecar,
@@ -148,6 +253,8 @@ impl Hub {
             port,
             child: None,
             starting: None,
+            #[cfg(windows)]
+            job,
         })
     }
 
@@ -156,38 +263,44 @@ impl Hub {
     }
 
     fn probe(&self) -> Probe {
+        match self.request_json("/api/setup/status") {
+            Ok(Some(payload)) if payload["service"] == "Vitals" => {
+                Probe::Vitals(payload["instance"].as_str().map(str::to_owned))
+            }
+            Ok(_) => Probe::Busy,
+            Err(()) => Probe::Free,
+        }
+    }
+
+    fn request_json(&self, path: &str) -> Result<Option<Value>, ()> {
         let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, self.port);
         let timeout = Duration::from_millis(350);
         let mut stream = match TcpStream::connect_timeout(&address.into(), timeout) {
             Ok(stream) => stream,
             // Windows may time out before it reports a closed local port. The hub
             // acquires exclusive listeners and the instance ID verifies ownership.
-            Err(_) => return Probe::Free,
+            Err(_) => return Err(()),
         };
         let _ = stream.set_read_timeout(Some(timeout));
         let _ = stream.set_write_timeout(Some(timeout));
         if write!(
             stream,
-            "GET /api/setup/status HTTP/1.0\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+            "GET {path} HTTP/1.0\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
             self.port
         )
         .is_err()
         {
-            return Probe::Busy;
+            return Ok(None);
         }
         let mut reply = String::new();
         if stream.take(4096).read_to_string(&mut reply).is_ok() {
             if let Some((headers, body)) = reply.split_once("\r\n\r\n") {
                 if headers.starts_with("HTTP/1.1 200 ") || headers.starts_with("HTTP/1.0 200 ") {
-                    if let Ok(payload) = serde_json::from_str::<Value>(body) {
-                        if payload["service"] == "Vitals" {
-                            return Probe::Vitals(payload["instance"].as_str().map(str::to_owned));
-                        }
-                    }
+                    return Ok(serde_json::from_str(body).ok());
                 }
             }
         }
-        Probe::Busy
+        Ok(None)
     }
 
     fn command(
@@ -305,8 +418,8 @@ impl Hub {
         Ok(status)
     }
 
-    fn spawn(&self, instance: &str) -> io::Result<Child> {
-        self.command(&self.home, "desktop-hub.log", "backend.main", &[])?
+    fn spawn(&mut self, instance: &str) -> io::Result<Child> {
+        let child = self.command(&self.home, "desktop-hub.log", "backend.main", &[])?
             .arg("--config")
             .arg(self.home.join("config.json"))
             .arg("--data-dir")
@@ -315,7 +428,12 @@ impl Hub {
             .arg(self.port.to_string())
             .arg("--desktop-stdio")
             .env("VITALS_DESKTOP_INSTANCE", instance)
-            .spawn()
+            .spawn()?;
+        #[cfg(windows)]
+        if let Some(job) = &mut self.job {
+            job.assign(&child, &self.home);
+        }
+        Ok(child)
     }
 
     fn start(&mut self) -> Status {
@@ -332,7 +450,12 @@ impl Hub {
                 return Status::Failed;
             }
         }
-        self.starting = Some((instance, Instant::now() + Duration::from_secs(30)));
+        self.starting = Some(HubStartup {
+            instance,
+            deadline: Instant::now() + Duration::from_secs(30),
+            #[cfg(windows)]
+            retried: false,
+        });
         Status::Starting
     }
 
@@ -347,16 +470,17 @@ impl Hub {
                         Status::Failed
                     };
                 }
-                let (instance, deadline) = self.starting.as_ref().expect("hub startup");
-                if matches!(self.probe(), Probe::Vitals(Some(found)) if &found == instance) {
-                    self.starting = None;
-                    Status::Running
-                } else if Instant::now() >= *deadline {
-                    self.stop();
-                    Status::Failed
-                } else {
-                    Status::Starting
+                let startup = self.starting.as_ref().expect("hub startup");
+                if matches!(self.probe(), Probe::Vitals(Some(found)) if found == startup.instance) {
+                    #[cfg(windows)]
+                    return self.check_version(startup.retried);
+                    #[cfg(not(windows))]
+                    {
+                        self.starting = None;
+                        return Status::Running;
+                    }
                 }
+                self.wait_for_startup()
             }
             Status::Running if !child_running(&mut self.child) => {
                 self.stop();
@@ -368,6 +492,48 @@ impl Hub {
                 Probe::Free => Status::Stopped,
             },
             _ => status,
+        }
+    }
+
+    fn wait_for_startup(&mut self) -> Status {
+        if Instant::now() >= self.starting.as_ref().expect("hub startup").deadline {
+            self.stop();
+            Status::Failed
+        } else {
+            Status::Starting
+        }
+    }
+
+    #[cfg(windows)]
+    fn check_version(&mut self, retried: bool) -> Status {
+        let payload = self.request_json("/api/system/version").ok().flatten();
+        let version = payload.as_ref().and_then(|body| body["version"].as_str());
+        let desktop = env!("CARGO_PKG_VERSION");
+        let decision = version_decision(desktop, version, retried);
+        match decision {
+            VersionDecision::Pending => self.wait_for_startup(),
+            VersionDecision::Ready => {
+                self.starting = None;
+                Status::Running
+            }
+            VersionDecision::Restart | VersionDecision::Reinstall => {
+                log_hub_warning(
+                    &self.home,
+                    &format!(
+                        "Vitals desktop {desktop} and hub {} have different versions",
+                        version.unwrap_or_default()
+                    ),
+                );
+                self.stop();
+                if decision == VersionDecision::Reinstall {
+                    return Status::VersionMismatch;
+                }
+                let status = self.start();
+                if let Some(startup) = &mut self.starting {
+                    startup.retried = true;
+                }
+                status
+            }
         }
     }
 

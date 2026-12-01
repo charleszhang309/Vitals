@@ -7,6 +7,30 @@ include!("../src/service.rs");
 use settings::{Selection, SettingsStore};
 
 #[test]
+fn version_mismatch_restarts_at_most_once() {
+    let desktop = "3.5.0-beta.1";
+    let old_hub = Some("3.4.0");
+    assert_eq!(
+        version_decision(desktop, old_hub, false),
+        VersionDecision::Restart
+    );
+    assert_eq!(
+        version_decision(desktop, old_hub, true),
+        VersionDecision::Reinstall
+    );
+    for retried in [false, true] {
+        assert_eq!(
+            version_decision(desktop, Some(desktop), retried),
+            VersionDecision::Ready
+        );
+        assert_eq!(
+            version_decision(desktop, None, retried),
+            VersionDecision::Pending
+        );
+    }
+}
+
+#[test]
 fn desktop_log_rotates_while_running_and_on_startup() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("desktop-hub.log");
@@ -69,6 +93,7 @@ fn tray_owned_hub_lifecycle() {
         port,
         child: None,
         starting: None,
+        job: Some(HubJob::new().unwrap()),
     };
     let (send, receive) = std::sync::mpsc::channel();
     let (report, statuses) = std::sync::mpsc::channel();
@@ -148,6 +173,7 @@ fn remote_start_never_creates_hub_home() {
         port: 3993,
         child: None,
         starting: None,
+        job: None,
     };
     let remote = remote_role(directory.path());
     let (send, receive) = std::sync::mpsc::channel();

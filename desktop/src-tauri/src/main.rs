@@ -886,6 +886,8 @@ fn navigation_target(role: &Role, status: Status, hub_url: &Url, language: Langu
         Status::Starting => "starting",
         Status::Stopped => "stopped",
         Status::Occupied => "occupied",
+        #[cfg(windows)]
+        Status::VersionMismatch => "version-mismatch",
         Status::Unconfigured => "unconfigured",
         _ => "failed",
     };

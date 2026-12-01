@@ -62,6 +62,11 @@ impl Language {
             Status::Stopped => self.choose("Hub mode: stopped", "主机模式：已停止"),
             Status::Occupied => self.choose("Hub mode: port in use", "主机模式：端口已被占用"),
             Status::Failed => self.choose("Hub mode: failed to start", "主机模式：启动失败"),
+            #[cfg(windows)]
+            Status::VersionMismatch => self.choose(
+                "Hub version mismatch. Reinstall Vitals.",
+                "主机服务版本不匹配，请重新安装 Vitals。",
+            ),
             Status::Unconfigured => {
                 self.choose("Desktop mode: check settings", "桌面模式：请检查设置")
             }
