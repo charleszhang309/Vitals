@@ -1494,3 +1494,21 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 ::-webkit-scrollbar-corner {
   background: transparent;
 }
+
+/* AI instructions editor (settings → AI) */
+.ai-instructions { display: grid; gap: 8px; padding-top: 14px; border-top: 1px solid var(--border); }
+.ai-instructions-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-weight: 650; }
+.ai-instructions-badge { font-size: 12px; font-weight: 650; color: var(--muted); padding: 2px 8px; border-radius: 999px;
+  background: color-mix(in srgb, var(--muted) 12%, transparent); }
+.ai-instructions-badge[data-custom="true"] { color: var(--link); background: color-mix(in srgb, var(--link) 13%, transparent); }
+.ai-instructions > p.muted { margin: 0; font-size: 12px; }
+.ai-instructions textarea { width: 100%; min-height: 180px; max-height: 50vh; resize: vertical; padding: 11px 12px;
+  border: 1px solid var(--well-border); border-radius: var(--radius-sm); background: var(--well); color: var(--text);
+  font: 13px/1.55 ui-monospace, "SF Mono", "Cascadia Mono", Consolas, monospace; box-shadow: inset 0 1px 2px rgb(15 23 42 / 0.05); }
+.ai-instructions textarea:focus-visible { outline: none; border-color: color-mix(in srgb, var(--blue) 60%, var(--well-border));
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--blue) 22%, transparent); }
+.ai-instructions-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.ai-instructions-count { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.ai-instructions-count[data-over="true"] { color: var(--error); font-weight: 650; }
+.ai-instructions-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; margin-left: auto; }
+.ai-instructions .feedback { margin-top: 0; }

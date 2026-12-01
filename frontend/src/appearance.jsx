@@ -13,6 +13,7 @@ import { DockSetting, KeyboardControlEntry } from './DesktopChrome.jsx';
 import { useI18n } from './i18n/index.jsx';
 import { SectionBoundary } from './ErrorBoundary.jsx';
 import { lazyWithRetry } from './lazyWithRetry.js';
+import AiInstructionsSetting from './AiInstructions.jsx';
 
 const HostSetup = lazyWithRetry(() => import('./HostSetup.jsx'), 'HostSetup');
 
@@ -654,6 +655,7 @@ export function AppearanceDialog({ appearance, onClose, ai, telemetry, deviceSet
               </label>
               {ai.settings?.configured === false && <p className="muted">{t('请在服务器 config.json 中配置 ai.api_key')}</p>}
               {ai.error && <p className="feedback error" role="status">{ai.error}</p>}
+              <AiInstructionsSetting />
           </div>}
         </div>
       </div>
