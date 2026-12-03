@@ -128,6 +128,30 @@
 /* Settings ---------------------------------------------------------------- */
 .settings-dialog { border-radius: var(--radius-xl); box-shadow: var(--shadow-modal); }
 .settings-dialog > .modal-body { border-radius: inherit; }
+.settings-dialog > .modal-body:has(> .settings-restart-banner) { grid-template-rows: auto auto minmax(0, 1fr); }
+.settings-restart-banner {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--space-sm);
+  margin-bottom: var(--space-sm); padding: var(--space-sm) var(--space-md); border-radius: var(--radius-sm);
+  color: var(--amber-text); background: var(--amber-fill); font-size: 13px;
+}
+.settings-restart-banner p { margin: 0; overflow-wrap: anywhere; }
+.settings-restart-banner > .feedback { flex-basis: 100%; }
+.config-settings-fields, .config-settings-group, .config-settings-field, .config-settings-mode {
+  display: grid; min-width: 0; gap: var(--space-sm);
+}
+.config-settings-fields, .config-settings-group { padding: 0; margin: 0; border: 0; }
+.config-settings-fields { gap: var(--space-md); }
+.config-settings-group > legend { padding: 0; margin-bottom: var(--space-sm); font-weight: 620; }
+.config-settings-list-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+  gap: var(--space-sm); align-items: start; }
+.config-settings-list-row > .icon-button { margin-top: 22px; }
+.config-settings-mode { padding-block: var(--space-sm); border-bottom: 1px solid var(--border); }
+.config-settings-destination { flex-wrap: wrap; }
+.config-settings-disclosure > summary { cursor: pointer; }
+.config-settings-disclosure[open] > summary { margin-bottom: var(--space-sm); }
+.config-settings-currencies { padding: 0; margin: 0; list-style: none; }
+.config-settings-add-currency { display: grid; grid-template-columns: minmax(0, 1fr) auto;
+  gap: var(--space-sm); align-items: end; }
 .settings-nav { gap: 3px; }
 .settings-nav .settings-category {
   min-height: 38px;

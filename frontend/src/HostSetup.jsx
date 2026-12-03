@@ -2,9 +2,10 @@ import { randomId } from './randomId.js';
 import { t } from './i18n/messages.js';
 import { useEffect, useRef, useState } from 'react';
 import { Copy, Plus, Sparkles, Trash2 } from 'lucide-react';
-import { postJson, request, sendJson } from './api.js';
+import { postJson, request } from './api.js';
 import SetupWeatherFields, { setupWeatherPatch } from './SetupWeatherFields.jsx';
 import { Button } from './ui.jsx';
+import { NetworkSettings } from './HostConfigSettings.jsx';
 
 const BASE = '/api/setup';
 const calendarTypes = { icloud: 'iCloud', google: 'Google', outlook: 'Outlook', get ics() { return t('ICS 订阅'); } };
@@ -49,7 +50,7 @@ function useSetupAction() {
   return { busy, error, notice, run };
 }
 
-function SetupForm({ title, onSave, children, onTest }) {
+function SetupForm({ title, onSave, children }) {
   const action = useSetupAction();
   return <form className="settings-subsection host-setup-section" onSubmit={(event) => {
     event.preventDefault();
@@ -64,7 +65,6 @@ function SetupForm({ title, onSave, children, onTest }) {
     {children}
     <div className="host-setup-actions">
       <Button type="submit" disabled={action.busy}>{t('保存')}</Button>
-      {onTest && <Button onClick={() => action.run(onTest, t('测试推送已发送'))} disabled={action.busy}>{t('发送测试推送')}</Button>}
     </div>
     <Feedback {...action} />
   </form>;
@@ -252,17 +252,11 @@ function LauncherSetup({ entries, save }) {
   </form>;
 }
 
-export default function HostSetup({ config, onConfig, onOpenWizard }) {
-  const [barkEnabled, setBarkEnabled] = useState(config.webhook.kind === 'bark');
-  async function save(payload) {
-    const result = await sendJson('PATCH', `${BASE}/config`, payload);
-    onConfig(result);
-    return result;
-  }
+export default function HostSetup({ config, onConfig, onOpenWizard, save }) {
   return <div className="settings-fields host-setup">
     {onOpenWizard && <div className="host-setup-actions"><Button onClick={onOpenWizard} aria-haspopup="dialog">
       <Sparkles size={16} aria-hidden="true" />{t('打开设置向导')}</Button></div>}
-    {config.restart_required && <p className="feedback" role="status">{t('设置已保存。请在托盘中重启服务，使新配置生效。')}</p>}
+    <NetworkSettings config={config} saveConfig={save} />
     <TailscaleSetup />
     <SetupForm title={t('AI 助手')} onSave={(data) => save({ ai: Object.fromEntries(data) })}>
       <div className="host-setup-grid">
@@ -280,20 +274,6 @@ export default function HostSetup({ config, onConfig, onOpenWizard }) {
       </div>
     </SetupForm>
     <WeatherSetup weather={config.weather} timezone={config.health.timezone} save={save} />
-    <SetupForm title={t('Bark 推送')} onTest={() => postJson(`${BASE}/webhook/test`, {})}
-      onSave={(data) => save({ webhook: {
-        kind: barkEnabled ? 'bark' : config.webhook.kind === 'json' ? 'json' : 'disabled',
-        device_key: data.get('device_key'), daily_briefing_time: data.get('daily_briefing_time') || null,
-      } })}>
-      <label className="settings-row"><span>{t('启用 Bark')}</span>
-        <input type="checkbox" role="switch" className="toggle-switch" checked={barkEnabled}
-          onChange={(event) => setBarkEnabled(event.target.checked)} />
-      </label>
-      <div className="host-setup-grid">
-        <SetupField label="Device Key" name="device_key" secret configured={config.webhook.has_key} />
-        <SetupField label={t('每日简报推送时间')} name="daily_briefing_time" type="time" defaultValue={config.webhook.daily_briefing_time || ''} />
-      </div>
-    </SetupForm>
     <CalendarSetup config={config.calendar} save={save} />
     <LauncherSetup entries={config.launchers ?? []} save={save} />
     <AgentSetup config={config.agents} onChange={(restart_required) =>

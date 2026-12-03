@@ -30,7 +30,7 @@ export async function request(path, options = {}, read = (response) => response.
     if (!response.ok) {
       const body = await response.json().catch(() => null);
       const detail = typeof body?.detail === 'string' ? t(body.detail) : t('请求失败（{p1}）', { p1: response.status });
-      throw new Error(detail);
+      throw Object.assign(new Error(detail), { status: response.status, detail: body?.detail, code: body?.code });
     }
     return await read(response);
   } catch (error) {
@@ -47,8 +47,9 @@ export function postJson(path, payload) {
   return sendJson('POST', path, payload);
 }
 
-export function sendJson(method, path, payload) {
+export function sendJson(method, path, payload, options) {
   return request(path, {
+    ...options,
     method,
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),

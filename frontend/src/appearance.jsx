@@ -16,6 +16,9 @@ import { lazyWithRetry } from './lazyWithRetry.js';
 import AiInstructionsSetting from './AiInstructions.jsx';
 import PowerModeSettings from './PowerModeSettings.jsx';
 import AlertSettings from './AlertSettings.jsx';
+import { HardwareSettings, PowerFanSettings, UploadLimitSettings } from './HostConfigSettings.jsx';
+import { NotificationSettings, RATES, RatesSettings, TaskSettings } from './PreferenceSettings.jsx';
+import { SettingsError, useSettingsResource } from './SettingsForm.jsx';
 
 const HostSetup = lazyWithRetry(() => import('./HostSetup.jsx'), 'HostSetup');
 
@@ -569,10 +572,37 @@ function BackupSettings() {
   </section>;
 }
 
+function SettingsRestartBanner({ host }) {
+  const [restarting, setRestarting] = useState(false);
+  const [error, setError] = useState('');
+  const invoke = window.__TAURI__?.core?.invoke;
+  const canRestart = host && typeof invoke === 'function';
+
+  async function restart() {
+    setRestarting(true);
+    setError('');
+    try {
+      await invoke('restart_desktop_hub');
+    } catch (failure) {
+      setError(typeof failure === 'string' ? t(failure) : t('暂时无法重启服务，可通过托盘重启。'));
+      setRestarting(false);
+    }
+  }
+
+  return <div className="settings-restart-banner">
+    <p role="status">{t('部分设置需要重启 Vitals 后生效。')}{!canRestart && <> {t('可从托盘菜单重启。')}</>}</p>
+    {canRestart && <Button disabled={restarting} onClick={restart}>{restarting ? t('正在重启…') : t('立即重启')}</Button>}
+    <SettingsError>{error}</SettingsError>
+  </div>;
+}
+
 export function AppearanceDialog({ appearance, onClose, ai, telemetry, deviceSettings, initialCategory, onOpenWizard, wizardOpen, onPowerSlotsSaved }) {
   const input = useRef(null);
+  const hostWrites = useRef(Promise.resolve());
   const [category, setCategory] = useState(initialCategory);
   const [hostConfig, setHostConfig] = useState(null);
+  const [notificationCooldown, setNotificationCooldown] = useState(0);
+  const rates = useSettingsResource(RATES);
   const categories = [
     ...baseCategories,
     ...(hostConfig ? [{ id: 'host', label: t('主机配置'), Icon: ServerCog }] : []),
@@ -586,6 +616,24 @@ export function AppearanceDialog({ appearance, onClose, ai, telemetry, deviceSet
       .then((config) => { if (!controller.signal.aborted) setHostConfig(config); }).catch(() => {});
     return () => controller.abort();
   }, [wizardOpen]);
+
+  function writeHost(method, path, payload, merge) {
+    const operation = hostWrites.current.then(async () => {
+      const result = await sendJson(method, path, payload);
+      setHostConfig((previous) => merge ? merge(previous, result) : result);
+      return result;
+    });
+    hostWrites.current = operation.catch(() => {});
+    return operation;
+  }
+
+  const saveConfig = (patch) => writeHost('PATCH', '/api/setup/config', patch);
+  const saveModes = (patch) => writeHost('PUT', '/api/control/power/modes', patch, (previous, result) => ({
+    ...previous, power_modes: result.power_modes, restart_required: previous.restart_required || result.restart_required,
+  }));
+  const powerFanSettings = (plans) => <PowerFanSettings config={hostConfig} saveConfig={saveConfig} saveModes={saveModes}
+    plans={plans} onSaved={onPowerSlotsSaved} />;
+
   function changeTab(event) {
     const offset = { ArrowLeft: -1, ArrowUp: -1, ArrowRight: 1, ArrowDown: 1 }[event.key];
     if (!offset && event.key !== 'Home' && event.key !== 'End') return;
@@ -599,6 +647,7 @@ export function AppearanceDialog({ appearance, onClose, ai, telemetry, deviceSet
 
   return (
     <Modal id="appearance" title={t('个性化设置')} className="detail-dialog settings-dialog" onClose={onClose}>
+      {(hostConfig?.restart_required || rates.data?.restart_required) && <SettingsRestartBanner host={Boolean(hostConfig)} />}
       <div className="settings-layout">
         <div className="settings-nav" role="tablist" aria-label={t('设置分类')} onKeyDown={changeTab}>
           {categories.map(({ id, label, Icon }) => <Button key={id} id={`settings-tab-${id}`} className="settings-category"
@@ -642,12 +691,26 @@ export function AppearanceDialog({ appearance, onClose, ai, telemetry, deviceSet
             </label>
             {appearanceError && <p className="feedback error" role="alert">{appearanceError}</p>}
           </div>}
-          {category === 'overview' && <OverviewSettings appearance={appearance} />}
-          {category === 'scratchpad' && <CleanupSettings />}
-          {category === 'alerts' && <AlertSettings />}
+          {category === 'overview' && <div className="settings-fields">
+            <OverviewSettings appearance={appearance} />
+            <RatesSettings resource={rates} />
+          </div>}
+          {category === 'scratchpad' && <div className="settings-fields">
+            <CleanupSettings />
+            {hostConfig && <UploadLimitSettings config={hostConfig} saveConfig={saveConfig} />}
+          </div>}
+          {category === 'alerts' && <div className="settings-fields">
+            <AlertSettings />
+            <TaskSettings />
+            {hostConfig && <NotificationSettings webhook={hostConfig.webhook} saveConfig={saveConfig}
+              cooldown={notificationCooldown} setCooldown={setNotificationCooldown} />}
+          </div>}
           {category === 'system' && <div className="settings-fields">
             <DesktopModeSettings />
-            {deviceSettings.hub.platform === 'windows' && <PowerModeSettings onSaved={onPowerSlotsSaved} />}
+            {hostConfig && <HardwareSettings config={hostConfig} saveConfig={saveConfig} />}
+            {hostConfig && (deviceSettings.hub.platform === 'windows'
+              ? <PowerModeSettings onSaved={onPowerSlotsSaved}>{powerFanSettings}</PowerModeSettings>
+              : powerFanSettings())}
             <DesktopLaunchAtLogin />
             <DockSetting />
             <KeyboardControlEntry hub={deviceSettings.hub} devices={deviceSettings.devices} loading={deviceSettings.loading} />
@@ -659,7 +722,7 @@ export function AppearanceDialog({ appearance, onClose, ai, telemetry, deviceSet
           {category === 'host' && (hostConfig
             ? <SectionBoundary onBack={() => setCategory('appearance')}>
               <Suspense fallback={<p className="muted" role="status">{t('正在加载主机配置…')}</p>}>
-                <HostSetup config={hostConfig} onConfig={setHostConfig} onOpenWizard={onOpenWizard} />
+                <HostSetup config={hostConfig} save={saveConfig} onConfig={setHostConfig} onOpenWizard={onOpenWizard} />
               </Suspense>
             </SectionBoundary>
             : <p className="muted" role="status">{t('正在加载主机配置…')}</p>)}

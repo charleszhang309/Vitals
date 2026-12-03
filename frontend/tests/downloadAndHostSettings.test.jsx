@@ -146,7 +146,11 @@ it('saves a hidden power slot as null alongside the other assignments', async ()
   const silent = await screen.findByRole('combobox', { name: 'Silent' });
   expect(within(silent).getByRole('option', { name: 'Standard (current)' })).toBeTruthy();
   expect(silent.value).toBe('eco');
+  const save = screen.getByRole('button', { name: 'Save' });
+  expect(save.disabled).toBe(true);
   fireEvent.change(silent, { target: { value: '' } });
+  expect(sendJson).not.toHaveBeenCalled();
+  fireEvent.click(save);
   expect(sendJson).toHaveBeenCalledWith('PUT', '/api/control/power/slots', { ...slots, silent: null });
   await waitFor(() => expect(onSaved).toHaveBeenCalledOnce());
   expect(silent.value).toBe('');
