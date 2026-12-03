@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import logging
 import os
 from pathlib import Path
 import plistlib
@@ -21,12 +20,11 @@ from pydantic import BaseModel, Field, ValidationError, field_validator
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse
 
-from .config import (CalendarSource, HealthConfig, LhmConfig, OPENAI_HOSTS, ServePortChange, Settings,
+from .config import (CalendarSource, HealthConfig, LhmConfig, OPENAI_HOSTS, Settings,
                      WebhookConfig, load_saved_settings, update_settings_file)
 from .control import check_fancontrol_file
 
 
-logger = logging.getLogger(__name__)
 LOOPBACK = {"127.0.0.1", "::1"}
 LISTENER_HOSTS = LOOPBACK | {"0.0.0.0", "::"}
 PRIVATE = {"Cache-Control": "no-store", "Pragma": "no-cache"}
@@ -47,7 +45,7 @@ INTEGER_FIELDS = {"port": (1024, 65535), "upload_limit_mib": (1, 2048)}
 # https://fetch.spec.whatwg.org/#port-blocking
 BROWSER_BLOCKED_PORTS = {1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566,
                          6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080}
-SERVE_PORT_CONFLICT = "请先在 Tailscale 中更新或关闭现有的 Serve 规则，再更改 Vitals 端口"
+SERVE_PORT_CONFLICT = "请先关闭 Tailscale Serve，修改端口并重启 Vitals 后再重新开启。"
 SECTION_FIELDS = {
     "weather": {"city_name", "latitude", "longitude"},
     "health": {"timezone"},
@@ -383,7 +381,7 @@ def proxy_matches(handler, port):
                                     for host in ("127.0.0.1", "localhost") for slash in ("", "/")}
 
 
-def tailscale_status(candidates, port, *, port_change=False):
+def tailscale_status(candidates, port):
     result = {"installed": bool(candidates), "logged_in": False, "ip_addresses": [], "dns_name": None,
               "serve_enabled": False, "https_url": None, "blocked": False, "error": None}
     for exe in candidates:
@@ -421,60 +419,11 @@ def tailscale_status(candidates, port, *, port_change=False):
         result["serve_enabled"] = bool(root is not None and proxy_matches(root, port) and listener.get("HTTPS") and not public)
         result["blocked"] = bool(public or (root is not None and not result["serve_enabled"])
                                  or (listener and not listener.get("HTTPS")))
-        if port_change and not result["serve_enabled"]:
-            result["blocked"] |= any(config.get(key) for key in ("TCP", "Web", "AllowFunnel", "Foreground", "Services"))
         if result["serve_enabled"]:
             result["https_url"] = f"https://{dns}/"
     except (ValueError, OSError, subprocess.TimeoutExpired, AttributeError, TypeError):
         result["error"] = "已连接 Tailscale，但无法读取 Serve HTTPS 设置"
     return exe, result
-
-
-def stage_serve_port_change(document, previous, merged, running_port, *, desktop):
-    new_port = merged.port
-    if new_port == running_port:
-        document.pop("serve_port_change", None)
-        return
-    if new_port == previous.port:
-        return
-    _, current = tailscale_status(tailscale_candidates(), running_port, port_change=True)
-    if (current["blocked"] or current["error"]
-            or current["installed"] and not (current["logged_in"] and current["dns_name"])):
-        raise HTTPException(409, SERVE_PORT_CONFLICT)
-    if current["serve_enabled"]:
-        if not desktop and merged.host not in {"0.0.0.0", "127.0.0.1", "localhost"}:
-            raise HTTPException(409, "Serve 需要 IPv4 回环监听，请先更新或关闭 Serve，再更改 Vitals 端口")
-        document["serve_port_change"] = ServePortChange(
-            old_port=running_port, new_port=new_port, dns_name=current["dns_name"],
-        ).model_dump()
-    else:
-        document.pop("serve_port_change", None)
-
-
-def apply_serve_port_change(path: Path, running: Settings):
-    pending = running.serve_port_change
-    if pending is None or running.port != pending.new_port:
-        return
-
-    def update(document, previous):
-        if previous.serve_port_change != pending or previous.port != running.port:
-            return
-        exe, current = tailscale_status(tailscale_candidates(), pending.old_port)
-        if not exe or current["error"] or not (current["logged_in"] and current["dns_name"]):
-            raise OSError("Tailscale Serve status unavailable")
-        # Respect changes made outside Vitals since the port was saved.
-        if current["dns_name"] == pending.dns_name and current["serve_enabled"]:
-            result = run_tailscale(exe, "serve", "--bg", str(pending.new_port))
-            _, updated = tailscale_status((exe,), pending.new_port)
-            if result.returncode or updated["error"] or not updated["serve_enabled"]:
-                raise OSError("Tailscale Serve retarget failed")
-        document.pop("serve_port_change", None)
-
-    try:
-        update_settings_file(path, update)
-    except TAILSCALE_ERRORS as error:
-        # Keep the pending change for a later restart when the daemon is reachable.
-        logger.warning("Tailscale Serve 端口更新未完成（%s）", type(error).__name__)
 
 
 def lhm_status(platform, monitor):
@@ -500,9 +449,10 @@ def save_agent_token(path, *, overwrite):
     return write_config(path, update)
 
 
-def setup_router(path: Path, running: Settings, power, serve_lock: asyncio.Lock, *, desktop=False):
+def setup_router(path: Path, running: Settings, power):
     router = APIRouter(prefix="/api/setup", include_in_schema=False)
     config_lock = asyncio.Lock()
+    serve_lock = asyncio.Lock()
 
     def read_config():
         try:
@@ -558,17 +508,12 @@ def setup_router(path: Path, running: Settings, power, serve_lock: asyncio.Lock,
     async def patch_config(request: Request):
         values = await json_object(request)
 
-        def update(document, previous):
+        def update(document, _):
             section_patch(document, values)
-            if "port" not in values and "base_url" not in values.get("ai", {}):
-                return
-            merged = Settings.model_validate(document)
             if "base_url" in values.get("ai", {}):
-                url = merged.ai.base_url
+                url = Settings.model_validate(document).ai.base_url
                 if url.scheme != "https" or url.host not in OPENAI_HOSTS or url.port not in (None, 443) or (url.path or "").rstrip("/") != "/v1":
                     raise HTTPException(422, "OpenAI 地址须为官方 HTTPS /v1 接口")
-            if "port" in values:
-                stage_serve_port_change(document, previous, merged, running.port, desktop=desktop)
 
         def save():
             if "fancontrol_exe" not in values:
@@ -578,19 +523,27 @@ def setup_router(path: Path, running: Settings, power, serve_lock: asyncio.Lock,
                 running.fancontrol_exe = saved.fancontrol_exe
                 return saved
 
-        async with config_lock:
-            if "port" in values:
-                async with serve_lock:
-                    saved = await run_in_threadpool(save)
-            else:
+        async def save_and_apply():
+            async with config_lock:
                 saved = await run_in_threadpool(save)
-            if "lhm" in values and saved.lhm != running.lhm:
-                monitor = getattr(request.app.state, "monitor", None)
-                if monitor is not None:
-                    monitor.set_lhm(saved.lhm)
-                else:
-                    running.lhm = saved.lhm
-            return view(saved, request)
+                if "lhm" in values and saved.lhm != running.lhm:
+                    monitor = getattr(request.app.state, "monitor", None)
+                    if monitor is not None:
+                        monitor.set_lhm(saved.lhm)
+                    else:
+                        running.lhm = saved.lhm
+                return view(saved, request)
+
+        if "port" not in values:
+            return await save_and_apply()
+        section_patch({}, {"port": values["port"]})
+        async with serve_lock:
+            # Serialize the port save with Serve toggles while keeping CLI calls outside the write locks.
+            _, current = await run_in_threadpool(lambda: tailscale_status(tailscale_candidates(), running.port))
+            if current["serve_enabled"]:
+                return JSONResponse({"detail": SERVE_PORT_CONFLICT, "code": "tailscale_serve_enabled"},
+                                    status_code=409, headers=PRIVATE)
+            return await save_and_apply()
 
     @router.post("/agents/token")
     async def agent_token(request: Request):
@@ -646,16 +599,21 @@ def setup_router(path: Path, running: Settings, power, serve_lock: asyncio.Lock,
             raise HTTPException(422, "enabled 须为布尔值")
         enabled = payload["enabled"]
         async with serve_lock:
-            exe, current = await run_in_threadpool(lambda: tailscale_status(tailscale_candidates(), running.port))
+            effective_port = running.port
+            if enabled:
+                saved, invalid_port = await run_in_threadpool(read_config)
+                if invalid_port or saved.port != effective_port:
+                    raise HTTPException(409, "端口修改尚未生效，请先重启 Vitals。")
+            exe, current = await run_in_threadpool(lambda: tailscale_status(tailscale_candidates(), effective_port))
             if not (exe and current["logged_in"] and current["dns_name"]) or current["error"]:
                 raise HTTPException(409, "请启动并登录 Tailscale，在管理后台开启 MagicDNS 和 HTTPS")
             if current["blocked"]:
                 raise HTTPException(409, "HTTPS 443 根路径或 Funnel 已由其他规则占用，请先在 Tailscale 中检查")
             if current["serve_enabled"] != enabled:
-                args = ["serve", "--bg", str(running.port)] if enabled else ["serve", "--bg", "--https=443", "off"]
+                args = ("serve", "--bg", "--https=443", "--set-path=/", str(effective_port) if enabled else "off")
                 try:
                     result = await run_in_threadpool(run_tailscale, exe, *args)
-                    _, current = await run_in_threadpool(tailscale_status, (exe,), running.port)
+                    _, current = await run_in_threadpool(tailscale_status, (exe,), effective_port)
                     if result.returncode or current["serve_enabled"] != enabled or current["error"]:
                         raise OSError("Tailscale Serve did not change")
                 except (OSError, subprocess.TimeoutExpired):

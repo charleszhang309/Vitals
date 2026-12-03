@@ -29,6 +29,7 @@ OPENAI_HOSTS = {"api.openai.com", "us.api.openai.com", "eu.api.openai.com"}
 SamplingMode = Literal["smart", "realtime", "eco"]
 LAUNCHER_ID_PATTERN = r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$"
 POWER_MODE_NAME = re.compile(r"[a-z][a-z0-9_-]{0,31}")
+CONFIG_LOCK_TIMEOUT = 5.0
 _config_write_lock = Lock()
 
 
@@ -110,12 +111,6 @@ class PowerMode(ConfigModel):
         if path is not None and path.suffix.lower() != ".json":
             raise ValueError("风扇配置文件必须是 .json")
         return path
-
-
-class ServePortChange(ConfigModel):
-    old_port: int = Field(strict=True, ge=1, le=65535)
-    new_port: int = Field(strict=True, ge=1, le=65535)
-    dns_name: str
 
 
 class WeatherConfig(ConfigModel):
@@ -318,7 +313,6 @@ class Settings(ConfigModel):
     # 仅绑定 Tailscale 接口时，将 host 改为本机的 Tailscale IP。
     host: str = "0.0.0.0"
     port: int = Field(default=3993, strict=True, ge=1, le=65535)
-    serve_port_change: ServePortChange | None = None
     upload_limit_mib: int = Field(default=50, strict=True, gt=0)
     sampling_mode: SamplingMode = "smart"
     peripherals_vendor_hid: bool = Field(default=True, strict=True)
@@ -339,6 +333,14 @@ class Settings(ConfigModel):
     fancontrol_mode_sensor: bool = False
     fancontrol_exe: Path | None = None
     power_modes: dict[str, PowerMode] = Field(default_factory=default_modes)
+
+    @model_validator(mode="before")
+    @classmethod
+    def ignore_retired_serve_record(cls, document):
+        if isinstance(document, dict) and "serve_port_change" in document:
+            document = document.copy()
+            del document["serve_port_change"]
+        return document
 
     @field_validator("host")
     @classmethod
@@ -401,7 +403,9 @@ def load_saved_settings(path: Path, fallback_port: int) -> tuple[Settings, bool]
 
 
 @contextmanager
-def config_file_lock(path: Path, *, timeout: float = 5.0):
+def config_file_lock(path: Path, *, timeout: float = CONFIG_LOCK_TIMEOUT, deadline: float | None = None):
+    if deadline is None:
+        deadline = monotonic() + timeout
     # Keep the lock file in place so all writers lock the same file across replacements.
     with path.with_name(path.name + ".lock").open("a+b") as stream:
         stream.seek(0)
@@ -423,8 +427,7 @@ def config_file_lock(path: Path, *, timeout: float = 5.0):
             def release():
                 fcntl.flock(fd, fcntl.LOCK_UN)
 
-        deadline = monotonic() + timeout
-        while True:
+        while monotonic() < deadline:
             try:
                 acquire()
                 break
@@ -432,9 +435,10 @@ def config_file_lock(path: Path, *, timeout: float = 5.0):
                 if error.errno not in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
                     raise
                 remaining = deadline - monotonic()
-                if remaining <= 0:
-                    raise TimeoutError("等待配置文件写入锁超时") from None
-                sleep(min(0.05, remaining))
+                if remaining > 0:
+                    sleep(min(0.05, remaining))
+        else:
+            raise TimeoutError("等待配置文件写入锁超时")
         try:
             yield
         finally:
@@ -443,18 +447,25 @@ def config_file_lock(path: Path, *, timeout: float = 5.0):
 
 def update_settings_file(path: Path, update, *, fallback_port: int | None = None) -> Settings:
     path = path.resolve()
-    with _config_write_lock:
-        with config_file_lock(path):
+    deadline = monotonic() + CONFIG_LOCK_TIMEOUT
+    if not _config_write_lock.acquire(timeout=CONFIG_LOCK_TIMEOUT):
+        raise TimeoutError("等待配置文件写入锁超时")
+    try:
+        with config_file_lock(path, deadline=deadline):
             return _update_settings_file(path, update, fallback_port)
+    finally:
+        _config_write_lock.release()
 
 
 def _update_settings_file(path: Path, update, fallback_port: int | None) -> Settings:
     original = path.read_bytes() if path.exists() else None
     document = json.loads(original) if original is not None else {}
     previous, invalid_port = settings_with_port_fallback(document, fallback_port)
+    has_retired_serve_record = "serve_port_change" in document
+    document.pop("serve_port_change", None)
     update(document, previous)
     result = Settings.model_validate(document)
-    if not invalid_port and result == previous:
+    if not invalid_port and not has_retired_serve_record and result == previous:
         return result
     pending = None
     try:

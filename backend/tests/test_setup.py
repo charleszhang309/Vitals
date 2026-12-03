@@ -237,10 +237,12 @@ def test_tailscale_writes_only_the_vitals_https_rule(tmp_path, monkeypatch):
                     "Web": {"vitals.example.ts.net:443": {"Handlers": handlers}}, "AllowFunnel": funnel}
         else:
             commands.append(args)
-            if args == ("serve", "--bg", "3993"):
+            if args == ("serve", "--bg", "--https=443", "--set-path=/", "3993"):
                 handlers["/"] = {"Proxy": "http://127.0.0.1:3993"}
-            if args == ("serve", "--bg", "--https=443", "off"):
+            elif args == ("serve", "--bg", "--https=443", "--set-path=/", "off"):
                 del handlers["/"]
+            else:
+                pytest.fail(f"Unexpected Serve command: {args}")
             data = {}
         return SimpleNamespace(returncode=0, stdout=json.dumps(data))
 
@@ -251,12 +253,16 @@ def test_tailscale_writes_only_the_vitals_https_rule(tmp_path, monkeypatch):
     assert client.post(path, json={"enabled": True}).json()["https_url"] == "https://vitals.example.ts.net/"
     assert client.post(path, json={"enabled": False}).json()["serve_enabled"] is False
     assert handlers == {"/other": {"Proxy": "http://127.0.0.1:8000"}}
-    handlers["/"] = {"Proxy": "http://127.0.0.1:8001"}
-    assert client.post(path, json={"enabled": True}).status_code == 409
+    assert client.post(path, json={"enabled": False}).status_code == 200
+    for target in ("http://127.0.0.1:8001", "http://192.0.2.1:3993", "http://127.0.0.1:3993/other"):
+        handlers["/"] = {"Proxy": target}
+        assert client.post(path, json={"enabled": True}).status_code == 409
+        assert client.post(path, json={"enabled": False}).status_code == 409
+        assert handlers["/"] == {"Proxy": target}
     del handlers["/"]
     funnel["vitals.example.ts.net:443"] = True
     assert client.post(path, json={"enabled": True}).status_code == 409
-    assert commands == [("serve", "--bg", "3993"), ("serve", "--bg", "--https=443", "off")]
+    assert commands == [("serve", "--bg", "--https=443", "--set-path=/", target) for target in ("3993", "off")]
 
 
 def test_windows_desktop_hub_uses_its_own_audio_session(tmp_path, monkeypatch):

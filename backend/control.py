@@ -58,7 +58,7 @@ class PowerModesUpdate(ConfigModel):
     fan_profiles: dict[Literal["silent", "balanced", "performance"], str | None] = Field(default_factory=dict)
 
 
-def local_fan_path(value, suffix):
+def local_fan_path(value, suffix, *, allow_legacy_relative=False):
     if not isinstance(value, (str, Path)):
         raise ValueError(f"须指向 {suffix} 文件")
     raw = str(value).replace("\\", "/")
@@ -68,7 +68,10 @@ def local_fan_path(value, suffix):
     if path.suffix.lower() != suffix:
         raise ValueError(f"须指向 {suffix} 文件")
     if not path.is_absolute():
-        raise ValueError("须使用本机绝对路径")
+        if not allow_legacy_relative or PureWindowsPath(raw).anchor:
+            raise ValueError("须使用本机绝对路径")
+        # Anchor old config paths without following redirects before regular_fan_file checks them.
+        path = ROOT / path
     if os.name == "nt":
         parts = path.parts[1:]
         is_reserved = getattr(ntpath, "isreserved", lambda part: PureWindowsPath(part).is_reserved())
@@ -258,10 +261,11 @@ def dispatch_fan_profile(exe: Path | None, profile: Path | None) -> dict[str, st
     if exe is None or profile is None:
         return {"status": "skipped"}
     try:
-        exe = local_fan_path(exe, ".exe")
-        profile = local_fan_path(profile, ".json")
+        exe = local_fan_path(exe, ".exe", allow_legacy_relative=True)
+        profile = local_fan_path(profile, ".json", allow_legacy_relative=True)
         exe = regular_fan_file(exe)
         profile = regular_fan_file(profile)
+        # On a personal PC, we trust the owner to control writes to these local paths between validation and launch.
         # FanControl 可能会启动一个长期运行的实例，API 只等待命令派发。
         flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS if os.name == "nt" else 0
         process = subprocess.Popen(

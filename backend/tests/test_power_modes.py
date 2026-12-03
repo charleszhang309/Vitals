@@ -1,4 +1,5 @@
 import ctypes
+import json
 from pathlib import Path
 import stat
 from types import SimpleNamespace
@@ -182,7 +183,32 @@ def test_fan_dispatch_rechecks_saved_targets_are_regular_files(tmp_path, monkeyp
     popen.assert_not_called()
 
 
-def test_fan_dispatch_does_not_follow_a_reparse_point_in_a_saved_path(tmp_path, monkeypatch):
+def test_fan_dispatch_resolves_legacy_paths_from_root(tmp_path, monkeypatch):
+    root = tmp_path / "project"
+    folder = root / "fans"
+    folder.mkdir(parents=True)
+    exe, profile = folder / "FanControl.exe", folder / "quiet.json"
+    exe.touch()
+    profile.touch()
+    path = tmp_path / "saved-settings.json"
+    path.write_text(json.dumps({"fancontrol_exe": "fans/FanControl.exe", "power_modes": {
+        "quiet": {"guid": None, "fan_profile": "fans/quiet.json"},
+    }}), encoding="utf-8")
+    monkeypatch.setattr(control, "ROOT", root)
+    monkeypatch.chdir(tmp_path)
+    settings = load_settings(path)
+    popen = Mock(return_value=Mock(poll=Mock(return_value=0)))
+    monkeypatch.setattr(control.subprocess, "Popen", popen)
+
+    assert control.dispatch_fan_profile(settings.fancontrol_exe, settings.power_modes["quiet"].fan_profile) == {
+        "status": "dispatched",
+    }
+    assert popen.call_args.args == ([str(exe), "-c", str(profile)],)
+    assert popen.call_args.kwargs["cwd"] == folder
+
+
+@pytest.mark.parametrize("relative", [False, True])
+def test_fan_dispatch_does_not_follow_a_reparse_point_in_a_saved_path(tmp_path, monkeypatch, relative):
     exe = tmp_path / "FanControl.exe"
     redirected = tmp_path / "redirected"
     exe.touch()
@@ -195,16 +221,22 @@ def test_fan_dispatch_does_not_follow_a_reparse_point_in_a_saved_path(tmp_path, 
         return original_lstat(path)
 
     popen = Mock()
+    monkeypatch.setattr(control, "ROOT", tmp_path)
     monkeypatch.setattr(Path, "lstat", lstat)
     monkeypatch.setattr(control.subprocess, "Popen", popen)
-    assert control.dispatch_fan_profile(exe, redirected / "quiet.json")["status"] == "failed"
+    profile = redirected / "quiet.json"
+    if relative:
+        profile = profile.relative_to(tmp_path)
+    assert control.dispatch_fan_profile(exe, profile)["status"] == "failed"
     popen.assert_not_called()
 
 
-def test_fan_dispatch_rejects_unsafe_saved_profile_before_probing_either_path(tmp_path, monkeypatch):
+@pytest.mark.parametrize("saved", ["../quiet.json", r"folder\..\quiet.json", r"C:quiet.json", r"\quiet.json",
+                                  r"\\server\share\quiet.json", r"\\?\C:\quiet.json"])
+def test_fan_dispatch_rejects_unsafe_saved_profile_before_probing_either_path(tmp_path, monkeypatch, saved):
     probe = Mock(side_effect=AssertionError("unsafe fan path reached filesystem validation"))
     monkeypatch.setattr(control, "regular_fan_file", probe)
-    assert control.dispatch_fan_profile(tmp_path / "FanControl.exe", tmp_path / ".." / "quiet.json")["status"] == "failed"
+    assert control.dispatch_fan_profile(tmp_path / "FanControl.exe", Path(saved))["status"] == "failed"
     probe.assert_not_called()
 
 

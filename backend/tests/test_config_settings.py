@@ -1,7 +1,10 @@
 import asyncio
+import errno
 import json
+import os
 import subprocess
 import sys
+from threading import Event
 from time import monotonic, sleep
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -10,12 +13,13 @@ from fastapi.testclient import TestClient
 import httpx
 import pytest
 
-from backend import control, main, notification_test, setup_api
+from backend import config, control, main, notification_test, setup_api
 from backend.config import Settings, load_settings, update_settings_file
 from backend.monitor import Monitor, utc_now
 
 
 SETUP = "/api/setup/config"
+SERVE = "/api/setup/tailscale/serve"
 NOTIFICATIONS = "/api/setup/notifications/test"
 BARK_TEST = "/api/setup/webhook/test"
 LEGACY_TEST = "/api/control/webhook/test"
@@ -133,14 +137,18 @@ def serve_cli(monkeypatch):
 
     def run(exe, *args):
         assert exe == "tailscale"
+        assert not config._config_write_lock.locked()
         if args == ("status", "--json"):
             document = {"BackendState": "Running", "Self": {"Online": True, "DNSName": dns + "."}}
         elif args == ("serve", "status", "--json"):
             document = serve
         else:
-            assert args == ("serve", "--bg", "4242")
+            assert args[:4] == ("serve", "--bg", "--https=443", "--set-path=/")
             updates.append(args)
-            handlers["/"] = {"Proxy": "http://127.0.0.1:4242"}
+            if args[4] == "off":
+                del handlers["/"]
+            else:
+                handlers["/"] = {"Proxy": f"http://127.0.0.1:{args[4]}"}
             document = {}
         return SimpleNamespace(returncode=0, stdout=json.dumps(document))
 
@@ -149,63 +157,148 @@ def serve_cli(monkeypatch):
     return handlers, serve, updates
 
 
-def test_port_change_retargets_owned_serve_rule_only_after_restart(hub, serve_cli):
-    handlers, _, updates = serve_cli
-    client, path, running = hub()
-    response = client.patch(SETUP, json={"port": 4242})
-    assert response.status_code == 200 and response.json()["restart_required"]
-    assert response.json()["effective_port"] == 3993
-    assert "serve_port_change" not in response.json()
-    pending = load_settings(path).serve_port_change
-    assert (pending.old_port, pending.new_port) == (3993, 4242)
-    setup_api.apply_serve_port_change(path, running)
-    setup_api.apply_serve_port_change(path, load_settings(path, port_override=5050))
-    assert not updates and handlers["/"]["Proxy"].endswith(":3993")
-    restarted = load_settings(path)
-    setup_api.apply_serve_port_change(path, restarted)
-    setup_api.apply_serve_port_change(path, restarted)  # No second CLI write after completion.
-    assert updates == [("serve", "--bg", "4242")]
-    assert handlers == {"/": {"Proxy": "http://127.0.0.1:4242"}, "/other": {"Proxy": "http://127.0.0.1:8000"}}
-    assert load_settings(path).serve_port_change is None
-
-
-@pytest.mark.parametrize("conflict", ["wrong_port", "unrelated_mount", "funnel"])
-def test_foreign_serve_rule_blocks_port_change_without_saving(hub, serve_cli, conflict):
-    handlers, serve, updates = serve_cli
-    if conflict == "wrong_port":
-        handlers["/"] = {"Proxy": "http://127.0.0.1:8001"}
-    elif conflict == "unrelated_mount":
-        del handlers["/"]
-    else:
-        serve["AllowFunnel"]["vitals.example.ts.net:443"] = True
+@pytest.mark.parametrize("requested_port", [3993, 4242])
+def test_managed_serve_rejects_port_patch_without_saving(hub, serve_cli, requested_port):
+    _, _, updates = serve_cli
     client, path, _ = hub()
     before = path.read_bytes()
-    response = client.patch(SETUP, json={"port": 4242, "upload_limit_mib": 100})
+    response = client.patch(SETUP, json={"port": requested_port, "upload_limit_mib": 100})
     assert response.status_code == 409
-    assert "更新或关闭" in response.json()["detail"]
+    assert response.json() == {
+        "detail": "请先关闭 Tailscale Serve，修改端口并重启 Vitals 后再重新开启。",
+        "code": "tailscale_serve_enabled",
+    }
     assert path.read_bytes() == before and not updates
 
 
-def test_serve_port_change_requires_a_compatible_listener(hub, serve_cli):
-    client, path, _ = hub()
-    before = path.read_bytes()
-    response = client.patch(SETUP, json={"host": "::1", "port": 4242})
-    assert response.status_code == 409
-    assert "IPv4" in response.json()["detail"]
-    assert path.read_bytes() == before
-
-
-@pytest.mark.parametrize("replacement", [None, {"Proxy": "http://127.0.0.1:8001"}])
-def test_pending_serve_change_respects_manual_changes_before_restart(hub, serve_cli, replacement):
-    handlers, _, updates = serve_cli
-    client, path, _ = hub()
-    assert client.patch(SETUP, json={"port": 4242}).status_code == 200
+@pytest.mark.parametrize("foreign_rule", ["wrong_target", "unrelated_mount", "other_listener", "funnel", "tcp"])
+def test_unrelated_serve_rules_do_not_block_port_change(hub, serve_cli, foreign_rule):
+    handlers, serve, updates = serve_cli
     del handlers["/"]
-    if replacement:
-        handlers["/"] = replacement
-    setup_api.apply_serve_port_change(path, load_settings(path))
-    assert not updates and handlers.get("/") == replacement
-    assert load_settings(path).serve_port_change is None
+    if foreign_rule == "wrong_target":
+        handlers["/"] = {"Proxy": "http://127.0.0.1:8001"}
+    elif foreign_rule == "other_listener":
+        serve["TCP"]["8443"] = {"HTTPS": True}
+        serve["Web"]["vitals.example.ts.net:8443"] = {"Handlers": {"/": {"Proxy": "http://127.0.0.1:3993"}}}
+    elif foreign_rule == "funnel":
+        serve["AllowFunnel"]["vitals.example.ts.net:443"] = True
+    elif foreign_rule == "tcp":
+        serve["Web"].clear()
+        serve["TCP"]["443"] = {"TCPForward": "127.0.0.1:8001"}
+    client, path, _ = hub()
+    response = client.patch(SETUP, json={"port": 4242, "upload_limit_mib": 100})
+    assert response.status_code == 200
+    assert response.json()["effective_port"] == 3993
+    assert json.loads(path.read_bytes()) == {"port": 4242, "upload_limit_mib": 100}
+    assert not updates
+
+
+def test_serve_can_be_reenabled_after_the_listener_restarts(hub, serve_cli):
+    handlers, _, updates = serve_cli
+    client, _, _ = hub({"port": 4242}, running=Settings(port=3993))
+    # Disable must still identify the mount using the effective port when a port edit is pending.
+    assert client.post(SERVE, json={"enabled": False}).status_code == 200
+    assert client.patch(SETUP, json={"port": 5050}).status_code == 200
+    pending = client.post(SERVE, json={"enabled": True})
+    assert pending.status_code == 409
+    assert pending.json()["detail"] == "端口修改尚未生效，请先重启 Vitals。"
+    assert "/" not in handlers
+
+    restarted, _, _ = hub({"port": 5050})
+    assert restarted.post(SERVE, json={"enabled": True}).json()["serve_enabled"] is True
+    assert updates == [("serve", "--bg", "--https=443", "--set-path=/", target) for target in ("off", "5050")]
+    assert handlers["/"]["Proxy"] == "http://127.0.0.1:5050"
+
+
+def test_obsolete_serve_record_loads_and_is_removed_on_the_next_save(hub, serve_cli):
+    handlers, _, updates = serve_cli
+    client, path, _ = hub({"port": 4242, "serve_port_change": {
+        "old_port": 3993, "new_port": 4242, "dns_name": "vitals.example.ts.net",
+    }})
+    assert client.get(SETUP).json()["effective_port"] == 4242
+    assert client.patch(SETUP, json={"upload_limit_mib": 100}).status_code == 200
+    assert json.loads(path.read_bytes()) == {"port": 4242, "upload_limit_mib": 100}
+    assert not updates and handlers["/"]["Proxy"] == "http://127.0.0.1:3993"
+
+
+def test_slow_serve_status_does_not_block_an_unrelated_config_write(hub, monkeypatch):
+    client, path, _ = hub()
+    started = Event()
+    finish = Event()
+
+    def slow_status(*_):
+        assert not config._config_write_lock.locked()
+        started.set()
+        assert finish.wait(5)
+        return None, {"serve_enabled": False}
+
+    monkeypatch.setattr(setup_api, "tailscale_status", slow_status)
+
+    async def patch_concurrently():
+        transport = httpx.ASGITransport(app=client.app, client=("127.0.0.1", 50000))
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:3993") as session:
+            port_patch = asyncio.create_task(session.patch(SETUP, json={"port": 4242}))
+            try:
+                assert await asyncio.to_thread(started.wait, 5)
+                other_patch = await asyncio.wait_for(session.patch(SETUP, json={"upload_limit_mib": 100}), 2)
+                assert other_patch.status_code == 200
+                assert not port_patch.done()
+            finally:
+                finish.set()
+            assert (await port_patch).status_code == 200
+
+    asyncio.run(patch_concurrently())
+    assert json.loads(path.read_bytes()) == {"port": 4242, "upload_limit_mib": 100}
+
+
+def test_thread_wait_counts_toward_the_file_lock_deadline(tmp_path, monkeypatch):
+    path = tmp_path / "hub-settings.json"
+    now = 10.0
+
+    def advance(seconds):
+        nonlocal now
+        now += seconds
+
+    def acquire_thread(*, timeout):
+        assert timeout == 5
+        advance(4.75)
+        return True
+
+    thread_lock = Mock()
+    thread_lock.acquire.side_effect = acquire_thread
+    monkeypatch.setattr(config, "_config_write_lock", thread_lock)
+    monkeypatch.setattr(config, "monotonic", lambda: now)
+    monkeypatch.setattr(config, "sleep", advance)
+    contention = Mock(side_effect=BlockingIOError(errno.EAGAIN, "busy"))
+    if os.name == "nt":
+        import msvcrt
+
+        monkeypatch.setattr(msvcrt, "locking", contention)
+    else:
+        import fcntl
+
+        monkeypatch.setattr(fcntl, "flock", contention)
+
+    update = Mock()
+    with pytest.raises(TimeoutError):
+        update_settings_file(path, update)
+    assert now == 15.0
+    contention.assert_called()
+    update.assert_not_called()
+    thread_lock.release.assert_called_once_with()
+
+
+def test_thread_lock_timeout_does_not_attempt_the_file_lock(tmp_path, monkeypatch):
+    thread_lock = Mock()
+    thread_lock.acquire.return_value = False
+    file_lock = Mock()
+    monkeypatch.setattr(config, "_config_write_lock", thread_lock)
+    monkeypatch.setattr(config, "config_file_lock", file_lock)
+    with pytest.raises(TimeoutError):
+        update_settings_file(tmp_path / "hub-settings.json", Mock())
+    thread_lock.acquire.assert_called_once_with(timeout=5)
+    thread_lock.release.assert_not_called()
+    file_lock.assert_not_called()
 
 
 def test_config_writers_serialize_across_processes_and_preserve_both_updates(tmp_path):
@@ -528,7 +621,7 @@ def test_legacy_notification_uses_running_destination_and_limits_both_setup_rout
 
 @pytest.mark.parametrize("unsafe", [
     r"\\server\share\file", "//server/share/file", r"\\.\C:\folder\file",
-    r"\\?\C:\folder\file", "subdir/../file", r"subdir\..\file",
+    r"\\?\C:\folder\file", "subdir/../file", r"subdir\..\file", "subdir/file",
 ])
 def test_fancontrol_settings_reject_unsafe_paths_before_checking_files(hub, monkeypatch, unsafe):
     client, path, _ = hub()

@@ -52,7 +52,7 @@ from .notification_test import NotificationTest
 from .rates import RatePins, Rates, rates_router
 from .rate_history import RateHistory
 from .scratchpad import Scratchpad, scratchpad_router
-from .setup_api import (TAILSCALE_ERRORS, apply_serve_port_change, direct_setup_request, setup_router,
+from .setup_api import (TAILSCALE_ERRORS, direct_setup_request, setup_router,
                         tailscale_candidates, tailscale_json)
 from .screenshot import screenshot_router
 from .updates import updates_router
@@ -321,12 +321,6 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
             plugin_manager.initialize()
             agents.restore_profiles()
 
-    serve_lock = asyncio.Lock()
-
-    async def update_serve_port():
-        async with serve_lock:
-            await asyncio.to_thread(apply_serve_port_change, config_path, settings)
-
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         with backups.session(), media_session():
@@ -348,8 +342,6 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
                     asyncio.create_task(periodic("Agent 快照保存", PROFILE_INTERVAL, agents.flush_profiles), name="agent-profiles"),
                     asyncio.create_task(rate_history.sample(external_client, rate_pins), name="rate-snapshots"),
                 ]
-                if config_path is not None and settings.serve_port_change and getattr(app.state, "serve_loopback_bound", False):
-                    workers.append(asyncio.create_task(update_serve_port(), name="serve-port-change"))
                 if health.export_dir is not None:
                     workers.append(asyncio.create_task(periodic("本地健康导入", 120, health.scan), name="health-import"))
                 if calendar.sources:
@@ -388,7 +380,7 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
     app.state.notification_test = NotificationTest()
     app.add_middleware(PrivateNetwork)
     if config_path is not None:
-        app.include_router(setup_router(config_path, settings, power, serve_lock, desktop=interactive_media))
+        app.include_router(setup_router(config_path, settings, power))
     app.include_router(control_router(power))
     app.include_router(launchers_router(config_path, settings.launchers, identity["platform"]))
     app.include_router(screenshot_router(agents, agent_auth, identity["platform"]))
@@ -558,10 +550,6 @@ def main():
             raise SystemExit(1) from None
         app = create_app(settings, data_dir=args.data_dir.resolve(), config_path=args.config.resolve(),
                          interactive_media=args.desktop_stdio)
-        app.state.serve_loopback_bound = any(
-            listener.family == socket.AF_INET and listener.getsockname()[0] in {"127.0.0.1", "0.0.0.0"}
-            for listener in listeners
-        )
         config = uvicorn.Config(
             app, host=settings.host, port=settings.port,
             workers=1, proxy_headers=False, ws_max_size=16 * 1024, ws_ping_interval=20, ws_ping_timeout=20,
