@@ -80,17 +80,26 @@ fn tray_owned_hub_lifecycle() {
         .join(uuid::Uuid::new_v4().to_string());
     fs::create_dir_all(&home).unwrap();
     let config = home.join("config.json");
-    let valid_config = br#"{"host":"127.0.0.1"}"#;
-    fs::write(&config, valid_config).unwrap();
     let socket = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = socket.local_addr().unwrap().port();
+    let second_socket = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let second_port = second_socket.local_addr().unwrap().port();
     drop(socket);
+    let save_port = |port| {
+        fs::write(
+            &config,
+            serde_json::json!({"host": "127.0.0.1", "port": port}).to_string(),
+        )
+        .unwrap();
+    };
+    save_port(port);
 
     let hub = Hub {
         home: home.clone(),
         sidecar,
         dev_project: None,
-        port,
+        address: hub_address(&[], None),
+        port_override: None,
         child: None,
         starting: None,
         job: Some(HubJob::new().unwrap()),
@@ -98,15 +107,16 @@ fn tray_owned_hub_lifecycle() {
     let (send, receive) = std::sync::mpsc::channel();
     let (report, statuses) = std::sync::mpsc::channel();
     let worker = std::thread::spawn(move || {
-        Supervisor::new(hub, Role::Hub, PathBuf::new()).run(receive, |_, status| {
-            let _ = report.send(status);
+        Supervisor::new(hub, Role::Hub, PathBuf::new()).run(receive, |_, status, url| {
+            let _ = report.send((status, url.clone()));
         })
     });
     let wait = |expected: Status| {
-        let actual = statuses.recv_timeout(Duration::from_secs(35)).unwrap();
+        let (actual, url) = statuses.recv_timeout(Duration::from_secs(35)).unwrap();
         assert_eq!(actual, expected);
+        url
     };
-    let probe = || {
+    let probe = |port| {
         let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(4)))
@@ -125,22 +135,25 @@ fn tray_owned_hub_lifecycle() {
             .to_owned()
     };
     wait(Status::Starting);
-    wait(Status::Running);
-    let first = probe();
+    assert_eq!(wait(Status::Running).port(), Some(port));
+    let first = probe(port);
+    save_port(second_port);
+    drop(second_socket);
     send.send(Operation::Restart).unwrap();
     wait(Status::Starting);
-    wait(Status::Running);
-    assert_ne!(probe(), first);
+    assert_eq!(wait(Status::Running).port(), Some(second_port));
+    assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err());
+    assert_ne!(probe(second_port), first);
     send.send(Operation::Stop).unwrap();
     wait(Status::Stopped);
-    assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err());
+    assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, second_port)).is_err());
     fs::write(&config, b"{invalid").unwrap();
     for _ in 0..2 {
         send.send(Operation::Start).unwrap();
         wait(Status::Starting);
         wait(Status::Failed);
     }
-    fs::write(&config, valid_config).unwrap();
+    save_port(second_port);
     send.send(Operation::Start).unwrap();
     wait(Status::Starting);
     wait(Status::Running);
@@ -148,18 +161,18 @@ fn tray_owned_hub_lifecycle() {
     send.send(Operation::Configure(remote)).unwrap();
     wait(Status::Starting);
     wait(Status::Running);
-    assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err());
+    assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, second_port)).is_err());
     send.send(Operation::Restart).unwrap();
     wait(Status::Starting);
     wait(Status::Running);
-    assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err());
+    assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, second_port)).is_err());
     send.send(Operation::Configure(Role::Hub)).unwrap();
     wait(Status::Starting);
     wait(Status::Running);
-    probe();
+    probe(second_port);
     send.send(Operation::Quit).unwrap();
     worker.join().unwrap();
-    assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err());
+    assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, second_port)).is_err());
 }
 
 #[test]
@@ -170,7 +183,8 @@ fn remote_start_never_creates_hub_home() {
         home: home.clone(),
         sidecar: directory.path().join("missing.exe"),
         dev_project: None,
-        port: 3993,
+        address: hub_address(&[], None),
+        port_override: None,
         child: None,
         starting: None,
         job: None,
@@ -181,7 +195,7 @@ fn remote_start_never_creates_hub_home() {
     let mut running = false;
     Supervisor::new(hub, remote.clone(), directory.path().to_owned()).run(
         receive,
-        |role, status| {
+        |role, status, _| {
             assert!(role == &remote);
             running |= status == Status::Running;
         },

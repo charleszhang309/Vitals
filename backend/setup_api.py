@@ -10,6 +10,7 @@ import secrets
 import shutil
 import subprocess
 import sys
+from time import monotonic
 from typing import Literal
 from urllib.parse import quote, urlsplit
 
@@ -20,11 +21,13 @@ from pydantic import BaseModel, Field, ValidationError, field_validator
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse
 
-from .config import CalendarSource, HealthConfig, OPENAI_HOSTS, Settings, load_settings, update_settings_file
+from .config import CalendarSource, HealthConfig, LhmConfig, OPENAI_HOSTS, Settings, WebhookConfig, load_settings, update_settings_file
+from .control import check_fancontrol_file
 from .monitor import Rules, send_webhook, utc_now
 
 
 LOOPBACK = {"127.0.0.1", "::1"}
+LISTENER_HOSTS = LOOPBACK | {"0.0.0.0", "::"}
 PRIVATE = {"Cache-Control": "no-store", "Pragma": "no-cache"}
 GEOCODING_URL = "https://geocoding-api.open-meteo.com/v1/search"
 MACOS_TAILSCALE_IDS = ("io.tailscale.ipn.macos", "io.tailscale.ipn.macsys")
@@ -38,13 +41,15 @@ CALENDAR_SECRETS = {
 }
 CALENDAR_FIELDS = {"id", "name", "type", "color", "writable", "calendar_id", "tenant"}
 AI_USAGE_KEYS = ("deepseek_api_key", "openai_admin_key", "anthropic_admin_key")
+INTEGER_FIELDS = {"port": (1024, 65535), "upload_limit_mib": (1, 2048)}
 SECTION_FIELDS = {
     "weather": {"city_name", "latitude", "longitude"},
     "health": {"timezone"},
     "ai": {"model", "base_url", "api_key"},
     "ai_usage": set(AI_USAGE_KEYS),
-    "webhook": {"kind", "device_key", "daily_briefing_time"},
+    "webhook": {"kind", "device_key", "daily_briefing_time", "bark_url_template", "json_url", "timeout_seconds"},
     "calendar": {"sources"},
+    "lhm": {"url", "timeout_seconds", "fan_mapping"},
 }
 
 
@@ -100,16 +105,29 @@ async def city_matches(client, query, language="zh"):
     return locations
 
 
-def config_view(settings: Settings, running: Settings):
+def config_view(settings: Settings, running: Settings, monitor=None):
+    webhook = settings.webhook
+    latest = getattr(monitor, "latest", None) or {}
     return {
+        "host": settings.host,
+        "port": settings.port,
+        "effective_port": running.port,
+        "upload_limit_mib": settings.upload_limit_mib,
+        "lhm": settings.lhm.model_dump(mode="json"),
+        "lhm_fan_sensor_ids": list(dict.fromkeys(fan["id"] for fan in latest.get("fans", []))),
+        "fancontrol_exe": str(settings.fancontrol_exe) if settings.fancontrol_exe is not None else None,
+        "fancontrol_mode_sensor": settings.fancontrol_mode_sensor,
+        "power_modes": {name: mode.model_dump(mode="json") for name, mode in settings.power_modes.items()},
         "launchers": [launcher.model_dump() for launcher in settings.launchers],
         "weather": settings.weather.model_dump(),
         "health": {"timezone": settings.health.timezone},
         "ai": {"model": settings.ai.model, "base_url": str(settings.ai.base_url),
                "has_api_key": bool(settings.ai.api_key)},
         "ai_usage": {f"has_{name}": bool(getattr(settings.ai_usage, name)) for name in AI_USAGE_KEYS},
-        "webhook": {"kind": settings.webhook.kind, "daily_briefing_time": settings.webhook.daily_briefing_time,
-                    "has_key": bool(settings.webhook.bark_url_template)},
+        "webhook": {"kind": webhook.kind, "daily_briefing_time": webhook.daily_briefing_time,
+                    "has_key": bool(webhook.bark_url_template), "timeout_seconds": webhook.timeout_seconds,
+                    "json_url_configured": webhook.json_url is not None,
+                    "json_url_host": webhook.json_url.host if webhook.json_url else None},
         "calendar": {"sources": [
             {**source.model_dump(include=CALENDAR_FIELDS), "writable": source.can_write,
              **{f"has_{key}": bool(getattr(source, key)) for key in CALENDAR_SECRETS[source.type]}}
@@ -117,20 +135,26 @@ def config_view(settings: Settings, running: Settings):
         ]},
         "agents": {"has_token": bool(settings.agents.token)},
         "restart_required": any(getattr(settings, section) != getattr(running, section)
-                                for section in ("weather", "health", "webhook", "calendar", "agents", "ai_usage")) or any(
+                                for section in ("host", "port", "upload_limit_mib", "fancontrol_mode_sensor",
+                                                "weather", "health", "webhook", "calendar", "agents", "ai_usage")) or any(
             getattr(settings.ai, key) != getattr(running.ai, key) for key in ("api_key", "model", "base_url")
         ),
     }
 
 
-async def json_object(request):
-    if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
+async def json_object(request, *, allow_empty=False):
+    is_json = request.headers.get("content-type", "").split(";", 1)[0].strip().lower() == "application/json"
+    if not is_json and not allow_empty:
         raise HTTPException(415, "请使用 application/json")
     data = bytearray()
     async for chunk in request.stream():
         if len(data) + len(chunk) > 128 * 1024:
             raise HTTPException(413, "配置请求过大")
         data.extend(chunk)
+    if not data and allow_empty:
+        return {}
+    if not is_json:
+        raise HTTPException(415, "请使用 application/json")
     try:
         value = json.loads(data)
         if isinstance(value, dict):
@@ -142,6 +166,26 @@ async def json_object(request):
 
 def section_patch(document, patch):
     for section, values in patch.items():
+        if section in INTEGER_FIELDS:
+            minimum, maximum = INTEGER_FIELDS[section]
+            if type(values) is not int or not minimum <= values <= maximum:
+                raise HTTPException(422, f"{section} 须为 {minimum} 至 {maximum} 的整数")
+            document[section] = values
+            continue
+        if section == "host":
+            if not isinstance(values, str) or values not in LISTENER_HOSTS:
+                raise HTTPException(422, "host 须为 0.0.0.0、127.0.0.1、:: 或 ::1")
+            document[section] = values
+            continue
+        if section == "fancontrol_mode_sensor":
+            if type(values) is not bool:
+                raise HTTPException(422, "fancontrol_mode_sensor 须为布尔值")
+            document[section] = values
+            continue
+        if section == "fancontrol_exe":
+            check_fancontrol_file(values, ".exe", section, absolute=True)
+            document[section] = values
+            continue
         if section == "launchers" and isinstance(values, list):
             document["launchers"] = values
             continue
@@ -167,12 +211,47 @@ def section_patch(document, patch):
                     current[name] = key.strip()
             continue
         if section == "webhook":
-            device_key = updates.pop("device_key", None)
-            if device_key is not None and not isinstance(device_key, str):
-                raise HTTPException(422, "Bark Device Key 无效")
-            if device_key and device_key.strip():
-                current["bark_url_template"] = f"https://api.day.app/{quote(device_key.strip(), safe='')}/{{title}}/{{body}}"
+            webhook_patch(updates)
+        if section == "lhm":
+            lhm_patch(updates)
         current.update(updates)
+
+
+class LhmPatch(LhmConfig):
+    timeout_seconds: float = Field(default=1.0, strict=True, ge=0.1, le=1.5)
+    fan_mapping: dict[str, Literal["cpu", "gpu", "chassis", "pump"]] = Field(default_factory=dict, max_length=64)
+
+
+def lhm_patch(updates):
+    try:
+        LhmPatch.model_validate(updates)
+    except ValidationError as error:
+        field = error.errors(include_input=False)[0]["loc"][0]
+        message = {"url": "lhm.url 须为 HTTP 或 HTTPS 地址",
+                   "timeout_seconds": "lhm.timeout_seconds 须为 0.1 至 1.5 秒",
+                   "fan_mapping": "lhm.fan_mapping 最多 64 个传感器，类别须为 cpu、gpu、chassis 或 pump"}[field]
+        raise HTTPException(422, message) from None
+    if any(not sensor.strip() for sensor in updates.get("fan_mapping", {})):
+        raise HTTPException(422, "lhm.fan_mapping 的传感器 ID 不能为空")
+
+
+def webhook_patch(updates):
+    device_key = updates.pop("device_key", None)
+    if device_key is not None and not isinstance(device_key, str):
+        raise HTTPException(422, "Bark Device Key 无效")
+    if device_key and device_key.strip():
+        if "bark_url_template" in updates:
+            raise HTTPException(422, "请只填写 Bark Device Key 或自定义模板中的一项")
+        updates["bark_url_template"] = f"https://api.day.app/{quote(device_key.strip(), safe='')}/{{title}}/{{body}}"
+    if updates.get("bark_url_template") is not None:
+        try:
+            WebhookConfig(kind="bark", bark_url_template=updates["bark_url_template"])
+        except ValidationError:
+            raise HTTPException(422, "Bark 模板须使用 HTTP 或 HTTPS，并包含 {title} 和 {body}") from None
+    if "timeout_seconds" in updates:
+        timeout = updates["timeout_seconds"]
+        if type(timeout) not in (int, float) or not 1 <= timeout <= 30:
+            raise HTTPException(422, "webhook.timeout_seconds 须为 1 至 30 秒")
 
 
 def calendar_patch(existing, sources):
@@ -218,7 +297,7 @@ def write_config(path, update):
     except ValidationError as error:
         # Avoid returning the submitted values or user-defined dictionary keys.
         section = error.errors(include_input=False)[0]["loc"]
-        label = {"weather": "天气", "health": "时区", "ai": "AI", "webhook": "Bark", "calendar": "日历",
+        label = {"weather": "天气", "health": "时区", "ai": "AI", "webhook": "通知", "calendar": "日历",
                  "launchers": "快捷启动"}.get(
             section[0] if section else None, "主机")
         raise HTTPException(422, f"{label}配置无效，请检查必填项和格式") from None
@@ -363,9 +442,11 @@ def save_agent_token(path, *, overwrite):
     return write_config(path, update)
 
 
-def setup_router(path: Path, running: Settings):
+def setup_router(path: Path, running: Settings, power):
     router = APIRouter(prefix="/api/setup", include_in_schema=False)
     serve_lock = asyncio.Lock()
+    config_lock = asyncio.Lock()
+    next_notification_test = float("-inf")
 
     def read_config():
         try:
@@ -373,8 +454,8 @@ def setup_router(path: Path, running: Settings):
         except (ValueError, OSError):
             raise HTTPException(409, "无法读取主机配置文件") from None
 
-    def view(settings):
-        return JSONResponse(config_view(settings, running), headers=PRIVATE)
+    def view(settings, request):
+        return JSONResponse(config_view(settings, running, getattr(request.app.state, "monitor", None)), headers=PRIVATE)
 
     @router.get("/status")
     def status():
@@ -404,8 +485,8 @@ def setup_router(path: Path, running: Settings):
                              "restart_required": settings.agents != running.agents}, headers=PRIVATE)
 
     @router.get("/config")
-    def get_config():
-        return view(read_config())
+    def get_config(request: Request):
+        return view(read_config(), request)
 
     @router.get("/geocode")
     async def geocode(request: Request, q: str = Query(max_length=100),
@@ -426,7 +507,23 @@ def setup_router(path: Path, running: Settings):
                 if url.scheme != "https" or url.host not in OPENAI_HOSTS or url.port not in (None, 443) or (url.path or "").rstrip("/") != "/v1":
                     raise HTTPException(422, "OpenAI 地址须为官方 HTTPS /v1 接口")
 
-        return view(await run_in_threadpool(write_config, path, update))
+        def save():
+            if "fancontrol_exe" not in values:
+                return write_config(path, update)
+            with power.lock:
+                saved = write_config(path, update)
+                running.fancontrol_exe = saved.fancontrol_exe
+                return saved
+
+        async with config_lock:
+            saved = await run_in_threadpool(save)
+            if "lhm" in values and saved.lhm != running.lhm:
+                monitor = getattr(request.app.state, "monitor", None)
+                if monitor is not None:
+                    monitor.set_lhm(saved.lhm)
+                else:
+                    running.lhm = saved.lhm
+            return view(saved, request)
 
     @router.post("/agents/token")
     async def agent_token(request: Request):
@@ -444,15 +541,42 @@ def setup_router(path: Path, running: Settings):
     @router.post("/webhook/test")
     async def test_bark(request: Request):
         await json_object(request)
+        result = await test_notification(request, bark_only=True)
+        if not result["ok"]:
+            status = 429 if result["code"] == "rate_limited" else 502
+            raise HTTPException(status, "Bark 未接受推送，请检查 Device Key 或连接")
+        return JSONResponse({"sent": True}, headers=PRIVATE)
+
+    @router.post("/notifications/test")
+    async def test_saved_notifications(request: Request):
+        if await json_object(request, allow_empty=True):
+            raise HTTPException(422, "通知测试请求须为空对象")
+        result = await test_notification(request)
+        status = {"disabled": 409, "rate_limited": 429, "timeout": 502, "delivery_failed": 502}.get(result["code"], 200)
+        headers = {**PRIVATE, "Retry-After": "10"} if status == 429 else PRIVATE
+        return JSONResponse(result, status_code=status, headers=headers)
+
+    async def test_notification(request, *, bark_only=False):
+        nonlocal next_notification_test
+        if monotonic() < next_notification_test:
+            return {"ok": False, "code": "rate_limited"}
         config = (await run_in_threadpool(read_config)).webhook
-        if config.kind != "bark":
+        if bark_only and config.kind != "bark":
             raise HTTPException(409, "请先保存并启用 Bark")
+        if config.kind == "disabled":
+            return {"ok": False, "code": "disabled"}
+        now = monotonic()
+        if now < next_notification_test:
+            return {"ok": False, "code": "rate_limited"}
+        next_notification_test = now + 10
         event = Rules.event("test", "Vitals 推送测试", "收到这条消息，说明 Vitals 通知已接通。", utc_now())
         try:
             await asyncio.wait_for(send_webhook(request.app.state.external_client, config, event), config.timeout_seconds)
+        except (TimeoutError, httpx.TimeoutException):
+            return {"ok": False, "code": "timeout"}
         except Exception:
-            raise HTTPException(502, "Bark 未接受推送，请检查 Device Key 或连接") from None
-        return JSONResponse({"sent": True}, headers=PRIVATE)
+            return {"ok": False, "code": "delivery_failed"}
+        return {"ok": True, "code": None}
 
     @router.get("/tailscale")
     def get_tailscale():

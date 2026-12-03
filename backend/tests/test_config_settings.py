@@ -1,0 +1,389 @@
+import asyncio
+import json
+from unittest.mock import Mock
+
+from fastapi.testclient import TestClient
+import httpx
+import pytest
+
+from backend import control, main, setup_api
+from backend.config import Settings, load_settings
+from backend.monitor import Monitor, utc_now
+
+
+SETUP = "/api/setup/config"
+NOTIFICATIONS = "/api/setup/notifications/test"
+TASK = "/api/alerts/task"
+RATES = "/api/rates/settings"
+MODES = "/api/control/power/modes"
+SLOTS = "/api/control/power/slots"
+BALANCED = "381b4222-f694-41f0-9685-ff5bb260df2e"
+CUSTOM = "e32f284b-858e-4df8-8efb-e93f3af90b42"
+
+
+@pytest.fixture
+def hub(tmp_path):
+    def create(config=None, *, running=None, peer="127.0.0.1"):
+        path = tmp_path / "hub-settings.json"
+        path.write_text(json.dumps(config or {}), encoding="utf-8")
+        running = running if running is not None else load_settings(path)
+        app = main.create_app(running, data_dir=tmp_path / "state", config_path=path)
+        return TestClient(app, base_url=f"http://{peer}:3993", client=(peer, 50000)), path, running
+
+    return create
+
+
+@pytest.mark.parametrize(("peer", "headers"), [
+    ("100.80.1.2", {"host": "127.0.0.1:3993"}),
+    ("192.0.2.4", {"host": "127.0.0.1:3993"}),
+    ("127.0.0.1", {"x-forwarded-for": "100.80.1.2"}),
+    ("127.0.0.1", {"tailscale-user-login": "test@example.test"}),
+])
+def test_new_host_settings_require_the_existing_direct_loopback_boundary(hub, peer, headers):
+    client, path, _ = hub(peer=peer)
+    original = path.read_bytes()
+    response = client.get(SETUP, headers=headers)
+    assert response.status_code == 403
+    assert response.json() == {"detail": "主机配置仅允许本机直连访问"}
+    for method, endpoint in [("PATCH", SETUP), ("POST", NOTIFICATIONS), ("PUT", MODES), ("PUT", SLOTS)]:
+        assert client.request(method, endpoint, json={}, headers=headers).status_code == 403
+    assert path.read_bytes() == original
+
+
+def test_network_restart_reports_the_cli_port_and_preserves_hand_edit_ranges(hub):
+    client, path, _ = hub({"host": "localhost", "port": 80, "upload_limit_mib": 5000},
+                          running=Settings(host="localhost", port=4242, upload_limit_mib=5000))
+    view = client.get(SETUP).json()
+    assert (view["host"], view["port"], view["effective_port"], view["upload_limit_mib"]) == ("localhost", 80, 4242, 5000)
+    assert view["restart_required"] is True
+    assert client.patch(SETUP, json={"port": 4242}).json()["restart_required"] is False
+    lowest = client.patch(SETUP, json={"port": 1024, "upload_limit_mib": 1}).json()
+    assert lowest["port"] == 1024 and lowest["upload_limit_mib"] == 1
+    for host in ("0.0.0.0", "127.0.0.1", "::", "::1"):
+        response = client.patch(SETUP, json={"host": host, "upload_limit_mib": 2048, "port": 65535})
+        assert response.status_code == 200
+        saved = response.json()
+        assert (saved["host"], saved["port"], saved["effective_port"], saved["upload_limit_mib"]) == (host, 65535, 4242, 2048)
+        assert saved["restart_required"] is True
+        assert load_settings(path).host == host
+
+
+def test_desktop_cli_port_override_can_boot_with_an_invalid_saved_port(tmp_path):
+    path = tmp_path / "hub-settings.json"
+    path.write_text('{"port":"wrong","host":"::1"}', encoding="utf-8")
+    original = path.read_bytes()
+    with pytest.raises(ValueError):
+        load_settings(path)
+    assert load_settings(path, port_override=3993).port == 3993
+    assert load_settings(path, port_override=5050).host == "::1"
+    assert path.read_bytes() == original
+    path.write_text('{"port":3993,"upload_limit_mib":0}', encoding="utf-8")
+    with pytest.raises(ValueError):
+        load_settings(path, port_override=3993)
+
+
+@pytest.mark.parametrize("invalid", [
+    {"host": "localhost"}, {"host": "100.80.1.2"}, {"host": ["127.0.0.1"]},
+    {"port": 1023}, {"port": 65536}, {"port": "4242"}, {"port": 4242.0}, {"port": True},
+    {"upload_limit_mib": 0}, {"upload_limit_mib": 2049}, {"upload_limit_mib": True},
+    {"lhm": {"url": "file:///tmp/sensors.json"}}, {"lhm": {"url": None}},
+    {"lhm": {"timeout_seconds": 0.09}}, {"lhm": {"timeout_seconds": 1.51}}, {"lhm": {"timeout_seconds": True}},
+    {"lhm": {"fan_mapping": {"fan": "unknown"}}}, {"lhm": {"fan_mapping": {" ": "cpu"}}},
+    {"lhm": {"fan_mapping": {str(index): "cpu" for index in range(65)}}}, {"lhm": {"unknown": 1}},
+    {"fancontrol_exe": "relative.exe"}, {"fancontrol_exe": "wrong.txt"}, {"fancontrol_exe": True},
+    {"fancontrol_mode_sensor": "true"}, {"fancontrol_mode_sensor": 1},
+    {"webhook": {"kind": "email"}}, {"webhook": {"kind": "json"}}, {"webhook": {"kind": "bark"}},
+    {"webhook": {"json_url": "ftp://example.test"}}, {"webhook": {"timeout_seconds": 0.9}},
+    {"webhook": {"timeout_seconds": 31}}, {"webhook": {"timeout_seconds": True}},
+    {"webhook": {"bark_url_template": "https://example.test/key/{title}"}},
+    {"webhook": {"bark_url_template": "https://example.test/key/{title}/{body!r}"}},
+    {"webhook": {"bark_url_template": "ftp://example.test/key/{title}/{body}"}},
+    {"webhook": {"bark_url_template": "https://example.test/key/{title}/{body}/{other}"}},
+    {"webhook": {"device_key": "test", "bark_url_template": None}},
+    {"deck": {}}, {"power_modes": {}},
+])
+def test_setup_does_not_write_any_fields_when_validation_fails(hub, invalid):
+    client, path, running = hub()
+    original = path.read_bytes()
+    response = client.patch(SETUP, json={"upload_limit_mib": 100, **invalid})
+    assert response.status_code == 422
+    assert "example.test/key" not in response.text
+    assert path.read_bytes() == original
+    assert running.lhm == Settings().lhm
+
+
+def test_lhm_settings_apply_on_the_next_poll_and_report_sensor_ids(hub):
+    client, path, running = hub()
+    monitor = client.app.state.monitor = Monitor(running, {"platform": "windows"})
+    assert client.get(SETUP).json()["lhm_fan_sensor_ids"] == []
+    monitor.lhm_retry_at = float("inf")
+    sensor = "/gpu-nvidia/0/fan/0"
+    response = client.patch(SETUP, json={"lhm": {"timeout_seconds": 0.1, "fan_mapping": {sensor.upper(): "pump"}}})
+    assert response.status_code == 200
+    assert response.json()["restart_required"] is False
+    assert monitor.lhm_retry_at == float("inf")
+    response = client.patch(SETUP, json={"lhm": {"url": "https://sensors.example.test/data.json"}})
+    assert response.status_code == 200
+    assert response.json()["restart_required"] is False
+    assert monitor.lhm_retry_at is None
+    assert load_settings(path).lhm == running.lhm == monitor.settings.lhm
+
+    def sensors(request):
+        assert str(request.url) == "https://sensors.example.test/data.json"
+        return httpx.Response(200, json={"Children": [{"SensorId": sensor, "Text": "Fan 1", "Value": "1000 RPM"}]})
+
+    async def sample():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(sensors)) as lhm:
+            return await monitor.read_lhm(lhm)
+
+    monitor.latest = asyncio.run(sample())
+    assert monitor.latest["fans"][0]["group"] == "pump"
+    assert client.get(SETUP).json()["lhm_fan_sensor_ids"] == [sensor]
+
+
+def test_old_inflight_lhm_failure_does_not_restore_backoff_after_url_change():
+    monitor = Monitor(Settings(), {"platform": "windows"})
+
+    async def verify():
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def old_url(request):
+            entered.set()
+            await release.wait()
+            return httpx.Response(503)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(old_url)) as client:
+            pending = asyncio.create_task(monitor.read_lhm(client))
+            await entered.wait()
+            monitor.set_lhm(Settings(lhm={"url": "https://new.example.test"}).lhm)
+            release.set()
+            assert await pending is None
+            assert monitor.lhm_retry_at is None
+
+    asyncio.run(verify())
+
+
+def test_fancontrol_executable_and_modes_apply_live_and_sensor_switch_requires_restart(hub, tmp_path, monkeypatch):
+    identity = main.host_identity()
+    monkeypatch.setattr(main, "host_identity", lambda: {**identity, "platform": "windows"})
+    powercfg = Mock(return_value=f"Power Scheme GUID: {BALANCED} (Balanced) *\nPower Scheme GUID: {CUSTOM} (Custom)")
+    monkeypatch.setattr(control, "powercfg", powercfg)
+    monkeypatch.setattr(control, "overlay_state", lambda: ({"supported": False, "active": None}, None))
+    dispatch = Mock(return_value={"status": "dispatched"})
+    monkeypatch.setattr(control, "dispatch_fan_profile", dispatch)
+    client, path, running = hub({"power_modes": {"old": {"guid": None}, "balanced": {"guid": BALANCED}}})
+    exe = tmp_path / "FanControl.exe"
+    profile = tmp_path / "quiet.json"
+    original = path.read_bytes()
+    missing = client.patch(SETUP, json={"fancontrol_exe": str(exe)})
+    assert missing.status_code == 422
+    assert "文件不存在" in missing.json()["detail"]
+    assert path.read_bytes() == original
+    exe.touch()
+    profile.write_text("{}", encoding="utf-8")
+    assert client.patch(SETUP, json={"fancontrol_exe": str(exe)}).json()["restart_required"] is False
+    assert running.fancontrol_exe == exe
+
+    plans = client.get("/api/control/power/plans").json()["plans"]
+    assert {plan["guid"] for plan in plans} == {BALANCED, CUSTOM}
+    modes = client.put(MODES, json={"custom_modes": {"quiet": {"fan_profile": str(profile)},
+                                                      "work": {"guid": CUSTOM}},
+                                   "fan_profiles": {"silent": str(profile), "balanced": str(profile),
+                                                    "performance": str(profile)}})
+    assert modes.status_code == 200
+    assert modes.json()["restart_required"] is False
+    assert set(modes.json()["power_modes"]) == {"quiet", "work", "silent", "balanced", "performance"}
+    assert modes.json()["power_modes"]["balanced"] == {"guid": BALANCED, "fan_profile": str(profile)}
+    assert client.get(SETUP).json()["power_modes"] == modes.json()["power_modes"]
+    assert running.power_modes == load_settings(path).power_modes
+    assert "quiet" in client.get("/api/control/power").json()["modes"]
+    assert client.post("/api/control/power", json={"mode": "quiet"}).json()["via"] == "fan_profile"
+    dispatch.assert_called_once_with(exe, profile)
+    assert not any(call.args[0] == "/setactive" for call in powercfg.call_args_list)
+
+    slots = {"silent": None, "balanced": CUSTOM, "performance": None}
+    assert client.put(SLOTS, json=slots).json() == {"slots": slots}
+    assert client.put(MODES, json={"fan_profiles": {"silent": None}}).status_code == 200
+    assert running.power_modes["silent"].fan_profile is None
+    assert running.power_modes["balanced"].fan_profile == profile
+    assert str(running.power_modes["balanced"].guid) == CUSTOM
+    assert running.power_modes["quiet"].fan_profile == profile
+    assert client.put(MODES, json={"custom_modes": {}}).status_code == 200
+    assert set(running.power_modes) == set(slots)
+    view = client.patch(SETUP, json={"fancontrol_mode_sensor": True, "fancontrol_exe": None}).json()
+    assert view["restart_required"] is True and view["fancontrol_mode_sensor"] is True
+    assert running.fancontrol_exe is None and running.fancontrol_mode_sensor is False
+
+
+@pytest.mark.parametrize(("payload", "message"), [
+    ({"custom_modes": {"Bad!": {}}}, "模式名"),
+    ({"custom_modes": {"silent": {}}}, "内置档位"),
+    ({"custom_modes": {f"mode{i}": {} for i in range(9)}}, "最多可保存 8 个"),
+    ({"custom_modes": {"work": {"guid": "bad-uuid"}}}, "GUID"),
+    ({"custom_modes": {"work": {"guid": CUSTOM}}}, "电源计划不存在"),
+    ({"custom_modes": {"work": {"fan_profile": "wrong.txt"}}}, ".json"),
+    ({"custom_modes": {"work": {"fan_profile": "missing-fan.json"}}}, "文件不存在"),
+    ({"custom_modes": {"work": {"extra": True}}}, "只能包含"),
+    ({"fan_profiles": {"turbo": None}}, "仅支持"),
+    ({"fan_profiles": {"silent": "wrong.exe"}}, ".json"),
+    ({"fan_profiles": {"performance": "missing-fan.json"}}, "文件不存在"),
+    ({"silent": {"guid": CUSTOM}}, "仅支持"),
+])
+def test_advanced_power_validation_does_not_modify_existing_slots(hub, monkeypatch, payload, message):
+    monkeypatch.setattr(control, "power_plans", lambda: [{"guid": BALANCED}])
+    client, path, running = hub()
+    original = path.read_bytes()
+    response = client.put(MODES, json=payload)
+    assert response.status_code == 422
+    assert message in response.json()["detail"]
+    assert path.read_bytes() == original
+    assert running.power_modes == Settings().power_modes
+
+
+def test_tailnet_task_partial_update_resets_timing_and_applies_the_merged_thresholds(hub):
+    client, path, running = hub(peer="100.80.1.2")
+    monitor = client.app.state.monitor = Monitor(running, {"platform": "windows"})
+    rules = monitor.rules
+    assert client.get(TASK).json() == {**running.task.model_dump(), "restart_required": False}
+    rules.high_since["cpu"] = 0
+    rules.low_since = rules.missing_since = 2
+    rules.hot_since[("cpu_temperature", "CPU")] = 4
+    rules.job.update(state="running", source="cpu")
+    response = client.patch(TASK, json={"source": "gpu", "high_percent": 85, "low_percent": 75, "high_seconds": 10})
+    assert response.status_code == 200
+    assert response.json() == client.get(TASK).json()
+    assert response.json()["restart_required"] is False
+    assert response.json()["low_seconds"] == 120
+    assert running.task == rules.task == load_settings(path).task
+    assert rules.high_since == {} and rules.low_since is None and rules.missing_since is None
+    assert rules.hot_since == {("cpu_temperature", "CPU"): 4}
+    assert rules.job["state"] == "idle"
+
+    sample = {"timestamp": utc_now(), "cpu": {"usage_percent": 100},
+              "gpus": [{"id": "gpu0", "usage_percent": 90, "temperature_c": None}], "disks": []}
+    for now in (100, 105, 110):
+        rules.evaluate(sample, {}, now)
+    assert rules.job["state"] == "running" and rules.job["source"] == "gpu0"
+
+
+@pytest.mark.parametrize("invalid", [
+    {"source": "memory"}, {"high_percent": 100}, {"high_percent": 10}, {"low_percent": 0},
+    {"low_percent": 70}, {"low_percent": 90, "high_percent": 80},
+    {"high_seconds": 9}, {"high_seconds": 3601}, {"low_seconds": 9}, {"low_seconds": 3601},
+    {"low_seconds": True}, {"high_seconds": "10"}, {"high_seconds": None}, {"extra": True},
+])
+def test_task_validation_checks_partial_thresholds_against_saved_settings(hub, invalid):
+    client, path, running = hub()
+    original = path.read_bytes()
+    assert client.patch(TASK, json=invalid).status_code == 422
+    assert path.read_bytes() == original
+    assert running.task == Settings().task
+
+
+def test_saved_notification_test_masks_credentials_and_shares_one_rate_limit(hub, monkeypatch):
+    client, path, running = hub()
+    now = [100.0]
+    monkeypatch.setattr(setup_api, "monotonic", lambda: now[0])
+    sent = []
+
+    def deliver(request):
+        sent.append(request)
+        if request.url.host == "timeout.example.test":
+            raise httpx.ReadTimeout("private-token")
+        if request.url.host == "failure.example.test":
+            return httpx.Response(500)
+        return httpx.Response(200, json={"code": 200})
+
+    client.app.state.external_client = httpx.AsyncClient(transport=httpx.MockTransport(deliver))
+    disabled = client.post(NOTIFICATIONS)
+    assert disabled.status_code == 409 and disabled.json() == {"ok": False, "code": "disabled"}
+    assert client.post(NOTIFICATIONS, json={"json_url": "https://alternate.example.test"}).status_code == 422
+    response = client.patch(SETUP, json={"webhook": {"kind": "json", "timeout_seconds": 1,
+        "json_url": "https://user:pass@notify.example.test/private-path?token=private-token"}})
+    assert response.status_code == 200
+    view = client.get(SETUP)
+    assert view.json()["webhook"] == {"kind": "json", "daily_briefing_time": None, "has_key": False,
+                                      "timeout_seconds": 1, "json_url_configured": True,
+                                      "json_url_host": "notify.example.test"}
+    assert running.webhook.kind == "disabled" and view.json()["restart_required"] is True
+    for secret in ("user:pass", "private-path", "private-token"):
+        assert secret not in view.text and secret not in response.text
+    before = path.read_bytes()
+    assert client.post(NOTIFICATIONS, json={}).json() == {"ok": True, "code": None}
+    assert path.read_bytes() == before
+    assert sent[0].method == "POST" and json.loads(sent[0].content)["type"] == "test"
+
+    assert client.patch(SETUP, json={"webhook": {"kind": "bark", "device_key": "secret/key"}}).status_code == 200
+    assert client.post("/api/setup/webhook/test", json={}).status_code == 429
+    now[0] += 9.99
+    limited = client.post(NOTIFICATIONS)
+    assert limited.status_code == 429 and limited.json() == {"ok": False, "code": "rate_limited"}
+    assert len(sent) == 1
+    now[0] = 110.0
+    assert client.post("/api/setup/webhook/test", json={}).json() == {"sent": True}
+    assert sent[1].method == "GET" and str(sent[1].url).startswith("https://api.day.app/secret%2Fkey/")
+    assert client.post(NOTIFICATIONS).status_code == 429
+    response = client.patch(SETUP, json={"webhook": {"bark_url_template": "https://bark.example.test/hidden/{title}/{body}"}})
+    assert response.status_code == 200 and "hidden" not in response.text
+    now[0] += 10
+    assert client.post(NOTIFICATIONS).json() == {"ok": True, "code": None}
+    assert sent[-1].url.host == "bark.example.test"
+
+    for host, code in [("timeout", "timeout"), ("failure", "delivery_failed")]:
+        now[0] += 10
+        assert client.patch(SETUP, json={"webhook": {
+            "kind": "json", "json_url": f"https://{host}.example.test/private-token"}}).status_code == 200
+        response = client.post(NOTIFICATIONS)
+        assert response.status_code == 502 and response.json() == {"ok": False, "code": code}
+        assert "private-token" not in response.text
+        assert client.post(NOTIFICATIONS).status_code == 429
+
+
+def test_tailnet_rates_save_validates_against_provider_catalog_and_requires_restart(hub):
+    client, path, running = hub(peer="100.80.1.2")
+    requests = []
+
+    def currencies(request):
+        requests.append(request.url.path)
+        return httpx.Response(200, json=[{"iso_code": code} for code in ("CAD", "CNY", "USD", "AED")])
+
+    client.app.state.external_client = httpx.AsyncClient(transport=httpx.MockTransport(currencies))
+    assert client.get(RATES).json() == {**running.finance.model_dump(), "restart_required": False}
+    original = path.read_bytes()
+    assert client.patch(RATES, json={"base_currency": "ZZZ"}).status_code == 422
+    assert client.patch(RATES, json={"base_currency": "USD"}).status_code == 422
+    assert path.read_bytes() == original
+    assert client.patch(RATES, json={"base_currency": " aed "}).json() == {
+        "base_currency": "AED", "target_currencies": ["CNY", "USD"], "restart_required": True,
+    }
+    assert client.patch(RATES, json={"target_currencies": ["AED"]}).status_code == 422
+    expected = {"base_currency": "AED", "target_currencies": ["CAD"], "restart_required": True}
+    assert client.patch(RATES, json={"target_currencies": ["cad"]}).json() == expected
+    assert client.get(RATES).json() == expected
+    assert load_settings(path).finance.base_currency == "AED"
+    assert running.finance.base_currency == "CAD"
+    assert requests == ["/v2/currencies"]
+
+
+def test_rates_can_save_a_well_formed_base_when_no_provider_catalog_is_available(hub):
+    client, path, _ = hub()
+    client.app.state.external_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(503)),
+    )
+    response = client.patch(RATES, json={"base_currency": "USD", "target_currencies": ["CAD"]})
+    assert response.status_code == 200
+    assert response.json() == {"base_currency": "USD", "target_currencies": ["CAD"], "restart_required": True}
+    assert load_settings(path).finance.base_currency == "USD"
+
+
+@pytest.mark.parametrize("invalid", [
+    {"base_currency": "CA"}, {"base_currency": "USD!"}, {"base_currency": None},
+    {"target_currencies": []}, {"target_currencies": ["USD"] * 13}, {"target_currencies": ["US"]},
+    {"target_currencies": [" usd ", "USD"]}, {"target_currencies": ["CAD"]},
+    {"target_currencies": "USD"}, {"pins": []},
+])
+def test_rates_validation_leaves_the_file_unchanged(hub, invalid):
+    client, path, _ = hub()
+    original = path.read_bytes()
+    assert client.patch(RATES, json=invalid).status_code == 422
+    assert path.read_bytes() == original

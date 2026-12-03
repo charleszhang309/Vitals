@@ -4,12 +4,12 @@ use crate::settings::Role;
 use serde_json::Value;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::net::{Ipv4Addr, SocketAddrV4, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Manager, Url};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Status {
@@ -200,12 +200,36 @@ pub struct Hub {
     home: PathBuf,
     sidecar: PathBuf,
     dev_project: Option<PathBuf>,
-    port: u16,
+    address: SocketAddr,
+    port_override: Option<u16>,
     child: Option<Child>,
     starting: Option<HubStartup>,
     // The supervisor owns this handle through every start, stop and restart.
     #[cfg(windows)]
     job: Option<HubJob>,
+}
+
+fn hub_address(config: &[u8], port_override: Option<u16>) -> SocketAddr {
+    let config: Value =
+        serde_json::from_slice(config.strip_prefix(b"\xef\xbb\xbf").unwrap_or(config))
+            .unwrap_or(Value::Null);
+    let port = port_override
+        .or_else(|| {
+            config["port"]
+                .as_u64()
+                .and_then(|port| u16::try_from(port).ok())
+                .filter(|&port| port != 0)
+        })
+        .unwrap_or(3993);
+    let loopback = if config["host"]
+        .as_str()
+        .is_some_and(|host| host.parse::<Ipv6Addr>().is_ok())
+    {
+        IpAddr::V6(Ipv6Addr::LOCALHOST)
+    } else {
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    };
+    SocketAddr::new(loopback, port)
 }
 
 #[cfg(target_os = "macos")]
@@ -233,9 +257,9 @@ impl Hub {
             (home, dev_project)
         };
         let home = desktop_home(home)?;
-        let port = match std::env::var("VITALS_DESKTOP_PORT") {
-            Ok(port) => port.parse::<std::num::NonZeroU16>()?.get(),
-            Err(std::env::VarError::NotPresent) => 3993,
+        let port_override = match std::env::var("VITALS_DESKTOP_PORT") {
+            Ok(port) => Some(port.parse::<std::num::NonZeroU16>()?.get()),
+            Err(std::env::VarError::NotPresent) => None,
             Err(error) => return Err(error.into()),
         };
         #[cfg(windows)]
@@ -247,10 +271,11 @@ impl Hub {
             }
         };
         Ok(Self {
+            address: hub_address(&[], port_override),
             home,
             sidecar,
             dev_project,
-            port,
+            port_override,
             child: None,
             starting: None,
             #[cfg(windows)]
@@ -258,8 +283,12 @@ impl Hub {
         })
     }
 
-    pub fn url(&self) -> String {
-        format!("http://127.0.0.1:{}/", self.port)
+    fn config_path(&self) -> PathBuf {
+        self.home.join("config.json")
+    }
+
+    pub fn url(&self) -> Url {
+        Url::parse(&format!("http://{}/", self.address)).expect("loopback hub URL")
     }
 
     fn probe(&self) -> Probe {
@@ -273,9 +302,8 @@ impl Hub {
     }
 
     fn request_json(&self, path: &str) -> Result<Option<Value>, ()> {
-        let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, self.port);
         let timeout = Duration::from_millis(350);
-        let mut stream = match TcpStream::connect_timeout(&address.into(), timeout) {
+        let mut stream = match TcpStream::connect_timeout(&self.address, timeout) {
             Ok(stream) => stream,
             // Windows may time out before it reports a closed local port. The hub
             // acquires exclusive listeners and the instance ID verifies ownership.
@@ -285,8 +313,8 @@ impl Hub {
         let _ = stream.set_write_timeout(Some(timeout));
         if write!(
             stream,
-            "GET {path} HTTP/1.0\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
-            self.port
+            "GET {path} HTTP/1.0\r\nHost: {}\r\nConnection: close\r\n\r\n",
+            self.address
         )
         .is_err()
         {
@@ -419,13 +447,14 @@ impl Hub {
     }
 
     fn spawn(&mut self, instance: &str) -> io::Result<Child> {
-        let child = self.command(&self.home, "desktop-hub.log", "backend.main", &[])?
+        let child = self
+            .command(&self.home, "desktop-hub.log", "backend.main", &[])?
             .arg("--config")
-            .arg(self.home.join("config.json"))
+            .arg(self.config_path())
             .arg("--data-dir")
             .arg(self.home.join("data"))
             .arg("--port")
-            .arg(self.port.to_string())
+            .arg(self.address.port().to_string())
             .arg("--desktop-stdio")
             .env("VITALS_DESKTOP_INSTANCE", instance)
             .spawn()?;
@@ -437,6 +466,10 @@ impl Hub {
     }
 
     fn start(&mut self) -> Status {
+        self.address = hub_address(
+            &fs::read(self.config_path()).unwrap_or_default(),
+            self.port_override,
+        );
         match self.probe() {
             Probe::Vitals(_) => return Status::External,
             Probe::Busy => return Status::Occupied,
@@ -671,13 +704,17 @@ impl Supervisor {
         }
     }
 
-    pub fn run(mut self, operations: Receiver<Operation>, mut report: impl FnMut(&Role, Status)) {
+    pub fn run(
+        mut self,
+        operations: Receiver<Operation>,
+        mut report: impl FnMut(&Role, Status, &Url),
+    ) {
         if self.role != Role::Unconfigured {
-            report(&self.role, Status::Starting);
+            report(&self.role, Status::Starting, &self.hub.url());
         }
         let mut status = self.start();
         if status != Status::Starting {
-            report(&self.role, status);
+            report(&self.role, status, &self.hub.url());
         }
         loop {
             let refresh = if status == Status::Starting {
@@ -693,7 +730,7 @@ impl Supervisor {
                 Ok(Operation::Start)
                     if matches!(status, Status::Stopped | Status::Failed | Status::Occupied) =>
                 {
-                    report(&self.role, Status::Starting);
+                    report(&self.role, Status::Starting, &self.hub.url());
                     status = Status::Starting;
                     self.start()
                 }
@@ -704,13 +741,13 @@ impl Supervisor {
                     Status::Stopped
                 }
                 Ok(Operation::Restart) if status == Status::Running => {
-                    report(&self.role, Status::Starting);
+                    report(&self.role, Status::Starting, &self.hub.url());
                     self.stop();
                     status = Status::Starting;
                     self.start()
                 }
                 Ok(Operation::Configure(role)) if self.role != role => {
-                    report(&role, Status::Starting);
+                    report(&role, Status::Starting, &self.hub.url());
                     self.stop();
                     self.role = role;
                     status = Status::Starting;
@@ -720,9 +757,59 @@ impl Supervisor {
                 _ => status,
             };
             if next != status {
-                report(&self.role, next);
+                report(&self.role, next, &self.hub.url());
                 status = next;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod hub_address_tests {
+    use super::*;
+
+    #[test]
+    fn saved_port_and_loopback_address() {
+        assert_eq!(
+            hub_address(br#"{"port":4242,"host":"0.0.0.0"}"#, None).to_string(),
+            "127.0.0.1:4242"
+        );
+        assert_eq!(
+            hub_address(b"\xef\xbb\xbf{\"port\":80,\"host\":\"::\"}", None).to_string(),
+            "[::1]:80"
+        );
+        assert_eq!(
+            hub_address(br#"{"port":65535,"host":"::1"}"#, None).to_string(),
+            "[::1]:65535"
+        );
+    }
+
+    #[test]
+    fn missing_and_invalid_ports_use_the_default() {
+        for config in [
+            "",
+            "{",
+            "{}",
+            r#"{"port":"4242"}"#,
+            r#"{"port":true}"#,
+            r#"{"port":0}"#,
+            r#"{"port":-1}"#,
+            r#"{"port":65536}"#,
+            r#"{"port":4242.0}"#,
+        ] {
+            assert_eq!(
+                hub_address(config.as_bytes(), None).port(),
+                3993,
+                "{config}"
+            );
+        }
+    }
+
+    #[test]
+    fn environment_override_wins_without_changing_the_address_family() {
+        assert_eq!(
+            hub_address(br#"{"port":4242,"host":"::1"}"#, Some(5050)).to_string(),
+            "[::1]:5050"
+        );
     }
 }

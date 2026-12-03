@@ -207,7 +207,8 @@ class PrivateNetwork:
         root_path = scope.get("root_path", "").rstrip("/")
         if root_path and path.startswith(f"{root_path}/"):
             path = path.removeprefix(root_path)
-        if path == "/api/setup" or path.startswith("/api/setup/"):
+        if (path == "/api/setup" or path.startswith("/api/setup/")
+                or path in {"/api/control/power/slots", "/api/control/power/modes"}):
             if scope_type == "http" and direct_setup_request(scope, headers, http_origin):
                 await self.app(scope, receive, send)
             elif scope_type == "websocket":
@@ -275,7 +276,8 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
     rate_pins = RatePins(store.connect, settings.finance)
     rate_history = RateHistory(rates, store.connect)
     sensor_file = data_dir / "fancontrol-mode.sensor" if settings.fancontrol_mode_sensor else None
-    power = MacPowerControl(settings) if macos else PowerControl(settings, sensor_file=sensor_file, config_path=config_path)
+    power = (MacPowerControl(settings, config_path) if macos else
+             PowerControl(settings, sensor_file=sensor_file, config_path=config_path))
     weather = Weather(settings.weather)
     ai_state = AiState(settings.ai, config_path)
     usage_ledger = UsageLedger(store.connect)
@@ -375,7 +377,7 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
     app.state.host_platform = identity["platform"]
     app.add_middleware(PrivateNetwork)
     if config_path is not None:
-        app.include_router(setup_router(config_path, settings))
+        app.include_router(setup_router(config_path, settings, power))
     app.include_router(control_router(power))
     app.include_router(launchers_router(config_path, settings.launchers, identity["platform"]))
     app.include_router(screenshot_router(agents, agent_auth, identity["platform"]))
@@ -400,7 +402,7 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
     app.include_router(calendar_router(calendar))
     app.include_router(agents_router(agents, agent_auth, on_peripherals, deck.set_foreground))
     app.include_router(life_router(life, agent_auth))
-    app.include_router(rates_router(rates, rate_pins, rate_history))
+    app.include_router(rates_router(rates, rate_pins, rate_history, config_path))
     app.include_router(expenses_router(expenses))
     app.include_router(ai_router(ai_state, store, power, briefing, ai_tools))
     app.include_router(usage_router(AiUsage(usage_ledger, settings.ai_usage, health.zone)))
@@ -532,10 +534,9 @@ def main():
     parser.add_argument("--port", type=int)
     parser.add_argument("--desktop-stdio", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
-    settings = load_settings(args.config)
-    if args.host is not None or args.port is not None:
-        settings = Settings.model_validate({**settings.model_dump(),
-            **{key: value for key, value in {"host": args.host, "port": args.port}.items() if value is not None}})
+    settings = load_settings(args.config, port_override=args.port)
+    if args.host is not None:
+        settings = Settings.model_validate({**settings.model_dump(), "host": args.host})
     logging.basicConfig(level=logging.INFO)
     logging.getLogger("httpx").setLevel(logging.WARNING)
     with ExitStack() as resources:

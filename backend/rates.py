@@ -10,8 +10,10 @@ from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Request, Response
 import httpx
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.concurrency import run_in_threadpool
+
+from .config import FinanceConfig, load_settings, update_settings_file
 from .rate_history import HistoryRange
 
 
@@ -28,6 +30,16 @@ class Pair(BaseModel):
 
 class MovePin(BaseModel):
     direction: Literal["up", "down"]
+
+
+class RatesSettingsPatch(FinanceConfig):
+    @field_validator("target_currencies")
+    @classmethod
+    def currencies(cls, values):
+        normalized = super().currencies(values)
+        if len(normalized) != len(values):
+            raise ValueError("目标币种不可重复")
+        return normalized
 
 
 class RatePins:
@@ -95,7 +107,12 @@ class Rates:
     async def expense_quotes(self, client, base, targets):
         # An unrecognized quote code would invalidate the entire batch, including known currencies.
         known = set(self.currencies)
-        if targets - known and monotonic() >= self.currency_catalog_expiry:
+        catalog = await self.provider_currencies(client) if targets - known else self.currency_catalog
+        quotes = sorted(targets.intersection(known | catalog))
+        return await self.quotes(client, base, quotes) if quotes else {}
+
+    async def provider_currencies(self, client):
+        if monotonic() >= self.currency_catalog_expiry:
             async with self.currency_catalog_lock:
                 if monotonic() >= self.currency_catalog_expiry:
                     try:
@@ -103,13 +120,15 @@ class Rates:
                             "https://api.frankfurter.dev/v2/currencies", timeout=QUOTE_TIMEOUT,
                         ), timeout=QUOTE_TIMEOUT)
                         response.raise_for_status()
-                        self.currency_catalog = frozenset(entry["iso_code"] for entry in response.json())
-                    except (asyncio.TimeoutError, httpx.HTTPError, KeyError, TypeError, ValueError):
+                        catalog = frozenset(FinanceConfig.currency(entry["iso_code"]) for entry in response.json())
+                        if not catalog:
+                            raise ValueError("empty currency catalog")
+                    except (asyncio.TimeoutError, httpx.HTTPError, AttributeError, KeyError, TypeError, ValueError):
                         self.currency_catalog_expiry = monotonic() + 60
                     else:
+                        self.currency_catalog = catalog
                         self.currency_catalog_expiry = monotonic() + 86_400
-        quotes = sorted(targets.intersection(known | self.currency_catalog))
-        return await self.quotes(client, base, quotes) if quotes else {}
+        return self.currency_catalog
 
     async def fetch(self, client, base, targets):
         fresh = {}
@@ -149,8 +168,46 @@ class Rates:
         return [{**pair, **by_base[pair["base"]][pair["target"]]} for pair in pairs]
 
 
-def rates_router(rates, pins, history):
+def rates_router(rates, pins, history, config_path=None):
     router = APIRouter(prefix="/api/rates", tags=["rates"])
+
+    def settings_view(config, response):
+        response.headers["Cache-Control"] = "no-store"
+        return {**config.model_dump(), "restart_required": (
+            config.base_currency != rates.base or config.target_currencies != rates.targets
+        )}
+
+    @router.get("/settings")
+    def get_settings(response: Response):
+        try:
+            config = (load_settings(config_path).finance if config_path is not None else
+                      FinanceConfig(base_currency=rates.base, target_currencies=rates.targets))
+        except (OSError, ValueError):
+            raise HTTPException(409, "无法读取汇率设置") from None
+        return settings_view(config, response)
+
+    @router.patch("/settings")
+    async def patch_settings(patch: RatesSettingsPatch, request: Request, response: Response):
+        if config_path is None:
+            raise HTTPException(409, "此服务未指定配置文件，无法保存汇率设置")
+        changes = patch.model_dump(exclude_unset=True)
+        if "base_currency" in changes:
+            catalog = await rates.provider_currencies(request.app.state.external_client)
+            if catalog and changes["base_currency"] not in catalog:
+                raise HTTPException(422, "汇率服务不支持所选基准币种")
+
+        def update(document, previous):
+            base = changes.get("base_currency", previous.finance.base_currency)
+            targets = changes.get("target_currencies", previous.finance.target_currencies)
+            if base in targets:
+                raise HTTPException(422, "目标币种不能与基准币种相同")
+            document.setdefault("finance", {}).update(changes)
+
+        try:
+            saved = await run_in_threadpool(update_settings_file, config_path, update)
+        except (OSError, ValueError):
+            raise HTTPException(409, "无法保存汇率设置，请检查配置文件后重试") from None
+        return settings_view(saved.finance, response)
 
     @router.get("")
     async def read(request: Request, response: Response):

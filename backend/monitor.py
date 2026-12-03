@@ -20,7 +20,7 @@ from urllib.parse import quote
 import httpx
 import psutil
 
-from .config import AlertConfig, GIB, MIB, SamplingMode, Settings, WebhookConfig
+from .config import AlertConfig, GIB, LhmConfig, MIB, SamplingMode, Settings, TaskConfig, WebhookConfig
 from .inventory_models import Peripheral, live_peripherals
 
 
@@ -347,10 +347,11 @@ def parse_fans(device, sensors, name, mapping):
             continue
         label = sensor.label.casefold()
         number = FAN_NUMBER.fullmatch(label)
-        if gpu:
+        group = mapping.get(sensor.id.strip().casefold())
+        if group is None and gpu:
             group = "gpu"
-        else:
-            group = mapping.get(sensor.id) or mapping.get(label) or (mapping.get(number[1]) if number else None)
+        elif group is None:
+            group = mapping.get(label) or (mapping.get(number[1]) if number else None)
             group = group or ("cpu" if "cpu" in label or device.lstrip("/").split("/", 1)[0].lower() in CPU_KINDS else "chassis")
         duty = controls.get(label)
         yield {"id": sensor.id, "name": sensor.label, "device": name, "rpm": round(sensor.value), "group": group,
@@ -471,6 +472,17 @@ class Rules:
         }
         self.hot_since = {key: since for key, since in self.hot_since.items() if key[0] not in changed}
         self.alerts = config
+
+    def set_task(self, config: TaskConfig):
+        if config == self.task:
+            return
+        active_source = "cpu" if self.job["source"] == "cpu" else "gpu"
+        if self.job["state"] == "running" and config.source not in {"auto", active_source}:
+            self.job = IDLE_JOB.copy()
+        self.high_since.clear()
+        self.low_since = None
+        self.missing_since = None
+        self.task = config
 
     def evaluate(self, sample: Snapshot, cpu_temperatures: dict[str, float], now: float,
                  *, expected_interval: float = REALTIME_INTERVAL) -> list[Snapshot]:
@@ -662,23 +674,33 @@ class Monitor:
                 mailbox.get_nowait()
             mailbox.put_nowait(snapshot)
 
+    def set_lhm(self, config: LhmConfig):
+        if config.url != self.settings.lhm.url:
+            self.lhm_retry_at = None
+        self.settings.lhm = config
+
     async def read_lhm(self, client: httpx.AsyncClient) -> Snapshot | None:
         if self.identity["platform"] == "macos":
             return None
         if self.lhm_retry_at is not None and monotonic() < self.lhm_retry_at:
             return None
+        config = self.settings.lhm
 
         async def fetch():
-            response = await client.get(str(self.settings.lhm.url))
+            response = await client.get(str(config.url))
             response.raise_for_status()
-            return parse_lhm(response.json(), self.settings.lhm.fan_mapping)
+            return parse_lhm(response.json(), config.fan_mapping)
 
         try:
-            hardware = await asyncio.wait_for(fetch(), self.settings.lhm.timeout_seconds)
+            hardware = await asyncio.wait_for(fetch(), config.timeout_seconds)
         except Exception as error:
+            if self.settings.lhm is not config:
+                return None
             if self.lhm_retry_at is None:
                 logger.warning("LHM 未连接，暂用系统指标（%s）", type(error).__name__)
             self.lhm_retry_at = monotonic() + LHM_RETRY_SECONDS
+            return None
+        if self.settings.lhm is not config:
             return None
         if self.lhm_retry_at is not None:
             logger.info("LHM 已恢复连接")

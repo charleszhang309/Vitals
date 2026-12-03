@@ -15,9 +15,9 @@ from typing import Literal
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel, ConfigDict, Field, StrictBool
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError
 
-from .config import ROOT, Settings, save_power_slots
+from .config import POWER_MODE_NAME, ROOT, ConfigModel, PowerMode, Settings, save_power_slots, update_settings_file
 from .monitor import Rules, send_webhook, utc_now
 
 
@@ -45,6 +45,53 @@ class PowerSlots(BaseModel):
     silent: UUID | None
     balanced: UUID | None
     performance: UUID | None
+
+
+class CustomPowerMode(PowerMode):
+    guid: UUID | None = None
+
+
+class PowerModesUpdate(ConfigModel):
+    custom_modes: dict[str, CustomPowerMode] = Field(default_factory=dict, max_length=8)
+    fan_profiles: dict[Literal["silent", "balanced", "performance"], Path | None] = Field(default_factory=dict)
+
+
+def check_fancontrol_file(value, suffix, field, *, absolute=False):
+    if value is None:
+        return
+    if not isinstance(value, (str, Path)) or Path(value).suffix.lower() != suffix:
+        raise HTTPException(422, f"{field} 须指向 {suffix} 文件")
+    path = Path(value)
+    if absolute and not path.is_absolute():
+        raise HTTPException(422, f"{field} 须使用绝对路径")
+    try:
+        if (ROOT / path).is_file():
+            return
+    except (OSError, ValueError):
+        pass
+    raise HTTPException(422, f"{field} 指定的文件不存在或无法访问")
+
+
+def parse_modes_update(payload):
+    try:
+        return PowerModesUpdate.model_validate(payload)
+    except ValidationError as error:
+        issue = error.errors(include_input=False)[0]
+        section, *fields = issue["loc"]
+        if section == "custom_modes":
+            if issue["type"] == "too_long":
+                message = "custom_modes 最多可保存 8 个自定义电源模式"
+            elif fields and fields[-1] == "guid":
+                message = "custom_modes.guid 须选择有效的 Windows 电源计划 GUID，或留空"
+            elif fields and fields[-1] == "fan_profile":
+                message = "custom_modes.fan_profile 须指向 .json 文件，或留空"
+            else:
+                message = "custom_modes 只能包含模式名及其 guid、fan_profile 设置"
+        elif section == "fan_profiles":
+            message = "fan_profiles 仅支持 silent、balanced、performance，值须为 .json 路径或空值"
+        else:
+            message = "仅支持 custom_modes 和 fan_profiles 设置"
+        raise HTTPException(422, message) from None
 
 
 class DesktopRequest(BaseModel):
@@ -246,8 +293,14 @@ class PowerControl:
 
     def _power_status(self, guid, name, mode, overlay):
         return {"guid": str(guid), "name": name, "mode": mode, "overlay": overlay,
-                "modes": [key for key, preset in self.settings.power_modes.items() if preset.guid is not None],
+                "modes": [key for key, preset in self.settings.power_modes.items()
+                          if preset.guid is not None or self._fan_only(key, preset)],
                 "vendor_managed_hint": mode is None and not overlay["supported"]}
+
+    def _fan_only(self, name, preset):
+        return (name not in OVERLAY_MODES and preset is not None and preset.guid is None
+                and preset.fan_profile is not None and self.sensor_file is None
+                and self.settings.fancontrol_exe is not None)
 
     def list_power_plans(self):
         with self.lock:
@@ -270,6 +323,44 @@ class PowerControl:
                 raise HTTPException(503, "无法保存电源档位，请检查配置文件") from error
             self.latest = None
             return {"slots": self._slots()}
+
+    def set_power_modes(self, payload: dict):
+        request = parse_modes_update(payload)
+        for name in request.custom_modes:
+            if name in OVERLAY_MODES or not POWER_MODE_NAME.fullmatch(name):
+                raise HTTPException(422, "自定义模式名须以小写英文字母开头，最多 32 个字符，且不能使用内置档位名")
+
+        with self.lock:
+            if self.config_path is None:
+                raise HTTPException(409, "此服务未指定配置文件，无法保存电源模式")
+            custom_guids = {name: str(mode.guid) for name, mode in request.custom_modes.items() if mode.guid is not None}
+            if custom_guids:
+                available = {plan["guid"] for plan in power_plans()}
+                for name, guid in custom_guids.items():
+                    if guid not in available:
+                        raise HTTPException(422, f"custom_modes.{name}.guid 指定的 Windows 电源计划不存在")
+            for name, mode in request.custom_modes.items():
+                check_fancontrol_file(mode.fan_profile, ".json", f"custom_modes.{name}.fan_profile")
+            for name, profile in request.fan_profiles.items():
+                check_fancontrol_file(profile, ".json", f"fan_profiles.{name}")
+
+            def update(document, previous):
+                modes = {name: mode.model_dump(mode="json") for name, mode in previous.power_modes.items()
+                         if name in OVERLAY_MODES or "custom_modes" not in request.model_fields_set}
+                modes.update({name: mode.model_dump(mode="json") for name, mode in request.custom_modes.items()})
+                for name, profile in request.fan_profiles.items():
+                    modes.setdefault(name, {"guid": None})["fan_profile"] = str(profile) if profile is not None else None
+                document["power_modes"] = modes
+
+            try:
+                modes = update_settings_file(self.config_path, update).power_modes
+            except (ValueError, OSError):
+                raise HTTPException(409, "无法保存电源模式，请检查配置文件后重试") from None
+            self.settings.power_modes = modes
+            if not isinstance(self, MacPowerControl):
+                self.latest = None
+            return {"power_modes": {name: mode.model_dump(mode="json") for name, mode in modes.items()},
+                    "restart_required": False}
 
     def active_power(self):
         with self.lock:
@@ -303,6 +394,11 @@ class PowerControl:
                 set_power_overlay(set_overlay, OVERLAY_MODES[mode])
                 overlay, _ = overlay_state()
                 via = "overlay"
+            elif self._fan_only(mode, preset):
+                plan = next((plan for plan in plans if plan["active"]), None)
+                if plan is None:
+                    raise HTTPException(503, "无法读取当前 Windows 电源计划")
+                via = "fan_profile"
             else:
                 if preset is None or preset.guid is None:
                     raise HTTPException(400, "未配置该电源模式")
@@ -381,10 +477,10 @@ class PowerControl:
 
 
 class MacPowerControl(PowerControl):
-    def __init__(self, settings):
+    def __init__(self, settings, config_path=None):
         from mac_agent.macos import Caffeinate
 
-        super().__init__(settings)
+        super().__init__(settings, config_path=config_path)
         self.awake = Caffeinate()
         self.latest = {"guid": None, "name": None, "mode": None, "modes": [],
                        "overlay": {"supported": False, "active": None}, "vendor_managed_hint": False}
@@ -423,6 +519,7 @@ def control_router(control: PowerControl) -> APIRouter:
     router.add_api_route("/power", control.active_power, methods=["GET"])
     router.add_api_route("/power/plans", control.list_power_plans, methods=["GET"])
     router.add_api_route("/power/slots", control.set_power_slots, methods=["PUT"])
+    router.add_api_route("/power/modes", control.set_power_modes, methods=["PUT"])
 
     @router.post("/power")
     def set_power(request: ModeRequest):

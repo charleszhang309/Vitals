@@ -23,6 +23,7 @@ OPENAI_MODEL = "gpt-6-luna"
 OPENAI_HOSTS = {"api.openai.com", "us.api.openai.com", "eu.api.openai.com"}
 SamplingMode = Literal["smart", "realtime", "eco"]
 LAUNCHER_ID_PATTERN = r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$"
+POWER_MODE_NAME = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 _config_write_lock = Lock()
 
 
@@ -352,16 +353,21 @@ class Settings(ConfigModel):
     @classmethod
     def check_mode_names(cls, modes: dict[str, PowerMode]):
         for name in modes:
-            if not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", name):
+            if not POWER_MODE_NAME.fullmatch(name):
                 raise ValueError("模式名须以小写英文字母开头，最多 32 个字符")
         return modes
 
 
-def load_settings(path: Path = ROOT / "config.json") -> Settings:
+def load_settings(path: Path = ROOT / "config.json", *, port_override: int | None = None) -> Settings:
     try:
         raw = path.read_text(encoding="utf-8-sig")
     except FileNotFoundError:
-        return Settings()
+        raw = "{}"
+    if port_override is not None:
+        document = json.loads(raw)
+        if isinstance(document, dict):
+            document["port"] = port_override
+        return Settings.model_validate(document)
     return Settings.model_validate_json(raw)
 
 

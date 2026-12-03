@@ -372,7 +372,7 @@ fn set_desktop_mode(
 }
 
 fn is_local_hub_page(page: &Url) -> bool {
-    page.scheme() == "http" && page.host_str() == Some("127.0.0.1")
+    page.scheme() == "http" && matches!(page.host_str(), Some("127.0.0.1" | "[::1]"))
 }
 
 #[tauri::command]
@@ -1061,7 +1061,7 @@ fn build_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     app.set_activation_policy(tauri::ActivationPolicy::Accessory);
 
     let hub = Hub::new(app.handle())?;
-    let hub_url: Url = hub.url().parse()?;
+    let hub_url = hub.url();
     let home = desktop_home(app.path().app_local_data_dir()?)?;
     let (store, role) = SettingsStore::load(&home);
     app.manage(store);
@@ -1186,7 +1186,7 @@ fn build_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     std::thread::spawn(move || {
         let navigation = app.state::<Mutex<DashboardNavigation>>();
         let managed_hub = app.state::<ManagedHub>();
-        Supervisor::new(hub, role, home).run(receive, |role, state| {
+        Supervisor::new(hub, role, home).run(receive, |role, state, hub_url| {
             managed_hub.inner().0.store(
                 matches!(role, Role::Hub) && state == Status::Running,
                 Ordering::Release,
@@ -1201,7 +1201,7 @@ fn build_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             });
             navigation.lock().unwrap().report(
                 &app,
-                navigation_target(role, state, &hub_url, desktop_language(&app)),
+                navigation_target(role, state, hub_url, desktop_language(&app)),
             );
         });
         app.exit(0);
@@ -1365,6 +1365,9 @@ mod tests {
     fn wizard_restart_only_accepts_the_local_hub_address() {
         assert!(is_local_hub_page(
             &Url::parse("http://127.0.0.1:3993/").unwrap()
+        ));
+        assert!(is_local_hub_page(
+            &Url::parse("http://[::1]:4242/").unwrap()
         ));
         for remote in [
             "https://vitals.example.test/",

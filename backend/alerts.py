@@ -2,13 +2,13 @@
 
 import asyncio
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import Field
 from starlette.concurrency import run_in_threadpool
 
-from .config import AlertConfig, Settings, save_alert_settings
+from .config import AlertConfig, ConfigModel, Settings, TaskConfig, save_alert_settings, update_settings_file
 from .scratchpad import Scratchpad
 
 
@@ -23,6 +23,18 @@ class AlertSettingsPatch(AlertConfig):
 
 class AlertSettingsView(AlertConfig):
     push_configured: bool
+
+
+class TaskSettingsPatch(ConfigModel):
+    source: Literal["auto", "cpu", "gpu"] = "auto"
+    high_percent: float = Field(default=70, strict=True, gt=0, lt=100)
+    high_seconds: float = Field(default=300, strict=True, ge=10, le=3600)
+    low_percent: float = Field(default=10, strict=True, gt=0, lt=100)
+    low_seconds: float = Field(default=120, strict=True, ge=10, le=3600)
+
+
+class TaskSettingsView(TaskConfig):
+    restart_required: bool = False
 
 
 def alerts_router(store: Scratchpad, settings: Settings, config_path: Path | None) -> APIRouter:
@@ -51,6 +63,35 @@ def alerts_router(store: Scratchpad, settings: Settings, config_path: Path | Non
             if monitor is not None:
                 monitor.rules.set_alerts(alerts)
             return view()
+
+    @router.get("/task")
+    async def get_task(response: Response) -> TaskSettingsView:
+        response.headers["Cache-Control"] = "no-store"
+        return TaskSettingsView(**settings.task.model_dump())
+
+    @router.patch("/task")
+    async def patch_task(patch: TaskSettingsPatch, request: Request, response: Response) -> TaskSettingsView:
+        if config_path is None:
+            raise HTTPException(409, "此服务未指定配置文件，无法保存任务检测设置")
+        changes = patch.model_dump(exclude_unset=True)
+
+        def update(document, previous):
+            task = {**previous.task.model_dump(), **changes}
+            if not 0 < task["low_percent"] < task["high_percent"] < 100:
+                raise HTTPException(422, "任务检测阈值须满足 0 < 低阈值 < 高阈值 < 100")
+            document.setdefault("task", {}).update(changes)
+
+        async with write_lock:
+            try:
+                saved = await run_in_threadpool(update_settings_file, config_path, update)
+            except (OSError, ValueError):
+                raise HTTPException(409, "无法保存任务检测设置，请检查配置文件后重试") from None
+            settings.task = saved.task
+            monitor = getattr(request.app.state, "monitor", None)
+            if monitor is not None:
+                monitor.rules.set_task(saved.task)
+            response.headers["Cache-Control"] = "no-store"
+            return TaskSettingsView(**saved.task.model_dump())
 
     @router.get("")
     def history(response: Response, days: Annotated[int, Query(ge=1, le=30)] = 7,
