@@ -352,6 +352,10 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
                 if sys.platform == "win32" and identity["platform"] == "windows":
                     from .foreground_windows import WindowsForeground
                     observer = WindowsForeground(asyncio.get_running_loop(), lambda value: deck.set_foreground("hub", value))
+                elif macos and (dispatch := getattr(app.state, "mac_foreground_dispatch", None)) is not None:
+                    from .foreground_macos import MacForeground
+                    observer = MacForeground(asyncio.get_running_loop(), lambda value: deck.set_foreground("hub", value), dispatch)
+                if observer:
                     observer.start()
                 try:
                     yield
@@ -361,6 +365,7 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
                     for worker in workers:
                         worker.cancel()
                     await asyncio.gather(*workers, return_exceptions=True)
+                    await calendar.close()
                     await deck_actions.close()
                     await ai_tools.close()
                     await power.close()
@@ -556,7 +561,12 @@ def main():
                 server.should_exit = True
 
             Thread(target=wait_for_desktop, daemon=True, name="desktop-lifetime").start()
-        server.run(sockets=listeners)
+        if sys.platform == "darwin":
+            from .foreground_macos import run_hub_server
+
+            run_hub_server(server, listeners)
+        else:
+            server.run(sockets=listeners)
 
 
 if __name__ == "__main__":

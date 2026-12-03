@@ -1,6 +1,7 @@
 """采集硬件快照、判断任务和告警，并异步发送通知。"""
 
 import asyncio
+import ctypes
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from ipaddress import ip_address
@@ -41,6 +42,7 @@ GPU_KINDS = {
 }
 IDLE_JOB = {"state": "idle", "source": None, "started_at": None, "completed_at": None}
 Snapshot = dict[str, Any]
+_process_snapshot_failure_logged = False
 
 
 class AlertEvent(dict):
@@ -162,6 +164,16 @@ def system_cpu_name() -> str | None:
 
 
 def top_memory_processes():
+    global _process_snapshot_failure_logged
+    if sys.platform == "win32":
+        from .process_snapshot_windows import process_snapshot
+
+        try:
+            return sorted(process_snapshot(), key=memory_process_order)[:5]
+        except (OSError, ctypes.ArgumentError, AttributeError, TypeError, ValueError, OverflowError, MemoryError) as error:
+            if not _process_snapshot_failure_logged:
+                _process_snapshot_failure_logged = True
+                logger.info("Windows 进程快照暂不可用，改用 psutil（%s）", type(error).__name__)
     processes = []
     for process in psutil.process_iter(["pid", "name", "memory_info"], ad_value=None):
         try:
@@ -170,7 +182,11 @@ def top_memory_processes():
                 processes.append({"pid": info["pid"], "name": info["name"], "rss_bytes": info["memory_info"].rss})
         except (psutil.Error, OSError):
             continue
-    return sorted(processes, key=lambda process: (-process["rss_bytes"], process["pid"]))[:5]
+    return sorted(processes, key=memory_process_order)[:5]
+
+
+def memory_process_order(process):
+    return -process["rss_bytes"], process["pid"]
 
 
 def active_interfaces():

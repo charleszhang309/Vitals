@@ -3,6 +3,9 @@ from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 import json
 import logging
+from threading import Event as ThreadEvent
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 from xml.etree.ElementTree import fromstring
 from zoneinfo import ZoneInfo
@@ -11,9 +14,10 @@ from caldav.lib import error as dav_error
 from icalendar import Calendar
 import httpx
 import pytest
+from fastapi import FastAPI
 
-from backend.calendar_service import CalendarService, EventEdit, NewEvent
-from backend.calendar_sources import CalDAVSource, EventCalendar
+from backend.calendar_service import CalendarService, EventEdit, NewEvent, calendar_router, event_key
+from backend.calendar_sources import CalDAVSource, EventCalendar, OAuthSource
 from backend.config import CalendarConfig, CalendarSource, FinanceConfig, Settings
 from backend.life import LifeStore
 from backend.main import create_app
@@ -164,6 +168,43 @@ def test_cloud_calendar_reads_writes_and_refreshes(kind):
                                                                    start=now.date().isoformat(),
                                                                    end=(now.date() + timedelta(days=1)).isoformat()))
             assert all_day["all_day"] and all_day["start"] == now.date().isoformat()
+            await service.close()
+
+    asyncio.run(verify())
+
+
+def test_calendar_late_unauthorized_response_keeps_rotated_token():
+    config = CalendarSource(id="cloud", name="Calendar", type="google", client_id="fixture-client",
+                            client_secret="fixture-secret", refresh_token="fixture-refresh")
+    source = OAuthSource(config, ZoneInfo("UTC"))
+
+    async def verify():
+        stale_list_started, release = asyncio.Event(), asyncio.Event()
+        token_calls = 0
+
+        async def upstream(request):
+            nonlocal token_calls
+            if request.url.host == "oauth2.googleapis.com":
+                token_calls += 1
+                return httpx.Response(200, json={"access_token": f"token-{token_calls}", "expires_in": 3600})
+            if request.headers["authorization"] == "Bearer token-1":
+                if request.method == "GET":
+                    stale_list_started.set()
+                    await release.wait()
+                return httpx.Response(401)
+            return httpx.Response(200, json={"items": []})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+            listing = asyncio.create_task(source.request(client, "GET", source.root))
+            try:
+                await asyncio.wait_for(stale_list_started.wait(), 1)
+                await asyncio.wait_for(source.request(client, "POST", source.root), 1)
+                release.set()
+                assert await asyncio.wait_for(listing, 1) == {"items": []}
+                assert token_calls == 2
+            finally:
+                listing.cancel()
+                await asyncio.gather(listing, return_exceptions=True)
 
     asyncio.run(verify())
 
@@ -235,7 +276,9 @@ def test_caldav_edit_delete_and_recurring_occurrence(monkeypatch):
         def event_by_uid(self, uid):
             return items[uid]
 
-    monkeypatch.setattr(CalDAVSource, "calendars", lambda self: nullcontext([EventCalendar(RemoteCalendar(), "fixture", True, True)]))
+    monkeypatch.setattr(CalDAVSource, "calendars", lambda self, scan_remaining=None: nullcontext([
+        EventCalendar(RemoteCalendar(), "fixture", True, True),
+    ]))
     sources = CalendarConfig(sources=[CalendarSource(id="apple", name="测试 iCloud", type="icloud")])
     items["sample"] = RemoteEvent("sample", ics_text(initial_day, "RRULE:FREQ=DAILY;COUNT=2\r\n"))
 
@@ -247,12 +290,13 @@ def test_caldav_edit_delete_and_recurring_occurrence(monkeypatch):
         two = await service.write(None, "apple", EventEdit(title="Changed"), one["id"])
         assert two["title"] == "Changed"
         await service.write(None, "apple", event_id=one["id"])
-        original, later = (await service.summary(None))["events"]
+        original, later = (await service.summary(None, refresh=True))["events"]
         updated = await service.write(None, "apple", EventEdit(title="Override"), later["id"])
         assert updated["title"] == "Override"
         assert len(Calendar.from_ical(items["sample"].data).walk("VEVENT")) == 2
         await service.write(None, "apple", event_id=later["id"])
         assert (await service.summary(None))["events"] == [original]
+        await service.close()
 
     asyncio.run(verify())
 
@@ -317,6 +361,8 @@ def test_icloud_scans_all_event_calendars_and_writes_to_owner(monkeypatch):
             return [reminders, public, home, work]
 
     class Connection:
+        session = SimpleNamespace(request=Mock())
+
         def principal(self):
             return Principal()
 
@@ -343,6 +389,8 @@ def test_icloud_scans_all_event_calendars_and_writes_to_owner(monkeypatch):
 
 def test_icloud_sync_failure_logs_only_safe_details(monkeypatch, caplog):
     class Connection:
+        session = SimpleNamespace(request=Mock())
+
         def principal(self):
             logging.getLogger("caldav").warning("private provider diagnostics")
             raise dav_error.AuthorizationError(url="https://calendar.example.invalid/private", reason="fixture password",
@@ -364,6 +412,73 @@ def test_icloud_sync_failure_logs_only_safe_details(monkeypatch, caplog):
     for private in ("Private account", "calendar.example.invalid", "fixture@example.invalid", "fixture password",
                     "private calendar response", "private provider diagnostics"):
         assert private not in caplog.text
+
+
+def test_icloud_scan_limits_requests_to_remaining_deadline(monkeypatch):
+    now = 100
+    timeouts = []
+
+    def request(*_args, timeout):
+        nonlocal now
+        timeouts.append(timeout)
+        now += 5 if len(timeouts) == 1 else 1
+
+    session = SimpleNamespace(request=request)
+
+    def principal():
+        for _ in range(3):
+            session.request("PROPFIND", "https://caldav.icloud.com")
+
+    monkeypatch.setattr("backend.calendar_sources.monotonic", lambda: now)
+    monkeypatch.setattr("backend.calendar_sources.caldav.DAVClient", lambda **_: nullcontext(
+        SimpleNamespace(session=session, principal=principal)))
+    config = CalendarSource(id="apple", name="iCloud", type="icloud", apple_id="fixture", app_password="fixture")
+    source = CalDAVSource(config, ZoneInfo("UTC"))
+    start = datetime.now(timezone.utc)
+    with pytest.raises(TimeoutError, match="deadline"):
+        source.scan(start, start + timedelta(days=1), deadline=106)
+    assert timeouts == [6, 1]
+
+
+def test_calendar_shutdown_stops_running_caldav_scan(monkeypatch):
+    config = CalendarConfig(sources=[CalendarSource(id="apple", name="iCloud", type="icloud",
+                                                    apple_id="fixture", app_password="fixture")])
+    service = CalendarService(config, ZoneInfo("UTC"))
+    finished, release = ThreadEvent(), ThreadEvent()
+    requests = []
+
+    async def verify():
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+
+        def request(method, _url, *, timeout):
+            requests.append(method)
+            loop.call_soon_threadsafe(started.set)
+            assert release.wait(3)
+
+        session = SimpleNamespace(request=request)
+
+        def principal():
+            try:
+                session.request("PROPFIND", "https://caldav.icloud.com")
+                session.request("REPORT", "https://caldav.icloud.com")
+            finally:
+                finished.set()
+
+        monkeypatch.setattr("backend.calendar_sources.caldav.DAVClient", lambda **_: nullcontext(
+            SimpleNamespace(session=session, principal=principal)))
+        start, end = service.bounds(datetime.now(timezone.utc))
+        task = service.schedule_refresh(None, service.sources["apple"], start, end)
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+            await service.close()
+            assert task.cancelled()
+        finally:
+            release.set()
+            assert await asyncio.to_thread(finished.wait, 2)
+        assert requests == ["PROPFIND"]
+
+    asyncio.run(verify())
 
 
 def test_calendar_coalesces_overlapping_explicit_refreshes(monkeypatch):
@@ -391,6 +506,143 @@ def test_calendar_coalesces_overlapping_explicit_refreshes(monkeypatch):
         assert calls == 1
         await service.summary(None, refresh=True)
         assert calls == 2
+
+    asyncio.run(verify())
+
+
+@pytest.mark.parametrize("operation", ["create", "update", "delete"])
+def test_calendar_writes_return_and_update_cache_during_failed_refresh(monkeypatch, caplog, operation):
+    config = CalendarConfig(sources=[CalendarSource(id="apple", name="iCloud", type="icloud")])
+    service = CalendarService(config, ZoneInfo("UTC"))
+    state = service.sources["apple"]
+    start, _ = service.bounds(datetime.now(timezone.utc))
+    existing = {"id": "event", "title": "Before", "start": start, "end": start + timedelta(hours=1),
+                "location": "", "notes": "", "all_day": False}
+    written = {**existing, "title": "After"}
+    state.events = [] if operation == "create" else [existing]
+    state.range_day = start.date()
+    monkeypatch.setattr(state.adapter, "create", AsyncMock(return_value=written))
+    monkeypatch.setattr(state.adapter, "get", AsyncMock(return_value=existing))
+    monkeypatch.setattr(state.adapter, "update", AsyncMock(return_value=written))
+    monkeypatch.setattr(state.adapter, "delete", AsyncMock())
+
+    async def verify():
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def slow_list(*_args):
+            started.set()
+            await release.wait()
+            raise OSError("private provider error")
+
+        upstream = AsyncMock(side_effect=slow_list)
+        monkeypatch.setattr(state.adapter, "list", upstream)
+        event_id = event_key(existing["id"])
+        if operation == "create":
+            payload = NewEvent(source_id="apple", title="After", start=start.isoformat(), end=written["end"].isoformat())
+            write = service.write(None, "apple", payload)
+        elif operation == "update":
+            write = service.write(None, "apple", EventEdit(title="After"), event_id)
+        else:
+            write = service.write(None, "apple", event_id=event_id)
+
+        try:
+            result = await asyncio.wait_for(write, 1)
+            await asyncio.wait_for(started.wait(), 1)
+            assert not state.refresh_task.done()
+            if operation == "delete":
+                assert result is None
+            else:
+                assert result["title"] == "After"
+            assert state.events == ([] if operation == "delete" else [written])
+            cached = await asyncio.wait_for(service.summary(None), 1)
+            assert cached["events"] == ([] if result is None else [result])
+            manual = asyncio.create_task(service.summary(None, refresh=True))
+            await asyncio.sleep(0)
+            release.set()
+            assert (await asyncio.wait_for(manual, 1))["events"] == cached["events"]
+            upstream.assert_awaited_once()
+        finally:
+            await service.close()
+
+    with caplog.at_level(logging.INFO):
+        asyncio.run(verify())
+    assert "OSError" in caplog.text and "private provider error" not in caplog.text
+
+
+def test_calendar_write_during_refresh_drops_stale_snapshot_and_reconciles(monkeypatch):
+    config = CalendarConfig(sources=[CalendarSource(id="apple", name="iCloud", type="icloud")])
+    service = CalendarService(config, ZoneInfo("UTC"))
+    state = service.sources["apple"]
+    start, _ = service.bounds(datetime.now(timezone.utc))
+    end = start + timedelta(hours=1)
+    event = {"id": "event", "title": "First write", "start": start, "end": end,
+             "location": "", "notes": "", "all_day": False}
+    monkeypatch.setattr(state.adapter, "create", AsyncMock(return_value=event))
+    delete = AsyncMock()
+    monkeypatch.setattr(state.adapter, "delete", delete)
+
+    async def verify():
+        started, release, reconciling, finish = (asyncio.Event() for _ in range(4))
+
+        async def slow_snapshot(*_args):
+            started.set()
+            await release.wait()
+            return [event]
+
+        async def current_snapshot(*_args):
+            reconciling.set()
+            await finish.wait()
+            return []
+
+        fetch = AsyncMock(side_effect=slow_snapshot)
+        monkeypatch.setattr(state.adapter, "list", fetch)
+        payload = NewEvent(source_id="apple", title=event["title"], start=start.isoformat(), end=end.isoformat())
+        try:
+            created = await service.write(None, "apple", payload)
+            await asyncio.wait_for(started.wait(), 1)
+            await asyncio.wait_for(service.write(None, "apple", event_id=created["id"]), 1)
+            delete.assert_awaited_once_with(None, event["id"])
+            assert (await service.summary(None))["events"] == []
+            fetch.side_effect = current_snapshot
+            release.set()
+            await asyncio.wait_for(reconciling.wait(), 1)
+            assert state.events == []
+            finish.set()
+            await asyncio.wait_for(state.refresh_task, 1)
+            assert (await service.summary(None))["events"] == []
+            assert fetch.await_count == 2
+        finally:
+            await service.close()
+
+    asyncio.run(verify())
+
+
+def test_calendar_create_returns_local_date_outside_list_window(monkeypatch):
+    config = CalendarConfig(sources=[CalendarSource(id="apple", name="iCloud", type="icloud")])
+    service = CalendarService(config, ZoneInfo("America/Toronto"))
+    future = (datetime.now(timezone.utc) + timedelta(days=20)).replace(hour=0, minute=30)
+    adapter = service.sources["apple"].adapter
+
+    async def create(_client, values):
+        return {**values, "id": "future"}
+
+    monkeypatch.setattr(adapter, "create", create)
+    monkeypatch.setattr(adapter, "list", AsyncMock(return_value=[]))
+    app = FastAPI()
+    app.state.external_client = None
+    app.include_router(calendar_router(service))
+
+    async def verify():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://localhost") as client:
+            reply = await client.post("/api/calendar/events", json={
+                "source_id": "apple", "title": "Future event", "start": future.isoformat(),
+                "end": (future + timedelta(hours=1)).isoformat(),
+            })
+            assert reply.status_code == 201
+            assert reply.json()["date"] == future.astimezone(service.zone).date().isoformat()
+            assert reply.json()["start"] == future.isoformat()
+            assert (await client.get("/api/calendar/events")).json()["events"] == []
+            await service.close()
 
     asyncio.run(verify())
 

@@ -169,8 +169,9 @@ def test_history_api_and_peripherals_without_push(store, tmp_path):
 
 def test_daily_briefing_alert_context_keeps_health_fingerprint(store, monkeypatch):
     health = SimpleNamespace(
-        zone=timezone.utc, summary=lambda _: {"totals": {"steps": 200}, "heart_rate": {"today": None}},
-        last_night_minutes=lambda _: 420,
+        zone=timezone.utc, summary=lambda _: {"totals": {"steps": 200}, "heart_rate": {"today": None},
+                                              "sleep_minutes": 420, "sleep_status": "recorded",
+                                              "last_health_sync": None, "no_data_today": False},
     )
     briefing = DailyBriefing(store, health, None)
     state = AiState(Settings(ai={"enabled": True, "api_key": "fixture-key", "model": "o3"}).ai, None)
@@ -194,7 +195,8 @@ def test_daily_briefing_alert_context_keeps_health_fingerprint(store, monkeypatc
         assert len(calls) == 1
         await briefing.get(None, state, now=requested, refresh=True)
         assert briefing.cached(day)["health_fingerprint"] == baseline
-        assert json.loads(baseline) == {"sleep_minutes": 420, "heart_rate_today": None, "steps": 200}
+        assert json.loads(baseline) == {"version": 1, "no_data_today": False,
+                                        "sleep_minutes": 420, "heart_rate_today": None, "steps": 200}
 
     asyncio.run(scenario())
     assert "alerts_last_24h" not in calls[0][1]

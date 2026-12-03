@@ -86,25 +86,25 @@ class MainInbox(Queue):
 
 
 @contextmanager
-def observe(inbox, publish):
+def observe_activations(publish):
     try:
         from AppKit import NSWorkspace, NSWorkspaceApplicationKey, NSWorkspaceDidActivateApplicationNotification
-        from Foundation import NSBundle, NSDate, NSDefaultRunLoopMode, NSOperationQueue, NSRunLoop, NSTimer
+        from Foundation import NSBundle, NSOperationQueue, NSTimer
     except ImportError:
-        yield None
+        yield False
         return
 
     workspace = NSWorkspace.sharedWorkspace()
     center = workspace.notificationCenter()
     queue = NSOperationQueue.mainQueue()
-    run_loop = NSRunLoop.currentRunLoop()
     own = {NSBundle.mainBundle().bundleIdentifier(), "org.vitals.desktop"}
     last = None
     timer = None
+    closed = False
 
     def activate(app):
         nonlocal timer
-        if app is None:
+        if closed or app is None:
             return
         identity = app.bundleIdentifier()
         if not identity or identity in own or len(identity) > 128:
@@ -115,8 +115,9 @@ def observe(inbox, publish):
 
         def deliver(_):
             nonlocal last
-            last = identity
-            publish({"app": identity, "name": name})
+            if not closed:
+                last = identity
+                publish({"app": identity, "name": name})
 
         if identity != last:
             timer = NSTimer.scheduledTimerWithTimeInterval_repeats_block_(0.25, False, deliver)
@@ -124,7 +125,26 @@ def observe(inbox, publish):
     observer = center.addObserverForName_object_queue_usingBlock_(
         NSWorkspaceDidActivateApplicationNotification, None, queue,
         lambda note: activate(note.userInfo().get(NSWorkspaceApplicationKey)))
-    inbox.wake = lambda: queue.addOperationWithBlock_(lambda: None)
+    try:
+        activate(workspace.frontmostApplication())
+        yield True
+    finally:
+        closed = True
+        center.removeObserver_(observer)
+        if timer:
+            timer.invalidate()
+
+
+@contextmanager
+def observe(inbox, publish):
+    try:
+        from Foundation import NSDate, NSDefaultRunLoopMode, NSOperationQueue, NSRunLoop
+    except ImportError:
+        yield None
+        return
+
+    run_loop = NSRunLoop.currentRunLoop()
+    queue = NSOperationQueue.mainQueue()
 
     def receive(timeout):
         deadline = NSDate.dateWithTimeIntervalSinceNow_(timeout)
@@ -136,11 +156,12 @@ def observe(inbox, publish):
                     raise
                 run_loop.runMode_beforeDate_(NSDefaultRunLoopMode, deadline)
 
-    try:
-        activate(workspace.frontmostApplication())
-        yield receive
-    finally:
-        inbox.wake = None
-        center.removeObserver_(observer)
-        if timer:
-            timer.invalidate()
+    with observe_activations(publish) as enabled:
+        if not enabled:
+            yield None
+            return
+        inbox.wake = lambda: queue.addOperationWithBlock_(lambda: None)
+        try:
+            yield receive
+        finally:
+            inbox.wake = None

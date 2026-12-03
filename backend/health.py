@@ -586,6 +586,16 @@ def sleep_by_day(records, zone, end):
     return daily
 
 
+def last_night_sleep(db, zone, day, midnight, end):
+    summaries, segments = sleep_records(db, midnight, end)
+    candidates = [(wake, record) for wake, record in sleep_options(summaries, segments)
+                  if midnight <= wake < end and record["total_minutes"] is not None]
+    # 有跨午夜的记录时优先使用它们，避免同一天的短午睡盖过昨晚。
+    overnight = [(wake, record) for wake, record in candidates
+                 if (record["in_bed_start"] or record["start"] or wake) < midnight]
+    return sleep_by_day(overnight or candidates, zone, end).get(day)
+
+
 class HealthStore:
     def __init__(self, connect, config: HealthConfig):
         self.connect = connect
@@ -600,6 +610,9 @@ class HealthStore:
                 priority INTEGER NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY(metric, at)
             )""")
             db.execute("CREATE INDEX IF NOT EXISTS health_updated ON health_samples(updated_at)")
+            db.execute("""CREATE TABLE IF NOT EXISTS health_sync (
+                id INTEGER PRIMARY KEY CHECK (id = 1), received_at TEXT NOT NULL
+            )""")
             for metric, finish in SLEEP_END_SQL.items():
                 db.execute(f"""CREATE INDEX IF NOT EXISTS health_{metric}_end
                     ON health_samples({finish}) WHERE metric = '{metric}'""")
@@ -631,6 +644,9 @@ class HealthStore:
                             THEN json_patch(health_samples.payload, excluded.payload)
                             ELSE json(excluded.payload) END) <> json(health_samples.payload)
             """, ((metric, at, json.dumps(value, sort_keys=True), priority, now) for (metric, at), value in samples.items()))
+            if samples:
+                db.execute("""INSERT INTO health_sync VALUES (1, ?)
+                    ON CONFLICT(id) DO UPDATE SET received_at = excluded.received_at""", (now,))
             if file_signature is not None:
                 db.execute("INSERT OR REPLACE INTO health_file_imports VALUES (?, ?, ?)", file_signature)
             return cursor.rowcount
@@ -680,9 +696,14 @@ class HealthStore:
                 logger.info("健康导出文件暂未导入（%s）", type(error).__name__)
 
     def summary(self, now: datetime | None = None) -> dict:
-        day = (now or datetime.now(timezone.utc)).astimezone(self.zone).date()
+        current = datetime.now(timezone.utc)
+        requested = now or current
+        day = requested.astimezone(self.zone).date()
+        local_today = current.astimezone(self.zone).date()
+        today = day == local_today
         start = iso(datetime.combine(day, time.min, self.zone))
         end = iso(datetime.combine(day + timedelta(days=1), time.min, self.zone))
+        sleep_cutoff = end if day < local_today else iso(requested)
         with self.connect() as db:
             db.execute("BEGIN")
             updated = db.execute("SELECT MAX(updated_at) FROM health_samples").fetchone()[0]
@@ -693,6 +714,10 @@ class HealthStore:
                 row = db.execute("SELECT payload FROM health_samples WHERE metric = ? ORDER BY at DESC LIMIT 1", (name,)).fetchone()
                 latest[name] = json.loads(row[0]) if row else None
             sleep = latest_sleep(db, end)
+            last_night = last_night_sleep(db, self.zone, day, start, sleep_cutoff)
+            sync = self.last_health_sync(db, updated) if today else None
+        sync_today = sync if sync and sync.date() == day else None
+        sleep_status = "recorded" if last_night else "pending_sync" if today else "not_recorded"
 
         totals, beats, hours = defaultdict(list), [], defaultdict(list)
         for row in daily_rows:
@@ -711,8 +736,16 @@ class HealthStore:
             "heart_rate": {"current": latest["heart_rate"]["avg"] if latest["heart_rate"] else None,
                            "today": heart_summary(beats) if beats else None,
                            "hourly": [{"time": at, **heart_summary(values)} for at, values in sorted(hours.items())]},
-            "sleep": sleep,
+            "sleep": sleep, "sleep_minutes": last_night["total_minutes"] if last_night else None,
+            "sleep_status": sleep_status, "last_health_sync": sync_today.isoformat() if sync_today else None,
+            "no_data_today": today and sync_today is None,
         }
+
+    def last_health_sync(self, db, last_updated):
+        # 同样的数据可能再次同步，旧数据库则沿用最近一次写入的时间。
+        row = db.execute("SELECT received_at FROM health_sync WHERE id = 1").fetchone()
+        received = row[0] if row else last_updated
+        return datetime.fromisoformat(received).astimezone(self.zone) if received else None
 
     def weekly_comparison(self, now: datetime | None = None) -> dict:
         today = (now or datetime.now(timezone.utc)).astimezone(self.zone).date()
@@ -754,13 +787,7 @@ class HealthStore:
         end = iso(now)
         with self.connect() as db:
             db.execute("BEGIN")
-            summaries, segments = sleep_records(db, midnight, end)
-        candidates = [(wake, record) for wake, record in sleep_options(summaries, segments)
-                      if midnight <= wake < end and record["total_minutes"] is not None]
-        # 有跨午夜的记录时优先使用它们，避免同一天的短午睡盖过昨晚。
-        overnight = [(wake, record) for wake, record in candidates
-                     if (record["in_bed_start"] or record["start"] or wake) < midnight]
-        best = sleep_by_day(overnight or candidates, self.zone, end).get(day)
+            best = last_night_sleep(db, self.zone, day, midnight, end)
         return best["total_minutes"] if best else None
 
     def trend(self, metric: str, period: str, now: datetime | None = None) -> dict:

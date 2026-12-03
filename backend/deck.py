@@ -14,7 +14,7 @@ from .agents import DEVICE_PATTERN
 from time import monotonic
 
 from .command_limits import BurstLimit
-from .deck_actions import DeckActions, execute_macro, parameters
+from .deck_actions import DeckActions, PluginCallError, execute_macro, parameters
 from .deck_icons import MAX_ICON_VALUE_LENGTH, validate_icon_value
 
 
@@ -450,21 +450,26 @@ def deck_router(store: DeckStore, actions: DeckActions):
     async def feedback(payload: FeedbackRequest, response: Response):
         response.headers["Cache-Control"] = "no-store"
         loaded = await asyncio.to_thread(current, payload.revision, payload.target)
-        values, variables = {}, {}
+        values, variables, variable_errors = {}, {}, {}
         for slot in dict.fromkeys(payload.slots):
             spec = loaded.tile(payload.scene, slot).feedback
             if not spec:
                 continue
             try:
                 if spec.variable_id:
+                    if spec.plugin_id in variable_errors:
+                        values[slot] = variable_errors[spec.plugin_id]
+                        continue
                     if spec.plugin_id not in variables:
                         variables[spec.plugin_id] = await actions.plugin_call(actions.plugins.get_variables, spec.plugin_id)
                     value = variables[spec.plugin_id].get(spec.variable_id)
                 else:
                     value = await actions.plugin_call(actions.plugins.get_state, spec.plugin_id, spec.feedback_id, spec.args)
                 values[slot] = value
-            except HTTPException:
-                values[slot] = None
+            except HTTPException as error:
+                values[slot] = {"error": error.feedback if isinstance(error, PluginCallError) else "plugin_error"}
+                if spec.variable_id:
+                    variable_errors[spec.plugin_id] = values[slot]
         return {"values": values}
 
     return router

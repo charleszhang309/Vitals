@@ -9,10 +9,12 @@ from unittest import IsolatedAsyncioTestCase
 from unittest.mock import Mock, patch
 
 import httpx
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
 from backend.ai import AiState, DailyBriefing
 from backend.config import HealthConfig, Settings, WebhookConfig
-from backend.health import HealthStore
+from backend.health import HealthStore, health_router
 from backend.main import create_app
 from backend.monitor import Rules, send_webhook
 from backend.scratchpad import Scratchpad
@@ -39,6 +41,49 @@ class Clock(datetime):
     @classmethod
     def now(cls, tz=None):
         return cls.instant.astimezone(tz)
+
+
+def test_health_summary_exposes_last_night_and_health_sync(tmp_path, monkeypatch):
+    store = Scratchpad(tmp_path)
+    health = HealthStore(store.connect, HealthConfig(timezone="America/Toronto"))
+    health.initialize()
+    now = datetime(2026, 11, 25, 13, 45, tzinfo=timezone.utc)
+    monkeypatch.setattr(Clock, "instant", now)
+    monkeypatch.setattr("backend.health.datetime", Clock)
+    received = "2026-11-25T02:12:00+00:00"  # Still yesterday in the health timezone.
+    monkeypatch.setattr("backend.health.utc_now", lambda: received)
+    steps = {"type": "steps", "value": 800, "start": "2026-11-24T13:00:00Z"}
+    assert health.ingest(steps, 2) == 1
+    health.ingest({"data": {"metrics": [
+        data("sleep_analysis", "hr", {"date": "2026-11-24T12:30:00Z", "sleepStart": "2026-11-24T03:30:00Z",
+              "sleepEnd": "2026-11-24T12:30:00Z", "totalSleep": 6}),
+    ]}}, 2)
+    app = FastAPI()
+    app.include_router(health_router(health))
+    client = TestClient(app)
+
+    pending = client.get("/api/health/summary").json()
+    assert pending["sleep"]["total_minutes"] == 360
+    assert pending["sleep_status"] == "pending_sync" and pending["sleep_minutes"] is None
+    assert pending["last_health_sync"] is None and pending["no_data_today"] is True
+    yesterday_at_midnight = datetime(2026, 11, 24, 5, tzinfo=timezone.utc)
+    historical = health.summary(yesterday_at_midnight)
+    assert historical["sleep_status"] == "recorded" and historical["sleep_minutes"] == 360
+    past = health.summary(now - timedelta(days=2))
+    assert past["sleep_status"] == "not_recorded" and past["no_data_today"] is False
+
+    received = "2026-11-25T13:44:00+00:00"
+    assert health.ingest(steps, 2) == 0
+    synced = client.get("/api/health/summary").json()
+    assert synced["sleep_status"] == "pending_sync" and synced["no_data_today"] is False
+    assert synced["last_health_sync"] == "2026-11-25T08:44:00-05:00"
+    assert synced["updated_at"] == pending["updated_at"]
+
+    ingest_late_sleep(health)
+    before_wake = health.summary(datetime(2026, 11, 25, 6, tzinfo=timezone.utc))
+    assert before_wake["sleep_status"] == "pending_sync" and before_wake["sleep_minutes"] is None
+    recorded = client.get("/api/health/summary").json()
+    assert recorded["sleep_status"] == "recorded" and recorded["sleep_minutes"] == 420
 
 
 class BriefingTests(IsolatedAsyncioTestCase):
@@ -85,15 +130,16 @@ class BriefingTests(IsolatedAsyncioTestCase):
                 self.assertEqual(restarted.cached(day)["content"], "刷新后的测试简报。")
 
     async def test_late_health_refreshes_once_per_new_field(self):
-        with TemporaryDirectory() as directory:
+        early = datetime(2026, 11, 25, 5, 18, tzinfo=timezone.utc)
+        later = early + timedelta(hours=10)
+        with (TemporaryDirectory() as directory, patch("backend.health.datetime", Clock),
+              patch.object(Clock, "instant", early)):
             store = Scratchpad(Path(directory))
             store.initialize()
             health = HealthStore(store.connect, HealthConfig(timezone="America/Toronto"))
             health.initialize()
             state = AiState(Settings(ai={"enabled": True, "api_key": "fixture-key"}).ai, None)
             briefing = DailyBriefing(store, health, None)
-            early = datetime(2026, 11, 25, 5, 18, tzinfo=timezone.utc)
-            later = early + timedelta(hours=10)
             contexts = []
 
             def provider(request):
@@ -102,29 +148,71 @@ class BriefingTests(IsolatedAsyncioTestCase):
                 return httpx.Response(200, json={"choices": [{"message": {"content": f"简报 {len(contexts)}"}}]})
 
             async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as client:
+                steps = {"type": "steps", "value": 800, "start": "2026-11-24T13:00:00Z"}
+                with patch("backend.health.utc_now", return_value="2026-11-25T02:12:00+00:00"):
+                    self.assertEqual(health.ingest(steps, 2), 1)
                 first = await briefing.get(client, state, now=early)
                 self.assertEqual(await briefing.get(client, state, now=early), first)
                 self.assertEqual(len(contexts), 1)
                 self.assertIsNone(contexts[0]["sleep_minutes"])
+                self.assertEqual(contexts[0]["sleep_status"], "pending_sync")
+                self.assertTrue(contexts[0]["no_data_today"])
+                with patch("backend.health.utc_now", return_value="2026-11-25T13:44:00+00:00"):
+                    self.assertEqual(health.ingest(steps, 2), 0)
+                received, concurrent = await asyncio.gather(*(briefing.get(client, state, now=later) for _ in range(2)))
+                self.assertEqual(received, concurrent)
+                self.assertEqual(received["content"], "简报 2")
+                self.assertEqual(contexts[-1]["health_today"], contexts[0]["health_today"])
+                self.assertEqual(contexts[-1]["sleep_status"], "pending_sync")
+                self.assertFalse(contexts[-1]["no_data_today"])
+                with patch("backend.health.utc_now", return_value="2026-11-25T14:44:00+00:00"):
+                    self.assertEqual(health.ingest(steps, 2), 0)
+                self.assertEqual(await briefing.get(client, state, now=later), received)
+
                 ingest_late_sleep(health)
                 updated, concurrent = await asyncio.gather(*(briefing.get(client, state, now=later) for _ in range(2)))
-                self.assertEqual(updated["content"], "简报 2")
+                self.assertEqual(updated["content"], "简报 3")
                 self.assertEqual(updated, concurrent)
                 self.assertEqual(contexts[-1]["sleep_minutes"], 420)
+                self.assertEqual(contexts[-1]["sleep_status"], "recorded")
                 self.assertEqual(await briefing.get(client, state, now=later), updated)
 
                 health.ingest({"data": {"metrics": [
                     data("step_count", "count", {"date": "2026-11-25T14:00:00Z", "qty": 0}),
                 ]}}, 2)
                 with_steps = await briefing.get(client, state, now=later)
-                self.assertEqual(with_steps["content"], "简报 3")
+                self.assertEqual(with_steps["content"], "简报 4")
                 self.assertEqual(contexts[-1]["health_today"]["step_count"], 0)
                 self.assertEqual(await briefing.get(client, state, now=later), with_steps)
                 health.ingest({"data": {"metrics": [
                     data("step_count", "count", {"date": "2026-11-25T15:00:00Z", "qty": 700}),
                 ]}}, 2)
                 self.assertEqual(await briefing.get(client, state, now=later), with_steps)
-                self.assertEqual(len(contexts), 3)
+                self.assertEqual(len(contexts), 4)
+
+    async def test_beta_one_briefing_is_regenerated_once_after_upgrade(self):
+        now = datetime(2026, 11, 25, 13, tzinfo=timezone.utc)
+        with (TemporaryDirectory() as directory, patch("backend.health.datetime", Clock),
+              patch.object(Clock, "instant", now)):
+            store = Scratchpad(Path(directory))
+            store.initialize()
+            health = HealthStore(store.connect, HealthConfig(timezone="America/Toronto"))
+            health.initialize()
+            state = AiState(Settings(ai={"enabled": True, "api_key": "fixture-key"}).ai, None)
+            briefing = DailyBriefing(store, health, None)
+            day = now.date().isoformat()
+            briefing.save(day, "昨晚睡眠未记录。", now.isoformat(),
+                          json.dumps({"sleep_minutes": None, "heart_rate_today": None}))
+            provider = Mock(return_value=httpx.Response(200, json={
+                "choices": [{"message": {"content": "今天还没有收到健康数据。"}}],
+            }))
+            async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as client:
+                updated = await briefing.get(client, state, now=now)
+                self.assertEqual(updated["content"], "今天还没有收到健康数据。")
+                self.assertEqual(json.loads(briefing.cached(day)["health_fingerprint"])["version"], 1)
+                restarted = DailyBriefing(store, health, None)
+                self.assertEqual(await restarted.get(client, state, now=now), updated)
+                provider.assert_called_once()
 
     async def test_legacy_briefing_refreshes_only_when_sleep_is_available(self):
         with TemporaryDirectory() as directory:

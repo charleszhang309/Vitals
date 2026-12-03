@@ -26,6 +26,14 @@ from .launchers import launch_app
 from .media import MediaAction, VolumeChange
 
 
+class PluginCallError(HTTPException):
+    def __init__(self, code):
+        messages = {"invalid_parameters": "Deck 插件参数与声明不符", "disabled": "Deck 插件未启用",
+                    "unavailable": "Deck 插件功能暂不可用", "not_found": "找不到该 Deck 插件项目"}
+        super().__init__(422 if code == "invalid_parameters" else 409, messages.get(code, "Deck 插件执行失败"))
+        self.feedback = "plugin_unavailable" if code in {"disabled", "unavailable", "not_found"} else "plugin_error"
+
+
 class Arguments(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
 
@@ -274,10 +282,7 @@ class DeckActions:
                 await asyncio.gather(worker, return_exceptions=True)
                 raise
             except DeckPluginError as error:
-                messages = {"invalid_parameters": "Deck 插件参数与声明不符", "disabled": "Deck 插件未启用",
-                            "unavailable": "Deck 插件功能暂不可用", "not_found": "找不到该 Deck 插件项目"}
-                raise HTTPException(422 if error.code == "invalid_parameters" else 409,
-                                    messages.get(error.code, "Deck 插件执行失败")) from None
+                raise PluginCallError(error.code) from None
 
     async def invoke(self, action, target, client, clipboard=None):
         action_id = action.id

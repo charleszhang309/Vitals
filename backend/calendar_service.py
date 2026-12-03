@@ -79,6 +79,9 @@ class SourceState:
     updated_at: str | None = None
     next_fetch: float = 0.0
     range_day: date | None = None
+    refresh_task: asyncio.Task | None = None
+    write_generation: int = 0
+    refreshed_generation: int = 0
 
     @property
     def config(self):
@@ -106,35 +109,47 @@ class CalendarService:
         return event["start"], event["end"]
 
     def public_event(self, state, event):
+        start, _ = self.event_bounds(event)
         return {"id": event_key(event["id"]), "source_id": state.config.id, "source_name": state.config.name,
                 "color": state.config.color, "writable": state.config.can_write and event.get("writable", True),
                 **{name: event[name] for name in ("title", "all_day", "location", "notes")},
-                "start": event["start"].isoformat(), "end": event["end"].isoformat()}
+                "start": event["start"].isoformat(), "end": event["end"].isoformat(),
+                "date": start.astimezone(self.zone).date().isoformat()}
 
     async def refresh_state(self, client, state, start, end):
+        generation = state.write_generation
         try:
-            state.events = await state.adapter.list(client, start, end)
-            state.status = "live"
-            state.updated_at = datetime.now(timezone.utc).isoformat()
+            events = await state.adapter.list(client, start, end)
         except Exception as error:
             from .calendar_sources import log_calendar_failure
 
             log_calendar_failure(logger, state.config, "同步", error)
-            state.status = "stale" if state.updated_at else "unavailable"
-        state.range_day = start.date()
-        state.next_fetch = monotonic() + (SYNC_INTERVAL if state.status == "live" else 45)
+            events = None
+        async with state.lock:
+            if generation != state.write_generation:
+                return False
+            if events is None:
+                state.status = "stale" if state.updated_at or state.events else "unavailable"
+            else:
+                state.events = events
+                state.status = "live"
+                state.updated_at = datetime.now(timezone.utc).isoformat()
+            state.refreshed_generation = generation
+            state.range_day = start.date()
+            state.next_fetch = monotonic() + (SYNC_INTERVAL if state.status == "live" else 45)
+            return True
 
     async def summary(self, client, refresh=False, now=None):
         start, end = self.bounds(now or datetime.now(timezone.utc))
         range_day = start.date()
 
         async def ensure(state):
-            next_fetch = state.next_fetch
-            if refresh or monotonic() >= next_fetch or state.range_day != range_day:
-                async with state.lock:
-                    needs_refresh = refresh and state.next_fetch == next_fetch
-                    if needs_refresh or monotonic() >= state.next_fetch or state.range_day != range_day:
-                        await self.refresh_state(client, state, start, end)
+            task = state.refresh_task
+            if task and not task.done():
+                if refresh or state.refreshed_generation == state.write_generation:
+                    await asyncio.shield(task)
+            elif refresh or monotonic() >= state.next_fetch or state.range_day != range_day:
+                await asyncio.shield(self.schedule_refresh(client, state, start, end))
 
         await asyncio.gather(*(ensure(state) for state in self.sources.values()))
         contextual = []
@@ -170,6 +185,22 @@ class CalendarService:
             await self.summary(client)
             await asyncio.sleep(SYNC_INTERVAL)
 
+    def schedule_refresh(self, client, state, start, end):
+        async def refresh():
+            # If a write won the race, fetch again for its generation.
+            while not await self.refresh_state(client, state, start, end):
+                pass
+
+        if state.refresh_task is None or state.refresh_task.done():
+            state.refresh_task = asyncio.create_task(refresh(), name=f"calendar-refresh-{state.config.id}")
+        return state.refresh_task
+
+    async def close(self):
+        tasks = [state.refresh_task for state in self.sources.values() if state.refresh_task is not None]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
     async def write(self, client, source_id, payload=None, event_id=None):
         from caldav.lib import error as dav_error
         from .calendar_sources import log_calendar_failure
@@ -180,10 +211,14 @@ class CalendarService:
         if not state.config.can_write:
             raise HTTPException(403, "这个日历来源只读")
         start, end = self.bounds(datetime.now(timezone.utc))
+
+        def find_event():
+            return next((item for item in state.events if event_key(item["id"]) == event_id), None) if event_id else None
+
+        if event_id and (state.range_day != start.date() or not state.events) and find_event() is None:
+            await asyncio.shield(self.schedule_refresh(client, state, start, end))
         async with state.lock:
-            if event_id and (state.range_day != start.date() or not state.events):
-                await self.refresh_state(client, state, start, end)
-            existing = next((item for item in state.events if event_key(item["id"]) == event_id), None) if event_id else None
+            existing = find_event()
             if event_id and existing is None:
                 raise HTTPException(404, "日程不在当前同步范围内，或已被删除")
             if existing and not existing.get("writable", True):
@@ -231,8 +266,9 @@ class CalendarService:
             except Exception as error:
                 log_calendar_failure(logger, state.config, "更新", error)
                 raise HTTPException(502, "日历更新未确认，请检查来源权限或连接") from error
-            await self.refresh_state(client, state, start, end)
-            return result
+            state.write_generation += 1
+        self.schedule_refresh(client, state, start, end)
+        return result
 
 
 def calendar_router(service):

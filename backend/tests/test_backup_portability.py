@@ -14,8 +14,10 @@ import pytest
 
 from backend.ai_instructions import OVERRIDE_NAME
 from backend.backup import Backups
+from backend.config import HealthConfig
 from backend.deck import DeckStore, MAX_PROFILES, WriteLayout
 from backend.deck_plugin_manager import initialize_plugin_tables
+from backend.health import HealthStore
 from backend.scratchpad import Scratchpad
 
 
@@ -73,9 +75,11 @@ def test_maintenance_preserves_active_restore_and_keeps_three_recent_upgrade_bac
 
 def test_export_copies_only_portable_columns_and_valid_icons(tmp_path):
     backups = fixture_hub(tmp_path / "source")
+    HealthStore(backups.store.connect, HealthConfig()).initialize()
     instructions = "自定义说明\r\n".encode("utf-8")
     (backups.data_dir / OVERRIDE_NAME).write_bytes(instructions)
     fingerprint = '{"sleep_minutes":420}'
+    received_at = "2026-11-25T10:02:00+00:00"
     with backups.store.connect() as db:
         db.execute("ALTER TABLE habits ADD COLUMN private_setting TEXT")
         db.execute("INSERT INTO habits VALUES(5,'walk','fixture-private-column')")
@@ -83,6 +87,7 @@ def test_export_copies_only_portable_columns_and_valid_icons(tmp_path):
         db.execute("INSERT INTO unrelated VALUES('fixture-unlisted-table')")
         db.execute("""INSERT INTO ai_briefings(date, content, created_at, bark_attempted_at, health_fingerprint)
             VALUES ('2026-11-25', '简报', '2026-11-25T10:00:00Z', '2026-11-25T10:01:00Z', ?)""", (fingerprint,))
+        db.execute("INSERT INTO health_sync VALUES (1, ?)", (received_at,))
     image = BytesIO()
     Image.new("RGB", (2, 2)).save(image, format="PNG")
     data = image.getvalue()
@@ -114,6 +119,7 @@ def test_export_copies_only_portable_columns_and_valid_icons(tmp_path):
             with target.store.connect() as db:
                 row = db.execute("SELECT bark_attempted_at, health_fingerprint FROM ai_briefings").fetchone()
                 assert tuple(row) == ("2026-11-25T10:01:00Z", fingerprint)
+                assert db.execute("SELECT received_at FROM health_sync").fetchone()[0] == received_at
                 initialize_plugin_tables(db)
                 assert not db.execute("SELECT * FROM deck_plugin_management").fetchall()
     finally:

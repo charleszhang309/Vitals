@@ -155,7 +155,7 @@ def test_clipboard_is_only_forwarded_to_clipboard_steps(deck):
     assert calls == [("mute", {}), ("clipboard", {"clipboard": "Sample"})]
 
 
-def test_catalog_config_and_example_plugin_round_trip(deck):
+def test_catalog_config_and_example_plugin_round_trip(deck, monkeypatch):
     settings = Settings(deck={"enabled_plugins": ["_example"], "webhooks": [
         {"id": "check", "name": "Test check", "url": "https://example.invalid/test?secret=demo", "method": "GET"},
     ]})
@@ -176,6 +176,7 @@ def test_catalog_config_and_example_plugin_round_trip(deck):
     }}}], "feedback": {"plugin_id": "_example", "feedback_id": "at-target"}}
     layout["scenes"][0]["tiles"][0] = key
     layout["scenes"][0]["tiles"][1] = {"kind": "live", "feedback": {"plugin_id": "_example", "variable_id": "count"}}
+    layout["scenes"][0]["tiles"][2] = layout["scenes"][0]["tiles"][1]
     assert client.post("/api/deck/validate", json=layout).status_code == 200
     assert client.get("/api/deck").json()["revision"] == 0
     update = {"revision": document["revision"], "layout": layout}
@@ -188,6 +189,24 @@ def test_catalog_config_and_example_plugin_round_trip(deck):
     assert client.post("/api/deck/run", json={**selection, "revision": 0}).status_code == 409
     assert client.post("/api/deck/feedback", json={"revision": 1, "scene": "daily", "slots": [0, 1]}).json() == {
         "values": {"0": True, "1": 5},
+    }
+    plugin = plugins.find("_example")
+    failures = []
+
+    def fail(*args):
+        failures.append(args)
+        raise RuntimeError("fixture private credential")
+
+    monkeypatch.setattr(plugin.module, "get_state", fail)
+    monkeypatch.setattr(plugin.module, "get_variables", fail)
+    feedback = {"revision": 1, "scene": "daily", "slots": [0, 1, 2]}
+    assert client.post("/api/deck/feedback", json=feedback).json() == {
+        "values": {str(slot): {"error": "plugin_error"} for slot in feedback["slots"]},
+    }
+    assert len(failures) == 2  # Both variable tiles share one plugin call, including failures.
+    plugins.update("_example", False, {})
+    assert client.post("/api/deck/feedback", json=feedback).json() == {
+        "values": {str(slot): {"error": "plugin_unavailable"} for slot in feedback["slots"]},
     }
     layout["scenes"][0]["tiles"][0] = {"kind": "folder", "page": "missing"}
     assert client.post("/api/deck/validate", json=layout).status_code == 422

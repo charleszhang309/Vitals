@@ -45,3 +45,6 @@ def test_activation_uses_main_queue_and_cancels_transient_changes(monkeypatch):
     center.removeObserver_.assert_called_once()
     timers[-1][0].invalidate.assert_called_once()
     assert inbox.wake is None
+    notify(SimpleNamespace(userInfo=lambda: {"app": application("com.example.Three", "Three")}))
+    timers[-1][1](None)
+    assert len(timers) == 2 and len(published) == 1

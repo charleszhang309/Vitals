@@ -13,6 +13,7 @@ winrt-Windows.Devices.Bluetooth.GenericAttributeProfile>=3.2; sys_platform == "w
 winrt-Windows.Devices.Enumeration>=3.2; sys_platform == "win32"
 winrt-Windows.Storage.Streams>=3.2; sys_platform == "win32"
 pycaw>=20260927; sys_platform == "win32"
+pyobjc-framework-Cocoa>=11,<13; sys_platform == "darwin"
 caldav>=3.3,<4
 icalendar>=6.3,<8
 recurring-ical-events>=3.5,<4

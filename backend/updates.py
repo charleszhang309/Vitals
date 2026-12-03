@@ -6,6 +6,7 @@ import platform
 import re
 import sys
 from time import monotonic
+from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Request, Response
 import httpx
@@ -14,7 +15,11 @@ from mac_agent.version import APP_VERSION
 
 REPOSITORY = "https://github.com/charleszhang309/Vitals"
 RELEASES_URL = f"{REPOSITORY}/releases"
-LATEST_RELEASE_API = "https://api.github.com/repos/charleszhang309/Vitals/releases/latest"
+RELEASE_API = "https://api.github.com/repos/charleszhang309/Vitals/releases"
+LATEST_RELEASE_API = f"{RELEASE_API}/latest"
+BETA_RELEASE_API = f"{RELEASE_API}?per_page=30"
+BETA_PAGE_LIMIT = 5
+UpdateChannel = Literal["stable", "beta"]
 RELEASE_TTL = 15 * 60
 SEMVER_NUMBER = r"(0|[1-9][0-9]*)"
 SEMVER_PAIR = rf"{SEMVER_NUMBER}\.{SEMVER_NUMBER}"
@@ -82,16 +87,62 @@ def stable_build_version(version, assets):
     return build
 
 
-def release_details(document, host_platform):
+def release_build(document):
+    tag = document.get("tag_name")
+    if isinstance(tag, str) and STABLE_TAG.fullmatch(tag):
+        return stable_build_version(tag.removeprefix("v"), document.get("assets"))
+    return tag
+
+
+def highest_release(documents):
+    candidates = []
+    for document in documents:
+        if not isinstance(document, dict) or document.get("draft"):
+            continue
+        try:
+            key = semver_key(release_build(document))
+        except ValueError:
+            continue
+        candidates.append((key, document))
+    return max(candidates, key=lambda item: item[0], default=(None, None))[1]
+
+
+async def fetch_release(client, channel):
+    beta = channel == "beta"
+    url = BETA_RELEASE_API if beta else LATEST_RELEASE_API
+    releases = []
+    for page in range(BETA_PAGE_LIMIT if beta else 1):
+        response = await asyncio.wait_for(client.get(
+            url, headers={"Accept": "application/vnd.github+json", "User-Agent": f"Vitals/{APP_VERSION}"},
+            timeout=5,
+        ), timeout=6)
+        if not beta and response.status_code == 404:
+            return None
+        response.raise_for_status()
+        payload = response.json()
+        if not isinstance(payload, list if beta else dict):
+            raise ValueError("invalid release data")
+        if not beta:
+            return payload
+        releases.extend(payload)
+        next_link = response.links.get("next", {}).get("url")
+        if not next_link or page + 1 == BETA_PAGE_LIMIT:
+            break
+        url = response.request.url.join(next_link)
+        if url.scheme != "https" or url.netloc != b"api.github.com":
+            raise ValueError("unexpected GitHub pagination origin")
+    return highest_release(releases)
+
+
+def release_details(document, host_platform, channel: UpdateChannel = "stable"):
     result = {"current_version": APP_VERSION, "latest_version": None, "latest_build": None, "has_update": False,
-              "release_url": RELEASES_URL, "notes": "", "download_url": RELEASES_URL}
+              "release_url": RELEASES_URL, "notes": "", "download_url": RELEASES_URL,
+              "channel": channel, "latest_prerelease": False}
     if document is None:
         return result
     tag = document.get("tag_name")
     assets = document.get("assets")
-    build = tag
-    if isinstance(tag, str) and STABLE_TAG.fullmatch(tag):
-        build = stable_build_version(tag.removeprefix("v"), assets)
+    build = release_build(document)
     latest = semver_key(build)
     page = document.get("html_url")
     if isinstance(page, str) and page.lower().startswith(f"{RELEASES_URL.lower()}/tag/"):
@@ -99,6 +150,7 @@ def release_details(document, host_platform):
     notes = document.get("body")
     result.update(latest_version=tag.removeprefix("v"), latest_build=build.removeprefix("v"),
                   has_update=latest > semver_key(APP_VERSION),
+                  latest_prerelease=document.get("prerelease") is True,
                   notes=notes[:16_000] if isinstance(notes, str) else "",
                   download_url=choose_download(assets, host_platform, result["release_url"]))
     return result
@@ -106,9 +158,8 @@ def release_details(document, host_platform):
 
 def updates_router(host_platform, index_path):
     router = APIRouter(prefix="/api/system")
-    lock = asyncio.Lock()
-    result = None
-    expires = 0.0
+    locks = {channel: asyncio.Lock() for channel in ("stable", "beta")}
+    cache = {}
 
     @router.get("/version")
     def version(response: Response):
@@ -121,27 +172,18 @@ def updates_router(host_platform, index_path):
                 "platform": host_platform, "desktop": bool(getattr(sys, "frozen", False))}
 
     @router.get("/update/check")
-    async def check_updates(request: Request):
-        nonlocal result, expires
-        async with lock:
+    async def check_updates(request: Request, channel: UpdateChannel = "stable"):
+        async with locks[channel]:
+            result, expires = cache.get(channel, (None, 0.0))
             if monotonic() >= expires:
                 try:
-                    response = await asyncio.wait_for(request.app.state.external_client.get(
-                        LATEST_RELEASE_API, headers={"Accept": "application/vnd.github+json", "User-Agent": f"Vitals/{APP_VERSION}"},
-                        timeout=5,
-                    ), timeout=6)
-                    if response.status_code == 404:
-                        result = release_details(None, host_platform)
-                    else:
-                        response.raise_for_status()
-                        payload = response.json()
-                        if not isinstance(payload, dict):
-                            raise ValueError("invalid release data")
-                        result = release_details(payload, host_platform)
+                    payload = await fetch_release(request.app.state.external_client, channel)
+                    result = release_details(payload, host_platform, channel)
                     expires = monotonic() + RELEASE_TTL
-                except (httpx.HTTPError, TimeoutError, ValueError):
+                except (httpx.HTTPError, httpx.InvalidURL, TimeoutError, ValueError):
                     result = None
                     expires = monotonic() + 30
+                cache[channel] = result, expires
             if result is None:
                 raise HTTPException(502, "暂时无法从 GitHub 查找更新，请稍后重试")
             return result

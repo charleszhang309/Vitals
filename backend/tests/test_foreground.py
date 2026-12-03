@@ -1,18 +1,27 @@
 import asyncio
 from datetime import datetime, timezone
 import json
-from threading import Event
+from contextlib import contextmanager
+from pathlib import Path
+from queue import Queue
+from threading import Event, get_ident
+import sys
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from packaging.requirements import Requirement
 from pydantic import ValidationError
 import pytest
+from uvicorn import Config, Server
 
 from backend import foreground_windows as windows
 from backend.agents import AgentRegistry, agents_router
 from backend.deck import DeckStore, Layout
+from backend.config import Settings
+from backend.foreground_macos import run_hub_server
+from backend.main import create_app
 from backend.scratchpad import Scratchpad
 
 
@@ -142,3 +151,85 @@ def test_hook_thread_shutdown(monkeypatch):
     assert callable(callback)
     user.PostThreadMessageW.assert_called_once_with(42, 0x0012, 0, 0)
     assert user.UnhookWinEvent.call_args.args[0].value == 77
+
+
+def test_mac_hub_lifespan_publishes_foreground_and_stops_observer(tmp_path, monkeypatch):
+    lifecycle = []
+
+    @contextmanager
+    def observe(publish):
+        lifecycle.append("start")
+        try:
+            publish({"app": "com.apple.TextEdit", "name": "TextEdit"})
+            yield True
+        finally:
+            lifecycle.append("close")
+
+    monkeypatch.setattr("backend.foreground_macos.observe_activations", observe)
+    monkeypatch.setattr("backend.main.host_identity", lambda: {"platform": "macos", "name": "fixture"})
+    monkeypatch.setattr("backend.main.Monitor", lambda *_args, **_kwargs: Mock(run=AsyncMock()))
+    monkeypatch.setattr("backend.main.HostFeatures.run", AsyncMock())
+    monkeypatch.setattr("backend.main.HostFeatures.info", AsyncMock(return_value={"platform": "macos"}))
+    app = create_app(Settings(), data_dir=tmp_path, config_path=tmp_path / "config.json", static_dir=tmp_path / "static")
+    app.state.mac_foreground_dispatch = lambda callback: callback()
+
+    with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50000)) as client:
+        response = client.get("/api/system/info")
+        assert response.status_code == 200
+        foreground = response.json()["foreground_app"]
+        assert foreground == {"app": "com.apple.TextEdit", "name": "TextEdit", "at": foreground["at"]}
+        assert datetime.fromisoformat(foreground["at"]).utcoffset().total_seconds() == 0
+        assert lifecycle == ["start"]
+    assert lifecycle == ["start", "close"]
+
+
+def test_mac_hub_dispatches_observer_to_cocoa_thread_and_handles_shutdown(monkeypatch):
+    callbacks = Queue()
+    signals = {}
+    main_thread = get_ident()
+    stopped = False
+
+    def run_loop():
+        while not stopped:
+            callback, args = callbacks.get(timeout=2)
+            callback(*args)
+
+    def stop_loop(_loop):
+        nonlocal stopped
+        stopped = True
+
+    def serve(*, sockets):
+        assert get_ident() != main_thread and sockets == ["listener"]
+        dispatch = server.config.app.state.mac_foreground_dispatch
+        assert dispatch(get_ident) == main_thread
+        assert dispatch(lambda: signals[2](2)) is None
+        assert server.should_exit and not server.force_exit
+        assert dispatch(lambda: signals[2](2)) is None
+        assert server.force_exit
+
+    server = Server(Config(FastAPI()))
+    monkeypatch.setattr(server, "run", serve)
+    monkeypatch.setitem(sys.modules, "CoreFoundation", SimpleNamespace(
+        CFRunLoopGetMain=lambda: "main", CFRunLoopRun=run_loop, CFRunLoopStop=stop_loop))
+    monkeypatch.setitem(sys.modules, "PyObjCTools", SimpleNamespace(
+        AppHelper=SimpleNamespace(callAfter=lambda callback, *args: callbacks.put((callback, args))),
+        MachSignals=SimpleNamespace(signal=signals.__setitem__)))
+    restore_signals = Mock()
+    monkeypatch.setattr("backend.foreground_macos.signal", SimpleNamespace(
+        SIGINT=2, SIGTERM=15, getsignal=lambda _signum: "original", signal=restore_signals))
+
+    run_hub_server(server, ["listener"])
+    assert stopped and set(signals) == {2, 15}
+    assert restore_signals.call_count == 2
+
+
+def test_cocoa_requirement_matches_mac_agent_and_skips_windows():
+    root = Path(__file__).resolve().parents[2]
+    hub, agent = (
+        Requirement(next(line for line in (root / folder / "requirements.txt").read_text(encoding="utf-8").splitlines()
+                         if line.startswith("pyobjc-framework-Cocoa")))
+        for folder in ("backend", "mac_agent")
+    )
+    assert hub.specifier == agent.specifier
+    assert hub.marker.evaluate({"sys_platform": "darwin"})
+    assert not hub.marker.evaluate({"sys_platform": "win32"})

@@ -9,6 +9,7 @@ from datetime import date, datetime, timedelta, timezone
 from hashlib import sha256
 import logging
 import re
+from threading import Event as ThreadEvent
 from time import monotonic
 from urllib.parse import quote, urlsplit
 from uuid import uuid4
@@ -28,6 +29,7 @@ OUTLOOK_SCOPE = "https://graph.microsoft.com/Calendars.ReadWrite offline_access"
 RECURRENCE_SEPARATOR = "\x1e"
 CALENDAR_SEPARATOR = "\x1f"
 CALDAV_REQUEST_TIMEOUT = 8
+CALDAV_SCAN_TIMEOUT = 30
 CALDAV_WORKERS = ThreadPoolExecutor(max_workers=4, thread_name_prefix="caldav")
 logger = logging.getLogger(__name__)
 
@@ -82,28 +84,30 @@ class OAuthSource:
         self.token = ""
         self.refresh = secret(config.refresh_token)
         self.expires = 0.0
+        self.token_lock = asyncio.Lock()
 
     async def access(self, client):
-        if self.token and monotonic() < self.expires:
+        async with self.token_lock:
+            if self.token and monotonic() < self.expires:
+                return self.token
+            client_id = secret(self.config.client_id)
+            client_secret = secret(self.config.client_secret)
+            if not client_id or not self.refresh or (self.google and not client_secret):
+                raise ValueError("calendar OAuth credentials incomplete")
+            form = {"grant_type": "refresh_token", "client_id": client_id, "refresh_token": self.refresh}
+            if client_secret:
+                form["client_secret"] = client_secret
+            endpoint = GOOGLE_TOKEN
+            if not self.google:
+                endpoint = f"https://login.microsoftonline.com/{self.config.tenant}/oauth2/v2.0/token"
+                form["scope"] = OUTLOOK_SCOPE
+            reply = await client.post(endpoint, data=form, timeout=8, follow_redirects=False)
+            reply.raise_for_status()
+            token = reply.json()
+            self.expires = monotonic() + max(0, int(token.get("expires_in", 3600)) - 60)
+            self.refresh = token.get("refresh_token") or self.refresh
+            self.token = token["access_token"]
             return self.token
-        client_id = secret(self.config.client_id)
-        client_secret = secret(self.config.client_secret)
-        if not client_id or not self.refresh or (self.google and not client_secret):
-            raise ValueError("calendar OAuth credentials incomplete")
-        form = {"grant_type": "refresh_token", "client_id": client_id, "refresh_token": self.refresh}
-        if client_secret:
-            form["client_secret"] = client_secret
-        endpoint = GOOGLE_TOKEN
-        if not self.google:
-            endpoint = f"https://login.microsoftonline.com/{self.config.tenant}/oauth2/v2.0/token"
-            form["scope"] = OUTLOOK_SCOPE
-        reply = await client.post(endpoint, data=form, timeout=8, follow_redirects=False)
-        reply.raise_for_status()
-        token = reply.json()
-        self.expires = monotonic() + max(0, int(token.get("expires_in", 3600)) - 60)
-        self.refresh = token.get("refresh_token") or self.refresh
-        self.token = token["access_token"]
-        return self.token
 
     async def request(self, client, method, url, **options):
         if url.startswith("/"):
@@ -115,11 +119,13 @@ class OAuthSource:
         if not self.google:
             headers["Prefer"] = f'outlook.timezone="{self.zone.key}"'
         for attempt in range(2):
-            headers["Authorization"] = f"Bearer {await self.access(client)}"
+            token = await self.access(client)
+            headers["Authorization"] = f"Bearer {token}"
             reply = await client.request(method, url, headers=headers, timeout=8, follow_redirects=False, **options)
             if reply.status_code != 401 or attempt:
                 break
-            self.token = ""
+            if self.token == token:
+                self.token = ""
         reply.raise_for_status()
         return None if reply.status_code == 204 else reply.json()
 
@@ -288,7 +294,7 @@ class CalDAVSource:
             raise
 
     @contextmanager
-    def calendars(self):
+    def calendars(self, scan_remaining=None):
         apple_id, password = secret(self.config.apple_id), secret(self.config.app_password)
         if not apple_id or not password:
             with self.diagnose("检查凭据"):
@@ -299,6 +305,17 @@ class CalDAVSource:
                 timeout=CALDAV_REQUEST_TIMEOUT, rate_limit_handle=False, enable_rfc6764=False,
             )
         with client as connection:
+            if scan_remaining is not None:
+                request = connection.session.request
+
+                def bounded_request(*args, **kwargs):
+                    kwargs["timeout"] = min(CALDAV_REQUEST_TIMEOUT, scan_remaining())
+                    response = request(*args, **kwargs)
+                    scan_remaining()
+                    return response
+
+                # Discovery and search can each make several HTTP requests.
+                connection.session.request = bounded_request
             with self.diagnose("查找 iCloud 日历"):
                 remote_calendars = connection.principal().calendars()
             target = self.config.calendar_id
@@ -350,15 +367,29 @@ class CalDAVSource:
             raise dav_error.NotFoundError("iCloud event calendar not found")
         return source, event_id
 
-    def scan(self, start, end):
+    def scan(self, start, end, cancelled=None, deadline=None):
+        if deadline is None:
+            deadline = monotonic() + CALDAV_SCAN_TIMEOUT
+
+        def remaining():
+            if cancelled is not None and cancelled.is_set():
+                raise RuntimeError("CalDAV scan cancelled")
+            seconds = deadline - monotonic()
+            if seconds <= 0:
+                raise TimeoutError("CalDAV scan deadline exceeded")
+            return seconds
+
         result = []
         failed = None
         succeeded = False
-        with self.calendars() as calendars:
+        remaining()
+        with self.calendars(remaining) as calendars:
             for source in calendars:
+                remaining()
                 try:
                     events = source.calendar.search(start=start, end=end, expand=False, event=True)
                     for event in events:
+                        remaining()
                         try:
                             found = occurrences(Calendar.from_ical(event.data), start, end, self.zone)
                             result.extend(self.scoped(entry, source) for entry in found)
@@ -368,6 +399,7 @@ class CalDAVSource:
                 except (dav_error.DAVError, OSError) as error:
                     failed = error
                     log_calendar_failure(logger, self.config, "读取子日历日程", error)
+        remaining()
         if failed and not succeeded:
             raise failed
         return result
@@ -455,7 +487,13 @@ class CalDAVSource:
         return await asyncio.get_running_loop().run_in_executor(CALDAV_WORKERS, action, *args)
 
     async def list(self, _client, start, end):
-        return await self.run_in_worker(self.scan, start, end)
+        cancelled = ThreadEvent()
+        deadline = monotonic() + CALDAV_SCAN_TIMEOUT
+        try:
+            return await asyncio.wait_for(self.run_in_worker(self.scan, start, end, cancelled, deadline),
+                                          timeout=CALDAV_SCAN_TIMEOUT)
+        finally:
+            cancelled.set()
 
     async def get(self, _client, identifier):
         return await self.run_in_worker(self.read_sync, identifier)

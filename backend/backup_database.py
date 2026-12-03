@@ -34,6 +34,7 @@ PORTABLE_COLUMNS = {
     "focus_sessions": "id duration_minutes completed_at day",
     "health_samples": "metric at payload priority updated_at",
     "health_file_imports": "path modified_ns size",
+    "health_sync": "id received_at",
     "expenses": "id amount_minor currency merchant category card note source occurred_at ingest_key",
     "expense_budgets": "currency amount_minor",
     "expense_settings": "id base_currency",
