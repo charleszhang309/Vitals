@@ -3,7 +3,7 @@ from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 import json
 import logging
-from threading import Event as ThreadEvent
+from threading import Event as ThreadEvent, current_thread
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
@@ -452,7 +452,7 @@ def test_calendar_shutdown_stops_running_caldav_scan(monkeypatch):
         started = asyncio.Event()
 
         def request(method, _url, *, timeout):
-            requests.append(method)
+            requests.append((method, current_thread().daemon))
             loop.call_soon_threadsafe(started.set)
             assert release.wait(3)
 
@@ -476,7 +476,56 @@ def test_calendar_shutdown_stops_running_caldav_scan(monkeypatch):
         finally:
             release.set()
             assert await asyncio.to_thread(finished.wait, 2)
-        assert requests == ["PROPFIND"]
+        assert requests == [("PROPFIND", True)]
+
+    asyncio.run(verify())
+
+
+def test_caldav_cancelled_scan_keeps_worker_slot_until_request_returns(monkeypatch):
+    source = CalDAVSource(CalendarSource(id="apple", name="iCloud", type="icloud"), ZoneInfo("UTC"))
+    release = ThreadEvent()
+
+    async def verify():
+        loop = asyncio.get_running_loop()
+        started = asyncio.Queue()
+        start = datetime(2026, 11, 25, tzinfo=timezone.utc)
+        windows = [start + timedelta(days=index) for index in range(6)]
+
+        def scan(first, _end, cancelled, _deadline):
+            loop.call_soon_threadsafe(started.put_nowait, (first, cancelled))
+            assert release.wait(3)
+            return [first]
+
+        monkeypatch.setattr(source, "scan", scan)
+
+        async def fetch(first):
+            return await source.list(None, first, first + timedelta(days=1))
+
+        scans = [asyncio.create_task(fetch(first)) for first in windows[:4]]
+        try:
+            running = {}
+            for _ in scans:
+                first, cancelled = await asyncio.wait_for(started.get(), 1)
+                running[first] = cancelled
+            assert set(running) == set(windows[:4])
+            scans[0].cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await scans[0]
+            assert running[windows[0]].is_set()
+
+            with monkeypatch.context() as patch:
+                patch.setattr("backend.calendar_sources.CALDAV_SCAN_TIMEOUT", 0.05)
+                with pytest.raises(TimeoutError):
+                    await fetch(windows[4])
+            assert started.empty()
+
+            release.set()
+            assert await asyncio.wait_for(fetch(windows[5]), 1) == [windows[5]]
+            assert started.get_nowait()[0] == windows[5]
+            assert started.empty() and scans[0].cancelled()
+        finally:
+            release.set()
+            await asyncio.gather(*scans, return_exceptions=True)
 
     asyncio.run(verify())
 
@@ -484,6 +533,7 @@ def test_calendar_shutdown_stops_running_caldav_scan(monkeypatch):
 def test_calendar_coalesces_overlapping_explicit_refreshes(monkeypatch):
     config = CalendarConfig(sources=[CalendarSource(id="apple", name="iCloud", type="icloud")])
     service = CalendarService(config, ZoneInfo("UTC"))
+    now = datetime(2026, 11, 25, 13, tzinfo=timezone.utc)
 
     async def verify():
         started, release = asyncio.Event(), asyncio.Event()
@@ -497,15 +547,150 @@ def test_calendar_coalesces_overlapping_explicit_refreshes(monkeypatch):
             return []
 
         monkeypatch.setattr(service.sources["apple"].adapter, "list", upstream)
-        first = asyncio.create_task(service.summary(None, refresh=True))
+        first = asyncio.create_task(service.summary(None, refresh=True, now=now))
         await started.wait()
-        second = asyncio.create_task(service.summary(None, refresh=True))
+        second = asyncio.create_task(service.summary(None, refresh=True, now=now))
         await asyncio.sleep(0)
         release.set()
         assert (await first) == (await second)
         assert calls == 1
-        await service.summary(None, refresh=True)
+        await service.summary(None, refresh=True, now=now)
         assert calls == 2
+
+    asyncio.run(verify())
+
+
+def test_calendar_refresh_ranges_do_not_coalesce_across_midnight(monkeypatch):
+    config = CalendarConfig(sources=[CalendarSource(id="apple", name="iCloud", type="icloud")])
+    service = CalendarService(config, ZoneInfo("UTC"))
+    before = datetime(2026, 11, 25, 23, 59, tzinfo=timezone.utc)
+    after = before + timedelta(minutes=2)
+    old_bounds, new_bounds = service.bounds(before), service.bounds(after)
+    event = {"id": "added-day", "title": "Newly visible day", "start": old_bounds[1],
+             "end": old_bounds[1] + timedelta(hours=1), "location": "", "notes": "", "all_day": False}
+    old_event = {**event, "id": "old-day", "title": "Previous day", "start": old_bounds[0],
+                 "end": old_bounds[0] + timedelta(hours=1)}
+
+    async def verify():
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def upstream(_client, start, end):
+            if (start, end) == old_bounds:
+                started.set()
+                await release.wait()
+                return [old_event]
+            return [event]
+
+        fetch = AsyncMock(side_effect=upstream)
+        monkeypatch.setattr(service.sources["apple"].adapter, "list", fetch)
+        yesterday = asyncio.create_task(service.summary(None, refresh=True, now=before))
+        try:
+            await asyncio.wait_for(started.wait(), 1)
+            today = asyncio.create_task(service.summary(None, now=after))
+            await asyncio.sleep(0)
+            release.set()
+            old_summary, new_summary = await asyncio.wait_for(asyncio.gather(yesterday, today), 1)
+            assert [item["title"] for item in old_summary["events"]] == [old_event["title"]]
+            assert [item["title"] for item in new_summary["events"]] == [event["title"]]
+            assert [call.args[1:] for call in fetch.await_args_list] == [old_bounds, new_bounds]
+        finally:
+            await service.close()
+
+    asyncio.run(verify())
+
+
+def test_calendar_fresh_cache_returns_during_manual_refresh(monkeypatch):
+    config = CalendarConfig(sources=[CalendarSource(id="apple", name="iCloud", type="icloud")])
+    service = CalendarService(config, ZoneInfo("UTC"))
+    now = datetime(2026, 11, 25, 13, tzinfo=timezone.utc)
+    state = service.sources["apple"]
+    event = {"id": "cached", "title": "Cached event", "start": now, "end": now + timedelta(hours=1),
+             "location": "", "notes": "", "all_day": False}
+
+    async def verify():
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def slow_list(*_args):
+            started.set()
+            await release.wait()
+            return []
+
+        monkeypatch.setattr(state.adapter, "list", AsyncMock(return_value=[event]))
+        cached = await service.summary(None, now=now)
+        monkeypatch.setattr(state.adapter, "list", slow_list)
+        manual = asyncio.create_task(service.summary(None, refresh=True, now=now))
+        try:
+            await asyncio.wait_for(started.wait(), 1)
+            assert await asyncio.wait_for(service.summary(None, now=now), 1) == cached
+            assert not manual.done()
+            release.set()
+            assert (await asyncio.wait_for(manual, 1))["events"] == []
+        finally:
+            await service.close()
+            await asyncio.gather(manual, return_exceptions=True)
+
+    asyncio.run(verify())
+
+
+def test_calendar_invalidations_bound_refresh_and_coalesce_backoff(monkeypatch):
+    config = CalendarConfig(sources=[CalendarSource(id="apple", name="iCloud", type="icloud")])
+    service = CalendarService(config, ZoneInfo("UTC"))
+    now = datetime(2026, 11, 25, 13, tzinfo=timezone.utc)
+    bounds = service.bounds(now)
+    state = service.sources["apple"]
+    event = {"id": "optimistic", "title": "Optimistic event", "start": now, "end": now + timedelta(hours=1),
+             "location": "", "notes": "", "all_day": False}
+
+    async def verify():
+        timers = []
+        loop = asyncio.get_running_loop()
+        call_later = loop.call_later
+
+        def capture_retry(delay, callback, *args, context=None):
+            if delay not in (2, 5, 15):
+                return call_later(delay, callback, *args, context=context)
+            handle = call_later(3600, callback, *args, context=context)
+            timers.append((delay, handle, callback, args))
+            return handle
+
+        async def invalidated(*_args):
+            await asyncio.sleep(0)
+            async with state.lock:
+                state.events = [event]
+                state.write_generation += 1
+                state.write_range = bounds
+            return []
+
+        fetch = AsyncMock(side_effect=invalidated)
+        monkeypatch.setattr(loop, "call_later", capture_retry)
+        monkeypatch.setattr(state.adapter, "list", fetch)
+        try:
+            result = await asyncio.wait_for(service.summary(None, refresh=True, now=now), 1)
+            assert fetch.await_count == 3
+            assert [item["title"] for item in result["events"]] == [event["title"]]
+            assert (await service.summary(None, now=now))["events"] == result["events"]
+            assert fetch.await_count == 3
+            assert (await service.summary(None, refresh=True, now=now))["events"] == result["events"]
+            assert fetch.await_count == 6 and [timer[0] for timer in timers] == [2]
+
+            for index, next_delay in enumerate((5, 15, 15)):
+                _, handle, callback, args = timers[index]
+                handle.cancel()
+                callback(*args)
+                await asyncio.wait_for(state.refresh_tasks[bounds], 1)
+                assert state.events == [event] and fetch.await_count == 9 + index * 3
+                assert len(timers) == index + 2 and timers[-1][0] == next_delay
+
+            fetch.side_effect = None
+            fetch.return_value = [event]
+            await service.summary(None, refresh=True, now=now)
+            assert timers[-1][1].cancelled()
+            fetch.side_effect = invalidated
+            await service.summary(None, refresh=True, now=now)
+            assert timers[-1][0] == 2
+        finally:
+            await service.close()
+        assert all(timer[1].cancelled() for timer in timers)
 
     asyncio.run(verify())
 
@@ -515,12 +700,13 @@ def test_calendar_writes_return_and_update_cache_during_failed_refresh(monkeypat
     config = CalendarConfig(sources=[CalendarSource(id="apple", name="iCloud", type="icloud")])
     service = CalendarService(config, ZoneInfo("UTC"))
     state = service.sources["apple"]
-    start, _ = service.bounds(datetime.now(timezone.utc))
+    bounds = service.bounds(datetime.now(timezone.utc))
+    start, _ = bounds
     existing = {"id": "event", "title": "Before", "start": start, "end": start + timedelta(hours=1),
                 "location": "", "notes": "", "all_day": False}
     written = {**existing, "title": "After"}
     state.events = [] if operation == "create" else [existing]
-    state.range_day = start.date()
+    state.cache_range = bounds
     monkeypatch.setattr(state.adapter, "create", AsyncMock(return_value=written))
     monkeypatch.setattr(state.adapter, "get", AsyncMock(return_value=existing))
     monkeypatch.setattr(state.adapter, "update", AsyncMock(return_value=written))
@@ -548,7 +734,7 @@ def test_calendar_writes_return_and_update_cache_during_failed_refresh(monkeypat
         try:
             result = await asyncio.wait_for(write, 1)
             await asyncio.wait_for(started.wait(), 1)
-            assert not state.refresh_task.done()
+            assert not state.refresh_tasks[bounds].done()
             if operation == "delete":
                 assert result is None
             else:
@@ -573,7 +759,8 @@ def test_calendar_write_during_refresh_drops_stale_snapshot_and_reconciles(monke
     config = CalendarConfig(sources=[CalendarSource(id="apple", name="iCloud", type="icloud")])
     service = CalendarService(config, ZoneInfo("UTC"))
     state = service.sources["apple"]
-    start, _ = service.bounds(datetime.now(timezone.utc))
+    bounds = service.bounds(datetime.now(timezone.utc))
+    start, _ = bounds
     end = start + timedelta(hours=1)
     event = {"id": "event", "title": "First write", "start": start, "end": end,
              "location": "", "notes": "", "all_day": False}
@@ -608,7 +795,7 @@ def test_calendar_write_during_refresh_drops_stale_snapshot_and_reconciles(monke
             await asyncio.wait_for(reconciling.wait(), 1)
             assert state.events == []
             finish.set()
-            await asyncio.wait_for(state.refresh_task, 1)
+            await asyncio.wait_for(state.refresh_tasks[bounds], 1)
             assert (await service.summary(None))["events"] == []
             assert fetch.await_count == 2
         finally:

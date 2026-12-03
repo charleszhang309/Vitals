@@ -183,7 +183,8 @@ def test_mac_hub_lifespan_publishes_foreground_and_stops_observer(tmp_path, monk
     assert lifecycle == ["start", "close"]
 
 
-def test_mac_hub_dispatches_observer_to_cocoa_thread_and_handles_shutdown(monkeypatch):
+@pytest.mark.parametrize("delivered", [(15,), (2, 2), (2, 15)])
+def test_mac_hub_dispatches_observer_to_cocoa_thread_and_handles_shutdown(monkeypatch, delivered):
     callbacks = Queue()
     signals = {}
     main_thread = get_ident()
@@ -202,10 +203,10 @@ def test_mac_hub_dispatches_observer_to_cocoa_thread_and_handles_shutdown(monkey
         assert get_ident() != main_thread and sockets == ["listener"]
         dispatch = server.config.app.state.mac_foreground_dispatch
         assert dispatch(get_ident) == main_thread
-        assert dispatch(lambda: signals[2](2)) is None
-        assert server.should_exit and not server.force_exit
-        assert dispatch(lambda: signals[2](2)) is None
-        assert server.force_exit
+        for signum in delivered:
+            assert dispatch(lambda: signals[signum](signum)) is None
+            assert server.should_exit
+        assert server.force_exit is (delivered == (2, 2))
 
     server = Server(Config(FastAPI()))
     monkeypatch.setattr(server, "run", serve)
@@ -214,13 +215,23 @@ def test_mac_hub_dispatches_observer_to_cocoa_thread_and_handles_shutdown(monkey
     monkeypatch.setitem(sys.modules, "PyObjCTools", SimpleNamespace(
         AppHelper=SimpleNamespace(callAfter=lambda callback, *args: callbacks.put((callback, args))),
         MachSignals=SimpleNamespace(signal=signals.__setitem__)))
-    restore_signals = Mock()
+    signal_calls = []
+
+    def restore(signum, handler):
+        assert get_ident() == main_thread
+        signal_calls.append(("restore", signum, handler))
+
+    def replay(signum):
+        assert get_ident() == main_thread and stopped
+        signal_calls.append(("replay", signum))
+
     monkeypatch.setattr("backend.foreground_macos.signal", SimpleNamespace(
-        SIGINT=2, SIGTERM=15, getsignal=lambda _signum: "original", signal=restore_signals))
+        SIGINT=2, SIGTERM=15, getsignal=lambda signum: f"original-{signum}", signal=restore, raise_signal=replay))
 
     run_hub_server(server, ["listener"])
     assert stopped and set(signals) == {2, 15}
-    assert restore_signals.call_count == 2
+    assert signal_calls == [("restore", 2, "original-2"), ("restore", 15, "original-15"),
+                            *(("replay", signum) for signum in reversed(delivered))]
 
 
 def test_cocoa_requirement_matches_mac_agent_and_skips_windows():

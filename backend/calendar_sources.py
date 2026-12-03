@@ -1,7 +1,6 @@
 """日历提供方适配。OAuth 端点固定，订阅地址只能由服务器配置指定。"""
 
 import asyncio
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
@@ -9,7 +8,7 @@ from datetime import date, datetime, timedelta, timezone
 from hashlib import sha256
 import logging
 import re
-from threading import Event as ThreadEvent
+from threading import Event as ThreadEvent, Lock, Thread
 from time import monotonic
 from urllib.parse import quote, urlsplit
 from uuid import uuid4
@@ -30,12 +29,68 @@ RECURRENCE_SEPARATOR = "\x1e"
 CALENDAR_SEPARATOR = "\x1f"
 CALDAV_REQUEST_TIMEOUT = 8
 CALDAV_SCAN_TIMEOUT = 30
-CALDAV_WORKERS = ThreadPoolExecutor(max_workers=4, thread_name_prefix="caldav")
 logger = logging.getLogger(__name__)
 
 # CalDAV can include response bodies and account URLs in its own diagnostic logs.
 logging.getLogger("caldav").setLevel(logging.CRITICAL + 1)
 dav_error.debug_dump_communication = False
+
+
+class _CalDAVWorkers:
+    def __init__(self, limit):
+        self.limit = limit
+        self.lock = Lock()
+        self.pending = {}
+        self.running = 0
+
+    async def run(self, action, *args):
+        loop = asyncio.get_running_loop()
+        future = loop.create_future()
+        try:
+            with self.lock:
+                self.pending[future] = (loop, action, args)
+                if self.running < self.limit:
+                    # Synchronous requests can outlive the asyncio deadline or even shutdown.
+                    Thread(target=self.work, name="caldav", daemon=True).start()
+                    self.running += 1
+            return await future
+        finally:
+            with self.lock:
+                self.pending.pop(future, None)
+
+    def work(self):
+        while True:
+            with self.lock:
+                if not self.pending:
+                    self.running -= 1
+                    return
+                future = next(iter(self.pending))
+                loop, action, args = self.pending.pop(future)
+            result, failure = None, None
+            try:
+                result = action(*args)
+            except StopIteration as error:
+                failure = RuntimeError("CalDAV operation stopped unexpectedly")
+                failure.__cause__ = error
+            except BaseException as error:
+                failure = error
+            try:
+                loop.call_soon_threadsafe(self.finish, future, result, failure)
+            except RuntimeError:
+                # The awaiting event loop has already closed.
+                pass
+
+    @staticmethod
+    def finish(future, result, failure):
+        if future.done():
+            return
+        if failure is None:
+            future.set_result(result)
+        else:
+            future.set_exception(failure)
+
+
+CALDAV_WORKERS = _CalDAVWorkers(4)
 
 
 def log_calendar_failure(log, config, stage, error):
@@ -482,27 +537,26 @@ class CalDAVSource:
             document.subcomponents = [item for item in document.subcomponents if item is not component]
             resource.save(raw_data=document.to_ical(), no_create=True)
 
-    @staticmethod
-    async def run_in_worker(action, *args):
-        return await asyncio.get_running_loop().run_in_executor(CALDAV_WORKERS, action, *args)
-
     async def list(self, _client, start, end):
         cancelled = ThreadEvent()
         deadline = monotonic() + CALDAV_SCAN_TIMEOUT
         try:
-            return await asyncio.wait_for(self.run_in_worker(self.scan, start, end, cancelled, deadline),
-                                          timeout=CALDAV_SCAN_TIMEOUT)
+            result = await asyncio.wait_for(CALDAV_WORKERS.run(self.scan, start, end, cancelled, deadline),
+                                            timeout=max(0, deadline - monotonic()))
+            if monotonic() >= deadline:
+                raise TimeoutError("CalDAV scan deadline exceeded")
+            return result
         finally:
             cancelled.set()
 
     async def get(self, _client, identifier):
-        return await self.run_in_worker(self.read_sync, identifier)
+        return await CALDAV_WORKERS.run(self.read_sync, identifier)
 
     async def create(self, _client, fields):
-        return await self.run_in_worker(self.create_sync, fields)
+        return await CALDAV_WORKERS.run(self.create_sync, fields)
 
     async def update(self, _client, event, fields, changes):
-        return await self.run_in_worker(self.update_sync, event["id"], fields, changes)
+        return await CALDAV_WORKERS.run(self.update_sync, event["id"], fields, changes)
 
     async def delete(self, _client, identifier):
-        await self.run_in_worker(self.delete_sync, identifier)
+        await CALDAV_WORKERS.run(self.delete_sync, identifier)

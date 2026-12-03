@@ -18,6 +18,9 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, Validation
 
 logger = logging.getLogger(__name__)
 SYNC_INTERVAL = 300
+REFRESH_ATTEMPTS = 3
+REFRESH_RETRY_DELAYS = (2, 5, 15)
+DateRange = tuple[datetime, datetime]
 DateText = Annotated[str, StringConstraints(min_length=10, max_length=40)]
 Title = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=300)]
 
@@ -71,6 +74,14 @@ def event_key(value):
 
 
 @dataclass
+class SourceSnapshot:
+    events: list
+    status: str
+    updated_at: str | None
+    generation: int
+
+
+@dataclass
 class SourceState:
     adapter: object
     events: list = field(default_factory=list)
@@ -78,14 +89,25 @@ class SourceState:
     status: str = "unavailable"
     updated_at: str | None = None
     next_fetch: float = 0.0
-    range_day: date | None = None
-    refresh_task: asyncio.Task | None = None
+    cache_range: DateRange | None = None
+    refresh_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    refresh_tasks: dict[DateRange, asyncio.Task] = field(default_factory=dict)
     write_generation: int = 0
+    write_range: DateRange | None = None
     refreshed_generation: int = 0
+    retry_range: DateRange | None = None
+    retry_timer: asyncio.TimerHandle | None = None
+    retry_attempt: int = 0
 
     @property
     def config(self):
         return self.adapter.config
+
+    def covers(self, start, end):
+        return self.cache_range is not None and self.cache_range[0] <= start and end <= self.cache_range[1]
+
+    def snapshot(self):
+        return SourceSnapshot(self.events, self.status, self.updated_at, self.write_generation)
 
 
 class CalendarService:
@@ -135,26 +157,35 @@ class CalendarService:
                 state.status = "live"
                 state.updated_at = datetime.now(timezone.utc).isoformat()
             state.refreshed_generation = generation
-            state.range_day = start.date()
+            state.cache_range = (start, end)
             state.next_fetch = monotonic() + (SYNC_INTERVAL if state.status == "live" else 45)
             return True
 
     async def summary(self, client, refresh=False, now=None):
         start, end = self.bounds(now or datetime.now(timezone.utc))
-        range_day = start.date()
+        bounds = (start, end)
 
         async def ensure(state):
-            task = state.refresh_task
-            if task and not task.done():
-                if refresh or state.refreshed_generation == state.write_generation:
-                    await asyncio.shield(task)
-            elif refresh or monotonic() >= state.next_fetch or state.range_day != range_day:
-                await asyncio.shield(self.schedule_refresh(client, state, start, end))
+            if not refresh:
+                covered = state.covers(start, end)
+                if covered and monotonic() < state.next_fetch:
+                    return state.snapshot()
+                if (
+                    state.write_generation != state.refreshed_generation
+                    and (covered or state.write_range == bounds)
+                    and (bounds in state.refresh_tasks or state.retry_range == bounds)
+                ):
+                    return state.snapshot()
+            return await asyncio.shield(self.schedule_refresh(client, state, start, end))
 
-        await asyncio.gather(*(ensure(state) for state in self.sources.values()))
+        states = list(self.sources.values())
+        fetched = await asyncio.gather(*(ensure(state) for state in states))
+        # Keep the requested snapshot if another range has since replaced the cache.
+        snapshots = [state.snapshot() if state.covers(start, end) else snapshot
+                     for state, snapshot in zip(states, fetched)]
         contextual = []
-        for state in self.sources.values():
-            for event in state.events:
+        for state, snapshot in zip(states, snapshots):
+            for event in snapshot.events:
                 first, last = self.event_bounds(event)
                 # 单点事件也应在计划列表中展示。
                 if first < end and max(last, first + timedelta(microseconds=1)) > start:
@@ -164,7 +195,8 @@ class CalendarService:
                 "events": [event for _, event in contextual],
                 "sources": [{"id": state.config.id, "name": state.config.name, "color": state.config.color,
                              "type": state.config.type, "writable": state.config.can_write,
-                             "status": state.status, "updated_at": state.updated_at} for state in self.sources.values()]}
+                             "status": snapshot.status, "updated_at": snapshot.updated_at}
+                            for state, snapshot in zip(states, snapshots)]}
 
     def agenda(self, now):
         # AI 仅消费已同步的当天日程；地址、备注、来源和凭据均不在摘要内。
@@ -186,17 +218,56 @@ class CalendarService:
             await asyncio.sleep(SYNC_INTERVAL)
 
     def schedule_refresh(self, client, state, start, end):
-        async def refresh():
-            # If a write won the race, fetch again for its generation.
-            while not await self.refresh_state(client, state, start, end):
-                pass
+        bounds = (start, end)
 
-        if state.refresh_task is None or state.refresh_task.done():
-            state.refresh_task = asyncio.create_task(refresh(), name=f"calendar-refresh-{state.config.id}")
-        return state.refresh_task
+        async def refresh():
+            try:
+                async with state.refresh_lock:
+                    for _ in range(REFRESH_ATTEMPTS):
+                        if await self.refresh_state(client, state, start, end):
+                            if state.retry_range is None or state.retry_range <= bounds:
+                                self.clear_retry(state)
+                            break
+                    else:
+                        self.schedule_retry(client, state, max(bounds, state.cache_range or bounds))
+                    return state.snapshot()
+            finally:
+                state.refresh_tasks.pop(bounds, None)
+
+        task = state.refresh_tasks.get(bounds)
+        if task is None or task.done():
+            task = asyncio.create_task(refresh(), name=f"calendar-refresh-{state.config.id}")
+            state.refresh_tasks[bounds] = task
+        return task
+
+    def schedule_retry(self, client, state, bounds):
+        state.retry_range = max(bounds, state.retry_range or bounds)
+        if state.retry_timer is not None:
+            return
+
+        def retry():
+            start, end = state.retry_range
+            state.retry_range = None
+            state.retry_timer = None
+            self.schedule_refresh(client, state, start, end)
+
+        delay = REFRESH_RETRY_DELAYS[state.retry_attempt]
+        state.retry_attempt = min(state.retry_attempt + 1, len(REFRESH_RETRY_DELAYS) - 1)
+        state.retry_timer = asyncio.get_running_loop().call_later(delay, retry)
+
+    @staticmethod
+    def clear_retry(state):
+        if state.retry_timer is not None:
+            state.retry_timer.cancel()
+        state.retry_timer = None
+        state.retry_range = None
+        state.retry_attempt = 0
 
     async def close(self):
-        tasks = [state.refresh_task for state in self.sources.values() if state.refresh_task is not None]
+        tasks = []
+        for state in self.sources.values():
+            self.clear_retry(state)
+            tasks.extend(state.refresh_tasks.values())
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -212,13 +283,17 @@ class CalendarService:
             raise HTTPException(403, "这个日历来源只读")
         start, end = self.bounds(datetime.now(timezone.utc))
 
-        def find_event():
-            return next((item for item in state.events if event_key(item["id"]) == event_id), None) if event_id else None
+        def find_event(events):
+            return next((item for item in events if event_key(item["id"]) == event_id), None) if event_id else None
 
-        if event_id and (state.range_day != start.date() or not state.events) and find_event() is None:
-            await asyncio.shield(self.schedule_refresh(client, state, start, end))
+        snapshot = None
+        if event_id and (not state.covers(start, end) or not state.events) and find_event(state.events) is None:
+            snapshot = await asyncio.shield(self.schedule_refresh(client, state, start, end))
         async with state.lock:
-            existing = find_event()
+            existing = find_event(state.events)
+            if (existing is None and snapshot is not None and not state.covers(start, end)
+                    and snapshot.generation == state.write_generation):
+                existing = find_event(snapshot.events)
             if event_id and existing is None:
                 raise HTTPException(404, "日程不在当前同步范围内，或已被删除")
             if existing and not existing.get("writable", True):
@@ -267,7 +342,9 @@ class CalendarService:
                 log_calendar_failure(logger, state.config, "更新", error)
                 raise HTTPException(502, "日历更新未确认，请检查来源权限或连接") from error
             state.write_generation += 1
-        self.schedule_refresh(client, state, start, end)
+            state.write_range = (start, end)
+        if state.retry_range != (start, end):
+            self.schedule_refresh(client, state, start, end)
         return result
 
 

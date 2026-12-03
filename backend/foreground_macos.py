@@ -62,7 +62,10 @@ def run_hub_server(server, listeners):
         AppHelper.callAfter(invoke)
         return result.result()
 
+    captured_signals = []
+
     def stop_server(signum):
+        captured_signals.append(signum)
         server.handle_exit(signum, None)
 
     outcome = Future()
@@ -92,3 +95,5 @@ def run_hub_server(server, listeners):
     finally:
         for signum, handler in previous.items():
             signal.signal(signum, handler)
+    for signum in reversed(captured_signals):
+        signal.raise_signal(signum)

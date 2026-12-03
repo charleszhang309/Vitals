@@ -742,10 +742,11 @@ class HealthStore:
         }
 
     def last_health_sync(self, db, last_updated):
-        # 同样的数据可能再次同步，旧数据库则沿用最近一次写入的时间。
+        # 重复同步可能没有样本更新，旧版写入也可能没有同步记录。
         row = db.execute("SELECT received_at FROM health_sync WHERE id = 1").fetchone()
-        received = row[0] if row else last_updated
-        return datetime.fromisoformat(received).astimezone(self.zone) if received else None
+        received_at = row[0] if row else None
+        latest = max((datetime.fromisoformat(value) for value in (received_at, last_updated) if value), default=None)
+        return latest.astimezone(self.zone) if latest else None
 
     def weekly_comparison(self, now: datetime | None = None) -> dict:
         today = (now or datetime.now(timezone.utc)).astimezone(self.zone).date()

@@ -86,6 +86,30 @@ def test_health_summary_exposes_last_night_and_health_sync(tmp_path, monkeypatch
     assert recorded["sleep_status"] == "recorded" and recorded["sleep_minutes"] == 420
 
 
+def test_health_summary_uses_sample_update_after_downgrade(tmp_path, monkeypatch):
+    store = Scratchpad(tmp_path)
+    config = HealthConfig(timezone="America/Toronto")
+    health = HealthStore(store.connect, config)
+    health.initialize()
+    monkeypatch.setattr(Clock, "instant", datetime(2026, 11, 25, 14, tzinfo=timezone.utc))
+    monkeypatch.setattr("backend.health.datetime", Clock)
+    old_receipt = "2026-11-25T02:12:00+00:00"  # Yesterday in Toronto.
+    newer_update = "2026-11-25T13:44:00+00:00"
+    monkeypatch.setattr("backend.health.utc_now", lambda: old_receipt)
+    assert health.ingest({"type": "steps", "value": 800, "start": "2026-11-25T13:00:00Z"}, 2) == 1
+    with health.connect() as db:
+        # The older hub updates samples without writing a receipt.
+        db.execute("UPDATE health_samples SET updated_at = ?, payload = json_set(payload, '$.qty', 900)",
+                   (newer_update,))
+
+    upgraded = HealthStore(store.connect, config)
+    upgraded.initialize()
+    summary = upgraded.summary()
+    assert summary["totals"]["step_count"] == 900
+    assert summary["last_health_sync"] == "2026-11-25T08:44:00-05:00"
+    assert summary["no_data_today"] is False
+
+
 class BriefingTests(IsolatedAsyncioTestCase):
     async def test_scheduled_bark_uses_local_window_and_persistent_daily_claim(self):
         with TemporaryDirectory() as directory:
