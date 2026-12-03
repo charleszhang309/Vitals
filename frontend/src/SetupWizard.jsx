@@ -333,7 +333,7 @@ const optionalServices = [
   [Bell, 'Bark', '在「主机配置 → Bark 推送」填入 Bark App 的 Device Key，并发送测试通知。'],
 ];
 
-function OptionalStep({ desktop, restartRequired, busy, onBack, onFinish, onOpenHost }) {
+function OptionalStep({ canRestart, restartRequired, busy, onBack, onFinish, onOpenHost }) {
   return <div className="wizard-step">
     <ul className="wizard-services">
       {optionalServices.map(([Icon, title, instructions]) => <li className="wizard-panel" key={title}>
@@ -341,7 +341,7 @@ function OptionalStep({ desktop, restartRequired, busy, onBack, onFinish, onOpen
         <div><h4>{t(title)}</h4><p className="muted">{t(instructions)}</p></div>
       </li>)}
     </ul>
-    {restartRequired && <p className="feedback" role="status">{desktop
+    {restartRequired && <p className="feedback" role="status">{canRestart
       ? t('完成设置时将重启 Vitals 服务，应用已保存的更改。')
       : t('设置已保存。请重启 Vitals 服务，使新配置生效。')}</p>}
     <div className="wizard-footer">
@@ -356,7 +356,7 @@ function OptionalStep({ desktop, restartRequired, busy, onBack, onFinish, onOpen
   </div>;
 }
 
-export default function SetupWizard({ desktop, onClose, onRemember, onOpenHost }) {
+export default function SetupWizard({ desktop, canRestart, onClose, onRemember, onOpenHost }) {
   const { locale, setLanguage, t } = useI18n();
   const [step, setStep] = useState(0);
   const [busy, setBusy] = useState(false);
@@ -386,7 +386,7 @@ export default function SetupWizard({ desktop, onClose, onRemember, onOpenHost }
     }
   }
   async function finish() {
-    if (!desktop || !restartRequired) {
+    if (!canRestart || !restartRequired) {
       onClose();
       return;
     }
@@ -413,7 +413,7 @@ export default function SetupWizard({ desktop, onClose, onRemember, onOpenHost }
     </ol>
     {step === 0 && <ModeStep desktop={desktop} busy={busy} onRemote={switchToRemote} onHub={() => changeStep(1)} onSkip={onClose} />}
     {step === 1 && <HubStep onBack={() => changeStep(0)} onContinue={() => changeStep(2)} onRestart={setRestart} />}
-    {step === 2 && <OptionalStep desktop={desktop} restartRequired={restartRequired} busy={busy}
+    {step === 2 && <OptionalStep canRestart={canRestart} restartRequired={restartRequired} busy={busy}
       onBack={() => changeStep(1)} onFinish={finish} onOpenHost={onOpenHost} />}
     <ErrorNote>{error}</ErrorNote>
   </Modal>;

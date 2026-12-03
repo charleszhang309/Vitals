@@ -1,4 +1,5 @@
 import ctypes
+from hashlib import sha256
 import json
 from pathlib import Path
 import stat
@@ -60,10 +61,12 @@ def test_power_slots_validate_and_persist_without_losing_fan_profiles(tmp_path, 
         rejected = client.put("/api/control/power/slots", json={**slots, "silent": str(UUID(int=1))})
         assert rejected.status_code == 422
         assert path.read_bytes() == before
-        assert client.put("/api/control/power/slots", json=slots).json() == {"slots": slots}
+        saved_slots = client.put("/api/control/power/slots", json=slots).json()
+        revision = sha256(path.read_bytes()).hexdigest()
+        assert saved_slots == {"slots": slots, "revision": revision}
         assert client.get("/api/control/power/plans").json() == {
             "plans": control.parse_power_plans(f"{BALANCED_PLAN}\n{CUSTOM_PLAN}"),
-            "overlay": UNSUPPORTED, "slots": slots,
+            "overlay": UNSUPPORTED, "slots": slots, "revision": revision,
         }
         status = client.get("/api/control/power").json()
         assert status["modes"] == ["balanced", "performance", "custom"]

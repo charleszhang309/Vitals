@@ -572,11 +572,10 @@ function BackupSettings() {
   </section>;
 }
 
-function SettingsRestartBanner({ host }) {
+function SettingsRestartBanner({ canRestart }) {
   const [restarting, setRestarting] = useState(false);
   const [error, setError] = useState('');
   const invoke = window.__TAURI__?.core?.invoke;
-  const canRestart = host && typeof invoke === 'function';
 
   async function restart() {
     setRestarting(true);
@@ -590,17 +589,19 @@ function SettingsRestartBanner({ host }) {
   }
 
   return <div className="settings-restart-banner">
-    <p role="status">{t('部分设置需要重启 Vitals 后生效。')}{!canRestart && <> {t('可从托盘菜单重启。')}</>}</p>
+    <p role="status">{t('部分设置需要重启 Vitals 后生效。')}{!canRestart && <> {t('请使用当前的服务启动方式重启 Vitals。')}</>}</p>
     {canRestart && <Button disabled={restarting} onClick={restart}>{restarting ? t('正在重启…') : t('立即重启')}</Button>}
     <SettingsError>{error}</SettingsError>
   </div>;
 }
 
-export function AppearanceDialog({ appearance, onClose, ai, telemetry, deviceSettings, initialCategory, onOpenWizard, wizardOpen, onPowerSlotsSaved }) {
+export function AppearanceDialog({ appearance, onClose, ai, telemetry, deviceSettings, initialCategory, onOpenWizard,
+  wizardOpen, onPowerSlotsSaved, directHost = false, canRestart = false }) {
   const input = useRef(null);
   const hostWrites = useRef(Promise.resolve());
   const [category, setCategory] = useState(initialCategory);
-  const [hostConfig, setHostConfig] = useState(null);
+  const host = useSettingsResource(directHost && !wizardOpen ? '/api/setup/config' : null);
+  const hostConfig = host.data;
   const [notificationCooldown, setNotificationCooldown] = useState(0);
   const rates = useSettingsResource(RATES);
   const categories = [
@@ -609,18 +610,10 @@ export function AppearanceDialog({ appearance, onClose, ai, telemetry, deviceSet
     { id: 'about', label: t('关于'), Icon: Info },
   ];
   const { preferences, busy, appearanceError, update, changeWallpaper } = appearance;
-  useEffect(() => {
-    if (wizardOpen || !['127.0.0.1', '[::1]'].includes(window.location.hostname)) return undefined;
-    const controller = new AbortController();
-    request('/api/setup/config', { signal: controller.signal })
-      .then((config) => { if (!controller.signal.aborted) setHostConfig(config); }).catch(() => {});
-    return () => controller.abort();
-  }, [wizardOpen]);
-
   function writeHost(method, path, payload, merge) {
     const operation = hostWrites.current.then(async () => {
       const result = await sendJson(method, path, payload);
-      setHostConfig((previous) => merge ? merge(previous, result) : result);
+      host.setData((previous) => merge ? merge(previous, result) : result);
       return result;
     });
     hostWrites.current = operation.catch(() => {});
@@ -629,9 +622,11 @@ export function AppearanceDialog({ appearance, onClose, ai, telemetry, deviceSet
 
   const saveConfig = (patch) => writeHost('PATCH', '/api/setup/config', patch);
   const saveModes = (patch) => writeHost('PUT', '/api/control/power/modes', patch, (previous, result) => ({
-    ...previous, power_modes: result.power_modes, restart_required: previous.restart_required || result.restart_required,
+    ...previous, power_modes: result.power_modes,
+    revision: previous.revision === patch.revision ? result.revision : previous.revision,
+    restart_required: previous.restart_required || result.restart_required,
   }));
-  const powerFanSettings = (plans) => <PowerFanSettings config={hostConfig} saveConfig={saveConfig} saveModes={saveModes}
+  const powerFanSettings = (plans) => <PowerFanSettings config={hostConfig} saveConfig={saveConfig} saveModes={saveModes} reload={host.reload}
     plans={plans} onSaved={onPowerSlotsSaved} />;
 
   function changeTab(event) {
@@ -647,7 +642,7 @@ export function AppearanceDialog({ appearance, onClose, ai, telemetry, deviceSet
 
   return (
     <Modal id="appearance" title={t('个性化设置')} className="detail-dialog settings-dialog" onClose={onClose}>
-      {(hostConfig?.restart_required || rates.data?.restart_required) && <SettingsRestartBanner host={Boolean(hostConfig)} />}
+      {(hostConfig?.restart_required || rates.data?.restart_required) && <SettingsRestartBanner canRestart={canRestart} />}
       <div className="settings-layout">
         <div className="settings-nav" role="tablist" aria-label={t('设置分类')} onKeyDown={changeTab}>
           {categories.map(({ id, label, Icon }) => <Button key={id} id={`settings-tab-${id}`} className="settings-category"
@@ -702,14 +697,14 @@ export function AppearanceDialog({ appearance, onClose, ai, telemetry, deviceSet
           {category === 'alerts' && <div className="settings-fields">
             <AlertSettings />
             <TaskSettings />
-            {hostConfig && <NotificationSettings webhook={hostConfig.webhook} saveConfig={saveConfig}
+            {hostConfig && <NotificationSettings webhook={hostConfig.webhook} revision={hostConfig.revision} saveConfig={saveConfig}
               cooldown={notificationCooldown} setCooldown={setNotificationCooldown} />}
           </div>}
           {category === 'system' && <div className="settings-fields">
             <DesktopModeSettings />
-            {hostConfig && <HardwareSettings config={hostConfig} saveConfig={saveConfig} />}
+            {hostConfig && <HardwareSettings config={hostConfig} saveConfig={saveConfig} reload={host.reload} />}
             {hostConfig && (deviceSettings.hub.platform === 'windows'
-              ? <PowerModeSettings onSaved={onPowerSlotsSaved}>{powerFanSettings}</PowerModeSettings>
+              ? <PowerModeSettings onSaved={() => { host.reload(); onPowerSlotsSaved?.(); }}>{powerFanSettings}</PowerModeSettings>
               : powerFanSettings())}
             <DesktopLaunchAtLogin />
             <DockSetting />
@@ -722,7 +717,7 @@ export function AppearanceDialog({ appearance, onClose, ai, telemetry, deviceSet
           {category === 'host' && (hostConfig
             ? <SectionBoundary onBack={() => setCategory('appearance')}>
               <Suspense fallback={<p className="muted" role="status">{t('正在加载主机配置…')}</p>}>
-                <HostSetup config={hostConfig} save={saveConfig} onConfig={setHostConfig} onOpenWizard={onOpenWizard} />
+                <HostSetup config={hostConfig} save={saveConfig} onConfig={host.setData} onOpenWizard={onOpenWizard} />
               </Suspense>
             </SectionBoundary>
             : <p className="muted" role="status">{t('正在加载主机配置…')}</p>)}

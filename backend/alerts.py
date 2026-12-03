@@ -8,7 +8,7 @@ from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import Field
 from starlette.concurrency import run_in_threadpool
 
-from .config import AlertConfig, ConfigModel, Settings, TaskConfig, save_alert_settings, update_settings_file
+from .config import AlertConfig, ConfigModel, Settings, TaskConfig, load_settings_snapshot, save_alert_settings, update_settings_snapshot
 from .scratchpad import Scratchpad
 
 
@@ -35,6 +35,7 @@ class TaskSettingsPatch(ConfigModel):
 
 class TaskSettingsView(TaskConfig):
     restart_required: bool = False
+    revision: str | None = None
 
 
 def alerts_router(store: Scratchpad, settings: Settings, config_path: Path | None) -> APIRouter:
@@ -65,9 +66,15 @@ def alerts_router(store: Scratchpad, settings: Settings, config_path: Path | Non
             return view()
 
     @router.get("/task")
-    async def get_task(response: Response) -> TaskSettingsView:
+    def get_task(response: Response) -> TaskSettingsView:
         response.headers["Cache-Control"] = "no-store"
-        return TaskSettingsView(**settings.task.model_dump())
+        if config_path is None:
+            return TaskSettingsView(**settings.task.model_dump())
+        try:
+            saved, _, revision = load_settings_snapshot(config_path, fallback_port=settings.port)
+        except (OSError, ValueError):
+            raise HTTPException(409, "无法读取任务检测设置") from None
+        return TaskSettingsView(**saved.task.model_dump(), revision=revision)
 
     @router.patch("/task")
     async def patch_task(patch: TaskSettingsPatch, request: Request, response: Response) -> TaskSettingsView:
@@ -83,7 +90,7 @@ def alerts_router(store: Scratchpad, settings: Settings, config_path: Path | Non
 
         async with write_lock:
             try:
-                saved = await run_in_threadpool(update_settings_file, config_path, update)
+                saved, revision = await run_in_threadpool(update_settings_snapshot, config_path, update)
             except (OSError, ValueError):
                 raise HTTPException(409, "无法保存任务检测设置，请检查配置文件后重试") from None
             settings.task = saved.task
@@ -91,7 +98,7 @@ def alerts_router(store: Scratchpad, settings: Settings, config_path: Path | Non
             if monitor is not None:
                 monitor.rules.set_task(saved.task)
             response.headers["Cache-Control"] = "no-store"
-            return TaskSettingsView(**saved.task.model_dump())
+            return TaskSettingsView(**saved.task.model_dump(), revision=revision)
 
     @router.get("")
     def history(response: Response, days: Annotated[int, Query(ge=1, le=30)] = 7,

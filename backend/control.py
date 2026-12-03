@@ -16,10 +16,10 @@ from time import monotonic, sleep, time
 from typing import Literal
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError
 
-from .config import POWER_MODE_NAME, ROOT, ConfigModel, Settings, save_power_slots, update_settings_file
+from .config import POWER_MODE_NAME, ROOT, ConfigModel, Settings, load_settings_snapshot, save_power_slots, update_settings_snapshot
 
 
 logger = logging.getLogger(__name__)
@@ -46,6 +46,7 @@ class PowerSlots(BaseModel):
     silent: UUID | None
     balanced: UUID | None
     performance: UUID | None
+    revision: str | None = None
 
 
 class CustomPowerMode(ConfigModel):
@@ -56,6 +57,7 @@ class CustomPowerMode(ConfigModel):
 class PowerModesUpdate(ConfigModel):
     custom_modes: dict[str, CustomPowerMode] = Field(default_factory=dict, max_length=8)
     fan_profiles: dict[Literal["silent", "balanced", "performance"], str | None] = Field(default_factory=dict)
+    revision: str | None = None
 
 
 def local_fan_path(value, suffix, *, allow_legacy_relative=False):
@@ -324,9 +326,18 @@ class PowerControl:
         self.shutdown_at: datetime | None = None
         self.shutdown_task: asyncio.Task | None = None
 
-    def _slots(self):
-        return {name: self.settings.power_modes[name].guid if name in self.settings.power_modes else None
-                for name in OVERLAY_MODES}
+    @staticmethod
+    def _slots(modes):
+        return {name: modes[name].guid if name in modes else None for name in OVERLAY_MODES}
+
+    def _saved_modes(self):
+        if self.config_path is None:
+            return self.settings.power_modes, None
+        try:
+            saved, _, revision = load_settings_snapshot(self.config_path, fallback_port=self.settings.port)
+        except (ValueError, OSError):
+            raise HTTPException(409, "无法读取电源设置") from None
+        return saved.power_modes, revision
 
     def _power_status(self, guid, name, mode, overlay):
         return {"guid": str(guid), "name": name, "mode": mode, "overlay": overlay,
@@ -355,27 +366,43 @@ class PowerControl:
             return next(key for key, value in OVERLAY_MODES.items() if value == overlay["active"])
         return next((key for key, preset in self.settings.power_modes.items() if preset.guid == guid), None)
 
-    def list_power_plans(self):
+    def list_power_plans(self, response: Response):
         with self.lock:
             plans = power_plans()
             overlay, _ = overlay_state()
-            return {"plans": plans, "overlay": overlay, "slots": self._slots()}
+            modes, revision = self._saved_modes()
+            response.headers["Cache-Control"] = "no-store"
+            return {"plans": plans, "overlay": overlay, "slots": self._slots(modes), "revision": revision}
+
+    def get_power_slots(self, response: Response):
+        modes, revision = self._saved_modes()
+        response.headers["Cache-Control"] = "no-store"
+        return {"slots": self._slots(modes), "revision": revision}
+
+    def get_power_modes(self, response: Response):
+        modes, revision = self._saved_modes()
+        response.headers["Cache-Control"] = "no-store"
+        return {"power_modes": {name: mode.model_dump(mode="json") for name, mode in modes.items()},
+                "revision": revision}
 
     def set_power_slots(self, request: PowerSlots):
-        with self.lock:
+        def validate(slots):
             available = {plan["guid"] for plan in power_plans()}
-            slots = request.model_dump()
             for name, guid in slots.items():
                 if guid is not None and str(guid) not in available:
                     raise HTTPException(422, f"电源档位 {name} 指定的计划不存在")
+
+        slots = request.model_dump(exclude={"revision"})
+        with self.lock:
             if self.config_path is None:
+                validate(slots)
                 raise HTTPException(409, "此服务未指定配置文件，无法保存电源档位")
             try:
-                self.settings.power_modes = save_power_slots(self.config_path, slots)
+                self.settings.power_modes, revision = save_power_slots(self.config_path, slots, validate, revision=request.revision)
             except OSError as error:
                 raise HTTPException(503, "无法保存电源档位，请检查配置文件") from error
             self.latest = None
-            return {"slots": self._slots()}
+            return {"slots": self._slots(self.settings.power_modes), "revision": revision}
 
     def set_power_modes(self, payload: dict):
         request = parse_modes_update(payload)
@@ -386,18 +413,23 @@ class PowerControl:
         with self.lock:
             if self.config_path is None:
                 raise HTTPException(409, "此服务未指定配置文件，无法保存电源模式")
-            custom_guids = {name: str(mode.guid) for name, mode in request.custom_modes.items() if mode.guid is not None}
-            if custom_guids:
-                available = {plan["guid"] for plan in power_plans()}
-                for name, guid in custom_guids.items():
-                    if guid not in available:
-                        raise HTTPException(422, f"custom_modes.{name}.guid 指定的 Windows 电源计划不存在")
-            for name, mode in request.custom_modes.items():
-                check_fancontrol_file(mode.fan_profile, ".json", f"custom_modes.{name}.fan_profile")
-            for name, profile in request.fan_profiles.items():
-                check_fancontrol_file(profile, ".json", f"fan_profiles.{name}")
-
             def update(document, previous):
+                old_modes = {name: mode.model_dump(mode="json") for name, mode in previous.power_modes.items()}
+                changed_guids = {}
+                for name, mode in request.custom_modes.items():
+                    old = old_modes.get(name, {})
+                    if mode.guid is not None and str(mode.guid) != old.get("guid"):
+                        changed_guids[name] = str(mode.guid)
+                    if mode.fan_profile != old.get("fan_profile"):
+                        check_fancontrol_file(mode.fan_profile, ".json", f"custom_modes.{name}.fan_profile")
+                if changed_guids:
+                    available = {plan["guid"] for plan in power_plans()}
+                    for name, guid in changed_guids.items():
+                        if guid not in available:
+                            raise HTTPException(422, f"custom_modes.{name}.guid 指定的 Windows 电源计划不存在")
+                for name, profile in request.fan_profiles.items():
+                    if profile != old_modes.get(name, {}).get("fan_profile"):
+                        check_fancontrol_file(profile, ".json", f"fan_profiles.{name}")
                 modes = {name: mode.model_dump(mode="json") for name, mode in previous.power_modes.items()
                          if name in OVERLAY_MODES or "custom_modes" not in request.model_fields_set}
                 modes.update({name: mode.model_dump(mode="json") for name, mode in request.custom_modes.items()})
@@ -406,14 +438,15 @@ class PowerControl:
                 document["power_modes"] = modes
 
             try:
-                modes = update_settings_file(self.config_path, update).power_modes
+                saved, revision = update_settings_snapshot(self.config_path, update, revision=request.revision)
+                modes = saved.power_modes
             except (ValueError, OSError):
                 raise HTTPException(409, "无法保存电源模式，请检查配置文件后重试") from None
             self.settings.power_modes = modes
             if not isinstance(self, MacPowerControl):
                 self.latest = None
             return {"power_modes": {name: mode.model_dump(mode="json") for name, mode in modes.items()},
-                    "restart_required": False}
+                    "restart_required": False, "revision": revision}
 
     def active_power(self):
         with self.lock:
@@ -576,6 +609,8 @@ def control_router(control: PowerControl) -> APIRouter:
     router = APIRouter(prefix="/api/control", tags=["control"])
     router.add_api_route("/power", control.active_power, methods=["GET"])
     router.add_api_route("/power/plans", control.list_power_plans, methods=["GET"])
+    router.add_api_route("/power/slots", control.get_power_slots, methods=["GET"])
+    router.add_api_route("/power/modes", control.get_power_modes, methods=["GET"])
     router.add_api_route("/power/slots", control.set_power_slots, methods=["PUT"])
     router.add_api_route("/power/modes", control.set_power_modes, methods=["PUT"])
 

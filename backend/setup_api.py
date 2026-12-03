@@ -1,6 +1,7 @@
 """Host configuration over a direct loopback connection."""
 
 import asyncio
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -21,7 +22,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse
 
 from .config import (CalendarSource, HealthConfig, LhmConfig, OPENAI_HOSTS, Settings,
-                     WebhookConfig, load_saved_settings, update_settings_file)
+                     WebhookConfig, load_settings_snapshot, update_settings_snapshot)
 from .control import check_fancontrol_file
 
 
@@ -46,6 +47,7 @@ INTEGER_FIELDS = {"port": (1024, 65535), "upload_limit_mib": (1, 2048)}
 BROWSER_BLOCKED_PORTS = {1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566,
                          6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080}
 SERVE_PORT_CONFLICT = "请先关闭 Tailscale Serve，修改端口并重启 Vitals 后再重新开启。"
+SERVE_HOST_CONFLICT = "请先关闭 Tailscale Serve，再切换到仅本机模式并重启 Vitals。"
 SECTION_FIELDS = {
     "weather": {"city_name", "latitude", "longitude"},
     "health": {"timezone"},
@@ -57,12 +59,18 @@ SECTION_FIELDS = {
 }
 
 
+def loopback_host(host):
+    return host == "localhost" or ipaddress.ip_address(host).is_loopback
+
+
+def has_proxy_headers(headers):
+    return any(name in {"forwarded", "via", "x-real-ip"} or name.startswith(("x-forwarded-", "tailscale-"))
+               for name in headers.keys())
+
+
 def direct_setup_request(scope, headers, parse_origin):
     peer = scope.get("client")
-    if not peer or peer[0] not in LOOPBACK or len(headers.getlist("host")) != 1:
-        return False
-    if any(name == "forwarded" or name == "via" or name == "x-real-ip"
-           or name.startswith(("x-forwarded-", "tailscale-")) for name in headers.keys()):
+    if not peer or peer[0] not in LOOPBACK or len(headers.getlist("host")) != 1 or has_proxy_headers(headers):
         return False
     authority = parse_origin(f'{scope.get("scheme", "http")}://{headers["host"]}')
     if not authority or authority[1] not in LOOPBACK:
@@ -298,9 +306,9 @@ def calendar_patch(existing, sources):
     return updated
 
 
-def write_config(path, update, *, fallback_port=None):
+def write_config(path, update, *, fallback_port=None, revision=None):
     try:
-        return update_settings_file(path, update, fallback_port=fallback_port)
+        return update_settings_snapshot(path, update, fallback_port=fallback_port, revision=revision)
     except ValidationError as error:
         # Avoid returning the submitted values or user-defined dictionary keys.
         section = error.errors(include_input=False)[0]["loc"]
@@ -446,7 +454,7 @@ def save_agent_token(path, *, overwrite):
         if overwrite or not previous.agents.token:
             document.setdefault("agents", {})["token"] = secrets.token_urlsafe(32)
 
-    return write_config(path, update)
+    return write_config(path, update)[0]
 
 
 def setup_router(path: Path, running: Settings, power):
@@ -456,13 +464,13 @@ def setup_router(path: Path, running: Settings, power):
 
     def read_config():
         try:
-            return load_saved_settings(path, running.port)
+            return load_settings_snapshot(path, fallback_port=running.port)
         except (ValueError, OSError):
             raise HTTPException(409, "无法读取主机配置文件") from None
 
-    def view(settings, request, *, invalid_port=False):
-        return JSONResponse(config_view(settings, running, getattr(request.app.state, "monitor", None),
-                                        invalid_port=invalid_port), headers=PRIVATE)
+    def view(settings, request, revision, *, invalid_port=False):
+        config = config_view(settings, running, getattr(request.app.state, "monitor", None), invalid_port=invalid_port)
+        return JSONResponse({**config, "revision": revision}, headers=PRIVATE)
 
     @router.get("/status")
     def status():
@@ -471,7 +479,7 @@ def setup_router(path: Path, running: Settings, power):
     @router.get("/wizard")
     def wizard_status(request: Request):
         state = request.app.state
-        settings, _ = read_config()
+        settings, _, _ = read_config()
         defaults = Settings()
         return JSONResponse({
             "initialized": settings != defaults,
@@ -493,8 +501,8 @@ def setup_router(path: Path, running: Settings, power):
 
     @router.get("/config")
     def get_config(request: Request):
-        settings, invalid_port = read_config()
-        return view(settings, request, invalid_port=invalid_port)
+        settings, invalid_port, revision = read_config()
+        return view(settings, request, revision, invalid_port=invalid_port)
 
     @router.get("/geocode")
     async def geocode(request: Request, q: str = Query(max_length=100),
@@ -507,6 +515,9 @@ def setup_router(path: Path, running: Settings, power):
     @router.patch("/config")
     async def patch_config(request: Request):
         values = await json_object(request)
+        revision = values.pop("revision", None)
+        if revision is not None and not isinstance(revision, str):
+            raise HTTPException(422, "revision 须为字符串")
 
         def update(document, _):
             section_patch(document, values)
@@ -517,31 +528,34 @@ def setup_router(path: Path, running: Settings, power):
 
         def save():
             if "fancontrol_exe" not in values:
-                return write_config(path, update, fallback_port=running.port)
+                return write_config(path, update, fallback_port=running.port, revision=revision)
             with power.lock:
-                saved = write_config(path, update, fallback_port=running.port)
+                saved, saved_revision = write_config(path, update, fallback_port=running.port, revision=revision)
                 running.fancontrol_exe = saved.fancontrol_exe
-                return saved
+                return saved, saved_revision
 
         async def save_and_apply():
             async with config_lock:
-                saved = await run_in_threadpool(save)
+                saved, saved_revision = await run_in_threadpool(save)
                 if "lhm" in values and saved.lhm != running.lhm:
                     monitor = getattr(request.app.state, "monitor", None)
                     if monitor is not None:
                         monitor.set_lhm(saved.lhm)
                     else:
                         running.lhm = saved.lhm
-                return view(saved, request)
+                return view(saved, request, saved_revision)
 
-        if "port" not in values:
+        listener = {key: values[key] for key in ("port", "host") if key in values}
+        section_patch({}, listener)
+        local_only = listener.get("host") in LOOPBACK
+        if "port" not in listener and not local_only:
             return await save_and_apply()
-        section_patch({}, {"port": values["port"]})
         async with serve_lock:
-            # Serialize the port save with Serve toggles while keeping CLI calls outside the write locks.
+            # Keep the Serve status check and listener save serialized with Serve toggles.
             _, current = await run_in_threadpool(lambda: tailscale_status(tailscale_candidates(), running.port))
             if current["serve_enabled"]:
-                return JSONResponse({"detail": SERVE_PORT_CONFLICT, "code": "tailscale_serve_enabled"},
+                return JSONResponse({"detail": SERVE_HOST_CONFLICT if local_only else SERVE_PORT_CONFLICT,
+                                     "code": "tailscale_serve_enabled"},
                                     status_code=409, headers=PRIVATE)
             return await save_and_apply()
 
@@ -553,7 +567,7 @@ def setup_router(path: Path, running: Settings, power):
         if payload["regenerate"]:
             settings = await run_in_threadpool(save_agent_token, path, overwrite=True)
         else:
-            settings, _ = await run_in_threadpool(read_config)
+            settings, _, _ = await run_in_threadpool(read_config)
         token = settings.agents.token
         return JSONResponse({"token": token.get_secret_value() if token else None,
                              "restart_required": settings.agents != running.agents}, headers=PRIVATE)
@@ -581,7 +595,7 @@ def setup_router(path: Path, running: Settings, power):
         tester = request.app.state.notification_test
         if tester.rate_limited():
             return {"ok": False, "code": "rate_limited"}
-        settings, _ = await run_in_threadpool(read_config)
+        settings, _, _ = await run_in_threadpool(read_config)
         config = settings.webhook
         if bark_only and config.kind != "bark":
             raise HTTPException(409, "请先保存并启用 Bark")
@@ -601,7 +615,9 @@ def setup_router(path: Path, running: Settings, power):
         async with serve_lock:
             effective_port = running.port
             if enabled:
-                saved, invalid_port = await run_in_threadpool(read_config)
+                saved, invalid_port, _ = await run_in_threadpool(read_config)
+                if loopback_host(running.host) or loopback_host(saved.host):
+                    raise HTTPException(409, "仅本机模式下不能开启 Tailscale Serve。")
                 if invalid_port or saved.port != effective_port:
                     raise HTTPException(409, "端口修改尚未生效，请先重启 Vitals。")
             exe, current = await run_in_threadpool(lambda: tailscale_status(tailscale_candidates(), effective_port))

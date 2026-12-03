@@ -10,6 +10,8 @@ const task = '/api/alerts/task';
 const rates = '/api/rates/settings';
 const modes = '/api/control/power/modes';
 const notifications = '/api/setup/notifications/test';
+const powerPlans = '/api/control/power/plans';
+const slots = '/api/control/power/slots';
 const json = (body, status = 200) => Response.json(body, { status });
 
 const hostConfig = {
@@ -20,12 +22,13 @@ const hostConfig = {
   ai: { model: 'model', base_url: 'https://api.openai.com/v1' }, health: { timezone: 'UTC' },
   weather: { city_name: 'Toronto', latitude: 43, longitude: -79 }, calendar: { sources: [] }, agents: {},
   webhook: { kind: 'json', json_url_configured: true, json_url_host: 'hooks.example', timeout_seconds: 5, has_key: true },
-  restart_required: false,
+  restart_required: false, revision: 'host-1',
 };
 
 const taskConfig = { source: 'auto', high_percent: 70, high_seconds: 300, low_percent: 10, low_seconds: 120 };
-const ratesConfig = { base_currency: 'CAD', target_currencies: ['CNY', 'USD'], restart_required: false };
-const plans = { plans: [{ guid: 'plan-one', name: 'Eco' }], slots: { silent: 'plan-one', balanced: null, performance: null } };
+const ratesConfig = { base_currency: 'CAD', target_currencies: ['CNY', 'USD'], restart_required: false, revision: 'rates-1' };
+const plans = { plans: [{ guid: 'plan-one', name: 'Eco' }],
+  slots: { silent: 'plan-one', balanced: null, performance: null }, revision: 'slots-1' };
 const form = async (name) => within(await screen.findByRole('form', { name }));
 const save = (section) => section.getByRole('button', { name: 'Save' });
 const tab = (name) => fireEvent.click(screen.getByRole('tab', { name }));
@@ -52,8 +55,9 @@ function mockHub(handle = () => undefined, { remote = false, config = hostConfig
   return fetch;
 }
 
-function openSettings(initialCategory) {
+function openSettings(initialCategory, { directHost = true, canRestart = false } = {}) {
   return render(<I18nProvider><AppearanceDialog initialCategory={initialCategory} onClose={() => {}} telemetry={{}}
+    directHost={directHost} canRestart={canRestart}
     appearance={{ preferences: { widgets: readOverviewWidgets(null), cardOrder: defaultCardOrder, cardWidths: {} }, updates: {} }}
     deviceSettings={{ hub: { device_id: 'hub', platform: 'windows', name: 'Hub', online: true },
       devices: [], aliases: {}, defaultDevice: 'hub' }} /></I18nProvider>);
@@ -70,12 +74,14 @@ it('confirms local-only access, saves IPv6 scope alone, and keeps the restart ba
   vi.stubGlobal('__TAURI__', { core: { invoke } });
   mockHub((path, method, payload) => path === setup && method === 'PATCH'
     ? json({ ...hostConfig, ...payload, restart_required: true }) : undefined);
-  openSettings('host');
+  openSettings('host', { canRestart: true });
   const network = await form('Network');
   expect(save(network).disabled).toBe(true);
   fireEvent.click(network.getByRole('button', { name: 'This computer only' }));
   let modal = within(screen.getByRole('dialog', { name: 'Allow local access only?' }));
   expect(modal.getByText(/Mac agents will lose access/)).toBeTruthy();
+  const dialog = screen.getByRole('dialog', { name: 'Allow local access only?' });
+  expect(document.getElementById(dialog.getAttribute('aria-describedby')).textContent).toMatch(/Tailscale Serve will also stop/);
   fireEvent.click(modal.getByRole('button', { name: 'Cancel' }));
   expect(save(network).disabled).toBe(true);
 
@@ -112,10 +118,10 @@ it('keeps the running port visible and puts the Serve conflict and next steps be
   expect(screen.queryByText('Some settings require a Vitals restart.')).toBeNull();
 });
 
-it('hides host controls after host access is denied and validates paired task thresholds before writing', async () => {
+it('skips host requests in a non-direct loopback session and validates paired task thresholds before writing', async () => {
   const fetch = mockHub((path, method, payload) => path === task && method === 'PATCH'
     ? json({ ...taskConfig, ...payload }) : undefined, { remote: true });
-  openSettings('alerts');
+  openSettings('alerts', { directHost: false });
   const detection = await form('Task detection');
   expect(screen.queryByRole('tab', { name: 'Host configuration' })).toBeNull();
   expect(screen.queryByRole('form', { name: 'Push notifications' })).toBeNull();
@@ -133,6 +139,7 @@ it('hides host controls after host access is denied and validates paired task th
   expect(screen.queryByRole('form', { name: 'Power and fans' })).toBeNull();
   expect(screen.queryByText('Hardware monitoring')).toBeNull();
   expect(fetch.mock.calls.some(([url]) => url.pathname === '/api/control/power/plans')).toBe(false);
+  expect(fetch.mock.calls.some(([url]) => url.pathname === setup)).toBe(false);
   tab('Scratchpad');
   expect(screen.queryByRole('form', { name: 'Upload limit' })).toBeNull();
   tab('Overview');
@@ -164,19 +171,19 @@ it('saves file limits and accepts a typed LHM sensor ID when the backend has no 
   fireEvent.click(save(hardware));
   expect(await hardware.findByText('Saved')).toBeTruthy();
   expect(writes).toEqual([['PATCH', setup, { upload_limit_mib: 128 }],
-    ['PATCH', setup, { lhm: { fan_mapping: { '/custom/fan': 'pump' } } }]]);
+    ['PATCH', setup, { lhm: { fan_mapping: { '/custom/fan': 'pump' } }, revision: 'host-1' }]]);
 });
 
 it('maps mode errors to a specific path input and retries only the unsaved part of the section', async () => {
   let rejected = false;
   mockHub((path, method, payload) => {
-    if (path === setup && method === 'PATCH') return json({ ...hostConfig, ...payload, restart_required: true });
+    if (path === setup && method === 'PATCH') return json({ ...hostConfig, ...payload, restart_required: true, revision: 'host-2' });
     if (path !== modes) return undefined;
     if (!rejected) {
       rejected = true;
       return json({ detail: 'custom_modes.stream.fan_profile 指定的文件不存在或无法访问' }, 422);
     }
-    return json({ power_modes: { ...hostConfig.power_modes, ...payload.custom_modes }, restart_required: false });
+    return json({ power_modes: { ...hostConfig.power_modes, ...payload.custom_modes }, restart_required: false, revision: 'host-3' });
   });
   openSettings('system');
   const power = await form('Power and fans');
@@ -195,14 +202,15 @@ it('maps mode errors to a specific path input and retries only the unsaved part 
   const error = await power.findByRole('alert');
   expect(error.textContent).toMatch(/file doesn’t exist/);
   expect(profile.getAttribute('aria-describedby')).toBe(error.id);
-  expect(screen.getByText(/You can restart from the tray menu/)).toBeTruthy();
+  expect(screen.getByText(/Restart Vitals the same way you started it/)).toBeTruthy();
+  expect(screen.queryByRole('button', { name: 'Restart now' })).toBeNull();
   change(profile, 'C:\\Fans\\stream.json');
   fireEvent.click(save(power));
   expect(await power.findByText('Saved')).toBeTruthy();
   expect(writes).toEqual([
-    ['PATCH', setup, { fancontrol_mode_sensor: true }],
-    ['PUT', modes, { custom_modes: { stream: { guid: 'plan-one', fan_profile: 'C:\\Fans\\missing.json' } } }],
-    ['PUT', modes, { custom_modes: { stream: { guid: 'plan-one', fan_profile: 'C:\\Fans\\stream.json' } } }],
+    ['PATCH', setup, { fancontrol_mode_sensor: true, revision: 'host-1' }],
+    ['PUT', modes, { custom_modes: { stream: { guid: 'plan-one', fan_profile: 'C:\\Fans\\missing.json' } }, revision: 'host-2' }],
+    ['PUT', modes, { custom_modes: { stream: { guid: 'plan-one', fan_profile: 'C:\\Fans\\stream.json' } }, revision: 'host-2' }],
   ]);
 });
 
@@ -260,7 +268,7 @@ it('saves the base and ordered targets from a remote session and attributes prov
     }
     return json({ ...ratesConfig, ...payload, restart_required: true });
   }, { remote: true });
-  openSettings('overview');
+  openSettings('overview', { directHost: false });
   const exchange = await form('Exchange rates');
   const base = exchange.getByRole('combobox', { name: 'Base currency' });
   change(base, 'EUR');
@@ -273,6 +281,131 @@ it('saves the base and ordered targets from a remote session and attributes prov
   expect(exchange.getByRole('alert').textContent).toMatch(/provider doesn’t support/);
   fireEvent.click(save(exchange));
   expect(await exchange.findByText('Saved')).toBeTruthy();
-  expect(writes.at(-1)).toEqual(['PATCH', rates, { base_currency: 'EUR', target_currencies: ['USD', 'JPY'] }]);
-  expect(screen.getByText(/You can restart from the tray menu/)).toBeTruthy();
+  expect(writes.at(-1)).toEqual(['PATCH', rates, { base_currency: 'EUR', target_currencies: ['USD', 'JPY'], revision: 'rates-1' }]);
+  expect(screen.getByText(/Restart Vitals the same way you started it/)).toBeTruthy();
+});
+
+it('shows a custom binding with both presets available and allows saving the displayed port to repair it', async () => {
+  const config = { ...hostConfig, host: '192.168.1.5', config_error: '已保存的端口无效，当前使用实际监听端口，请保存有效的端口' };
+  mockHub((path, method, payload) => path === setup && method === 'PATCH'
+    ? json({ ...config, ...payload, config_error: null }) : undefined, { config });
+  openSettings('host');
+  const network = await form('Network');
+  expect(network.getByRole('button', { name: 'Custom: 192.168.1.5', pressed: true }).disabled).toBe(true);
+  expect(network.getByRole('button', { name: 'All interfaces (recommended)', pressed: false }).disabled).toBe(false);
+  expect(network.getByRole('button', { name: 'This computer only', pressed: false }).disabled).toBe(false);
+  expect(save(network).disabled).toBe(false);
+  fireEvent.click(save(network));
+  expect(await network.findByText('Saved')).toBeTruthy();
+  expect(writes).toEqual([['PATCH', setup, { port: 3993 }]]);
+  fireEvent.click(network.getByRole('button', { name: 'All interfaces (recommended)' }));
+  expect(network.getByRole('button', { name: 'All interfaces (recommended)', pressed: true })).toBeTruthy();
+});
+
+it('refreshes the clean base on focus and keeps the reordered targets through a revision conflict', async () => {
+  let saved = ratesConfig;
+  mockHub((path, method, patch) => {
+    if (path !== rates) return undefined;
+    if (method === 'GET') return json(saved);
+    if (patch.revision !== saved.revision) return json({ code: 'config_changed' }, 409);
+    saved = { ...saved, ...patch, revision: 'rates-3' };
+    return json(saved);
+  });
+  openSettings('overview');
+  const exchange = await form('Exchange rates');
+  fireEvent.click(exchange.getByRole('button', { name: 'Move USD up' }));
+  saved = { ...saved, base_currency: 'EUR', target_currencies: ['CNY', 'USD', 'JPY'], revision: 'rates-2' };
+  fireEvent(window, new Event('focus'));
+  await waitFor(() => expect(exchange.getByRole('textbox', { name: 'Base currency' }).value).toBe('EUR'));
+  fireEvent.click(save(exchange));
+  expect(await exchange.findByText('Settings changed on another device and have been reloaded.')).toBeTruthy();
+  expect(exchange.getAllByRole('listitem').map((row) => row.firstElementChild.textContent)).toEqual(['USD', 'CNY']);
+  expect(writes.at(-1)[2]).toEqual({ target_currencies: ['USD', 'CNY'], revision: 'rates-1' });
+  fireEvent.click(save(exchange));
+  expect(await exchange.findByText('Saved')).toBeTruthy();
+  expect(writes.at(-1)[2]).toEqual({ target_currencies: ['USD', 'CNY'], revision: 'rates-2' });
+});
+
+it('keeps the slot edit on conflict and uses refreshed clean slots when retrying', async () => {
+  let saved = { ...plans, plans: [...plans.plans, { guid: 'plan-two', name: 'Balanced' }] };
+  mockHub((path, method, patch) => {
+    if (path === powerPlans) return json(saved);
+    if (path !== slots) return undefined;
+    if (patch.revision !== saved.revision) return json({ code: 'config_changed' }, 409);
+    const { revision, ...assignments } = patch;
+    saved = { ...saved, slots: assignments, revision: 'slots-3' };
+    return json({ slots: assignments, revision: saved.revision });
+  });
+  openSettings('system');
+  const power = await form('Power mode');
+  const [silent, balanced] = power.getAllByRole('combobox');
+  change(silent, 'plan-two');
+  saved = { ...saved, slots: { ...saved.slots, balanced: 'plan-one' }, revision: 'slots-2' };
+  fireEvent(document, new Event('visibilitychange'));
+  await waitFor(() => expect(balanced.value).toBe('plan-one'));
+  fireEvent.click(save(power));
+  expect(await power.findByText('Settings changed on another device and have been reloaded.')).toBeTruthy();
+  expect(silent.value).toBe('plan-two');
+  fireEvent.click(save(power));
+  expect(await power.findByText('Saved')).toBeTruthy();
+  expect(writes.at(-1)[2]).toEqual({ silent: 'plan-two', balanced: 'plan-one', performance: null, revision: 'slots-2' });
+});
+
+it('shows a rejected provider target beside the target list', async () => {
+  mockHub((path, method) => path === rates && method === 'PATCH'
+    ? json({ detail: '目标币种包含汇率服务不支持的代码' }, 422) : undefined);
+  openSettings('overview');
+  const exchange = await form('Exchange rates');
+  change(exchange.getByRole('textbox', { name: 'Target currency code' }), 'ZZZ');
+  fireEvent.click(exchange.getByRole('button', { name: 'Add' }));
+  fireEvent.click(save(exchange));
+  expect((await within(exchange.getByRole('group', { name: 'Target currencies' })).findByRole('alert')).textContent)
+    .toMatch(/doesn’t support one or more target currencies/);
+});
+
+it('uses the outgoing notification patch for dirty state and keeps Bark disclosure open when correcting an error', async () => {
+  mockHub((path, method) => path === setup && method === 'PATCH'
+    ? json({ detail: 'Bark 模板无效' }, 422) : undefined, { config: {
+    ...hostConfig, webhook: { ...hostConfig.webhook, daily_briefing_time: '08:30' },
+  } });
+  openSettings('alerts');
+  const push = await form('Push notifications');
+  const briefing = push.getByLabelText('Daily briefing notification time (Bark only)');
+  expect(briefing.value).toBe('08:30');
+  expect(briefing.disabled).toBe(true);
+  fireEvent.click(push.getByRole('button', { name: 'Bark' }));
+  change(push.getByLabelText('Bark device key'), 'old-key');
+  fireEvent.click(push.getByRole('button', { name: 'JSON Webhook' }));
+  expect(save(push).disabled).toBe(true);
+  expect(writes).toEqual([]);
+  fireEvent.click(push.getByRole('button', { name: 'Bark' }));
+  expect(briefing.disabled).toBe(false);
+  change(push.getByLabelText('Bark device key'), '');
+  fireEvent.click(save(push));
+  await push.findByRole('alert');
+  const template = push.getByLabelText('Bark template');
+  expect(template.closest('details').open).toBe(true);
+  change(template, 'https://api.day.app/{title}/{body}');
+  expect(template.closest('details').open).toBe(true);
+  expect(writes.at(-1)[2]).toEqual({ webhook: { kind: 'bark' } });
+});
+
+it('ignores a test result from before the notification destination was saved', async () => {
+  let finishTest;
+  mockHub((path, method, payload) => {
+    if (path === notifications) return new Promise((resolve) => { finishTest = resolve; });
+    if (path === setup && method === 'PATCH') return json({ ...hostConfig, webhook: {
+      ...hostConfig.webhook, json_url_host: new URL(payload.webhook.json_url).host,
+    } });
+    return undefined;
+  });
+  openSettings('alerts');
+  const push = await form('Push notifications');
+  fireEvent.click(push.getByRole('button', { name: 'Send test notification' }));
+  fireEvent.click(push.getByRole('button', { name: 'Replace' }));
+  change(push.getByRole('textbox', { name: 'JSON Webhook URL' }), 'https://new.example/hooks');
+  fireEvent.click(save(push));
+  await push.findByText('Configured · new.example');
+  await act(async () => finishTest(json({ ok: true })));
+  expect(push.queryByText('Test notification sent')).toBeNull();
 });

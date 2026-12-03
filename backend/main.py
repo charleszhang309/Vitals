@@ -15,7 +15,7 @@ from time import monotonic
 from typing import Literal
 from urllib.parse import urlsplit
 
-from fastapi import FastAPI, HTTPException, Response, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.staticfiles import StaticFiles
 import httpx
 from pydantic import StrictBool, ValidationError
@@ -31,7 +31,7 @@ from .ai_tools import AiTools
 from .ai_usage import AiUsage, UsageLedger, usage_router
 from .backup import Backups, backup_router
 from .calendar_service import CalendarService, calendar_router
-from .config import ConfigModel, MIB, ROOT, SamplingMode, Settings, load_settings, update_settings_file
+from .config import ConfigChanged, ConfigModel, MIB, ROOT, SamplingMode, Settings, load_settings, update_settings_file
 from .deck import DeckStore, deck_router
 from .host_features import HostFeatures
 from .native_inventory import NativeInventory, inventory_router
@@ -52,7 +52,7 @@ from .notification_test import NotificationTest
 from .rates import RatePins, Rates, rates_router
 from .rate_history import RateHistory
 from .scratchpad import Scratchpad, scratchpad_router
-from .setup_api import (TAILSCALE_ERRORS, direct_setup_request, setup_router,
+from .setup_api import (TAILSCALE_ERRORS, direct_setup_request, has_proxy_headers, loopback_host, setup_router,
                         tailscale_candidates, tailscale_json)
 from .screenshot import screenshot_router
 from .updates import updates_router
@@ -151,8 +151,9 @@ class FrontendFiles(StaticFiles):
 
 
 class PrivateNetwork:
-    def __init__(self, app):
+    def __init__(self, app, local_only=False):
         self.app = app
+        self.local_only = local_only
         self.dnsname = ""
         self.dns_expires = 0
         self.dns_task = None
@@ -205,6 +206,15 @@ class PrivateNetwork:
         peer = scope.get("client")
         headers = Headers(scope=scope)
         host = headers.get("host", "")
+        if self.local_only:
+            authority = http_origin(f"http://{host}")
+            if has_proxy_headers(headers) or (authority and authority[1].rstrip(".").endswith(".ts.net")):
+                if scope_type == "websocket":
+                    await send({"type": "websocket.close", "code": 1008})
+                else:
+                    await JSONResponse({"detail": "仅本机模式下不允许通过代理访问。"}, 403,
+                                       headers={"Cache-Control": "no-store"})(scope, receive, send)
+                return
         path = scope.get("path", "")
         root_path = scope.get("root_path", "").rstrip("/")
         if root_path and path.startswith(f"{root_path}/"):
@@ -378,7 +388,13 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
     app = FastAPI(title="Vitals", lifespan=lifespan, redoc_url=None)
     app.state.host_platform = identity["platform"]
     app.state.notification_test = NotificationTest()
-    app.add_middleware(PrivateNetwork)
+    app.add_middleware(PrivateNetwork, local_only=loopback_host(settings.host))
+
+    @app.exception_handler(ConfigChanged)
+    async def config_changed(request: Request, error: ConfigChanged):
+        return JSONResponse({"detail": "设置已在其他设备上更改，请重新载入。", "code": "config_changed"},
+                            status_code=409, headers={"Cache-Control": "no-store"})
+
     if config_path is not None:
         app.include_router(setup_router(config_path, settings, power))
     app.include_router(control_router(power))
@@ -390,12 +406,13 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
     app.include_router(backup_router(backups))
 
     @app.get("/api/system/info", tags=["system"])
-    async def info(response: Response):
+    async def info(request: Request, response: Response):
         response.headers["Cache-Control"] = "no-store"
         monitor = getattr(app.state, "monitor", None)
         if monitor is not None:
             monitor.note_local_request()
-        return {**await features.info(), "foreground_app": deck.foreground.get("hub")}
+        return {**await features.info(), "foreground_app": deck.foreground.get("hub"),
+                "direct_host": config_path is not None and direct_setup_request(request.scope, request.headers, http_origin)}
 
     app.include_router(inventory_router(inventory, agent_auth))
     app.include_router(native_control_router(deck_actions))

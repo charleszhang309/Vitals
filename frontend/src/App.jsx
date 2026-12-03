@@ -81,6 +81,7 @@ export default function App() {
   const [settingsCategory, setSettingsCategory] = useState('appearance');
   const [wizardOpen, setWizardOpen] = useState(false);
   const [setupDesktop, setSetupDesktop] = useState(null);
+  const [desktopSession, setDesktopSession] = useState(null);
   const [selectedDevice, setSelectedDevice] = useState(null);
   const [offlineNotice, setOfflineNotice] = useState('');
   const [agentActive, setAgentActive] = useState(false);
@@ -95,6 +96,10 @@ export default function App() {
   const watchAgents = deckOpen || view === 'control' || monitorOpen || settings ||
     (view === 'today' && defaultDevice !== HUB_DEVICE_ID && (widgets.host !== false || widgets.media !== false));
   const info = useOverviewResource('/api/system/info', 60_000);
+  const desktopInvoke = window.__TAURI__?.core?.invoke;
+  const hubDirect = info.data?.direct_host === true;
+  const directHost = hubDirect && (typeof desktopInvoke !== 'function' || desktopSession?.direct_host === true);
+  const canRestart = directHost && typeof desktopInvoke === 'function' && desktopSession?.managed_hub === true;
   // Header for the next agents poll comes from the previous render's selection; an immediate reload follows any change.
   const [viewed, setViewed] = useState(HUB_DEVICE_ID);
   const viewedHeaders = useMemo(() => viewedDeviceHeaders(viewed), [viewed]);
@@ -131,12 +136,18 @@ export default function App() {
   const dark = appearance.theme === 'dark';
   const { data: agentData, error: agentsError } = agents;
   useEffect(() => {
-    const invoke = window.__TAURI__?.core?.invoke;
-    if (window.location.hostname !== '127.0.0.1' || typeof invoke !== 'function') return undefined;
+    if (!hubDirect || typeof desktopInvoke !== 'function') return undefined;
+    let active = true;
+    desktopInvoke('app_info').then((session) => { if (active) setDesktopSession(session); })
+      .catch(() => { if (active) setDesktopSession(null); });
+    return () => { active = false; };
+  }, [desktopInvoke, hubDirect, settings]);
+  useEffect(() => {
+    if (!directHost || typeof desktopInvoke !== 'function') return undefined;
     const controller = new AbortController();
     async function checkDesktopSetup() {
       try {
-        const desktop = await invoke('get_desktop_mode');
+        const desktop = await desktopInvoke('get_desktop_mode');
         if (controller.signal.aborted || desktop.mode !== 'hub') return;
         setSetupDesktop(desktop);
         if (setupWizardSeen()) return;
@@ -149,7 +160,7 @@ export default function App() {
     }
     checkDesktopSetup();
     return () => controller.abort();
-  }, []);
+  }, [desktopInvoke, directHost]);
   useEffect(() => {
     if (view !== 'control' || !agentData || agentsError) return;
     const id = selectedDevice ?? defaultDevice;
@@ -278,6 +289,7 @@ export default function App() {
           {settings && <SectionBoundary key="settings" overlay onBack={closeSettings}>
             <AppearanceDialog appearance={appearance} ai={ai} telemetry={telemetry}
               initialCategory={settingsCategory} onOpenWizard={() => setWizardOpen(true)} wizardOpen={wizardOpen}
+              directHost={directHost} canRestart={canRestart}
               onPowerSlotsSaved={power.retry}
               deviceSettings={{ hub, devices, aliases, defaultDevice, error: agents.error || aliasResource.error,
                 hubVersion: agents.data?.hub_version,
@@ -286,9 +298,9 @@ export default function App() {
                 onDefault: (id) => { appearance.update('defaultDevice', id); chooseDevice(null); } }}
               onClose={closeSettings} />
           </SectionBoundary>}
-          {wizardOpen && <SectionBoundary key="setup-wizard" overlay onBack={closeWizard}>
+          {wizardOpen && directHost && <SectionBoundary key="setup-wizard" overlay onBack={closeWizard}>
             <Suspense fallback={null}>
-              <SetupWizard desktop={setupDesktop} onClose={closeWizard} onRemember={rememberSetupWizard} onOpenHost={() => {
+              <SetupWizard desktop={setupDesktop} canRestart={canRestart} onClose={closeWizard} onRemember={rememberSetupWizard} onOpenHost={() => {
                 openSettings('host');
                 closeWizard();
               }} />

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useId, useState } from 'react';
 import { Trash2 } from 'lucide-react';
 import { t } from './i18n/messages.js';
 import { randomId } from './randomId.js';
@@ -13,18 +13,23 @@ const profileExample = () => t('例如 C:\\Program Files\\FanControl\\Profiles\\
 
 export function NetworkSettings({ config, saveConfig }) {
   const [confirming, setConfirming] = useState(false);
+  const warning = useId();
   const form = useSettingsDraft({ host: config.host, port: String(config.port) }, async (changes) => {
     await saveConfig('port' in changes ? { ...changes, port: Number(changes.port) } : changes);
   }, {
+    toPatch: (changes, values) => config.config_error ? { ...changes, port: values.port } : changes,
     validate: (_, changes) => {
       const port = 'port' in changes && numberError(changes.port, 1024, 65535, true);
       return port ? { port } : {};
     },
-    matchField: (detail, failure) => failure.code === 'tailscale_serve_enabled' || detail.startsWith('浏览器禁止访问端口')
-      ? 'port' : findField(detail, ['host', 'port']),
+    matchField: (detail, failure) => {
+      if (failure.code === 'tailscale_serve_enabled') return detail.includes('仅本机模式') ? 'host' : 'port';
+      return detail.startsWith('浏览器禁止访问端口') ? 'port' : findField(detail, ['host', 'port']);
+    },
   });
-  const scope = localOnly(form.values.host) ? 'local' : 'all';
-  const ipv6 = form.values.host.startsWith(':');
+  const host = form.values.host;
+  const scope = localOnly(host) ? 'local' : ['0.0.0.0', '::'].includes(host) ? 'all' : 'custom';
+  const ipv6 = host.includes(':');
   const effectivePort = config.effective_port;
   const pendingPort = form.values.port || config.port;
 
@@ -32,6 +37,7 @@ export function NetworkSettings({ config, saveConfig }) {
     <SettingsForm title={t('网络')} form={form}>
       <div className="settings-row"><span>{t('监听范围')}</span>
         <Segmented label={t('监听范围')} value={scope} options={[
+          ...(scope === 'custom' ? [{ value: 'custom', label: t('自定义：{p1}', { p1: host }), disabled: true }] : []),
           { value: 'all', label: t('所有网卡（推荐）') }, { value: 'local', label: t('仅本机') },
         ]} onChange={(value) => {
           if (value === 'local') setConfirming(true);
@@ -45,8 +51,8 @@ export function NetworkSettings({ config, saveConfig }) {
       {Number(pendingPort) !== effectivePort && <p className="muted">{t('重启后改用 {p1}', { p1: pendingPort })}</p>}
       <p className="muted">{t('如果用 Tailscale Serve，修改端口后需要更新 Serve 的目标端口。')}</p>
     </SettingsForm>
-    {confirming && <Modal id="listen-local-only" title={t('仅允许本机访问？')} onClose={() => setConfirming(false)}>
-      <p>{t('iPad、手机、其他电脑和 Mac agent 将无法连接这台主机，直到改回“所有网卡”。重启后生效。')}</p>
+    {confirming && <Modal id="listen-local-only" title={t('仅允许本机访问？')} describedBy={warning} onClose={() => setConfirming(false)}>
+      <p id={warning}>{t('重启后，iPad、手机、其他电脑和 Mac agent 将无法连接这台主机，Tailscale Serve 也会停止转发到 Vitals。')}</p>
       <div className="host-setup-actions">
         <Button onClick={() => setConfirming(false)}>{t('取消')}</Button>
         <Button onClick={() => {
@@ -74,16 +80,17 @@ export function UploadLimitSettings({ config, saveConfig }) {
   </SettingsForm>;
 }
 
-export function HardwareSettings({ config, saveConfig }) {
+export function HardwareSettings({ config, saveConfig, reload }) {
   const { url, timeout_seconds, fan_mapping } = config.lhm;
   const sensors = config.lhm_fan_sensor_ids;
   const savedRows = Object.entries(fan_mapping).map(([sensor, role]) => ({ id: sensor, sensor, role }));
-  const form = useSettingsDraft({ url, timeout_seconds: String(timeout_seconds), fan_mapping: savedRows }, async (changes) => {
+  const form = useSettingsDraft({ url, timeout_seconds: String(timeout_seconds), fan_mapping: savedRows }, async (changes, _, revision) => {
     const lhm = { ...changes };
     if ('timeout_seconds' in lhm) lhm.timeout_seconds = Number(lhm.timeout_seconds);
     if ('fan_mapping' in lhm) lhm.fan_mapping = Object.fromEntries(lhm.fan_mapping.map(({ sensor, role }) => [sensor.trim(), role]));
-    await saveConfig({ lhm });
+    await saveConfig('fan_mapping' in lhm ? { lhm, revision } : { lhm });
   }, {
+    replacement: ['fan_mapping'], revision: config.revision, reload,
     validate: (values, changes) => {
       const errors = {};
       if ('timeout_seconds' in changes) {
@@ -138,7 +145,7 @@ export function HardwareSettings({ config, saveConfig }) {
 const modePattern = /^[a-z][a-z0-9_-]{0,31}$/;
 const standardModes = powerSlots.map(({ key }) => key);
 
-export function PowerFanSettings({ config, saveConfig, saveModes, plans = [], onSaved }) {
+export function PowerFanSettings({ config, saveConfig, saveModes, reload, plans = [], onSaved }) {
   const modes = config.power_modes;
   const saved = {
     fancontrol_exe: config.fancontrol_exe ?? '', fancontrol_mode_sensor: config.fancontrol_mode_sensor,
@@ -147,14 +154,15 @@ export function PowerFanSettings({ config, saveConfig, saveModes, plans = [], on
       id: key, key, guid: mode.guid ?? '', fan_profile: mode.fan_profile ?? '',
     })),
   };
-  const form = useSettingsDraft(saved, async (changes, accept) => {
+  const form = useSettingsDraft(saved, async (changes, accept, revision) => {
     const { fancontrol_exe, fancontrol_mode_sensor, custom_modes, ...profiles } = changes;
     const hostPatch = {};
     if (fancontrol_exe !== undefined) hostPatch.fancontrol_exe = fancontrol_exe.trim() || null;
     if (fancontrol_mode_sensor !== undefined) hostPatch.fancontrol_mode_sensor = fancontrol_mode_sensor;
     if (Object.keys(hostPatch).length) {
-      await saveConfig(hostPatch);
-      accept(Object.keys(hostPatch));
+      const result = await saveConfig(custom_modes ? { ...hostPatch, revision } : hostPatch);
+      revision = result.revision ?? revision;
+      accept(Object.keys(hostPatch), revision);
     }
     const modePatch = {};
     if (custom_modes) modePatch.custom_modes = Object.fromEntries(custom_modes.map(({ key, guid, fan_profile }) => [key, {
@@ -163,10 +171,11 @@ export function PowerFanSettings({ config, saveConfig, saveModes, plans = [], on
     if (Object.keys(profiles).length) modePatch.fan_profiles = Object.fromEntries(Object.entries(profiles)
       .map(([key, path]) => [key, path.trim() || null]));
     if (Object.keys(modePatch).length) {
-      await saveModes(modePatch);
+      await saveModes({ ...modePatch, revision });
       onSaved?.();
     }
   }, {
+    replacement: ['custom_modes'], revision: config.revision, reload,
     validate: (_, changes) => {
       const rows = changes.custom_modes;
       if (!rows) return {};

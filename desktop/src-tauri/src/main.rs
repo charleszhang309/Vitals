@@ -14,7 +14,6 @@ use language::{Language, LanguagePreference, LanguageStore};
 use service::{desktop_home, Hub, Operation, Status, Supervisor};
 use settings::{DesktopModeView, Role, Selection, SettingsStore, SettingsView};
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use tauri::ipc::{CapabilityBuilder, CommandScope};
@@ -33,8 +32,27 @@ const MAIN_WINDOW: &str = "main";
 const SETTINGS_WINDOW: &str = "desktop-settings";
 type DashboardOrigin = Arc<Mutex<Option<Url>>>;
 
-#[derive(Default)]
-struct ManagedHub(AtomicBool);
+#[derive(Clone, Copy, Default, PartialEq)]
+enum HubSession {
+    #[default]
+    Inactive,
+    External,
+    Managed,
+}
+
+impl HubSession {
+    fn from_status(role: &Role, status: Status) -> Self {
+        match (role, status) {
+            (Role::Hub, Status::External) => Self::External,
+            (Role::Hub, Status::Running) => Self::Managed,
+            _ => Self::Inactive,
+        }
+    }
+
+    fn is_direct(self, page: &Url) -> bool {
+        self != Self::Inactive && is_local_hub_page(page)
+    }
+}
 
 fn desktop_language(app: &AppHandle) -> Language {
     app.state::<LanguageStore>().language()
@@ -317,12 +335,17 @@ fn app_info(
     window: WebviewWindow,
     active: tauri::State<'_, DashboardOrigin>,
     scope: CommandScope<String>,
+    hub: tauri::State<'_, Mutex<HubSession>>,
 ) -> Result<serde_json::Value, &'static str> {
     require_dashboard(&window, &active, &scope)?;
+    let session = *hub.lock().unwrap();
+    let direct_host = window.url().is_ok_and(|page| session.is_direct(&page));
     Ok(serde_json::json!({
         "version": window.app_handle().package_info().version.to_string(),
         "platform": std::env::consts::OS,
         "desktop": true,
+        "direct_host": direct_host,
+        "managed_hub": direct_host && session == HubSession::Managed,
     }))
 }
 
@@ -380,18 +403,19 @@ fn restart_desktop_hub(
     window: WebviewWindow,
     active: tauri::State<'_, DashboardOrigin>,
     scope: CommandScope<String>,
-    managed_hub: tauri::State<'_, ManagedHub>,
+    hub: tauri::State<'_, Mutex<HubSession>>,
     operations: tauri::State<'_, Sender<Operation>>,
 ) -> Result<(), &'static str> {
     require_dashboard(&window, &active, &scope)?;
     let language = desktop_language(window.app_handle());
-    if !window.url().is_ok_and(|page| is_local_hub_page(&page)) {
+    let session = *hub.lock().unwrap();
+    if !window.url().is_ok_and(|page| session.is_direct(&page)) {
         return Err(language.choose(
             "Restart the service from the local hub.",
             "请在本机主中心重启服务。",
         ));
     }
-    if !managed_hub.inner().0.load(Ordering::Acquire) {
+    if session != HubSession::Managed {
         return Err(language.choose(
             "Restart Vitals the same way you started it.",
             "请使用当前的服务启动方式重启 Vitals。",
@@ -1070,7 +1094,7 @@ fn build_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     app.manage(dock::DockPreference::load(&home));
     let language = desktop_language(app.handle());
     app.manage::<DashboardOrigin>(Arc::new(Mutex::new(None)));
-    app.manage(ManagedHub::default());
+    app.manage(Mutex::new(HubSession::default()));
     let initial_status = if role == Role::Unconfigured {
         Status::Unconfigured
     } else {
@@ -1185,12 +1209,9 @@ fn build_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     }
     std::thread::spawn(move || {
         let navigation = app.state::<Mutex<DashboardNavigation>>();
-        let managed_hub = app.state::<ManagedHub>();
+        let hub_session = app.state::<Mutex<HubSession>>();
         Supervisor::new(hub, role, home).run(receive, |role, state, hub_url| {
-            managed_hub.inner().0.store(
-                matches!(role, Role::Hub) && state == Status::Running,
-                Ordering::Release,
-            );
+            *hub_session.lock().unwrap() = HubSession::from_status(role, state);
             let menu_app = app.clone();
             let menu_role = role.clone();
             let _ = app.run_on_main_thread(move || {

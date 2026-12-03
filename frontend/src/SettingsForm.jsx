@@ -1,23 +1,61 @@
-import { useEffect, useId, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { request } from './api.js';
 import { t } from './i18n/messages.js';
 import { Button } from './ui.jsx';
 
 export function useSettingsResource(path) {
-  const [data, setData] = useState(null);
-  const [error, setError] = useState('');
-  const [attempt, setAttempt] = useState(0);
+  const [snapshot, setSnapshot] = useState(null);
+  const pending = useRef(null);
+
+  const reload = useCallback((reusePending = false) => {
+    if (!path) return Promise.resolve(null);
+    if (reusePending && pending.current?.path === path) return pending.current.result;
+    pending.current?.controller.abort();
+    const controller = new AbortController();
+    const result = request(path, { signal: controller.signal }).then((data) => {
+      if (controller.signal.aborted) return null;
+      setSnapshot({ path, data, error: '' });
+      return data;
+    }).catch((failure) => {
+      if (!controller.signal.aborted) setSnapshot((previous) => ({
+        path, data: previous?.path === path ? previous.data : null, error: failure.message,
+      }));
+      return null;
+    }).finally(() => {
+      if (pending.current?.controller === controller) pending.current = null;
+    });
+    pending.current = { path, controller, result };
+    return result;
+  }, [path]);
+
   useEffect(() => {
     if (!path) return undefined;
-    const controller = new AbortController();
-    request(path, { signal: controller.signal }).then((result) => {
-      if (!controller.signal.aborted) setData(result);
-    }).catch((failure) => {
-      if (!controller.signal.aborted) setError(failure.message);
-    });
-    return () => controller.abort();
-  }, [path, attempt]);
-  return { data, setData, error, retry: () => { setError(''); setAttempt((count) => count + 1); } };
+    const refresh = () => { if (document.visibilityState !== 'hidden') reload(true); };
+    reload();
+    window.addEventListener('focus', refresh);
+    document.addEventListener('visibilitychange', refresh);
+    return () => {
+      window.removeEventListener('focus', refresh);
+      document.removeEventListener('visibilitychange', refresh);
+      pending.current?.controller.abort();
+      pending.current = null;
+    };
+  }, [path, reload]);
+
+  const setData = useCallback((update) => {
+    pending.current?.controller.abort();
+    pending.current = null;
+    setSnapshot((previous) => ({
+      path, data: typeof update === 'function' ? update(previous?.data) : update, error: '',
+    }));
+  }, [path]);
+
+  const current = snapshot?.path === path ? snapshot : null;
+  function retry() {
+    setSnapshot(null);
+    return reload();
+  }
+  return { data: current?.data ?? null, error: current?.error ?? '', setData, reload, retry };
 }
 
 export function SettingsLoad({ resource, children }) {
@@ -51,44 +89,68 @@ function saveErrors(failure, matchField) {
   return { [matchField(detail, failure) || 'form']: failure.message };
 }
 
-export function useSettingsDraft(saved, submit, { validate = () => ({}), matchField = () => undefined } = {}) {
-  const [edits, setEdits] = useState({});
+const sameValue = (value, saved) => JSON.stringify(value) === JSON.stringify(saved);
+const identity = (changes) => changes;
+
+export function useSettingsDraft(saved, submit, {
+  validate = () => ({}), matchField = () => undefined, toPatch = identity, replacement = [], revision, reload,
+} = {}) {
+  const [draft, setDraft] = useState({ edits: {}, revision: undefined });
   const [errors, setErrors] = useState({});
   const [busy, setBusy] = useState(false);
-  const [notice, setNotice] = useState(false);
-  const values = { ...saved, ...edits };
-  const changes = Object.fromEntries(Object.entries(edits).filter(([key, value]) =>
-    JSON.stringify(value) !== JSON.stringify(saved[key])));
+  const [notice, setNotice] = useState('');
+  const rawChanges = Object.fromEntries(Object.entries(draft.edits).filter(([key, value]) => !sameValue(value, saved[key])));
+  const values = { ...saved, ...rawChanges };
+  const changes = toPatch(rawChanges, values);
+  const dirty = Object.keys(changes).length > 0;
+
+  useEffect(() => {
+    if (Object.keys(rawChanges).length === Object.keys(draft.edits).length) return;
+    setDraft({ edits: rawChanges, revision: replacement.some((key) => key in rawChanges) ? draft.revision : undefined });
+  }, [draft, rawChanges, replacement]);
 
   function change(patch) {
-    setEdits((previous) => ({ ...previous, ...patch }));
-    setNotice(false);
+    setDraft((previous) => {
+      const edits = Object.fromEntries(Object.entries({ ...previous.edits, ...patch })
+        .filter(([key, value]) => !sameValue(value, saved[key])));
+      return { edits, revision: replacement.some((key) => key in edits) ? previous.revision ?? revision : undefined };
+    });
+    setNotice('');
     setErrors({});
   }
 
-  function accept(keys) {
-    setEdits((previous) => Object.fromEntries(Object.entries(previous).filter(([key]) => !keys.includes(key))));
+  function accept(keys, savedRevision) {
+    setDraft((previous) => {
+      const edits = Object.fromEntries(Object.entries(previous.edits).filter(([key]) => !keys.includes(key)));
+      return { edits, revision: replacement.some((key) => key in edits) ? savedRevision ?? previous.revision : undefined };
+    });
   }
 
   async function save(event) {
     event.preventDefault();
-    if (busy || !Object.keys(changes).length) return;
+    if (busy || !dirty) return;
     const problems = validate(values, changes);
     setErrors(problems);
     if (Object.keys(problems).length) return;
     setBusy(true);
     try {
-      await submit(changes, accept);
-      setEdits({});
-      setNotice(true);
+      await submit(changes, accept, draft.revision ?? revision);
+      setDraft({ edits: {}, revision: undefined });
+      setNotice('已保存');
     } catch (failure) {
-      setErrors(saveErrors(failure, matchField));
+      const fresh = failure.code === 'config_changed' && reload ? await reload() : null;
+      if (fresh) {
+        setDraft((previous) => ({ ...previous, revision: fresh.revision }));
+        setNotice('设置已在其他设备上更改，已重新载入。');
+      } else {
+        setErrors(saveErrors(failure, matchField));
+      }
     } finally {
       setBusy(false);
     }
   }
 
-  return { values, change, errors, notice, busy, dirty: Object.keys(changes).length > 0, save };
+  return { values, change, errors, notice, busy, dirty, save };
 }
 
 export function SettingsError({ children, id }) {
@@ -105,7 +167,7 @@ export function SettingsForm({ title, form, children, actions }) {
       <div className="host-setup-actions">
         <Button type="submit" disabled={!form.dirty || form.busy}>{form.busy ? t('正在保存…') : t('保存')}</Button>
         {actions}
-        {form.notice && <p className="feedback" role="status">{t('已保存')}</p>}
+        {form.notice && <p className="feedback" role="status">{t(form.notice)}</p>}
       </div>
       <SettingsError>{form.errors.form}</SettingsError>
     </fieldset>

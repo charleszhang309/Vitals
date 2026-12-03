@@ -93,7 +93,7 @@ export function Segmented({ id, label, options, value, onChange, tabs = false, d
   );
 }
 
-export function Modal({ id, title, onClose, className = '', headerActions, style, children }) {
+export function Modal({ id, title, onClose, className = '', headerActions, style, describedBy, children }) {
   const ref = useRef(null);
   const release = useRef(null);
   const [present, safeToRemove] = usePresence();
@@ -152,7 +152,7 @@ export function Modal({ id, title, onClose, className = '', headerActions, style
   }
 
   return (
-    <motion.dialog ref={ref} className={`modal ${className}`} style={style} aria-labelledby={`${id}-title`}
+    <motion.dialog ref={ref} className={`modal ${className}`} style={style} aria-labelledby={`${id}-title`} aria-describedby={describedBy}
       data-closing={!present || undefined}
       initial={reduced ? false : { opacity: 0, scale: 0.95 }}
       animate={present ? { opacity: 1, scale: 1 } : { opacity: 0, scale: reduced ? 1 : 0.95 }}

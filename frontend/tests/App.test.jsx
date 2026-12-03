@@ -6,9 +6,10 @@ import { I18nProvider } from '../src/i18n/index.jsx';
 import { t } from '../src/i18n/messages.js';
 
 const release = vi.hoisted(() => ({ enabled: false, hasUpdate: false, channel: 'beta', selected: 'beta' }));
+const session = vi.hoisted(() => ({ serverDirect: false }));
 vi.mock('../src/appearance.jsx', () => ({
   AppearanceFrame: ({ children }) => children,
-  AppearanceDialog: () => null,
+  AppearanceDialog: ({ directHost, canRestart }) => <output data-testid="settings-session">{String(directHost)} {String(canRestart)}</output>,
   useAppearance: () => ({
     preferences: { defaultDevice: 'hub', widgets: {}, cardOrder: [], cardWidths: {}, autoUpdateCheck: release.enabled },
     updateChannel: release.selected,
@@ -16,7 +17,9 @@ vi.mock('../src/appearance.jsx', () => ({
   }),
 }));
 vi.mock('../src/Clock.jsx', () => ({ HeaderClock: () => null, FocusNotice: () => null, ClockDialog: () => null }));
-vi.mock('../src/useOverviewResource.js', () => ({ default: () => ({ data: null }) }));
+vi.mock('../src/useOverviewResource.js', () => ({
+  default: (path) => ({ data: path === '/api/system/info' ? { direct_host: session.serverDirect } : null }),
+}));
 vi.mock('../src/useTelemetry.js', () => ({ useTelemetry: () => ({}) }));
 vi.mock('../src/useMedia.js', () => ({ useMedia: () => ({}) }));
 vi.mock('../src/useFocusTimer.js', () => ({ useFocusTimer: () => ({}) }));
@@ -33,6 +36,7 @@ afterEach(() => {
   release.enabled = false;
   release.hasUpdate = false;
   release.selected = release.channel = 'beta';
+  session.serverDirect = false;
 });
 
 it('marks the settings button only when automatic release checks report an update', () => {
@@ -70,4 +74,29 @@ it('mounts Scratchpad and scrolls the new tabpanel in the same act', () => {
   expect(screen.getByRole('tabpanel', { name: tab.textContent }).id).toBe('panel-scratchpad');
   expect(screen.getByRole('heading', { name: 'Scratchpad' })).toBeTruthy();
   expect(panelsAtScroll.at(-1)).toBe('panel-scratchpad');
+});
+
+it.each([
+  { serverDirect: false, desktopDirect: true, managed: true, expected: 'false false' },
+  { serverDirect: true, desktopDirect: false, managed: false, expected: 'false false' },
+  { serverDirect: true, desktopDirect: true, managed: false, expected: 'true false' },
+  { serverDirect: true, desktopDirect: true, managed: true, expected: 'true true' },
+])('uses both direct session signals and the desktop ownership signal ($expected)', async ({
+  serverDirect, desktopDirect, managed, expected,
+}) => {
+  session.serverDirect = serverDirect;
+  const invoke = vi.fn(async (command) => command === 'app_info'
+    ? { direct_host: desktopDirect, managed_hub: managed }
+    : { mode: 'hub' });
+  const fetch = vi.fn(async () => Response.json({ initialized: true }));
+  vi.stubGlobal('__TAURI__', { core: { invoke } });
+  vi.stubGlobal('fetch', fetch);
+  vi.stubGlobal('location', new URL('http://127.0.0.1:3993/'));
+  vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
+  await act(async () => {
+    render(<I18nProvider><App /></I18nProvider>);
+  });
+  await act(async () => screen.getByRole('button', { name: t('个性化设置') }).click());
+  expect(screen.getByTestId('settings-session').textContent).toBe(expected);
+  expect(fetch.mock.calls.some(([url]) => url.pathname === '/api/setup/wizard')).toBe(serverDirect && desktopDirect);
 });

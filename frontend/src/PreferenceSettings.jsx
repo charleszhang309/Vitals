@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { ArrowDown, ArrowUp, Trash2 } from 'lucide-react';
 import { sendJson } from './api.js';
 import { t } from './i18n/messages.js';
@@ -63,10 +63,18 @@ function TaskForm({ settings, onSaved }) {
 
 const maskedSecret = () => t('••••••••（已配置）');
 
-export function NotificationSettings({ webhook, saveConfig, cooldown, setCooldown }) {
+export function NotificationSettings({ webhook, revision, saveConfig, cooldown, setCooldown }) {
   const [replaceJson, setReplaceJson] = useState(false);
+  const [barkAdvanced, setBarkAdvanced] = useState(false);
   const [testResult, setTestResult] = useState(null);
   const [testing, setTesting] = useState(false);
+  const testRequest = useRef(0);
+
+  useEffect(() => {
+    setTesting(false);
+    setTestResult(null);
+    return () => { testRequest.current += 1; };
+  }, [revision]);
 
   useEffect(() => {
     if (!cooldown) return undefined;
@@ -77,19 +85,25 @@ export function NotificationSettings({ webhook, saveConfig, cooldown, setCooldow
   const form = useSettingsDraft({
     kind: webhook.kind, timeout_seconds: String(webhook.timeout_seconds),
     daily_briefing_time: webhook.daily_briefing_time ?? '', device_key: '', bark_url_template: '', json_url: '',
-  }, async (changes) => {
-    const { device_key, bark_url_template, json_url, ...patch } = changes;
-    const kind = patch.kind ?? webhook.kind;
-    if ('timeout_seconds' in patch) patch.timeout_seconds = Number(patch.timeout_seconds);
-    if (patch.daily_briefing_time === '') patch.daily_briefing_time = null;
-    if (kind === 'bark' && device_key?.trim()) patch.device_key = device_key.trim();
-    if (kind === 'bark' && bark_url_template?.trim()) patch.bark_url_template = bark_url_template.trim();
-    if (json_url === null) patch.json_url = null;
-    if (kind === 'json' && json_url?.trim()) patch.json_url = json_url.trim();
+  }, async (patch) => {
+    testRequest.current += 1;
+    setTesting(false);
+    setTestResult(null);
     await saveConfig({ webhook: patch });
     setReplaceJson(false);
-    setTestResult(null);
   }, {
+    toPatch: (changes, { kind }) => {
+      const { device_key, bark_url_template, json_url, daily_briefing_time, ...patch } = changes;
+      if ('timeout_seconds' in patch) patch.timeout_seconds = Number(patch.timeout_seconds);
+      if (kind === 'bark') {
+        if (device_key?.trim()) patch.device_key = device_key.trim();
+        if (bark_url_template?.trim()) patch.bark_url_template = bark_url_template.trim();
+        if (daily_briefing_time !== undefined) patch.daily_briefing_time = daily_briefing_time || null;
+      }
+      if (json_url === null) patch.json_url = null;
+      if (kind === 'json' && json_url?.trim()) patch.json_url = json_url.trim();
+      return patch;
+    },
     validate: (values, changes) => {
       const errors = {};
       if ('timeout_seconds' in changes) {
@@ -116,6 +130,9 @@ export function NotificationSettings({ webhook, saveConfig, cooldown, setCooldow
       return undefined;
     },
   });
+  useLayoutEffect(() => {
+    if (form.errors.bark_url_template) setBarkAdvanced(true);
+  }, [form.errors.bark_url_template]);
   const { kind, json_url } = form.values;
   const showJsonInput = replaceJson || !webhook.json_url_configured || json_url === null;
   const codes = {
@@ -127,16 +144,18 @@ export function NotificationSettings({ webhook, saveConfig, cooldown, setCooldow
   const testFailure = t('无法发送测试通知，请重试。');
 
   async function testNotification() {
+    const id = ++testRequest.current;
     setTesting(true);
     setCooldown(Date.now() + 10_000);
     setTestResult(null);
     try {
       const { ok, code } = await sendJson('POST', '/api/setup/notifications/test', {}, { timeoutMs: 35_000 });
+      if (id !== testRequest.current) return;
       setTestResult(ok ? { ok, message: t('测试推送已发送') } : { message: codes[code] ?? testFailure });
     } catch (failure) {
-      setTestResult({ message: codes[failure.code] ?? testFailure });
+      if (id === testRequest.current) setTestResult({ message: codes[failure.code] ?? testFailure });
     } finally {
-      setTesting(false);
+      if (id === testRequest.current) setTesting(false);
     }
   }
 
@@ -151,7 +170,8 @@ export function NotificationSettings({ webhook, saveConfig, cooldown, setCooldow
       <SettingsField label={t('Bark 设备密钥')} type="password" autoComplete="off"
         placeholder={webhook.has_key ? maskedSecret() : undefined} value={form.values.device_key} error={form.errors.device_key}
         onChange={(event) => form.change({ device_key: event.target.value })} />
-      <details className="config-settings-disclosure" open={form.errors.bark_url_template ? true : undefined}>
+      <details className="config-settings-disclosure" open={barkAdvanced}
+        onToggle={(event) => setBarkAdvanced(event.currentTarget.open)}>
         <summary>{t('高级：自定义模板')}</summary>
         <SettingsField label={t('Bark 模板')} type="password" autoComplete="off" value={form.values.bark_url_template}
           placeholder={webhook.has_key ? maskedSecret() : undefined} error={form.errors.bark_url_template}
@@ -178,7 +198,8 @@ export function NotificationSettings({ webhook, saveConfig, cooldown, setCooldow
       <p className="muted">{t('保存时将清除 JSON Webhook 地址。')}</p>
       <Button onClick={() => form.change({ kind: 'json', json_url: '' })}>{t('撤销')}</Button>
     </div>}
-    <SettingsField label={t('每日简报推送时间')} type="time" value={form.values.daily_briefing_time}
+    <SettingsField label={t('每日简报推送时间（仅 Bark）')} type="time" value={kind === 'bark' ? form.values.daily_briefing_time : webhook.daily_briefing_time ?? ''}
+      disabled={kind !== 'bark'}
       error={form.errors.daily_briefing_time} onChange={(event) => form.change({ daily_briefing_time: event.target.value })} />
     <SettingsNumber label={t('超时')} form={form} name="timeout_seconds" min={1} max={30} unit={t('秒')} />
     <p className="muted">{t('重启 Vitals 后生效。测试使用已保存的推送设置。')}</p>
@@ -194,23 +215,25 @@ function currenciesFrom(catalog) {
 
 export function RatesSettings({ resource }) {
   return <SettingsLoad resource={resource}>
-    {resource.data && <RatesForm settings={resource.data} onSaved={resource.setData} />}
+    {resource.data && <RatesForm settings={resource.data} onSaved={resource.setData} reload={resource.reload} />}
   </SettingsLoad>;
 }
 
 const currencyCode = /^[A-Z]{3}$/;
 
-function RatesForm({ settings, onSaved }) {
+function RatesForm({ settings, onSaved, reload }) {
   const [newCurrency, setNewCurrency] = useState('');
   const [addError, setAddError] = useState('');
   const catalog = currenciesFrom(settings.currencies ?? settings.currency_catalog);
   const normalizeCode = (code) => code.trim().toUpperCase();
-  const form = useSettingsDraft({ base_currency: settings.base_currency, target_currencies: settings.target_currencies }, async (changes) => {
+  const form = useSettingsDraft({ base_currency: settings.base_currency, target_currencies: settings.target_currencies }, async (changes, _, revision) => {
     const patch = { ...changes };
     if ('base_currency' in patch) patch.base_currency = normalizeCode(patch.base_currency);
+    if ('target_currencies' in patch) patch.revision = revision;
     const result = await sendJson('PATCH', RATES, patch);
-    onSaved({ ...settings, ...result });
+    onSaved((previous) => ({ ...previous, ...result }));
   }, {
+    replacement: ['target_currencies'], revision: settings.revision, reload,
     validate: ({ base_currency, target_currencies }) => {
       if (!currencyCode.test(normalizeCode(base_currency))) return { base_currency: t('请使用三位币种代码') };
       if (!target_currencies.length) return { target_currencies: t('至少需要 {p1} 项。', { p1: 1 }) };

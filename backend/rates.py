@@ -13,7 +13,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.concurrency import run_in_threadpool
 
-from .config import FinanceConfig, load_settings, update_settings_file
+from .config import ConfigChanged, FinanceConfig, load_settings_snapshot, update_settings_snapshot
 from .rate_history import HistoryRange
 
 
@@ -33,6 +33,8 @@ class MovePin(BaseModel):
 
 
 class RatesSettingsPatch(FinanceConfig):
+    revision: str | None = None
+
     @field_validator("target_currencies")
     @classmethod
     def currencies(cls, values):
@@ -171,43 +173,62 @@ class Rates:
 def rates_router(rates, pins, history, config_path=None):
     router = APIRouter(prefix="/api/rates", tags=["rates"])
 
-    def settings_view(config, response):
+    def settings_view(config, response, revision):
         response.headers["Cache-Control"] = "no-store"
-        return {**config.model_dump(), "restart_required": (
+        return {**config.model_dump(), "revision": revision, "restart_required": (
             config.base_currency != rates.base or config.target_currencies != rates.targets
         )}
 
     @router.get("/settings")
     def get_settings(response: Response):
         try:
-            config = (load_settings(config_path).finance if config_path is not None else
-                      FinanceConfig(base_currency=rates.base, target_currencies=rates.targets))
+            if config_path is None:
+                config = FinanceConfig(base_currency=rates.base, target_currencies=rates.targets)
+                return settings_view(config, response, None)
+            saved, _, revision = load_settings_snapshot(config_path)
         except (OSError, ValueError):
             raise HTTPException(409, "无法读取汇率设置") from None
-        return settings_view(config, response)
+        return settings_view(saved.finance, response, revision)
 
     @router.patch("/settings")
     async def patch_settings(patch: RatesSettingsPatch, request: Request, response: Response):
         if config_path is None:
             raise HTTPException(409, "此服务未指定配置文件，无法保存汇率设置")
-        changes = patch.model_dump(exclude_unset=True)
-        if "base_currency" in changes:
-            catalog = await rates.provider_currencies(request.app.state.external_client)
-            if catalog and changes["base_currency"] not in catalog:
-                raise HTTPException(422, "汇率服务不支持所选基准币种")
+        changes = patch.model_dump(exclude_unset=True, exclude={"revision"})
 
-        def update(document, previous):
-            base = changes.get("base_currency", previous.finance.base_currency)
-            targets = changes.get("target_currencies", previous.finance.target_currencies)
+        def selection(previous):
+            base = changes.get("base_currency", previous.base_currency)
+            targets = changes.get("target_currencies", previous.target_currencies)
             if base in targets:
                 raise HTTPException(422, "目标币种不能与基准币种相同")
+            return base, set(targets) - set(previous.target_currencies)
+
+        try:
+            snapshot, _, revision = await run_in_threadpool(load_settings_snapshot, config_path)
+        except (OSError, ValueError):
+            raise HTTPException(409, "无法读取汇率设置") from None
+        if patch.revision is not None and patch.revision != revision:
+            raise ConfigChanged
+        _, added_targets = selection(snapshot.finance)
+        catalog = await rates.provider_currencies(request.app.state.external_client) if (
+            "base_currency" in changes or added_targets
+        ) else frozenset()
+
+        def update(document, previous):
+            base, added = selection(previous.finance)
+            if catalog and "base_currency" in changes and base not in catalog:
+                raise HTTPException(422, "汇率服务不支持所选基准币种")
+            if added and not catalog:
+                raise HTTPException(503, "目标币种暂时无法验证，请稍后重试。")
+            if added - catalog:
+                raise HTTPException(422, "目标币种包含汇率服务不支持的代码")
             document.setdefault("finance", {}).update(changes)
 
         try:
-            saved = await run_in_threadpool(update_settings_file, config_path, update)
+            saved, revision = await run_in_threadpool(update_settings_snapshot, config_path, update, revision=patch.revision)
         except (OSError, ValueError):
             raise HTTPException(409, "无法保存汇率设置，请检查配置文件后重试") from None
-        return settings_view(saved.finance, response)
+        return settings_view(saved.finance, response, revision)
 
     @router.get("")
     async def read(request: Request, response: Response):

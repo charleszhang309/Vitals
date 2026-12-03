@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 import errno
+from hashlib import sha256
 import ipaddress
 import json
 import os
@@ -394,12 +395,25 @@ def settings_with_port_fallback(document, fallback_port: int | None) -> tuple[Se
         return Settings.model_validate({**document, "port": fallback_port}), True
 
 
-def load_saved_settings(path: Path, fallback_port: int) -> tuple[Settings, bool]:
+class ConfigChanged(Exception):
+    pass
+
+
+def config_revision(raw: bytes | None) -> str:
+    return sha256(raw or b"").hexdigest()
+
+
+def read_config_bytes(path: Path) -> bytes | None:
     try:
-        document = json.loads(path.read_bytes())
+        return path.read_bytes()
     except FileNotFoundError:
-        document = {}
-    return settings_with_port_fallback(document, fallback_port)
+        return None
+
+
+def load_settings_snapshot(path: Path, *, fallback_port: int | None = None) -> tuple[Settings, bool, str]:
+    raw = read_config_bytes(path)
+    settings, invalid_port = settings_with_port_fallback(json.loads(raw) if raw is not None else {}, fallback_port)
+    return settings, invalid_port, config_revision(raw)
 
 
 @contextmanager
@@ -446,19 +460,27 @@ def config_file_lock(path: Path, *, timeout: float = CONFIG_LOCK_TIMEOUT, deadli
 
 
 def update_settings_file(path: Path, update, *, fallback_port: int | None = None) -> Settings:
+    return update_settings_snapshot(path, update, fallback_port=fallback_port)[0]
+
+
+def update_settings_snapshot(path: Path, update, *, fallback_port: int | None = None,
+                             revision: str | None = None) -> tuple[Settings, str]:
     path = path.resolve()
     deadline = monotonic() + CONFIG_LOCK_TIMEOUT
     if not _config_write_lock.acquire(timeout=CONFIG_LOCK_TIMEOUT):
         raise TimeoutError("等待配置文件写入锁超时")
     try:
         with config_file_lock(path, deadline=deadline):
-            return _update_settings_file(path, update, fallback_port)
+            return _update_settings_file(path, update, fallback_port, revision)
     finally:
         _config_write_lock.release()
 
 
-def _update_settings_file(path: Path, update, fallback_port: int | None) -> Settings:
-    original = path.read_bytes() if path.exists() else None
+def _update_settings_file(path: Path, update, fallback_port: int | None, revision: str | None) -> tuple[Settings, str]:
+    original = read_config_bytes(path)
+    current_revision = config_revision(original)
+    if revision is not None and revision != current_revision:
+        raise ConfigChanged
     document = json.loads(original) if original is not None else {}
     previous, invalid_port = settings_with_port_fallback(document, fallback_port)
     has_retired_serve_record = "serve_port_change" in document
@@ -466,21 +488,23 @@ def _update_settings_file(path: Path, update, fallback_port: int | None) -> Sett
     update(document, previous)
     result = Settings.model_validate(document)
     if not invalid_port and not has_retired_serve_record and result == previous:
-        return result
+        return result, current_revision
     pending = None
     try:
         with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, prefix=".config-", suffix=".tmp", delete=False) as stream:
             pending = Path(stream.name)
             json.dump(document, stream, ensure_ascii=False, indent=2)
             stream.write("\n")
-        current = path.read_bytes() if path.exists() else None
-        if current != original:
+        saved_revision = config_revision(pending.read_bytes())
+        if read_config_bytes(path) != original:
+            if revision is not None:
+                raise ConfigChanged
             raise OSError("配置文件已被其他进程更新")
         pending.replace(path)
     finally:
         if pending is not None:
             pending.unlink(missing_ok=True)
-    return result
+    return result, saved_revision
 
 
 def save_ai_preferences(path: Path, updates: dict[str, bool]) -> AiConfig:
@@ -501,11 +525,13 @@ def save_alert_settings(path: Path, updates: dict) -> AlertConfig:
     return update_settings_file(path, update).alerts
 
 
-def save_power_slots(path: Path, slots: dict[str, UUID | None]) -> dict[str, PowerMode]:
+def save_power_slots(path: Path, slots: dict[str, UUID | None], validate, *, revision: str | None = None):
     def update(document, previous):
+        validate(slots)
         modes = {name: mode.model_dump(mode="json") for name, mode in previous.power_modes.items()}
         for name, guid in slots.items():
             modes.setdefault(name, {})["guid"] = str(guid) if guid is not None else None
         document["power_modes"] = modes
 
-    return update_settings_file(path, update).power_modes
+    saved, saved_revision = update_settings_snapshot(path, update, revision=revision)
+    return saved.power_modes, saved_revision

@@ -1,5 +1,6 @@
 import asyncio
 import errno
+from hashlib import sha256
 import json
 import os
 import subprocess
@@ -7,7 +8,7 @@ import sys
 from threading import Event
 from time import monotonic, sleep
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 from fastapi.testclient import TestClient
 import httpx
@@ -63,6 +64,15 @@ def test_new_host_settings_require_the_existing_direct_loopback_boundary(hub, pe
                              ("POST", LEGACY_TEST), ("PUT", MODES), ("PUT", SLOTS)]:
         assert client.request(method, endpoint, json={}, headers=headers).status_code == 403
     assert path.read_bytes() == original
+
+
+def test_system_info_reports_direct_host_from_the_request(hub, monkeypatch):
+    monkeypatch.setattr(main.HostFeatures, "info", AsyncMock(return_value={}))
+    client, _, _ = hub()
+    assert client.get("/api/system/info").json()["direct_host"] is True
+    assert client.get("/api/system/info", headers={"X-Forwarded-Proto": "http"}).json()["direct_host"] is False
+    remote, _, _ = hub(peer="100.80.1.2")
+    assert remote.get("/api/system/info").json()["direct_host"] is False
 
 
 def test_network_restart_reports_the_cli_port_and_preserves_hand_edit_ranges(hub):
@@ -169,6 +179,70 @@ def test_managed_serve_rejects_port_patch_without_saving(hub, serve_cli, request
         "code": "tailscale_serve_enabled",
     }
     assert path.read_bytes() == before and not updates
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "::1"])
+def test_managed_serve_blocks_a_local_only_save_until_disabled(hub, serve_cli, host):
+    client, path, _ = hub()
+    before = path.read_bytes()
+    response = client.patch(SETUP, json={"host": host, "upload_limit_mib": 100})
+    assert response.status_code == 409
+    assert response.json() == {"detail": setup_api.SERVE_HOST_CONFLICT, "code": "tailscale_serve_enabled"}
+    assert path.read_bytes() == before
+    assert client.post(SERVE, json={"enabled": False}).status_code == 200
+    assert client.patch(SETUP, json={"host": host}).json()["restart_required"] is True
+
+
+@pytest.mark.parametrize(("saved", "effective"), [("127.0.0.1", "0.0.0.0"), ("::", "::1")])
+def test_cannot_enable_serve_with_a_saved_or_effective_loopback_binding(hub, serve_cli, saved, effective):
+    handlers, _, updates = serve_cli
+    del handlers["/"]
+    client, _, _ = hub({"host": saved}, running=Settings(host=effective))
+    response = client.post(SERVE, json={"enabled": True})
+    assert response.status_code == 409
+    assert response.json()["detail"] == "仅本机模式下不能开启 Tailscale Serve。"
+    assert not updates
+
+
+@pytest.mark.parametrize("headers", [
+    {"X-Forwarded-For": ""}, {"X-Forwarded-Proto": "https"}, {"Forwarded": "proto=https"},
+    {"Host": "Vitals.Example.TS.NET.:443"},
+])
+def test_effective_local_only_hub_rejects_proxy_requests(hub, headers):
+    client, _, _ = hub({"host": "0.0.0.0"}, running=Settings(host="::1"))
+    assert client.get(SETUP).status_code == 200
+    response = client.get("/", headers=headers)
+    assert response.status_code == 403
+    assert response.json()["detail"] == "仅本机模式下不允许通过代理访问。"
+
+
+@pytest.mark.parametrize(("method", "endpoint", "patch"), [
+    ("PATCH", SETUP, {"lhm": {"fan_mapping": {"fan": "cpu"}}}),
+    ("PATCH", RATES, {"target_currencies": ["USD", "CNY"]}),
+    ("PUT", MODES, {"custom_modes": {"new": {"guid": None}}}),
+    ("PUT", SLOTS, {"silent": None, "balanced": BALANCED, "performance": None}),
+])
+def test_replacement_writes_compare_the_config_bytes_under_the_write_lock(hub, monkeypatch, method, endpoint, patch):
+    monkeypatch.setattr(control, "power_plans", lambda: [{"guid": BALANCED}])
+    monkeypatch.setattr(control, "overlay_state", lambda: ({"supported": False, "active": None}, None))
+    client, path, _ = hub()
+    revision = sha256(path.read_bytes()).hexdigest()
+    for view in (SETUP, RATES, TASK, MODES, SLOTS, "/api/control/power/plans"):
+        assert client.get(view).json()["revision"] == revision
+
+    # A formatting-only edit also changes the revision.
+    path.write_bytes(path.read_bytes() + b"\n")
+    current = path.read_bytes()
+    response = client.request(method, endpoint, json={**patch, "revision": revision})
+    assert response.status_code == 409
+    assert response.json()["code"] == "config_changed"
+    assert path.read_bytes() == current
+
+    fresh = client.get(endpoint).json()["revision"]
+    assert fresh == sha256(current).hexdigest()
+    saved = client.request(method, endpoint, json={**patch, "revision": fresh})
+    assert saved.status_code == 200
+    assert saved.json()["revision"] == sha256(path.read_bytes()).hexdigest()
 
 
 @pytest.mark.parametrize("foreign_rule", ["wrong_target", "unrelated_mount", "other_listener", "funnel", "tcp"])
@@ -462,7 +536,7 @@ def test_fancontrol_executable_and_modes_apply_live_and_sensor_switch_requires_r
     assert not any(call.args[0] == "/setactive" for call in powercfg.call_args_list)
 
     slots = {"silent": None, "balanced": CUSTOM, "performance": None}
-    assert client.put(SLOTS, json=slots).json() == {"slots": slots}
+    assert client.put(SLOTS, json=slots).json() == {"slots": slots, "revision": sha256(path.read_bytes()).hexdigest()}
     assert client.put(MODES, json={"fan_profiles": {"silent": None}}).status_code == 200
     assert running.power_modes["silent"].fan_profile is None
     assert running.power_modes["balanced"].fan_profile == profile
@@ -500,11 +574,25 @@ def test_advanced_power_validation_does_not_modify_existing_slots(hub, monkeypat
     assert running.power_modes == Settings().power_modes
 
 
+def test_power_modes_keep_an_unchanged_legacy_relative_profile(hub, tmp_path):
+    client, path, _ = hub({"power_modes": {"legacy": {"guid": None, "fan_profile": "legacy.json"}}})
+    profile = tmp_path / "new.json"
+    profile.write_text("{}", encoding="utf-8")
+    legacy = {"guid": None, "fan_profile": "legacy.json"}
+    revision = client.get(MODES).json()["revision"]
+    response = client.put(MODES, json={"revision": revision, "custom_modes": {"legacy": legacy,
+        "new": {"guid": None, "fan_profile": str(profile)}}})
+    assert response.status_code == 200
+    assert json.loads(path.read_bytes())["power_modes"]["legacy"] == legacy
+    assert load_settings(path).power_modes["new"].fan_profile == profile
+
+
 def test_tailnet_task_partial_update_resets_timing_and_applies_the_merged_thresholds(hub):
     client, path, running = hub(peer="100.80.1.2")
     monitor = client.app.state.monitor = Monitor(running, {"platform": "windows"})
     rules = monitor.rules
-    assert client.get(TASK).json() == {**running.task.model_dump(), "restart_required": False}
+    assert client.get(TASK).json() == {**running.task.model_dump(), "restart_required": False,
+                                       "revision": sha256(path.read_bytes()).hexdigest()}
     rules.high_since["cpu"] = 0
     rules.low_since = rules.missing_since = 2
     rules.hot_since[("cpu_temperature", "CPU")] = 4
@@ -644,17 +732,25 @@ def test_tailnet_rates_save_validates_against_provider_catalog_and_requires_rest
         return httpx.Response(200, json=[{"iso_code": code} for code in ("CAD", "CNY", "USD", "AED")])
 
     client.app.state.external_client = httpx.AsyncClient(transport=httpx.MockTransport(currencies))
-    assert client.get(RATES).json() == {**running.finance.model_dump(), "restart_required": False}
+    assert client.get(RATES).json() == {**running.finance.model_dump(), "restart_required": False,
+                                        "revision": sha256(path.read_bytes()).hexdigest()}
     original = path.read_bytes()
     assert client.patch(RATES, json={"base_currency": "ZZZ"}).status_code == 422
     assert client.patch(RATES, json={"base_currency": "USD"}).status_code == 422
+    unsupported = client.patch(RATES, json={"target_currencies": ["USD", "ZZZ"]})
+    assert unsupported.status_code == 422
+    assert unsupported.json()["detail"].startswith("目标币种")
     assert path.read_bytes() == original
-    assert client.patch(RATES, json={"base_currency": " aed "}).json() == {
+    base = client.patch(RATES, json={"base_currency": " aed "}).json()
+    assert base == {
         "base_currency": "AED", "target_currencies": ["CNY", "USD"], "restart_required": True,
+        "revision": sha256(path.read_bytes()).hexdigest(),
     }
     assert client.patch(RATES, json={"target_currencies": ["AED"]}).status_code == 422
     expected = {"base_currency": "AED", "target_currencies": ["CAD"], "restart_required": True}
-    assert client.patch(RATES, json={"target_currencies": ["cad"]}).json() == expected
+    result = client.patch(RATES, json={"target_currencies": ["cad"]}).json()
+    expected["revision"] = sha256(path.read_bytes()).hexdigest()
+    assert result == expected
     assert client.get(RATES).json() == expected
     assert load_settings(path).finance.base_currency == "AED"
     assert running.finance.base_currency == "CAD"
@@ -666,10 +762,12 @@ def test_rates_can_save_a_well_formed_base_when_no_provider_catalog_is_available
     client.app.state.external_client = httpx.AsyncClient(
         transport=httpx.MockTransport(lambda request: httpx.Response(503)),
     )
-    response = client.patch(RATES, json={"base_currency": "USD", "target_currencies": ["CAD"]})
+    response = client.patch(RATES, json={"base_currency": "EUR"})
     assert response.status_code == 200
-    assert response.json() == {"base_currency": "USD", "target_currencies": ["CAD"], "restart_required": True}
-    assert load_settings(path).finance.base_currency == "USD"
+    assert response.json() == {"base_currency": "EUR", "target_currencies": ["CNY", "USD"], "restart_required": True,
+                               "revision": sha256(path.read_bytes()).hexdigest()}
+    assert load_settings(path).finance.base_currency == "EUR"
+    assert client.patch(RATES, json={"target_currencies": ["ZZZ"]}).status_code == 503
 
 
 @pytest.mark.parametrize("invalid", [
