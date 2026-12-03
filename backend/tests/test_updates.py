@@ -19,24 +19,34 @@ def mock_client(tmp_path, handler):
 
 
 def test_city_search_returns_only_usable_candidates(tmp_path):
+    calls = []
+
     def geocode(request):
         assert request.url.host == "geocoding-api.open-meteo.com"
+        calls.append(request.url.path)
+        language = request.url.params["language"]
+        if request.url.path == "/v1/get":
+            assert dict(request.url.params) == {"id": "6167865", "language": "en"}
+            return httpx.Response(200, json={"id": 6167865, "name": "Toronto"})
         assert request.url.path == "/v1/search"
-        assert dict(request.url.params) == {"name": "多伦多", "count": "6", "language": "zh", "format": "json"}
+        assert dict(request.url.params) == {"name": "多伦多", "count": "6", "language": language, "format": "json"}
+        if language == "en":
+            return httpx.Response(200, json={})
         return httpx.Response(200, json={"results": [
-            {"name": "多伦多", "admin1": "安大略", "country": "加拿大", "latitude": 43.7,
+            {"id": 6167865, "name": "多伦多", "admin1": "安大略", "country": "加拿大", "latitude": 43.7,
              "longitude": -79.4, "timezone": "America/Toronto", "population": 100},
             {"name": "Invalid", "latitude": 200, "longitude": 1, "timezone": "Invalid/Zone"},
         ]})
 
     client = mock_client(tmp_path, geocode)
     assert client.get("/api/setup/geocode", params={"q": " 多伦多 "}).json() == [
-        {"name": "多伦多", "admin1": "安大略", "country": "加拿大", "latitude": 43.7,
-         "longitude": -79.4, "timezone": "America/Toronto"},
+        {"id": 6167865, "name": "多伦多", "name_en": "Toronto", "name_zh": "多伦多", "admin1": "安大略",
+         "country": "加拿大", "latitude": 43.7, "longitude": -79.4, "timezone": "America/Toronto"},
     ]
     assert client.get("/api/setup/geocode", params={"q": " "}).status_code == 422
     assert client.get("/api/setup/geocode", params={"q": "多伦多"},
                       headers={"X-Forwarded-For": "100.80.1.2"}).status_code == 403
+    assert calls == ["/v1/search", "/v1/get"]
 
 
 def test_city_search_handles_no_matches_and_timeout(tmp_path):

@@ -17,12 +17,13 @@ from urllib.parse import urlsplit
 import httpx
 
 from .native import NativeCommandError, apple, javascript
+from .scene_clock import JXA_EXPIRY
 
 logger = logging.getLogger(__name__)
 MEDIA_ACTIONS = {"media_play_pause": "playpause", "media_next": "nextTrack", "media_previous": "previousTrack"}
 MAX_SOURCE_BYTES = 10 * 1024 * 1024
 SPOTIFY_ARTWORK_HOSTS = {"i.scdn.co", "mosaic.scdn.co", "image-cdn-ak.spotifycdn.com", "image-cdn-fa.spotifycdn.com"}
-MEDIA_SCRIPT = """
+MEDIA_SCRIPT = JXA_EXPIRY + """
 function read(getter, fallback) {
     try { return getter() ?? fallback; } catch (_) { return fallback; }
 }
@@ -31,6 +32,9 @@ function reason(err, fallback) {
         ? "permission_denied" : fallback;
 }
 function run(args) {
+    const sceneWrite = args[0] === "scene";
+    const expired = expiry(args.slice(sceneWrite ? 5 : 3));
+    if (expired()) return "expired";
     ObjC.import("AppKit");
     let failure = null;
     const players = [
@@ -56,16 +60,17 @@ function run(args) {
             if (args[0] === "scene" && !failure) return "skipped";
             throw new Error("Music / Spotify is not available");
         }
+        if (!sceneWrite && expired()) return "expired";
         switch (args[0]) {
             case "scene": {
-                const [expected, identity, action, deadline] = args.slice(2);
+                const [expected, identity, action] = args.slice(2, 5);
                 const {app, source} = target;
                 const active = players.find(p => p.status === "playing") || players.find(p => p.status === "paused");
                 if (active !== target) return "skipped";
                 if (identity && read(() => source === "music" ? app.currentTrack.persistentID() : app.currentTrack.id(), "") !== identity)
                     return "skipped";
                 if (app.playerState() !== expected) return "skipped";
-                if (deadline && Date.now() >= Number(deadline)) return "expired";
+                if (expired()) return "expired";
                 if (action === "playing") app.play();
                 else if (action === "paused") app.pause();
                 else throw new Error("Unknown scene media action");

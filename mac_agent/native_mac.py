@@ -43,20 +43,21 @@ def capabilities():
     return detected
 
 
-def execute(action, payload, *, folders=None):
+def execute(action, payload, *, folders=None, check_fresh=None):
     if not isinstance(payload, dict):
         raise ValueError("桌面控制指令参数无效")
+    freshness = {"check_fresh": check_fresh} if check_fresh is not None else {}
     if action == "brightness":
-        return mac_display.change_brightness(payload)
+        return mac_display.change_brightness(payload, **freshness)
     if action == "brightness_get" and not payload:
         return mac_display.read_brightness()
     if action in ("appearance", "dnd") and set(payload) == {"mode"}:
         if action == "appearance":
-            return {"value": mac_desktop.change_appearance(payload["mode"]) == "dark"}
+            return {"value": mac_desktop.change_appearance(payload["mode"], **freshness) == "dark"}
         shortcut = mac_desktop.configured_shortcut(mac_desktop.local_options())
-        return {"value": mac_desktop.change_dnd(payload["mode"], shortcut)}
+        return {"value": mac_desktop.change_dnd(payload["mode"], shortcut, **freshness)}
     if action == "open_folder" and set(payload) == {"folder"}:
         local = mac_desktop.configured_folders(mac_desktop.local_options())
-        native_inventory.open_folder(payload["folder"], local if folders is None else {**local, **folders})
+        native_inventory.open_folder(payload["folder"], local if folders is None else {**local, **folders}, **freshness)
         return {"effect": "opened"}
     raise ValueError("桌面控制指令参数无效")

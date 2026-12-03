@@ -1,0 +1,453 @@
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import DeckPage from '../src/DeckPage.jsx';
+import { PeripheralList } from '../src/Peripherals.jsx';
+import { setLocale } from '../src/i18n/messages.js';
+import { SceneEditor } from '../src/DeckEditor.jsx';
+import { useState } from 'react';
+
+const peek = vi.hoisted(() => vi.fn(async () => true));
+vi.mock('../src/ScreenshotControl.jsx', () => ({
+  default: ({ controlRef }) => {
+    controlRef.current = { open: peek };
+    return null;
+  },
+}));
+
+const step = (id) => ({ action: { id, params: {} }, delay_ms: 0 });
+const scenes = [
+  { id: 'home', title: 'Home', grid: '3x2', tiles: [
+    { kind: 'action', title: 'Peek then mute', steps: [step('screenshot'), step('mute')] },
+    { kind: 'folder', title: 'Open folder', page: 'folder', steps: [] },
+  ] },
+  { id: 'work', title: 'Work', grid: '3x2', tiles: [], auto_apps: ['code.exe'] },
+  { id: 'folder', title: 'Folder', grid: '3x2', folder: true, tiles: [] },
+];
+const hub = { device_id: 'hub', name: 'Hub', online: true };
+let stream;
+let calls;
+let active;
+let activate;
+let layout;
+let layoutRevision;
+let rules;
+let peripherals;
+
+beforeEach(() => {
+  setLocale('en-US');
+  peek.mockClear();
+  calls = [];
+  layout = scenes;
+  layoutRevision = 1;
+  rules = { enabled: { cpu_temperature: true }, cpu_temperature_c: 90, temperature_seconds: 15, peripheral_battery_percent: 20 };
+  peripherals = () => [battery('Hub mouse')];
+  active = { scene: null, generation: 'initial', pending: null };
+  activate = (body) => {
+    active = { scene: body.scene, generation: `after-${body.scene}`, pending: null };
+    return Response.json({ ...active, results: [] });
+  };
+  vi.stubGlobal('EventSource', class {
+    constructor() { stream = this; this.listeners = {}; }
+    addEventListener(event, callback) { this.listeners[event] = callback; }
+    close() {}
+  });
+  vi.stubGlobal('localStorage', { getItem: () => null, setItem: vi.fn() });
+  vi.stubGlobal('fetch', vi.fn(async (url, options) => {
+    const path = url.pathname;
+    const body = options.body ? JSON.parse(options.body) : null;
+    calls.push({ path, body });
+    if (path === '/api/deck') {
+      if (options.method === 'PUT') {
+        layoutRevision += 1;
+        active = { ...active, scene: null, generation: 'profile-updated' };
+      }
+      const device = url.searchParams.get('device') ?? 'hub';
+      return Response.json({ device, source: layoutRevision === 1 ? 'hub' : device, revision: layoutRevision, layout: { scenes: layout } });
+    }
+    if (path === '/api/deck/catalog') return Response.json({ actions: [], launchers: [], plugins: [] });
+    if (path === '/api/deck/scene/active') return Response.json({ revision: layoutRevision, ...active });
+    if (path === '/api/deck/scene/activate') return activate(body);
+    if (path === '/api/alerts/settings') return Response.json(rules);
+    if (path === '/api/peripherals') return Response.json({ devices: peripherals() });
+    if (path === '/api/deck/run') {
+      if (body.step === 0) return Response.json({ generation: 'tile-grant', results: [{ effect: 'screenshot' }] });
+      if (body.generation !== 'tile-grant') return Response.json({ detail: 'stale' }, { status: 409 });
+      return Response.json({ generation: 'tile-grant', results: [] });
+    }
+    return Response.json({});
+  }));
+});
+
+afterEach(() => vi.useRealTimers());
+
+function renderDeck(props) {
+  return render(<DeckPage hub={hub} devices={[]} defaultDevice="hub" focus={{}} refreshDevices={() => {}} close={() => {}} {...props} />);
+}
+
+const actions = (suffix) => calls.filter(({ path }) => path === `/api/deck/${suffix}`).map(({ body }) => body);
+const reads = (endpoint) => calls.filter(({ path }) => path === endpoint).length;
+const battery = (name, age = 0, connected = true) => ({ id: name, name, battery: 9, connected,
+  last_seen: new Date(Date.now() - age).toISOString() });
+
+it('activates the displayed single page only on a deliberate tap and allows a rate-limited tap to be retried', async () => {
+  layout = [scenes[0]];
+  const complete = activate;
+  activate = () => {
+    activate = complete;
+    return Response.json({ detail: 'rate limited' }, { status: 429 });
+  };
+  renderDeck();
+  const home = await screen.findByRole('button', { name: 'Home', pressed: true });
+  expect(actions('scene/activate')).toHaveLength(0);
+  await act(async () => fireEvent.click(home));
+  await act(async () => fireEvent.click(home));
+  await act(async () => fireEvent.click(home));
+  expect(actions('scene/activate').map(({ scene }) => scene)).toEqual(['home', 'home']);
+});
+
+it('continues a Screen Peek → mute macro with the previous step generation', async () => {
+  renderDeck();
+  fireEvent.click(await screen.findByRole('button', { name: 'Peek then mute' }));
+  await screen.findByText('Action complete');
+  expect(peek).toHaveBeenCalledTimes(1);
+  expect(actions('run')).toEqual([
+    { scene: 'home', slot: 0, target: 'hub', revision: 1, step: 0 },
+    { scene: 'home', slot: 0, target: 'hub', revision: 1, step: 1, generation: 'tile-grant' },
+  ]);
+});
+
+it('reads on load and reconnect and activates on folder navigation and real foreground changes', async () => {
+  renderDeck();
+  const folder = await screen.findByRole('button', { name: 'Open folder' });
+  const foreground = (app) => stream.listeners.foreground({ data: JSON.stringify({ device: 'hub', foreground_app: { app, name: app } }) });
+  await act(async () => { stream.onopen(); foreground('shell.exe'); });
+  expect(actions('scene/active').length).toBeGreaterThan(0);
+  expect(actions('scene/activate')).toEqual([]);
+  await act(async () => fireEvent.click(folder));
+  await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Back' })));
+  await act(async () => foreground('code.exe'));
+  expect(actions('scene/activate')).toEqual([
+    { scene: 'folder', target: 'hub', revision: 1, expected_generation: 'initial' },
+    { scene: 'home', target: 'hub', revision: 1, expected_generation: 'after-folder' },
+    { scene: 'work', target: 'hub', revision: 1, expected_generation: 'after-home' },
+  ]);
+  await act(async () => { stream.onopen(); foreground('shell.exe'); });
+  expect(actions('scene/activate')).toHaveLength(3);
+});
+
+it('keeps a sleeping peripheral battery visible and suppresses alert styling', () => {
+  render(<PeripheralList compact devices={[{ id: '1', name: 'Mouse', kind: 'mouse', battery: 8,
+    asleep: true, updated_at: new Date(Date.now() - 12 * 60_000).toISOString() }]} />);
+  const row = screen.getByRole('listitem');
+  expect(within(row).getByText('Sleeping · 12 minutes ago')).toBeTruthy();
+  expect(within(row).getByText('8%')).toBeTruthy();
+  expect(row.hasAttribute('data-tone')).toBe(false);
+});
+
+it('refreshes stale generation without retry and uses the refreshed token on the next navigation', async () => {
+  const complete = activate;
+  activate = () => {
+    active = { ...active, scene: 'home', generation: 'external' };
+    activate = complete;
+    return Response.json({ detail: 'stale' }, { status: 409 });
+  };
+  renderDeck();
+  const work = await screen.findByRole('button', { name: 'Work' });
+  await act(async () => fireEvent.click(work));
+  expect(actions('scene/activate')).toHaveLength(1);
+  expect(actions('scene/active')).toHaveLength(2);
+  expect(screen.getByRole('button', { name: 'Home', pressed: true })).toBeTruthy();
+  await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Work' })));
+  expect(actions('scene/activate')[1].expected_generation).toBe('external');
+});
+
+it('retries a busy scene once and keeps busy and rate limits silent', async () => {
+  renderDeck();
+  const work = await screen.findByRole('button', { name: 'Work' });
+  vi.useFakeTimers();
+  activate = () => Response.json({ detail: '该设备正在执行 Deck 动作' }, { status: 409 });
+  await act(async () => fireEvent.click(work));
+  await act(async () => vi.advanceTimersByTimeAsync(499));
+  expect(actions('scene/activate')).toHaveLength(1);
+  await act(async () => vi.advanceTimersByTimeAsync(501));
+  expect(actions('scene/activate')).toHaveLength(2);
+  expect(screen.queryByRole('alert')).toBeNull();
+  activate = (body) => Response.json({ ...active, scene: body.scene, generation: 'retried', results: [] });
+  await act(async () => fireEvent.click(work));
+  expect(actions('scene/activate').map(({ scene }) => scene)).toEqual(['work', 'work', 'work']);
+  activate = () => Response.json({ detail: 'rate limited' }, { status: 429 });
+  await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Home' })));
+  expect(actions('scene/activate')).toHaveLength(4);
+  expect(screen.queryByRole('alert')).toBeNull();
+});
+
+it('reads through a pending activation and shows both the entry error and failed restore', async () => {
+  renderDeck();
+  const work = await screen.findByRole('button', { name: 'Work' });
+  vi.useFakeTimers();
+  activate = () => {
+    active = { ...active, pending: { scene: 'work', command_id: 'receipt' } };
+    return Response.json({ status: 'pending', generation: 'initial', command_id: 'receipt' }, { status: 202 });
+  };
+  await act(async () => fireEvent.click(work));
+  await act(async () => vi.advanceTimersByTimeAsync(500));
+  expect(screen.queryByRole('alert')).toBeNull();
+  active = { scene: 'work', revision: 1, generation: 'finished', pending: null,
+    restore: [{ field: 'power', status: 'failed' }], enter_error: { step: 1, detail: '执行期间设备状态已变化' } };
+  await act(async () => vi.advanceTimersByTimeAsync(500));
+  expect(screen.getByRole('alert').textContent).toBe('Scene entry step 2 failed: The device state changed during the action.');
+  expect(screen.getByText('Couldn’t restore: Power mode').classList.contains('muted')).toBe(true);
+  expect(actions('scene/activate')).toHaveLength(1);
+});
+
+it('keeps tracking a pending scene when another profile advances the layout revision', async () => {
+  active.scene = 'home';
+  const complete = activate;
+  activate = () => {
+    active = { ...active, pending: { device: 'hub', scene: 'work', command_id: 'receipt' } };
+    activate = complete;
+    return Response.json({ device: 'hub', scene: 'work', revision: 1, status: 'pending',
+      generation: 'initial', command_id: 'receipt' }, { status: 202 });
+  };
+  renderDeck();
+  const work = await screen.findByRole('button', { name: 'Work' });
+  vi.useFakeTimers();
+  await act(async () => fireEvent.click(work));
+  await act(async () => vi.advanceTimersByTimeAsync(500));
+
+  layoutRevision = 2;
+  await act(async () => stream.onmessage({ data: '2' }));
+  await act(async () => vi.advanceTimersByTimeAsync(500));
+
+  active = { device: 'hub', scene: 'work', generation: 'finished', pending: null,
+    restore: [{ field: 'power', status: 'failed' }] };
+  await act(async () => vi.advanceTimersByTimeAsync(500));
+  // Under full-suite load the mocked fetches can settle a tick late; wait for the confirmed state.
+  await vi.waitFor(() => expect(screen.getByText('Couldn’t restore: Power mode')).toBeTruthy());
+  await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Home' })));
+  await vi.waitFor(() => expect(actions('scene/activate').at(-1)).toEqual({
+    scene: 'home', target: 'hub', revision: 2, expected_generation: 'finished',
+  }));
+});
+
+it('keeps scene changes in the editor and saving read-only with respect to activation', async () => {
+  renderDeck();
+  fireEvent.click(await screen.findByRole('button', { name: 'Edit Deck' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Work' }));
+  await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Save' })));
+  expect(actions('scene/activate')).toHaveLength(0);
+  expect(calls.find(({ path, body }) => path === '/api/deck' && body)?.body.revision).toBe(1);
+});
+
+it.each(['save', 'remote edit'])('refreshes the active scene after a %s clears an inherited profile', async (edit) => {
+  layout = [scenes[0]];
+  active.scene = 'home';
+  const studio = { device_id: 'studio', os: 'macos', name: 'Studio', online: true };
+  renderDeck({ devices: [studio], defaultDevice: 'studio' });
+  const home = await screen.findByRole('button', { name: 'Home', pressed: true });
+  await act(async () => fireEvent.click(home));
+  expect(actions('scene/activate')).toEqual([]);
+  if (edit === 'save') {
+    fireEvent.click(screen.getByRole('button', { name: 'Edit Deck' }));
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Save' })));
+  } else {
+    layoutRevision += 1;
+    active = { ...active, scene: null, generation: 'profile-updated' };
+    await act(async () => stream.onmessage({ data: '2' }));
+  }
+  expect(actions('scene/activate')).toEqual([]);
+  await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Home', pressed: true })));
+  expect(actions('scene/activate')).toEqual([{ scene: 'home', target: 'studio', revision: 2, expected_generation: 'profile-updated' }]);
+});
+
+it('keeps ambient open across a foreground switch and swallows the waking pointer sequence', async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date('2026-12-03T14:00:10Z'));
+  const firstLock = { released: false, release: vi.fn(async () => {}) };
+  const secondLock = { released: false, release: vi.fn(async () => {}) };
+  const wakeLock = { request: vi.fn().mockResolvedValueOnce(firstLock).mockResolvedValueOnce(secondLock) };
+  vi.stubGlobal('navigator', { wakeLock });
+  await act(async () => renderDeck({ ambientMinutes: 2, calendar: { timezone: 'UTC', events: [
+    { title: 'Afternoon call', start: '2026-12-03T15:00:00Z', end: '2026-12-03T15:30:00Z' },
+    { title: 'Tomorrow', start: '2026-12-04T09:00:00Z', end: '2026-12-04T09:30:00Z' },
+  ] } }));
+  const wakeTarget = screen.getByRole('button', { name: 'Peek then mute' });
+  const foreground = (app) => stream.listeners.foreground({ data: JSON.stringify({ device: 'hub', foreground_app: { app, name: app } }) });
+  await act(async () => foreground('shell.exe'));
+  await act(async () => vi.advanceTimersByTimeAsync(120_000));
+  const ambient = screen.getByRole('region', { name: 'Ambient mode' });
+  const time = ambient.querySelector('time');
+  expect(within(ambient).getByText('15:00 · Afternoon call')).toBeTruthy();
+  expect(wakeLock.request).toHaveBeenCalledWith('screen');
+  const initialTransform = time.parentElement.style.transform;
+  await act(async () => vi.advanceTimersByTimeAsync(50_000));
+  expect(time.parentElement.style.transform).not.toBe(initialTransform);
+  firstLock.released = true;
+  await act(async () => document.dispatchEvent(new Event('visibilitychange')));
+  expect(wakeLock.request).toHaveBeenCalledTimes(2);
+  await act(async () => foreground('code.exe'));
+  expect(screen.getByRole('region', { name: 'Ambient mode' })).toBe(ambient);
+  expect(actions('scene/activate').at(-1).scene).toBe('work');
+  const home = screen.getByRole('button', { name: 'Home', hidden: true });
+  fireEvent.pointerDown(ambient, { pointerId: 1, pointerType: 'touch' });
+  fireEvent.pointerUp(ambient, { pointerId: 1, pointerType: 'touch' });
+  fireEvent.click(home);
+  expect(screen.queryByRole('region', { name: 'Ambient mode' })).toBeNull();
+  expect(screen.getByRole('button', { name: 'Work', pressed: true })).toBeTruthy();
+  expect(wakeTarget.isConnected).toBe(false);
+  expect(actions('run')).toHaveLength(0);
+  expect(actions('scene/activate')).toHaveLength(1);
+  expect(secondLock.release).toHaveBeenCalledTimes(1);
+});
+
+it.each(['hub', 'studio'])('uses at most a one-time peripheral read in ambient mode on %s', async (target) => {
+  vi.useFakeTimers();
+  const local = { ...hub, capabilities: ['peripherals'] };
+  const remote = { device_id: 'studio', name: 'Studio', os: 'macos', online: true,
+    snapshot: { capabilities: ['peripherals'], peripherals: [battery('Studio mouse'), battery('Disconnected', 0, false), battery('Stale', 9 * 60_000)] } };
+  await act(async () => renderDeck({ hub: local, defaultDevice: target, devices: [remote], ambientMinutes: 2 }));
+  expect(calls.filter(({ path }) => path === '/api/peripherals')).toHaveLength(0);
+  await act(async () => vi.advanceTimersByTimeAsync(120_000));
+  const ambient = screen.getByRole('region', { name: 'Ambient mode' });
+  expect(within(ambient).getByText(target === 'hub' ? /Hub mouse/ : /Studio mouse/)).toBeTruthy();
+  expect(within(ambient).queryByText(/Disconnected|Stale/)).toBeNull();
+  await act(async () => vi.advanceTimersByTimeAsync(180_000));
+  expect(calls.filter(({ path }) => path === '/api/peripherals')).toHaveLength(target === 'hub' ? 1 : 0);
+});
+
+it('refreshes peripherals and alert settings once on each ambient entry', async () => {
+  vi.useFakeTimers();
+  const point = (seconds) => ({ epoch: seconds * 1000, cpu_temperatures: { package0: 95 } });
+  const history = [point(0), point(5), point(10), point(15)];
+  await act(async () => renderDeck({ hub: { ...hub, capabilities: ['peripherals'] }, ambientMinutes: 2, sample: history.at(-1), history }));
+  expect(reads('/api/alerts/settings')).toBe(0);
+  await act(async () => vi.advanceTimersByTimeAsync(120_000));
+  expect(screen.getByText(/Hub mouse/)).toBeTruthy();
+  expect(screen.getByText('CPU temperature alert')).toBeTruthy();
+  await act(async () => vi.advanceTimersByTimeAsync(7 * 60_000));
+  expect(reads('/api/peripherals')).toBe(1);
+  expect(reads('/api/alerts/settings')).toBe(1);
+  fireEvent.keyDown(screen.getByRole('region', { name: 'Ambient mode' }), { key: 'Escape' });
+  fireEvent.keyUp(document, { key: 'Escape' });
+  peripherals = () => [battery('Disconnected mouse', 0, false)];
+  rules = { ...rules, enabled: { cpu_temperature: false } };
+  await act(async () => vi.advanceTimersByTimeAsync(120_000));
+  expect(reads('/api/peripherals')).toBe(2);
+  expect(reads('/api/alerts/settings')).toBe(2);
+  expect(screen.queryByText(/Hub mouse|Disconnected mouse|CPU temperature alert/)).toBeNull();
+});
+
+it('carries a five-minute temperature episode across ambient entries with equal rules', async () => {
+  vi.useFakeTimers();
+  rules = { ...rules, temperature_seconds: 300 };
+  const deck = (start) => {
+    const history = Array.from({ length: 24 }, (_, index) => ({
+      epoch: (start + index * 5) * 1000, sampling_interval_seconds: 5, cpu_temperatures: { package0: 95 },
+    }));
+    return <DeckPage hub={hub} devices={[]} defaultDevice="hub" focus={{}} close={() => {}} ambientMinutes={2}
+      history={history} sample={history.at(-1)} />;
+  };
+  const leaveAmbient = () => {
+    fireEvent.keyDown(screen.getByRole('region', { name: 'Ambient mode' }), { key: 'Escape' });
+    fireEvent.keyUp(document, { key: 'Escape' });
+  };
+  let view;
+  await act(async () => { view = render(deck(0)); });
+  await act(async () => vi.advanceTimersByTimeAsync(120_000));
+  expect(screen.queryByText('CPU temperature alert')).toBeNull();
+  leaveAmbient();
+  view.rerender(deck(120));
+  view.rerender(deck(185));
+
+  rules = Object.fromEntries(Object.entries(rules).reverse());
+  await act(async () => vi.advanceTimersByTimeAsync(120_000));
+  expect(screen.getByText('CPU temperature alert')).toBeTruthy();
+
+  leaveAmbient();
+  rules = { ...rules, cpu_temperature_c: 91 };
+  await act(async () => vi.advanceTimersByTimeAsync(120_000));
+  expect(reads('/api/alerts/settings')).toBe(3);
+  expect(screen.queryByText('CPU temperature alert')).toBeNull();
+});
+
+it('times each CPU package independently and drops a missing package’s episode', async () => {
+  vi.useFakeTimers();
+  const point = (seconds, cpu_temperatures) => ({ epoch: seconds * 1000, cpu_temperatures, cpu: { temperature_c: 95 } });
+  const history = [point(0, { a: 95 }), point(5, { b: 95 }), point(10, { a: 95 }), point(15, { b: 95 })];
+  const deck = () => <DeckPage hub={hub} devices={[]} defaultDevice="hub" focus={{}} close={() => {}} ambientMinutes={2}
+    history={[...history]} sample={history.at(-1)} />;
+  let view;
+  await act(async () => { view = render(deck()); });
+  await act(async () => vi.advanceTimersByTimeAsync(120_000));
+  expect(screen.queryByText('CPU temperature alert')).toBeNull();
+  for (const seconds of [20, 25, 30]) {
+    history.push(point(seconds, { a: 85, b: 95 }));
+    view.rerender(deck());
+  }
+  expect(screen.getByText('CPU temperature alert')).toBeTruthy();
+  history.push(point(35, { a: 95 }));
+  view.rerender(deck());
+  expect(screen.queryByText('CPU temperature alert')).toBeNull();
+});
+
+it('resets a temperature alert on recovery and waits for a full new excursion', async () => {
+  vi.useFakeTimers();
+  const props = { hub, devices: [], defaultDevice: 'hub', focus: {}, refreshDevices: vi.fn(), close: vi.fn(), ambientMinutes: 2 };
+  const report = (seconds, temperature_c) => ({ timestamp: new Date(seconds * 1000).toISOString(), sampling_interval_seconds: 5,
+    cpu_temperatures: { package0: temperature_c }, last_alerts: [{ type: 'cpu_temperature', title: 'CPU 温度告警' }] });
+  const history = [report(0, 95), report(5, 95), report(10, 95), report(15, 95)];
+  const frame = (sample) => <DeckPage {...props} sample={sample} />;
+  let view;
+  await act(async () => { view = render(<DeckPage {...props} sample={history.at(-1)} history={history} />); });
+  await act(async () => vi.advanceTimersByTimeAsync(120_000));
+  expect(screen.getByText('CPU temperature alert')).toBeTruthy();
+  view.rerender(frame(report(20, 85)));
+  expect(screen.queryByText('CPU temperature alert')).toBeNull();
+  view.rerender(frame(report(25, 95)));
+  expect(screen.queryByText('CPU temperature alert')).toBeNull();
+  view.rerender(frame(report(30, 95)));
+  view.rerender(frame(report(35, 95)));
+  expect(screen.queryByText('CPU temperature alert')).toBeNull();
+  view.rerender(frame(report(40, 95)));
+  expect(screen.getByText('CPU temperature alert')).toBeTruthy();
+});
+
+it('edits scene steps, excludes client effects and marks non-restorable actions', () => {
+  const catalog = {
+    actions: [
+      { id: 'mute', name: 'Mute', restorable: true },
+      { id: 'hotkey', name: 'Hotkey', restorable: false },
+      { id: 'screenshot', name: 'Screen Peek', on_enter_allowed: false },
+      { id: 'preset', name: 'Preset', parameters: [{ id: 'preset', name: 'Preset', options: [
+        { value: 'desktop_left', label: 'Left desktop' },
+        { value: 'region_screenshot', label: 'Screenshot', on_enter_allowed: false },
+      ] }] },
+      { id: 'launcher', name: 'Launcher', parameters: [{ id: 'id', name: 'Launch item', type: 'launcher' }] },
+    ],
+    launchers: [{ id: 'app', name: 'Editor', kind: 'app' }, { id: 'link', name: 'Example URL', kind: 'url', on_enter_allowed: false }],
+  };
+  function Editor() {
+    const [scene, set] = useState(scenes[0]);
+    return <SceneEditor scene={scene} set={set} target={hub} layout={{ scenes }} catalog={catalog} canAdd canRemove />;
+  }
+  render(<Editor />);
+  const details = screen.getByText('When entering the scene').closest('details');
+  details.open = true;
+  const section = within(details);
+  fireEvent.click(section.getByRole('button', { name: 'Add Step' }));
+  const action = section.getByRole('combobox', { name: 'Action' });
+  expect(within(action).queryByRole('option', { name: 'Screen Peek' })).toBeNull();
+  fireEvent.change(action, { target: { value: 'preset' } });
+  expect(section.getByRole('option', { name: 'Left desktop' })).toBeTruthy();
+  expect(section.queryByRole('option', { name: 'Screenshot Area' })).toBeNull();
+  fireEvent.change(action, { target: { value: 'launcher' } });
+  expect(section.getByRole('option', { name: 'Editor' })).toBeTruthy();
+  expect(section.queryByRole('option', { name: 'Example URL' })).toBeNull();
+  fireEvent.change(action, { target: { value: 'hotkey' } });
+  expect(section.getByText('Won’t restore')).toBeTruthy();
+  const restore = section.getByRole('switch', { name: 'Restore on scene exit' });
+  fireEvent.click(restore);
+  expect(restore.checked).toBe(true);
+  fireEvent.click(section.getByRole('button', { name: 'Delete Step' }));
+  expect(section.queryByRole('combobox', { name: 'Action' })).toBeNull();
+});

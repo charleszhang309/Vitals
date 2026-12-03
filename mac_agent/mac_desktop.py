@@ -7,7 +7,8 @@ import re
 import subprocess
 from time import monotonic, sleep
 
-from .native import apple, native
+from .native import apple, javascript, native
+from .scene_clock import JXA_EXPIRY, SceneCommandRejected, script_budget
 
 
 APPEARANCE_SCRIPTS = {
@@ -21,6 +22,17 @@ APPEARANCE_SCRIPTS = {
     for mode, value in (("toggle", "not dark mode"), ("light", "false"), ("dark", "true"), ("probe", "dark mode"))
 }
 APPEARANCE_MODES = ("toggle", "light", "dark")
+SCENE_APPEARANCE = JXA_EXPIRY + """
+function run([mode, ...budget]) {
+    const expired = expiry(budget);
+    if (expired()) return "expired";
+    const preferences = Application("com.apple.systemevents").appearancePreferences;
+    const dark = mode === "toggle" ? !preferences.darkMode() : mode === "dark";
+    if (expired()) return "expired";
+    preferences.darkMode = dark;
+    return preferences.darkMode();
+}
+"""
 APPEARANCE_TIMEOUT = "系统外观切换超时，请稍后重试"
 AUTOMATION_DENIED = "请在这台 Mac 的「隐私与安全性 → 自动化」中允许 Vitals 控制 System Events。"
 DND_UNAVAILABLE = "请在这台 Mac 配置用于切换勿扰模式的快捷指令。"
@@ -88,15 +100,21 @@ def start_system_events():
     raise RuntimeError(APPEARANCE_TIMEOUT)
 
 
-def apply_appearance(script):
+def apply_appearance(script, *, mode=None, check_fresh=None):
+    if check_fresh is not None:
+        check_fresh()
     try:
         start_system_events()
     except subprocess.TimeoutExpired:
         raise RuntimeError(APPEARANCE_TIMEOUT) from None
     except OSError:
         raise RuntimeError("Mac 当前无法切换外观。") from None
+    budget = script_budget(check_fresh)
     try:
-        result = apple(script, timeout=10).strip()
+        if check_fresh is None:
+            result = apple(script, timeout=10).strip()
+        else:
+            result = javascript(SCENE_APPEARANCE, mode, *budget, timeout=10).strip()
     except subprocess.TimeoutExpired:
         raise RuntimeError(APPEARANCE_TIMEOUT) from None
     except (OSError, RuntimeError) as error:
@@ -105,6 +123,8 @@ def apply_appearance(script):
         if "(-1712)" in str(error):
             raise RuntimeError(APPEARANCE_TIMEOUT) from None
         raise RuntimeError("Mac 当前无法切换外观。") from None
+    if result == "expired":
+        raise SceneCommandRejected("expired")
     if result not in ("true", "false"):
         raise RuntimeError("无法读取 Mac 外观状态。")
     return "dark" if result == "true" else "light"
@@ -120,10 +140,10 @@ def appearance_writable():
     return True
 
 
-def change_appearance(mode):
+def change_appearance(mode, *, check_fresh=None):
     if mode not in APPEARANCE_MODES:
         raise ValueError("外观模式无效")
-    return apply_appearance(APPEARANCE_SCRIPTS[mode])
+    return apply_appearance(APPEARANCE_SCRIPTS[mode], mode=mode, check_fresh=check_fresh)
 
 
 def read_dnd():
@@ -153,7 +173,7 @@ def read_dnd():
     return DND_MODE in states
 
 
-def change_dnd(mode, name):
+def change_dnd(mode, name, *, check_fresh=None):
     if mode not in ("toggle", "on", "off"):
         raise ValueError("勿扰模式参数无效")
     if name is None:
@@ -164,6 +184,8 @@ def change_dnd(mode, name):
     desired = (not current if current is not None else None) if mode == "toggle" else mode == "on"
     if current is not None and current == desired:
         return current
+    if check_fresh is not None:
+        check_fresh()
     try:
         native("/usr/bin/shortcuts", "run", name, timeout=4)
     except (OSError, RuntimeError, subprocess.SubprocessError):

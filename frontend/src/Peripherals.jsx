@@ -3,6 +3,7 @@ import { t } from './i18n/messages.js';
 import { batteryTone, partsText, peripheralLevel } from './deckTiles.jsx';
 import { usePeripherals } from './deckApps.jsx';
 import { reports } from './controlDevice.js';
+import { number, peripheralSleepLabel } from './format.js';
 
 const kindIcons = { mouse: Mouse, keyboard: Keyboard, headset: Headphones, earbuds: Headphones, controller: Gamepad2 };
 const kindNames = { mouse: '鼠标', keyboard: '键盘', headset: '耳机', earbuds: '耳机', controller: '手柄', other: '外设' };
@@ -15,19 +16,20 @@ export function sortPeripherals(devices) {
 function PeripheralRow({ device, compact }) {
   const Icon = kindIcons[device.kind] ?? Usb;
   const level = peripheralLevel(device);
-  const tone = batteryTone(level);
+  const tone = device.asleep ? null : batteryTone(level);
   const parts = device.parts ? partsText(device) : '';
-  return <li className="peripheral-row" data-tone={tone ?? undefined}>
+  return <li className="peripheral-row" data-tone={tone ?? undefined} data-asleep={device.asleep || undefined}>
     <span className="peripheral-icon" aria-hidden="true"><Icon size={compact ? 16 : 18} /></span>
     <span className="peripheral-text">
       <strong title={device.name}>{device.name}</strong>
-      {!compact && <small>{parts || t(kindNames[device.kind] ?? '外设')}</small>}
+      {!compact && !device.asleep && <small>{parts || t(kindNames[device.kind] ?? '外设')}</small>}
     </span>
     <span className="peripheral-level numeric">
-      {device.charging && <BatteryCharging size={14} aria-label={t('充电中')} />}
-      {level == null ? '—' : `${level}%`}
+      {!device.asleep && device.charging && <BatteryCharging size={14} aria-label={t('充电中')} />}
+      {level == null ? '—' : t('{p1}%', { p1: number(level, 0) })}
     </span>
-    <span className="peripheral-bar" aria-hidden="true"><span style={{ width: `${level ?? 0}%` }} /></span>
+    {device.asleep ? <small className="peripheral-sleep muted">{peripheralSleepLabel(device.updated_at)}</small>
+      : <span className="peripheral-bar" aria-hidden="true"><span style={{ width: `${level ?? 0}%` }} /></span>}
   </li>;
 }
 

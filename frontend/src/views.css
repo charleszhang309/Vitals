@@ -110,6 +110,17 @@
 .card-tools { gap: var(--space-xs); padding-top: var(--space-sm); }
 .card-tools .icon-button { border-color: transparent; border-radius: var(--radius-md); }
 .card-tools .icon-button:not(:disabled):is(:hover, :focus-visible) { background: var(--track); }
+.scratch-clipboard-targets { display: grid; gap: var(--space-sm); padding: 0; list-style: none; }
+.scratch-clipboard-targets .button { width: 100%; }
+.scratch-clipboard-toast {
+  position: fixed;
+  z-index: 20;
+  bottom: max(22px, env(safe-area-inset-bottom));
+  left: 50%;
+  transform: translateX(-50%);
+  width: max-content;
+  max-width: calc(100% - 32px);
+}
 .pin-mark { padding: 2px 7px; border-radius: var(--radius-pill); background: color-mix(in srgb, var(--blue) 11%, transparent); }
 .empty-scratch { border-radius: var(--radius-xl); padding: 34px 16px; text-align: center; }
 .empty-scratch > svg { color: var(--link); }
@@ -172,6 +183,12 @@
 .settings-fields { gap: var(--space-lg); }
 .settings-row { gap: var(--space-sm) var(--space-md); min-height: 38px; }
 .settings-row > span { font-weight: 620; }
+.host-listen-scope .segments { flex-wrap: nowrap; }
+.host-listen-scope .segment { flex: 0 1 auto; min-width: 0; white-space: normal; overflow-wrap: anywhere; }
+@media (max-width: 600px) {
+  .host-listen-scope { flex-direction: column; align-items: flex-start; }
+  .host-listen-scope .segment { padding-inline: 8px; }
+}
 .power-mode-settings .settings-row { flex-wrap: wrap; }
 .power-mode-settings .settings-row > select { flex: 0 1 60%; min-width: 0; }
 .power-mode-settings :is(.muted, .feedback), .power-card .power-current,
@@ -262,6 +279,8 @@
 .peripheral-bar span { display: block; height: 100%; border-radius: inherit; background: var(--tone); }
 .peripheral-list[data-compact] .peripheral-row { grid-template-columns: 26px minmax(0, 1fr) auto; }
 .peripheral-list[data-compact] .peripheral-icon { width: 26px; height: 26px; border-radius: 8px; }
+.peripheral-row[data-asleep] { --tone: var(--muted); }
+.peripheral-sleep { grid-area: bar; font-size: var(--text-caption); }
 
 /* v3.3 Per-app mixer */
 .app-mixer-list { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }

@@ -116,6 +116,7 @@ class PowerMode(ConfigModel):
 
 class WeatherConfig(ConfigModel):
     city_name: str = Field(default="伦敦", min_length=1, max_length=100)
+    city_name_en: str | None = Field(default=None, min_length=1, max_length=100)
     latitude: float = Field(default=51.5074, ge=-90, le=90)
     longitude: float = Field(default=-0.1278, ge=-180, le=180)
 

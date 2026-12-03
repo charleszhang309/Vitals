@@ -9,19 +9,20 @@ import { Button, IconButton, Modal } from './ui.jsx';
 import { httpUrl, request, sendJson } from './api.js';
 import useResource from './useOverviewResource.js';
 import { useMedia } from './useMedia.js';
-import { t } from './i18n/messages.js';
+import { getLocale, t } from './i18n/messages.js';
 import { freshTile, SceneEditor, TileEditor } from './DeckEditor.jsx';
 import { KeyIcon, labelFor, LiveReadout, tileState } from './deckTiles.jsx';
 import DeckProfiles from './DeckProfiles.jsx';
 import { deckActionTile, deckSlots, fitsDeckGrid, grids } from './deckLayout.js';
 import { deckTarget, HUB_DEVICE_ID, keyboardBlockReason, reports, targetState, usesKeyboard } from './controlDevice.js';
-import { usePeripherals } from './deckApps.jsx';
 import DeckPlugins from './DeckPlugins.jsx';
 import DeckTouchStrip, { useDeckFaders } from './DeckTouchStrip.jsx';
 import ScreenshotControl from './ScreenshotControl.jsx';
 import { desktopPlatform } from './DesktopChrome.jsx';
 import './deck.css';
 import { autoScene, fromTemplate } from './deckTemplates.js';
+import useDeckScene from './useDeckScene.js';
+import { DeckAmbient, useAmbientAlerts, useDeckAmbient } from './DeckAmbient.jsx';
 
 const root = '/api/deck';
 const canceledAction = '目标或布局已更改，操作已取消。请重新选择按键。';
@@ -33,6 +34,11 @@ const keyboardNotices = {
   disabled: '{p1} 未开启 Deck 键盘控制，快捷键类按键暂不可用。',
   permission: '{p1} 尚未授予键盘控制权限，快捷键类按键暂不可用。',
 };
+const restoreLabels = {
+  percent: '音量', muted: '静音', input_percent: '麦克风音量', input_muted: '麦克风静音',
+  power: '电源模式', media: '媒体控制',
+};
+const enterDetails = { timeout: '执行超时', unknown: '未收到设备确认', stale: '场景已更改', expired: '动作已过期' };
 
 function selectedScene(layout, id) {
   return layout?.scenes.find((item) => item.id === id) ?? layout?.scenes.find((item) => !item.folder);
@@ -79,7 +85,7 @@ function SceneRail({ list, scene, trail, onSelect }) {
   </div>;
 }
 
-export default function DeckPage({ close, hub, devices, defaultDevice, sample, focus, refreshDevices, onTarget }) {
+export default function DeckPage({ close, hub, devices, defaultDevice, sample, history, focus, refreshDevices, onTarget, calendar, ambientMinutes, onAmbientMinutes }) {
   const [selection, setSelection] = useState(defaultDevice);
   const target = deckTarget(selection, hub, devices);
   // Tell the shell which host the Deck is driving so that agent keeps full-rate sampling.
@@ -100,13 +106,14 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
   const [pauseOverrides, setPauseOverrides] = useState({});
   const tracked = useRef(null);
   const manualFor = useRef(null);
-  const [trail, setTrail] = useState([]);
+  const [folderTrail, setTrail] = useState([]);
   const [moveFrom, setMoveFrom] = useState(null);
   const [busy, setBusy] = useState(false);
   const [confirm, setConfirm] = useState(null);
   const [pluginsOpen, setPluginsOpen] = useState(false);
   const [managementKey, setManagementKey] = useState('');
   const [message, setMessage] = useState(null);
+  const [restoreNotice, setRestoreNotice] = useState('');
   const [syncConflict, setSyncConflict] = useState(false);
   const [zen, setZenState] = useState(readZen);
   const [zenIdle, setZenIdle] = useState(false);
@@ -128,12 +135,19 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
   const loader = useRef(null);
   const confirmationId = useId();
   const layout = draft ?? saved?.layout;
-  const scene = selectedScene(layout, sceneId);
+  const savedRevision = saved?.revision;
+  const editing = Boolean(draft);
+  const audioTarget = target.device_id;
+  const { activeScene, activate, reconnect } = useDeckScene(audioTarget, layoutReady ? savedRevision : undefined,
+    canRun && !editing && savedRevision != null && savedRevision >= announcedRevision, completeScene, reportError, resetScene);
+  const scene = selectedScene(layout, sceneId ?? activeScene);
   const list = layout?.scenes.filter((item) => draft || !item.folder) ?? [];
+  const initialParent = !sceneId && !draft && scene?.folder
+    ? list.find((item) => item.tiles.some((tile) => tile?.page === scene.id)) ?? list[0] : null;
+  const trail = initialParent && !folderTrail.length ? [initialParent.id] : folderTrail;
   const [columns, rows] = grids[scene?.grid] ?? [3, 2];
   const { data: catalog, retry: refreshCatalog } = useResource(`${root}/catalog`, 60_000);
   const { data: hostAudio, setData: setHostAudio, retry: refreshAudio } = useResource(`${root}/audio?target=hub`, 2500, target.device_id === HUB_DEVICE_ID);
-  const audioTarget = target.device_id;
   const foreground = foregroundEvent?.device === audioTarget ? foregroundEvent.foreground_app : target.foreground_app;
   const pauseKey = `vitals.deck.pauseAutoSwitch.${audioTarget}`;
   let paused = pauseOverrides[audioTarget];
@@ -150,17 +164,21 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
   const profileDevice = profilesSupported ? audioTarget : null;
   const media = useMedia(localTarget);
   const targetTrack = localTarget ? media.current : target.snapshot?.media && { ...target.snapshot.media, agent_id: audioTarget };
-  const reportError = (text) => setMessage({ text, error: true });
+  function reportError(text) { setMessage({ text, error: true }); }
   const faders = useDeckFaders(canRun ? audioTarget : null, localTarget ? hostAudio : target.snapshot?.volume, setHostAudio, refreshDevices, reportError);
   const audio = faders.values;
   const { data: ai } = useResource('/api/ai/usage', 60_000, Boolean(scene?.tiles.some((tile) => tile?.live === 'ai')));
-  const { devices: peripherals } = usePeripherals(audioTarget,
-    reports(target, 'peripherals') && Boolean(scene?.tiles.some((tile) => tile?.live === 'peripherals')));
   const system = targetState(target);
   const activeSceneId = scene?.id;
   const feedbackKey = scene?.tiles.flatMap((tile, index) => tile?.feedback ? [index] : []).join(',');
-  const savedRevision = saved?.revision;
-  const editing = Boolean(draft);
+  const ambient = useDeckAmbient(ambientMinutes, Boolean(scene) && !editing && !profilesOpen && !pluginsOpen && !confirm && !busy, region);
+  const hubBatteries = localTarget && reports(target, 'peripherals');
+  const pollsPeripherals = hubBatteries && scene?.tiles.some((tile) => tile?.live === 'peripherals');
+  const { data: hubPeripherals } = useResource('/api/peripherals?target=hub', pollsPeripherals ? 60_000 : null,
+    Boolean(pollsPeripherals || (hubBatteries && ambient)));
+  const peripherals = localTarget ? sample?.peripherals ?? hubPeripherals?.devices : target.snapshot?.peripherals;
+  const { data: ambientRules } = useResource('/api/alerts/settings', null, ambient);
+  const hubAlerts = useAmbientAlerts(sample, history, ambientRules);
   const confirmedTile = canRun && !editing && deckActionTile(confirm?.action, audioTarget, Math.max(savedRevision ?? -1, announcedRevision), scene);
   const navigate = useCallback((id) => {
     setScene(id);
@@ -168,6 +186,10 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
     setEntry(null);
     setMoveFrom(null);
   }, []);
+  function resetScene() {
+    setChip('');
+    navigate(null);
+  }
 
   useEffect(() => {
     if (confirm && !confirmedTile) {
@@ -248,9 +270,21 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
 
   useEffect(() => {
     const stream = new EventSource(httpUrl(`${root}/events?device=${encodeURIComponent(audioTarget)}`));
+    let opened = false;
+    let baseline = true;
+    stream.onopen = () => {
+      baseline = true;
+      if (opened) reconnect();
+      opened = true;
+    };
     stream.addEventListener?.('foreground', (event) => {
       const update = JSON.parse(event.data);
-      if (update.device === audioTarget) setForegroundEvent(update);
+      if (update.device !== audioTarget) return;
+      if (baseline) {
+        tracked.current = { device: audioTarget, app: update.foreground_app?.app ?? null };
+        baseline = false;
+      }
+      setForegroundEvent(update);
     });
     stream.onmessage = (event) => {
       const next = Number(event.data);
@@ -259,13 +293,12 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
       loader.current?.(next);
     };
     return () => stream.close();
-  }, [audioTarget]);
+  }, [audioTarget, reconnect]);
 
   useEffect(() => {
     if (foregroundEvent?.device !== audioTarget) return;
     const previous = tracked.current;
     const current = foreground?.app ?? null;
-    if (previous?.device === audioTarget && (!layout || !layoutReady)) return;
     tracked.current = { device: audioTarget, app: current };
     if (previous?.device !== audioTarget || !layout || !canRun) return;
     const manual = manualFor.current?.device === audioTarget && manualFor.current.app === current;
@@ -277,8 +310,9 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
         setTrail([layout.scenes.find((item) => !item.folder).id]);
       }
       setChip(foreground.name || current);
+      void activate(next);
     }
-  }, [audioTarget, foregroundEvent, foreground, layout, layoutReady, canRun, editing, paused, activeSceneId, navigate]);
+  }, [audioTarget, foregroundEvent, foreground, layout, canRun, editing, paused, activeSceneId, navigate, activate]);
 
   useEffect(() => {
     setFeedback({});
@@ -335,6 +369,12 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
     return () => clearTimeout(timer);
   }, [message]);
 
+  useEffect(() => {
+    if (!restoreNotice) return undefined;
+    const timer = setTimeout(() => setRestoreNotice(''), 4500);
+    return () => clearTimeout(timer);
+  }, [restoreNotice]);
+
   function leave() {
     close();
   }
@@ -342,14 +382,17 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
     if (!trail.length) return;
     manualFor.current = { device: audioTarget, app: foreground?.app };
     setChip('');
-    setScene(trail.at(-1));
+    const id = trail.at(-1);
+    setScene(id);
     setTrail(trail.slice(0, -1));
     setEntry(null);
+    void activate(id);
   }
   function changePage(id) {
     manualFor.current = { device: audioTarget, app: foreground?.app };
     setChip('');
     navigate(id);
+    if (!draftRef.current) void activate(id);
   }
   function handleKeys(event) {
     if (pluginsOpen || profilesOpen || event.defaultPrevented || event.target.closest('input, select, textarea, dialog, [role="dialog"]')) return;
@@ -463,7 +506,7 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
       if (file.size > 256 * 1024) throw new Error(t('Deck 布局超过大小限制'));
       const layout = JSON.parse(await file.text());
       setEditor(await sendJson('POST', `${root}/validate`, layout));
-      changePage(null);
+      navigate(null);
       setProfilesOpen(false);
       setZen(false);
       setMessage(null);
@@ -478,7 +521,7 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
     try {
       const value = await request(profileUrl(device));
       setEditor(structuredClone(value.layout));
-      changePage(null);
+      navigate(null);
       setProfilesOpen(false);
       setZen(false);
       setMessage({ text: t('已复制到编辑器，保存后生效') });
@@ -493,7 +536,7 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
       await request(`${root}/profiles/${encodeURIComponent(profileRef.current)}?revision=${saved.revision}`, { method: 'DELETE' });
       revision.current = -1;
       await loadLatest();
-      changePage(null);
+      navigate(null);
       setProfilesOpen(false);
       setMessage({ text: t('已恢复共享布局') });
     } catch (error) {
@@ -523,6 +566,7 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
       setScene(tile.page);
       manualFor.current = { device: audioTarget, app: foreground?.app };
       setChip('');
+      void activate(tile.page);
       return;
     }
     const action = { target: audioTarget, revision: savedRevision, scene: scene.id, slot: index };
@@ -551,7 +595,7 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
     setBusy(true);
     setMessage(null);
     try {
-      const isLink = (step) => step.action.id === 'launcher' && catalog?.launchers.some((item) => item.id === step.action.params.id && item.kind === 'url');
+      const isLink = (step) => step.action.id === 'launcher' && catalog?.launchers?.some((item) => item.id === step.action.params.id && item.kind === 'url');
       const containsEffects = tile.steps.some((step) => ['focus', 'screenshot'].includes(step.action.id) || isLink(step));
       const directLink = tile.steps.length === 1 && isLink(tile.steps[0]) && !tile.steps[0].delay_ms;
       if (directLink) {
@@ -562,21 +606,14 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
       const { clipboard: clipboardRead, ...payload } = action;
       const clipboard = clipboardRead ? await clipboardRead : undefined;
       if (clipboardRead && typeof clipboard !== 'string') throw new Error(t('无法读取剪贴板，请允许访问后重试。'));
+      let generation;
       async function call(step) {
         if (currentTarget.current !== action.target) throw new Error(t(canceledAction));
         const result = await request(`${root}/run`, { method: 'POST', timeoutMs: 75_000, signal: controller.signal,
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ ...payload, step, ...(clipboard !== undefined ? { clipboard } : {}) }) });
-        for (const effect of result.results) {
-          if (effect.effect === 'focus') focus.control(effect.action, effect.minutes);
-          if (effect.effect === 'screenshot' && (currentTarget.current !== audioTarget || !(await screenshot.current?.open()))) {
-            if (alive.current) setMessage({ text: t('未收到有效截图，请重试。'), error: true });
-            return false;
-          }
-          if (effect.effect === 'link') setMessage({ text: t('打开启动链接'), link: effect.id });
-          if (effect.effect === 'opened') setMessage({ text: t('已在 {p1} 上打开', { p1: target.name }) });
-        }
-        return true;
+          body: JSON.stringify({ ...payload, step, generation, ...(clipboard !== undefined ? { clipboard } : {}) }) });
+        generation = result.generation;
+        return applyEffects(result.results);
       }
       if (containsEffects && tile.steps.length > 1) {
         for (const step of tile.steps.keys()) {
@@ -586,11 +623,7 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
         await call(undefined);
       }
       if (alive.current) {
-        if (localTarget) {
-          refreshAudio();
-          media.reload();
-        }
-        refreshDevices();
+        refreshTarget();
         setMessage((current) => current ?? { text: t('动作已执行') });
       }
     } catch (error) {
@@ -599,6 +632,44 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
       sending.current = null;
       if (alive.current) setBusy(false);
     }
+  }
+
+  async function applyEffects(results = []) {
+    for (const effect of results) {
+      if (!alive.current || currentTarget.current !== audioTarget) return false;
+      if (effect.effect === 'focus') focus.control(effect.action, effect.minutes);
+      if (effect.effect === 'screenshot' && !(await screenshot.current?.open())) {
+        if (alive.current) reportError(t('未收到有效截图，请重试。'));
+        return false;
+      }
+      if (effect.effect === 'link') setMessage({ text: t('打开启动链接'), link: effect.id });
+      if (effect.effect === 'opened') setMessage({ text: t('已在 {p1} 上打开', { p1: target.name }) });
+    }
+    return true;
+  }
+
+  function refreshTarget() {
+    if (localTarget) {
+      refreshAudio();
+      media.reload();
+    }
+    refreshDevices();
+  }
+
+  async function completeScene(result) {
+    await applyEffects(result.results);
+    if (!alive.current || currentTarget.current !== audioTarget) return;
+    if (result.enter_error) reportError(t('进入场景时，第 {p1} 步失败：{p2}', {
+      p1: result.enter_error.step + 1, p2: t(enterDetails[result.enter_error.detail] ?? result.enter_error.detail),
+    }));
+    const failed = result.restore?.filter((entry) => entry.status === 'failed').map(({ field, app }) => {
+      const label = t(restoreLabels[field] ?? '设置');
+      return app ? t('{p1} · {p2}', { p1: app, p2: label }) : label;
+    });
+    if (failed?.length) {
+      setRestoreNotice(t('未能恢复：{p1}', { p1: new Intl.ListFormat(getLocale()).format([...new Set(failed)]) }));
+    }
+    refreshTarget();
   }
 
   const currentIndex = list.findIndex((item) => item.id === scene?.id);
@@ -629,7 +700,7 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
 
   return <section className="deck-view" ref={region} tabIndex={-1} autoFocus
     aria-label="Vitals Deck" onKeyDown={handleKeys} data-desktop={desktopPlatform} data-zen={zen && !editing}>
-    <div className="deck-body" style={{ '--deck-cols': columns, '--deck-rows': rows }}>
+    <div className="deck-body" inert={ambient || undefined} style={{ '--deck-cols': columns, '--deck-rows': rows }}>
       {zen && !editing ? <div className="deck-zen-corner" data-idle={zenIdle}>
         {chip ? <span className="deck-folder-crumb deck-zen-auto" role="status">{t('自动 · {p1}', { p1: chip })}</span>
           : scene && list.length > 1 && !trail.length && <span className="deck-zen-scene">{t(scene.title)}</span>}
@@ -681,7 +752,7 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
       {scene ? <>
         {draft && <SceneEditor key={scene.id} scene={scene} set={updateScene} add={addScene} remove={removeScene}
           layout={draft}
-          target={target} foreground={foreground}
+          target={target} foreground={foreground} catalog={catalog} audio={audio}
           canAdd={draft.scenes.length < 16} canRemove={scene.folder || draft.scenes.filter((item) => !item.folder).length > 1}
           hasFolder={draft.scenes.some((item) => item.tiles.some((tile) => tile?.page === scene.id))} />}
         {syncConflict && draft && <p className="feedback" role="status">{t('Deck 已在另一台设备修改，请重新载入后再保存')}
@@ -772,16 +843,20 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
       </> : !message && <p className="deck-loading" role="status">{t('正在加载 Deck…')}</p>}
       <DeckTouchStrip key={audioTarget} deviceId={audioTarget} target={target} track={targetTrack} faders={faders} reportError={reportError} disabled={!canRun}
         onMediaChange={localTarget ? media.reload : refreshDevices} />
-      {message && <div className={`deck-toast ${message.error ? 'is-error' : ''}`} role={message.error ? 'alert' : 'status'}>
+      {(message || restoreNotice) && <div className={`deck-toast ${message?.error ? 'is-error' : ''}`}>
+        {message && <div className="deck-toast-line" role={message.error ? 'alert' : 'status'}>
         {!message.error && <Check size={14} aria-hidden="true" />}
         {message.link ? <a href={httpUrl(`/api/control/launchers/${encodeURIComponent(message.link)}/open`).href}
           target="_blank" rel="noreferrer">{message.text}</a> : <span>{message.text}</span>}
+        </div>}
+        {restoreNotice && <span className="muted" role="status">{restoreNotice}</span>}
       </div>}
       <div className="deck-screenshot">
         <ScreenshotControl key={audioTarget} deviceId={localTarget ? null : audioTarget} deviceName={target.name} controlRef={screenshot} disabled={!canRun} />
       </div>
       <AnimatePresence>
         {profilesOpen && <DeckProfiles key="profiles" close={() => setProfilesOpen(false)} device={target}
+          ambientMinutes={ambientMinutes} onAmbientMinutes={onAmbientMinutes}
           autoSwitch={layout?.auto_switch !== false} onAutoSwitch={(auto_switch) => {
             setEditor({ ...layout, auto_switch });
             setProfilesOpen(false);
@@ -800,5 +875,8 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
         </Modal>}
       </AnimatePresence>
     </div>
+    {ambient && <DeckAmbient track={targetTrack} calendar={calendar}
+      peripherals={localTarget ? hubPeripherals?.devices ?? peripherals : peripherals} rules={ambientRules}
+      sample={localTarget ? sample : target.snapshot} alerts={localTarget ? hubAlerts : target.snapshot?.active_alerts} />}
   </section>;
 }

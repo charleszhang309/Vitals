@@ -20,6 +20,7 @@ from .deck_url import validate_url
 from .desktop_input import dispatch_input
 from .native import apple, javascript, native
 from .playback import MEDIA_ACTIONS, MEDIA_SCRIPT, Playback
+from .scene_clock import SceneCommandRejected, script_budget
 
 logger = logging.getLogger(__name__)
 PMSET = "/usr/bin/pmset"
@@ -149,7 +150,7 @@ def volume(inventory=None, settings=None) -> dict | None:
             "input_devices": inputs, "input_percent": input_percent, "input_muted": input_muted}
 
 
-def set_audio_device(params, direction):
+def set_audio_device(params, direction, *, check_fresh=None):
     uid = params.get("device_id")
     if params.keys() != {"device_id"} or not isinstance(uid, str) or not 0 < len(uid) <= 256:
         raise ValueError("音频设备切换需要有效的 device_id")
@@ -160,6 +161,8 @@ def set_audio_device(params, direction):
     device = audio_devices(tool, direction).get(uid)
     if device is None:
         raise ValueError(f"找不到该音频{label}设备")
+    if check_fresh is not None:
+        check_fresh()
     native(tool, "-t", direction, "-i", device[1])
     if current_audio_device(tool, direction) != uid:
         raise RuntimeError(f"系统未切换到所选音频{label}设备")
@@ -174,8 +177,11 @@ class Caffeinate:
         with self.lock:
             return self.process is not None and self.process.poll() is None
 
-    def _stop(self):
+    def _stop(self, *, check_fresh=None):
         if self.process is not None and self.process.poll() is None:
+            if check_fresh is not None:
+                check_fresh()
+            # Once termination starts, finish stopping this process even if the scene expires.
             self.process.terminate()
             try:
                 self.process.wait(timeout=2)
@@ -190,15 +196,22 @@ class Caffeinate:
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
 
-    def set(self, action="toggle", minutes=0):
+    def set(self, action="toggle", minutes=0, *, check_fresh=None):
         if action not in ("toggle", "on", "off") or type(minutes) is not int or not 0 <= minutes <= 720:
             raise ValueError("Deck 动作参数无效")
         with self.lock:
             active = self.process is not None and self.process.poll() is None
-            self._stop()
-            if action == "off" or (action == "toggle" and active):
+            if active:
+                if action == "on":
+                    return True
+                self._stop(check_fresh=check_fresh)
+                return False
+            self.process = None
+            if action == "off":
                 return False
             duration = ["-t", str(minutes * 60)] if minutes else []
+            if check_fresh is not None:
+                check_fresh()
             self._start("-di", *duration)
             return True
 
@@ -225,13 +238,15 @@ def set_clipboard(text):
                    env={**os.environ, "LC_ALL": "en_US.UTF-8"})
 
 
-def execute_command(action: str, params: dict, *, caffeinate=None, clipboard_push=None, quick=None, keyboard_identity=("local", "hub")):
+def execute_command(action: str, params: dict, *, caffeinate=None, clipboard_push=None, quick=None,
+                    keyboard_identity=("local", "hub"), check_fresh=None):
     if not isinstance(params, dict):
         raise ValueError("params 必须是对象")
+    freshness = {"check_fresh": check_fresh} if check_fresh is not None else {}
     if action == "deck_keyboard":
         if not params.keys() <= {"preset", "shortcut", "text"}:
             raise ValueError("无效的 Deck 键盘指令")
-        dispatch_input("macos", audit_hub=keyboard_identity[0], audit_device=keyboard_identity[1], **params)
+        dispatch_input("macos", audit_hub=keyboard_identity[0], audit_device=keyboard_identity[1], **params, **freshness)
     elif action == "open_url":
         if params.keys() != {"url"}:
             raise ValueError("Deck 网址无效")
@@ -243,7 +258,7 @@ def execute_command(action: str, params: dict, *, caffeinate=None, clipboard_pus
     elif action == "keep_awake" and caffeinate is not None:
         if not params.keys() <= {"action", "minutes"}:
             raise ValueError("Deck 动作参数无效")
-        return {"caffeinate": caffeinate.set(**params)}
+        return {"caffeinate": caffeinate.set(**params, **freshness)}
     elif action == "volume_set":
         percent = params.get("percent")
         if params.keys() != {"percent"} or type(percent) is not int or not 0 <= percent <= 100:
@@ -263,7 +278,7 @@ def execute_command(action: str, params: dict, *, caffeinate=None, clipboard_pus
         apple(script)
         return {"volume": parse_volume(apple("get volume settings"))}
     elif action == "audio_device_set":
-        set_audio_device(params, "output")
+        set_audio_device(params, "output", **freshness)
         if quick:
             return {"volume": {**quick.volume(), "device_id": params["device_id"]}}
         return {"volume": {**parse_volume(apple("get volume settings")), "device_id": params["device_id"]}}
@@ -282,7 +297,7 @@ def execute_command(action: str, params: dict, *, caffeinate=None, clipboard_pus
             raise ValueError("input_volume_mute 需要布尔值 muted")
         return {"volume": {"input_muted": core_audio().input_mute(muted=muted)}}
     elif action == "input_audio_device_set":
-        set_audio_device(params, "input")
+        set_audio_device(params, "input", **freshness)
         percent = read_optional("input volume", lambda: parse_input_volume(apple("get volume settings")))
         return {"volume": {"input_device_id": params["device_id"], "input_percent": percent,
                            "input_muted": read_input_mute()}}
@@ -290,10 +305,16 @@ def execute_command(action: str, params: dict, *, caffeinate=None, clipboard_pus
         raise ValueError(f"{action} 不接受参数")
     elif action in MEDIA_ACTIONS:
         if quick:
-            quick.media(action)
+            quick.media(action, **freshness)
+        elif check_fresh is not None:
+            result = javascript(MEDIA_SCRIPT, MEDIA_ACTIONS[action], "", "", *script_budget(check_fresh))
+            if result.strip() == "expired":
+                raise SceneCommandRejected("expired")
         else:
             javascript(MEDIA_SCRIPT, MEDIA_ACTIONS[action])
     elif action in POWER_ACTIONS:
+        if check_fresh is not None:
+            check_fresh()
         native(PMSET, POWER_ACTIONS[action])
     elif action == "shutdown":
         apple('tell application id "com.apple.systemevents" to shut down')

@@ -134,7 +134,7 @@ class SceneControls:
                 raise SceneCommandError(result.code, str(identifier))
             if not result.ok:
                 raise HTTPException(409, result.message or "设备执行 Deck 动作失败")
-            return result.value
+            return result if isinstance(command, WriteSceneCommand) else result.value
         finally:
             transition.command_id = None
 
@@ -152,17 +152,25 @@ class SceneControls:
                 if result.ok and result.value is not False and self.still_active(active):
                     active.record(setting, before, result.value.value)
 
-            reading = await self.remote(WriteSceneCommand(payload=payload), on_late=late if active else None)
-            return reading.value if reading is not False else None
-        if self.actions.platform == "macos":
+            result = await self.remote(WriteSceneCommand(payload=payload), on_late=late if active else None)
+            observed = result.value.value if result.value is not False else None
+            partial = result.message == scene_control.PARTIAL_AUDIO_WRITE
+        elif self.actions.platform == "macos":
             reading = await asyncio.to_thread(scene_control.write, payload)
-            return reading["value"] if reading is not False else None
-        if name == "media":
+            observed = reading["value"] if reading is not False else None
+            partial = bool(reading and reading.get("partial"))
+        elif name == "media":
             session, track = setting.identity.split("/", 1)
             changed = await self.actions.media.scene_media(self.client, SceneMediaChange(
                 session_id=session, track_id=track or None, expected=before, value=wanted))
             return wanted if changed else None
-        return await self.actions.media.scene_audio(self.client, SceneAudioChange(**payload))
+        else:
+            return await self.actions.media.scene_audio(self.client, SceneAudioChange(**payload))
+        if partial:
+            if active is not None and observed is not None:
+                active.record(setting, before, observed)
+            raise SceneCommandError("readback_mismatch")
+        return observed
 
     async def enter(self, action, active, snapshot):
         if self.target != "hub" and not self.remaining():
@@ -202,6 +210,14 @@ class SceneControls:
                 raise HTTPException(409, "执行期间设备状态已变化")
             if snapshot:
                 active.record(setting, before, applied)
+            # Older Agents can return the channel readback without flagging a failed setter.
+            if isinstance(before, dict) and (
+                not isinstance(applied, dict) or applied.keys() != before.keys()
+                or any(type(level) is not type(wanted) or (
+                    abs(level - wanted) > 1 if type(wanted) is int else level != wanted
+                ) for level in applied.values())
+            ):
+                raise SceneCommandError("readback_mismatch")
         return {}
 
     async def restore(self, previous):

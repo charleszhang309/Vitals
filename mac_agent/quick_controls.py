@@ -58,7 +58,7 @@ return {output volume of settings, output muted of settings}
     def player_state(self, bundle_id):
         return self.run(f'tell application id "{bundle_id}" to return player state as text').stringValue()
 
-    def media(self, action):
+    def media(self, action, *, check_fresh=None):
         players = [player for player in PLAYERS if self.running(player[0])]
         if not players:
             raise RuntimeError("Music / Spotify is not available")
@@ -71,14 +71,17 @@ return {output volume of settings, output muted of settings}
         running = self.running(bundle_id)
         if not running:
             raise RuntimeError("Music / Spotify is not available")
-        self.send_media_event(running[0].processIdentifier(), source, MEDIA_EVENTS[action])
+        options = {"check_fresh": check_fresh} if check_fresh is not None else {}
+        self.send_media_event(running[0].processIdentifier(), source, MEDIA_EVENTS[action], **options)
 
-    def send_media_event(self, pid, source, event):
+    def send_media_event(self, pid, source, event, *, check_fresh=None):
         with self.pool():
             target = self.descriptor.descriptorWithProcessIdentifier_(pid)
             event_class = fourcc("hook" if source == "music" else "spfy")
             message = self.descriptor.appleEventWithEventClass_eventID_targetDescriptor_returnID_transactionID_(
                 event_class, fourcc(event), target, -1, 0)
+            if check_fresh is not None:
+                check_fresh()
             reply, error = message.sendEventWithOptions_timeout_error_(WAIT_WITHOUT_INTERACTION, 2.0, None)
             code = reply.descriptorForKeyword_(fourcc("errn")) if reply is not None else None
             if error is not None:

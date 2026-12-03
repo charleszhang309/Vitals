@@ -1,5 +1,6 @@
 """覆盖 Vitals 的本地持久化、外部服务退避与健康导入。"""
 
+import asyncio
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
 import json
@@ -103,7 +104,7 @@ class WeatherTests(unittest.IsolatedAsyncioTestCase):
             return httpx.Response(503) if fail else httpx.Response(200, json=forecast_fixture())
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
-            service = Weather(WeatherConfig())
+            service = Weather(WeatherConfig(city_name_en="London"))
             with patch("backend.weather.monotonic", return_value=5) as clock:
                 result = await service.summary(client)
                 self.assertEqual(result["status"], "live")
@@ -135,9 +136,56 @@ class WeatherTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_first_error_does_not_require_cache(self):
         async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, json={}))) as client:
-            result = await Weather(WeatherConfig()).summary(client)
+            result = await Weather(WeatherConfig(city_name_en="London")).summary(client)
         self.assertIsNone(result["data"])
         self.assertEqual(result["status"], "unavailable")
+
+    async def test_english_name_is_resolved_once_without_delaying_weather(self):
+        lookup_started = asyncio.Event()
+        release_lookup = asyncio.Event()
+        lookups = []
+
+        async def upstream(request):
+            if request.url.path == "/v1/search":
+                lookups.append(request.url.params["language"])
+                lookup_started.set()
+                await release_lookup.wait()
+                return httpx.Response(200, json={"results": [
+                    {"id": 1, "name": "多伦多 (俄亥俄)", "latitude": 40.46, "longitude": -80.60},
+                    {"id": 6167865, "name": "多伦多", "latitude": 43.70, "longitude": -79.42},
+                ]})
+            if request.url.path == "/v1/get":
+                lookups.append(("get", request.url.params["id"], request.url.params["language"]))
+                return httpx.Response(200, json={"id": 6167865, "name": "Toronto", "latitude": 43.70, "longitude": -79.42})
+            if request.url.path.endswith("air-quality"):
+                return httpx.Response(200, json={"current": {"time": 123, "us_aqi": 20}})
+            return httpx.Response(200, json=forecast_fixture())
+
+        service = Weather(WeatherConfig(city_name="多伦多", latitude=43.7, longitude=-79.4))
+        async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+            first = await asyncio.wait_for(service.summary(client), 1)
+            self.assertEqual(first["city_name_en"], "多伦多")
+            await asyncio.wait_for(lookup_started.wait(), 1)
+            self.assertEqual((await service.summary(client))["city_name_en"], "多伦多")
+            release_lookup.set()
+            await service.english_lookup
+            self.assertEqual((await service.summary(client))["city_name_en"], "Toronto")
+        self.assertEqual(lookups, ["zh", ("get", "6167865", "en")])
+
+    async def test_english_lookup_failure_keeps_stored_name_without_retrying(self):
+        lookups = []
+
+        def upstream(request):
+            if request.url.path == "/v1/search":
+                lookups.append(request.url.params["name"])
+            return httpx.Response(503)
+
+        service = Weather(WeatherConfig())
+        async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+            self.assertEqual((await service.summary(client))["city_name_en"], "伦敦")
+            await service.english_lookup
+            self.assertEqual((await service.summary(client))["city_name_en"], "伦敦")
+        self.assertEqual(lookups, ["伦敦"])
 
 
 def health_fixture():

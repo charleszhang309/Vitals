@@ -4,7 +4,7 @@ import { appIconUrl, APP_ICON_RE } from './deckApps.jsx';
 import { httpUrl } from './api.js';
 import { getLocale, t } from './i18n/messages.js';
 import { focusClock } from './useFocusTimer.js';
-import { bytes, rate } from './format.js';
+import { bytes, peripheralSleepLabel, rate } from './format.js';
 
 export const liveLabels = { cpu: 'CPU 负载与温度', gpu: 'GPU 负载与温度', memory: '内存', network: '网络', system: '系统概览',
   peripherals: '外设电量', focus: '专注计时', ai: 'AI 余量' };
@@ -185,8 +185,9 @@ export function liveReadings(kind, { sample, focus, ai, peripherals, source }) {
     const device = !source || source === 'lowest' ? lowestPeripheral(peripherals)
       : peripherals?.find((item) => item.id === source) ?? null;
     const level = clamp(finite(peripheralLevel(device)));
-    return { load: level, tone: batteryTone(level), name: device?.name ?? null, kind: device?.kind ?? null,
-      charging: device?.charging === true, hint: device?.parts ? partsText(device) : device ? null : t('无外设') };
+    return { load: level, tone: device?.asleep ? null : batteryTone(level), name: device?.name ?? null, kind: device?.kind ?? null,
+      asleep: device?.asleep, charging: !device?.asleep && device?.charging === true,
+      hint: device?.asleep ? peripheralSleepLabel(device.updated_at) : device?.parts ? partsText(device) : device ? null : t('无外设') };
   }
   if (kind === 'cpu' || kind === 'gpu') {
     const source = kind === 'cpu' ? sample?.cpu : sample?.gpus?.[0];
@@ -269,11 +270,11 @@ export function LiveReadout({ tile, title, readings }) {
       </span>
     </span>;
   }
-  return <span className="deck-live" data-live={tile.live}>
+  return <span className="deck-live" data-live={tile.live} data-asleep={readings.asleep || undefined}>
     {head}
     <strong className="deck-live-value numeric">{pct(readings.load)}{readings.load != null && <small>%</small>}</strong>
-    <Meter value={readings.load} tone={readings.tone} />
-    {readings.hint && <span className="deck-live-hint numeric">{readings.hint}</span>}
+    {!readings.asleep && <Meter value={readings.load} tone={readings.tone} />}
+    {readings.hint && <span className="deck-live-hint numeric" title={readings.hint}>{readings.hint}</span>}
   </span>;
 }
 

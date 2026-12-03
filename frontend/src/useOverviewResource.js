@@ -4,6 +4,7 @@ import { request } from './api.js';
 /**
  * Polls `path` while enabled and the page is visible. Optional `headers` ride on every poll;
  * a change to them triggers an immediate reload so the hub learns about it without waiting a full interval.
+ * A null interval loads once, and `read` requests a single refresh even when polling is disabled.
  */
 export default function useOverviewResource(path, interval, enabled = true, foregroundThrottle = 0, headers = undefined) {
   const headerKey = headers ? JSON.stringify(headers) : '';
@@ -12,8 +13,9 @@ export default function useOverviewResource(path, interval, enabled = true, fore
   const [data, setData] = useState(null);
   const [error, setError] = useState('');
   const [version, refresh] = useState(0);
+  const loader = useRef(null);
+  const read = useCallback(() => loader.current?.(), []);
   useEffect(() => {
-    if (!enabled) return undefined;
     const controller = new AbortController();
     let pending = false;
     let lastAttempt = -Infinity;
@@ -30,18 +32,25 @@ export default function useOverviewResource(path, interval, enabled = true, fore
         pending = false;
       }
     }
-    load();
-    const timer = window.setInterval(load, interval);
+    loader.current = load;
+    if (enabled) void load();
+    const polls = enabled && interval != null;
+    const timer = polls ? window.setInterval(load, interval) : null;
     function onForeground() {
       if (performance.now() - lastAttempt >= foregroundThrottle) load();
     }
-    document.addEventListener('visibilitychange', onForeground);
-    if (foregroundThrottle) window.addEventListener('focus', onForeground);
+    if (polls) {
+      document.addEventListener('visibilitychange', onForeground);
+      if (foregroundThrottle) window.addEventListener('focus', onForeground);
+    }
     return () => {
+      loader.current = null;
       controller.abort();
-      window.clearInterval(timer);
-      document.removeEventListener('visibilitychange', onForeground);
-      if (foregroundThrottle) window.removeEventListener('focus', onForeground);
+      if (polls) {
+        window.clearInterval(timer);
+        document.removeEventListener('visibilitychange', onForeground);
+        if (foregroundThrottle) window.removeEventListener('focus', onForeground);
+      }
     };
   }, [path, interval, version, enabled, foregroundThrottle, headerKey]);
 
@@ -51,5 +60,5 @@ export default function useOverviewResource(path, interval, enabled = true, fore
     refresh((current) => current + 1);
   }, []);
   const retry = useCallback(() => refresh((value) => value + 1), []);
-  return { data, setData, error, replace, retry };
+  return { data, setData, error, replace, retry, read };
 }

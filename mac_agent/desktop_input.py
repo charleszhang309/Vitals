@@ -166,7 +166,7 @@ def mac_symbolic_hotkey(hotkey_id):
     return default
 
 
-def mac_input(modifiers, key, text, *, symbolic_binding=None):
+def mac_input(modifiers, key, text, *, symbolic_binding=None, check_fresh=None):
     quartz = c.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
     foundation = c.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
     quartz.CGEventSourceCreate.argtypes = [c.c_int32]
@@ -184,6 +184,7 @@ def mac_input(modifiers, key, text, *, symbolic_binding=None):
     debug_events = [] if logger.isEnabledFor(logging.DEBUG) else None
 
     def post(code, down, flags, group=None):
+        nonlocal check_fresh
         event = quartz.CGEventCreateKeyboardEvent(source, code, down)
         if not event:
             raise RuntimeError("macOS 未接受桌面输入")
@@ -191,6 +192,10 @@ def mac_input(modifiers, key, text, *, symbolic_binding=None):
             quartz.CGEventSetFlags(event, flags)
             if group:
                 quartz.CGEventKeyboardSetUnicodeString(event, len(group), (c.c_uint16 * len(group))(*group))
+            if check_fresh is not None:
+                check_fresh()
+                # Complete the key sequence once started, including all key-up events.
+                check_fresh = None
             quartz.CGEventPost(0, event)
             if debug_events is not None:
                 debug_events.append((code, flags, down))
@@ -234,7 +239,8 @@ def mac_input(modifiers, key, text, *, symbolic_binding=None):
                 logger.debug("macOS keycode=%d flags=0x%X down=%s", *event)
 
 
-def dispatch_input(platform, *, audit_device="hub", audit_hub="local", shortcut=None, preset=None, text=None):
+def dispatch_input(platform, *, audit_device="hub", audit_hub="local", shortcut=None, preset=None, text=None,
+                   check_fresh=None):
     if sum(item is not None for item in (shortcut, preset, text)) != 1:
         raise ValueError("只能指定一种桌面输入")
     if preset is not None:
@@ -248,16 +254,16 @@ def dispatch_input(platform, *, audit_device="hub", audit_hub="local", shortcut=
     if send is None:
         raise ValueError("此平台不支持桌面输入")
     with INPUT_LOCK:
-        binding = None
+        options = {}
         if platform == "macos":
             keyboard_policy.require_enabled()
             if preset in MAC_SYMBOLIC_PRESETS:
-                binding = mac_symbolic_hotkey(MAC_SYMBOLIC_PRESETS[preset])
+                options["symbolic_binding"] = mac_symbolic_hotkey(MAC_SYMBOLIC_PRESETS[preset])
+                modifiers, key = [], None
             # Validate and redact before the native operation. Fail closed on an unwritable log.
             detail = ({"text_length": len(text)} if text is not None else
                       {"preset": preset} if preset is not None else {"hotkey": "+".join([*modifiers, key])})
             keyboard_policy.audit(audit_hub, audit_device, detail)
-        if binding is not None:
-            mac_input([], None, None, symbolic_binding=binding)
-        else:
-            send(modifiers, key, text)
+            if check_fresh is not None:
+                options["check_fresh"] = check_fresh
+        send(modifiers, key, text, **options)

@@ -6,7 +6,7 @@ import { I18nProvider } from '../src/i18n/index.jsx';
 import { t } from '../src/i18n/messages.js';
 
 const release = vi.hoisted(() => ({ enabled: false, hasUpdate: false, channel: 'beta', selected: 'beta' }));
-const session = vi.hoisted(() => ({ serverDirect: false }));
+const session = vi.hoisted(() => ({ serverDirect: false, read: vi.fn() }));
 vi.mock('../src/appearance.jsx', () => ({
   AppearanceFrame: ({ children }) => children,
   AppearanceDialog: ({ directHost, canRestart }) => <output data-testid="settings-session">{String(directHost)} {String(canRestart)}</output>,
@@ -18,7 +18,7 @@ vi.mock('../src/appearance.jsx', () => ({
 }));
 vi.mock('../src/Clock.jsx', () => ({ HeaderClock: () => null, FocusNotice: () => null, ClockDialog: () => null }));
 vi.mock('../src/useOverviewResource.js', () => ({
-  default: (path) => ({ data: path === '/api/system/info' ? { direct_host: session.serverDirect } : null }),
+  default: (path) => ({ read: session.read, data: path === '/api/system/info' ? { direct_host: session.serverDirect } : null }),
 }));
 vi.mock('../src/useTelemetry.js', () => ({ useTelemetry: () => ({}) }));
 vi.mock('../src/useMedia.js', () => ({ useMedia: () => ({}) }));

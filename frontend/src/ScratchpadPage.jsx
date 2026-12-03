@@ -1,7 +1,7 @@
 import { t } from './i18n/messages.js';
-import { memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { memo, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
-import { Archive, Copy, Download, Eye, File, FileText, Image, Paperclip, Pin, RotateCw, Sparkles, Trash2 } from 'lucide-react';
+import { Archive, ClipboardPaste, Copy, Download, Eye, File, FileText, Image, Paperclip, Pin, RotateCw, Sparkles, Trash2 } from 'lucide-react';
 import { httpUrl, postJson, request, sendJson } from './api.js';
 import { bytes, time } from './format.js';
 import { useI18n } from './i18n/index.jsx';
@@ -11,11 +11,32 @@ import { Button, IconButton, Modal } from './ui.jsx';
 import AiConfirmation, { useAiConfirmations } from './AiConfirmation.jsx';
 import { SectionBoundary } from './ErrorBoundary.jsx';
 import { lazyWithRetry } from './lazyWithRetry.js';
+import { reports, targetOs } from './controlDevice.js';
 
 const SCRATCHPAD = '/api/scratchpad';
 const DocumentPreview = lazyWithRetry(() => import('./DocumentPreview.jsx'), 'DocumentPreview');
 const PREVIEW = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/avif', 'image/bmp', 'image/x-icon']);
 const CLIPBOARD_EXTENSIONS = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif' };
+const clipboardImageExtension = /\.(png|jpe?g|gif|webp|hei[cf])$/i;
+const noDevices = [];
+const clipboardErrors = {
+  409: '无法写入目标电脑的剪贴板，请确认设备在线后重试。',
+  413: '这项内容太大，无法复制到电脑。',
+  415: '这种图片格式无法复制到电脑。',
+};
+
+function clipboardError(detail, status, fallback) {
+  return typeof detail === 'string' && /\p{Script=Han}/u.test(detail) ? t(detail)
+    : clipboardErrors[status] ? t(clipboardErrors[status]) : fallback;
+}
+
+function canCopyImage({ mime_type, filename }) {
+  const mime = mime_type?.split(';', 1)[0].trim().toLowerCase();
+  if (!mime || mime === 'application/octet-stream' || mime === 'binary/octet-stream') {
+    return clipboardImageExtension.test(filename ?? '');
+  }
+  return mime.startsWith('image/');
+}
 
 function fileUrl(id, download = false) {
   return httpUrl(`${SCRATCHPAD}/files/${id}${download ? '?download=true' : ''}`).href;
@@ -92,7 +113,7 @@ function TextCard({ text, tools }) {
   );
 }
 
-const ItemCard = memo(function ItemCard({ item, title, openImage, openDocument, remove, pin, busy, aiEnabled, ref }) {
+const ItemCard = memo(function ItemCard({ item, title, openImage, openDocument, remove, pin, busy, aiEnabled, clipboard, clipboardBusy, ref }) {
   const { t } = useI18n();
   const text = item.kind === 'text';
   const document = !text && Boolean(documentType(item.filename));
@@ -123,6 +144,8 @@ const ItemCard = memo(function ItemCard({ item, title, openImage, openDocument, 
   const tools = <>
     {text && aiEnabled && <Button className="quiet-button ai-button" title={t('将此卡片文本发送给已配置的 AI')}
       disabled={aiBusy} onClick={analyze} aria-expanded={aiOpen}><Sparkles size={15} />{aiBusy ? t('正在整理…') : t('AI 整理')}</Button>}
+    {clipboard && (text || canCopyImage(item)) && <IconButton label={t('复制到电脑')}
+      aria-haspopup="dialog" disabled={clipboardBusy} onClick={() => clipboard(item)}><ClipboardPaste size={18} /></IconButton>}
     <IconButton label={item.pinned ? t('取消固定') : t('固定卡片')} aria-pressed={item.pinned} className={item.pinned ? 'pinned-button' : ''}
       disabled={busy} onClick={() => pin(item)}><Pin size={18} /></IconButton>
     {document && item.size_bytes <= PREVIEW_LIMIT && <IconButton label={t('预览 {p1}', { p1: item.filename })} aria-haspopup="dialog"
@@ -166,7 +189,7 @@ const ItemCard = memo(function ItemCard({ item, title, openImage, openDocument, 
   );
 });
 
-export default memo(function ScratchpadPage({ aiEnabled = false }) {
+export default memo(function ScratchpadPage({ aiEnabled = false, hub, devices = noDevices, refreshClipboardDevices, onClipboardPendingChange }) {
   const { t } = useI18n();
   const [items, setItems] = useState(null);
   const [query, setQuery] = useState('');
@@ -174,6 +197,19 @@ export default memo(function ScratchpadPage({ aiEnabled = false }) {
   const [activeImage, setActiveImage] = useState(null);
   const [activeDocument, setActiveDocument] = useState(null);
   const [notice, setNotice] = useState(null);
+  const [clipboardItem, setClipboardItem] = useState(null);
+  const [clipboardToast, setClipboardToast] = useState(null);
+  const [clipboardPending, setClipboardPending] = useState(null);
+  const [clipboardBusy, setClipboardBusy] = useState(false);
+  const clipboardRequest = useRef(null);
+  const offlineHint = useId();
+  const pairedMacs = devices.filter((device) => targetOs(device) === 'macos');
+  const hubCanCopy = reports(hub, 'clipboard');
+  const clipboardTargets = pairedMacs.filter((device) => !device.online || reports(device, 'clipboard'));
+  if (hubCanCopy) clipboardTargets.unshift(hub);
+  const hasOfflineMac = pairedMacs.some((device) => !device.online);
+  const clipboardStatus = devices.find((device) => device.device_id === clipboardPending?.target)
+    ?.commands?.find((command) => command.id === clipboardPending?.commandId);
   const [clearDialog, setClearDialog] = useState(null);
   const [loadingClearPreview, setLoadingClearPreview] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -185,6 +221,69 @@ export default memo(function ScratchpadPage({ aiEnabled = false }) {
   const dragDepth = useRef(0);
   const changing = useRef(false);
   const revision = useRef(0);
+
+  useEffect(() => () => clipboardRequest.current?.abort(), []);
+
+  const openClipboardPicker = useCallback((item) => {
+    refreshClipboardDevices?.();
+    setClipboardItem(item);
+  }, [refreshClipboardDevices]);
+
+  useEffect(() => {
+    if (!clipboardPending || !onClipboardPendingChange) return undefined;
+    onClipboardPendingChange(true);
+    return () => onClipboardPendingChange(false);
+  }, [clipboardPending, onClipboardPendingChange]);
+
+  useEffect(() => {
+    if (!clipboardToast || clipboardPending) return undefined;
+    const timer = setTimeout(() => setClipboardToast(null), 6000);
+    return () => clearTimeout(timer);
+  }, [clipboardToast, clipboardPending]);
+
+  useEffect(() => {
+    if (!clipboardPending) return undefined;
+    const { name, deadline } = clipboardPending;
+    function finish(text, error = false) {
+      setClipboardPending(null);
+      setClipboardBusy(false);
+      setClipboardToast({ text, error });
+    }
+    const unconfirmed = () => finish(t('未能确认 {p1} 的剪贴板写入结果。', { p1: name }));
+    if (clipboardStatus?.status === 'succeeded') finish(t('已复制到 {p1}', { p1: name }));
+    else if (clipboardStatus?.status === 'failed') finish(clipboardError(clipboardStatus.message, 409), true);
+    else if (clipboardStatus?.status === 'expired') unconfirmed();
+    else {
+      const timer = setTimeout(unconfirmed, Math.max(0, deadline - Date.now()));
+      return () => clearTimeout(timer);
+    }
+    return undefined;
+  }, [clipboardPending, clipboardStatus, t]);
+
+  async function copyToComputer(device) {
+    if (clipboardBusy || clipboardRequest.current || !clipboardItem) return;
+    const controller = new AbortController();
+    clipboardRequest.current = controller;
+    setClipboardBusy(true);
+    setClipboardItem(null);
+    setClipboardToast(null);
+    let pending = false;
+    try {
+      const result = await sendJson('POST', `${SCRATCHPAD}/${clipboardItem.id}/clipboard`,
+        { target: device.device_id }, { signal: controller.signal });
+      if (controller.signal.aborted) return;
+      pending = result.status === 'pending' && Boolean(result.command_id);
+      if (pending) setClipboardPending({
+        target: device.device_id, name: device.name, commandId: result.command_id, deadline: Date.now() + 15_000,
+      });
+      setClipboardToast({ text: t(pending ? '已发送到 {p1}' : '已复制到 {p1}', { p1: device.name }) });
+    } catch (error) {
+      if (!controller.signal.aborted) setClipboardToast({ error: true, text: clipboardError(error.detail, error.status, error.message) });
+    } finally {
+      clipboardRequest.current = null;
+      if (!pending && !controller.signal.aborted) setClipboardBusy(false);
+    }
+  }
 
   useEffect(() => {
     const controller = new AbortController();
@@ -389,11 +488,24 @@ export default memo(function ScratchpadPage({ aiEnabled = false }) {
             <p>{items.length || query.trim() ? t('没有匹配的中转记录') : t('中转站暂无内容')}</p></div>}
           <ul className="scratch-grid" aria-label={t('中转记录')}><AnimatePresence initial={false} mode="popLayout">
             {visibleItems.map((item) => <ItemCard key={item.id} item={item} title={scratchpadTitle(item, textTitle)}
+              clipboard={hubCanCopy || pairedMacs.length ? openClipboardPicker : null} clipboardBusy={clipboardBusy}
               openImage={setActiveImage} openDocument={setActiveDocument} remove={remove} pin={pin} busy={busy} aiEnabled={aiEnabled} />)}
           </AnimatePresence></ul>
         </>
       )}
+      {clipboardToast && <div className={`surface feedback scratch-clipboard-toast${clipboardToast.error ? ' error' : ''}`}
+        role={clipboardToast.error ? 'alert' : 'status'}>{clipboardToast.text}</div>}
       <AnimatePresence>
+        {clipboardItem && <Modal key="clipboard" id="scratch-clipboard" title={t('复制到电脑')} onClose={() => setClipboardItem(null)}>
+          {clipboardTargets.length ? <ul className="scratch-clipboard-targets">
+            {clipboardTargets.map((device) => <li key={device.device_id}>
+              <Button disabled={device !== hub && !device.online}
+                aria-describedby={device !== hub && !device.online ? offlineHint : undefined}
+                onClick={() => copyToComputer(device)}>{device.name}</Button>
+            </li>)}
+          </ul> : <p className="muted">{t('没有可写入剪贴板的在线电脑。')}</p>}
+          {hasOfflineMac && <p id={offlineHint} className="muted">{t('设备离线。唤醒 Mac 后重新打开选择器。')}</p>}
+        </Modal>}
         {clearDialog && <SectionBoundary key="clear" overlay onBack={closeClear}>
           <Modal id="clear-scratchpad" title={t('清理中转站')} className="scratch-clear-dialog" onClose={closeClear}>
             {clearPreview && <p>{clearPreview.bytes > 0

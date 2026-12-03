@@ -229,6 +229,37 @@ def test_remote_stereo_restore_checks_each_channel(tmp_path, restored, status):
     assert agents.list()[0]["commands"][-1]["value"] == {"identity": "coreaudio:12", "value": 50}
 
 
+@pytest.mark.parametrize("applied, message", [
+    ({"1": 60, "2": 80}, ""),
+    ({"1": 60, "2": 60}, "partial_audio_write"),
+])
+def test_remote_partial_stereo_entry_fails_and_retains_undo(tmp_path, applied, message):
+    _, _, agents, heartbeat, _, _, activate = remote_setup(tmp_path, [step("volume", step=10), step("volume", step=5)])
+    original = {"1": 20, "2": 80}
+    enqueue = agents.enqueue
+
+    def deliver(target, cmd, **kwargs):
+        receipt = enqueue(target, cmd, **kwargs)
+        delivered, = agents.heartbeat(target, heartbeat)["commands"]
+        detail = ""
+        if isinstance(cmd, ReadSceneCommand):
+            observed = original
+        elif delivered["scene_generation"] == 1:
+            assert cmd.payload.expected.value == original and cmd.payload.value == 60
+            observed, detail = applied, message
+        else:
+            assert cmd.payload.expected.value == applied and cmd.payload.value == original
+            observed = original
+        acknowledge(agents, delivered, ok=True, message=detail, value={"identity": "coreaudio:12", "value": observed})
+        return receipt
+
+    agents.enqueue = deliver
+    result = activate("work")
+    assert result["enter_error"] == {"step": 0, "detail": "readback_mismatch"}
+    row, = activate("home")["restore"]
+    assert row["status"] == "restored"
+
+
 def test_scene_rejects_noncomputer_agent(tmp_path):
     _, client, actions, _, _ = setup(tmp_path, [])
     actions.target = lambda _: ("ios", {})

@@ -1,5 +1,18 @@
 // Chinese source messages are the fallback. Keep interpolation fields intact.
 export default {
+  "休眠中": "Sleeping",
+  "休眠中 · {p1}": "Sleeping · {p1}",
+  "{p1}%": "{p1}%",
+  "{p1} · {p2}": "{p1} · {p2}",
+  "复制到电脑": "Copy to computer",
+  "已复制到 {p1}": "Copied to {p1}",
+  "已发送到 {p1}": "Sent to {p1}",
+  "未能确认 {p1} 的剪贴板写入结果。": "Couldn’t confirm the clipboard write on {p1}.",
+  "没有可写入剪贴板的在线电脑。": "No online computers can receive clipboard content.",
+  "设备离线。唤醒 Mac 后重新打开选择器。": "Offline. Wake this Mac and reopen the picker.",
+  "无法写入目标电脑的剪贴板，请确认设备在线后重试。": "Couldn’t write to the computer’s clipboard. Check that it’s online and try again.",
+  "这项内容太大，无法复制到电脑。": "This item is too large to copy to a computer.",
+  "这种图片格式无法复制到电脑。": "This image format can’t be copied to a computer.",
   " · 桌面版": " · Desktop",
   "GitHub 仓库": "GitHub repository",
   "更新": "Updates",

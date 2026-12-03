@@ -144,16 +144,32 @@ def test_wizard_geocoding_can_match_an_english_timezone_city(tmp_path):
     client, _ = setup_client(tmp_path, {})
 
     async def get(url, *, params, timeout):
-        assert url == setup_api.GEOCODING_URL
-        assert params["language"] == "en"
+        if url.endswith("/v1/get"):
+            assert params == {"id": 6167865, "language": "zh"}
+            return httpx.Response(200, request=httpx.Request("GET", url), json={"name": "多伦多"})
+        assert url.endswith("/v1/search")
+        assert params == {"name": "Toronto", "count": 6, "language": "en", "format": "json"}
         return httpx.Response(200, request=httpx.Request("GET", url), json={"results": [
-            {"name": "Toronto", "latitude": 43.7, "longitude": -79.4, "timezone": "America/Toronto"},
+            {"id": 6167865, "name": "Toronto", "latitude": 43.7, "longitude": -79.4, "timezone": "America/Toronto"},
         ]})
 
     client.app.state.external_client = SimpleNamespace(get=get)
     matches = client.get("/api/setup/geocode", params={"q": "Toronto", "language": "en"}).json()
     assert matches[0]["name"] == "Toronto"
+    assert matches[0]["name_en"] == "Toronto"
+    assert matches[0]["name_zh"] == "多伦多"
     assert matches[0]["timezone"] == "America/Toronto"
+
+
+def test_weather_coordinate_patch_preserves_city_names(tmp_path):
+    client, _ = setup_client(tmp_path, {"weather": {"city_name": "多伦多", "city_name_en": "Toronto"}})
+    updated = client.patch("/api/setup/config", json={"weather": {"latitude": 43.7}})
+    assert updated.status_code == 200
+    assert updated.json()["weather"]["city_name"] == "多伦多"
+    assert updated.json()["weather"]["city_name_en"] == "Toronto"
+    renamed = client.patch("/api/setup/config", json={"weather": {"city_name": "蒙特利尔"}})
+    assert renamed.status_code == 200
+    assert renamed.json()["weather"]["city_name_en"] is None
 
 
 def test_setup_usage_keys_merge_without_exposing_values(tmp_path):

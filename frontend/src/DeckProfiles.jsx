@@ -1,6 +1,6 @@
 import { useId, useState } from 'react';
 import { Copy, Download, RotateCcw, Upload } from 'lucide-react';
-import { Button, Modal } from './ui.jsx';
+import { Button, Modal, Segmented } from './ui.jsx';
 import { t } from './i18n/messages.js';
 
 /**
@@ -9,7 +9,8 @@ import { t } from './i18n/messages.js';
  * Everything that changes the layout lands in the editor as a draft; nothing is
  * saved until the user presses Save.
  */
-export default function DeckProfiles({ close, device, sources, status, supported, busy, autoSwitch, onAutoSwitch, onExport, onImport, onClone, onReset }) {
+export default function DeckProfiles({ close, device, sources, status, supported, busy, autoSwitch, onAutoSwitch,
+  onExport, onImport, onClone, onReset, ambientMinutes, onAmbientMinutes }) {
   const id = useId();
   const [source, setSource] = useState(sources[0]?.device_id ?? '');
   const [confirmReset, setConfirmReset] = useState(false);
@@ -25,6 +26,16 @@ export default function DeckProfiles({ close, device, sources, status, supported
 
     <label className="deck-field deck-folder-field"><input type="checkbox" checked={autoSwitch} disabled={busy}
       onChange={(event) => onAutoSwitch(event.target.checked)} /><span>{t('根据前台应用自动切换场景')}</span></label>
+    {onAmbientMinutes && <section className="deck-profile-section" aria-labelledby={`${id}-display`}>
+      <h3 id={`${id}-display`}>{t('本设备显示')}</h3>
+      <div className="settings-row">
+        <span>{t('闲置后进入常亮页')}</span>
+        <Segmented label={t('闲置后进入常亮页')} value={ambientMinutes} onChange={onAmbientMinutes} options={[
+          { value: 0, label: t('关闭') },
+          ...[2, 5, 10].map((value) => ({ value, label: t('{p1} 分钟', { p1: value }) })),
+        ]} />
+      </div>
+    </section>}
     <section className="deck-profile-section" aria-labelledby={`${id}-file`}>
       <h3 id={`${id}-file`}>{t('导入 / 导出')}</h3>
       <p>{t('导出为 JSON 备份，或导入 JSON 后在编辑器中检查再保存。')}</p>

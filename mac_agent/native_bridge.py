@@ -84,4 +84,5 @@ def dispatch(action, params, client, config, command_id, *, check_fresh=None):
         else:
             native.launch_app(params["app_id"])
         return None
-    return native.execute(action, params, folders=getattr(config, "folders", {}))
+    freshness = {"check_fresh": check_fresh} if check_fresh is not None else {}
+    return native.execute(action, params, folders=getattr(config, "folders", {}), **freshness)

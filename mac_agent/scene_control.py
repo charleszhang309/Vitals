@@ -1,16 +1,10 @@
 """Live observations and conditional writes for Deck scene transitions."""
 
-from time import time
-
 from . import macos, playback
+from .core_audio import PARTIAL_AUDIO_WRITE
+from .scene_clock import SceneCommandRejected, script_budget
 
 AUDIO_FIELDS = {"percent", "muted", "input_muted", "input_percent"}
-
-
-class SceneCommandRejected(RuntimeError):
-    def __init__(self, code):
-        self.code = code
-        super().__init__(code)
 
 
 def audio_level(field, value):
@@ -43,11 +37,8 @@ def write(params, *, check_fresh=None):
         if value not in ("playing", "paused"):
             raise ValueError("无效的播放状态")
         player, track = expected["identity"].split("/", 1)
-        remaining = check_fresh() if check_fresh is not None else None
-        # Anchor the remaining time before subprocess startup so that startup and player lookup consume the budget.
-        deadline = "" if remaining is None else str(int((time() + remaining) * 1000))
         observed = playback.javascript(playback.MEDIA_SCRIPT, "scene", player, expected["value"], track, value,
-                                       deadline).strip()
+                                       *script_budget(check_fresh)).strip()
         if observed == "expired":
             raise SceneCommandRejected("expired")
         if observed == "skipped":

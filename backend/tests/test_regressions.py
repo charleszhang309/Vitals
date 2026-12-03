@@ -60,6 +60,7 @@ class HardwareDetailsTests(unittest.TestCase):
                      "memory": {"percent": 80, "top_processes": [{"name": "fixture"}]},
                      "network": {"total_upload_bytes": 512}}
         self.assertEqual(merge_hardware(os_sample, hardware), {"/intelcpu/0": 68})
+        self.assertEqual(os_sample["cpu_temperatures"], {"/intelcpu/0": 68})
         cpu = os_sample["cpu"]
         self.assertEqual([cpu[key] for key in ("usage_percent", "physical_cores", "average_clock_mhz", "max_clock_mhz",
                                               "voltage_v", "max_core_temperature_c", "fan_rpm")],
@@ -82,6 +83,7 @@ class HardwareDetailsTests(unittest.TestCase):
     def test_lhm_disconnect_preserves_psutil_values(self):
         sample = {"cpu": {"usage_percent": 90}, "memory": {"percent": 80}, "network": {}}
         self.assertEqual(merge_hardware(sample, None), {})
+        self.assertEqual(sample["cpu_temperatures"], {})
         self.assertFalse(sample["lhm_connected"])
         self.assertEqual(sample["cpu"]["usage_percent"], 90)
         self.assertEqual(sample["memory"]["percent"], 80)

@@ -92,6 +92,24 @@ function Dot({ color }) {
   return <span className="calendar-source-dot" style={{ backgroundColor: color }} aria-hidden="true" />;
 }
 
+export function nextCalendarEvent(data, now) {
+  if (!data?.events?.length) return null;
+  const zone = data.timezone;
+  const today = calendarDate(new Date(now).toISOString(), zone);
+  const todayEvents = data.events.filter((event) => {
+    const [first, last] = eventDays(event, zone);
+    return first <= today && today <= last &&
+      (event.all_day || Math.max(Date.parse(event.end), Date.parse(event.start) + 1) > now);
+  });
+  const upcoming = todayEvents.filter((event) => !event.all_day && Date.parse(event.start) > now)
+    .sort((a, b) => Date.parse(a.start) - Date.parse(b.start));
+  const event = upcoming[0] ?? todayEvents[0];
+  if (!event) return null;
+  const time = event.all_day ? t('全天') : Date.parse(event.start) <= now ? t('进行中')
+    : localizedDate({ ...clockOptions, timeZone: zone }).format(Date.parse(event.start));
+  return { title: event.title, time };
+}
+
 export function CalendarPreview({ resource, wide }) {
   const [now, setNow] = useState(Date.now);
   useEffect(() => {

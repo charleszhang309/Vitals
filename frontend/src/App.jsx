@@ -22,6 +22,7 @@ import DesktopChrome, { desktopPlatform, dragDesktop } from './DesktopChrome.jsx
 import DownloadToast from './DownloadToast.jsx';
 import { SectionBoundary } from './ErrorBoundary.jsx';
 import { lazyWithRetry } from './lazyWithRetry.js';
+import useDeckAmbientPreference from './useDeckAmbientPreference.js';
 import './desktopChrome.css';
 
 const AiChat = lazyWithRetry(() => import('./AiChat.jsx'), 'AiChat');
@@ -85,6 +86,7 @@ export default function App() {
   const [selectedDevice, setSelectedDevice] = useState(null);
   const [offlineNotice, setOfflineNotice] = useState('');
   const [agentActive, setAgentActive] = useState(false);
+  const [clipboardPending, setClipboardPending] = useState(false);
   const [deckDevice, setDeckDevice] = useState(null);
   const hostIdentity = useOverviewResource('/api/system/version', 300_000, true, 30_000);
   const hostUpdated = useHostUpdate(hostIdentity.data);
@@ -93,7 +95,15 @@ export default function App() {
   const release = appearance.updates?.result;
   const updateAvailable = appearance.preferences.autoUpdateCheck && release?.has_update;
   const { widgets, cardOrder, cardWidths, defaultDevice } = appearance.preferences;
-  const watchAgents = deckOpen || view === 'control' || monitorOpen || settings ||
+  const [ambientMinutes, setAmbientMinutes] = useDeckAmbientPreference();
+  const scratchpadOpen = !deckOpen && view === 'scratchpad';
+  const calendar = useOverviewResource('/api/calendar/events', 45_000,
+    !deckOpen && view === 'today' && widgets.calendar !== false);
+  const { data: calendarData, read: readCalendar } = calendar;
+  useEffect(() => {
+    if (deckOpen && ambientMinutes > 0 && calendarData == null) void readCalendar();
+  }, [deckOpen, ambientMinutes, calendarData, readCalendar]);
+  const watchAgents = deckOpen || view === 'control' || (scratchpadOpen && clipboardPending) || monitorOpen || settings ||
     (view === 'today' && defaultDevice !== HUB_DEVICE_ID && (widgets.host !== false || widgets.media !== false));
   const info = useOverviewResource('/api/system/info', 60_000);
   const desktopInvoke = window.__TAURI__?.core?.invoke;
@@ -104,6 +114,12 @@ export default function App() {
   const [viewed, setViewed] = useState(HUB_DEVICE_ID);
   const viewedHeaders = useMemo(() => viewedDeviceHeaders(viewed), [viewed]);
   const agents = useOverviewResource('/api/agents', agentActive ? 250 : 2500, watchAgents, 0, viewedHeaders);
+  const { read: readAgents } = agents;
+  const { read: readInfo } = info;
+  const refreshClipboardDevices = useCallback(() => {
+    void readAgents();
+    void readInfo();
+  }, [readAgents, readInfo]);
   const aliasResource = useOverviewResource('/api/agents/aliases', 10_000, deckOpen || view !== 'scratchpad' || settings);
   const aliases = aliasResource.data?.aliases ?? noAliases;
   const devices = useMemo(() => reportedDevices(agents.data, aliasResource.data, agents.error),
@@ -114,6 +130,9 @@ export default function App() {
   const primaryDevice = devices.find((item) => item.device_id === defaultDevice);
   const nextViewed = viewedDevice({ clockOpen, deckOpen, deckDevice, monitorOpen, view, device, defaultDevice, primaryDevice, widgets });
   useEffect(() => setViewed(nextViewed), [nextViewed]);
+  useEffect(() => {
+    if (scratchpadOpen && viewed === nextViewed) refreshClipboardDevices();
+  }, [scratchpadOpen, viewed, nextViewed, refreshClipboardDevices]);
   const waitingForPrimary = defaultDevice !== HUB_DEVICE_ID && !agents.data;
   // Live local telemetry only matters while Deck, the monitor or Control are showing this host, not a remote one.
   const telemetry = useTelemetry(true, { activeTelemetry: !clockOpen && (deckOpen || monitorOpen || view === 'control') && nextViewed === HUB_DEVICE_ID });
@@ -262,7 +281,7 @@ export default function App() {
             initial={{ opacity: 0, y: reduced ? 0 : 7 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: reduced ? 0 : 0.16 }}>
             <SectionBoundary resetKeys={[view]} onBack={view === 'today' ? undefined : () => navigate('today')}>
               {view === 'today' && <TodayPage telemetry={primaryDevice || widgets.host === false ? undefined : telemetry}
-                media={media} dark={dark} widgets={widgets}
+                media={media} dark={dark} widgets={widgets} calendar={calendar}
                 cardOrder={cardOrder} cardWidths={cardWidths}
                 hub={hub} primaryDevice={primaryDevice} waitingForPrimary={waitingForPrimary}
                 openMonitor={openPrimaryMonitor} openControl={openPrimaryControl}
@@ -271,7 +290,9 @@ export default function App() {
                 sample={device ? undefined : telemetry.sample} power={power} onMonitor={showMonitor}
                 devices={onlineDevices} device={device} offlineNotice={offlineNotice} onDevice={chooseDevice}
                 loadingDevices={!agents.data && !agents.error} onAgentCommand={agents.retry} onAgentActivity={setAgentActive} />}
-              {view === 'scratchpad' && <ScratchpadPage aiEnabled={Boolean(ai.settings?.enabled && ai.settings.configured)} />}
+              {view === 'scratchpad' && <ScratchpadPage hub={hub} devices={devices}
+                refreshClipboardDevices={refreshClipboardDevices} onClipboardPendingChange={setClipboardPending}
+                aiEnabled={Boolean(ai.settings?.enabled && ai.settings.configured)} />}
             </SectionBoundary>
           </motion.section>
         </main>
@@ -279,7 +300,8 @@ export default function App() {
         {deckOpen && <SectionBoundary fullViewport onBack={closeDeck}>
           <Suspense fallback={<p className="main-content" role="status">{t('正在加载 Deck…')}</p>}>
             <DeckPage close={closeDeck} hub={hub} devices={devices} onTarget={setDeckDevice}
-              defaultDevice={defaultDevice} sample={telemetry.sample} focus={focusTimer} refreshDevices={agents.retry} />
+              defaultDevice={defaultDevice} sample={telemetry.sample} history={telemetry.history} focus={focusTimer} refreshDevices={agents.retry}
+              calendar={calendarData} ambientMinutes={ambientMinutes} onAmbientMinutes={setAmbientMinutes} />
           </Suspense>
         </SectionBoundary>}
         <AnimatePresence>

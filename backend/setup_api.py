@@ -24,12 +24,12 @@ from starlette.responses import JSONResponse
 from .config import (CalendarSource, HealthConfig, LhmConfig, OPENAI_HOSTS, Settings,
                      WebhookConfig, load_settings_snapshot, update_settings_snapshot)
 from .control import check_fancontrol_file
+from .weather import location_by_id, search_locations
 
 
 LOOPBACK = {"127.0.0.1", "::1"}
 LISTENER_HOSTS = LOOPBACK | {"0.0.0.0", "::"}
 PRIVATE = {"Cache-Control": "no-store", "Pragma": "no-cache"}
-GEOCODING_URL = "https://geocoding-api.open-meteo.com/v1/search"
 MACOS_TAILSCALE_IDS = ("io.tailscale.ipn.macos", "io.tailscale.ipn.macsys")
 MACOS_TAILSCALE_EXECUTABLE = ("Contents", "MacOS", "Tailscale")
 TAILSCALE_ERRORS = (ValueError, OSError, subprocess.TimeoutExpired)
@@ -49,7 +49,7 @@ BROWSER_BLOCKED_PORTS = {1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6
 SERVE_PORT_CONFLICT = "请先关闭 Tailscale Serve，修改端口并重启 Vitals 后再重新开启。"
 SERVE_HOST_CONFLICT = "请先关闭 Tailscale Serve，再切换到仅本机模式并重启 Vitals。"
 SECTION_FIELDS = {
-    "weather": {"city_name", "latitude", "longitude"},
+    "weather": {"city_name", "city_name_en", "latitude", "longitude"},
     "health": {"timezone"},
     "ai": {"model", "base_url", "api_key"},
     "ai_usage": set(AI_USAGE_KEYS),
@@ -82,7 +82,10 @@ def direct_setup_request(scope, headers, parse_origin):
 
 
 class CityMatch(BaseModel):
+    id: int | None = None
     name: str = Field(min_length=1, max_length=100)
+    name_en: str | None = Field(default=None, min_length=1, max_length=100)
+    name_zh: str | None = Field(default=None, min_length=1, max_length=100)
     admin1: str | None = None
     country: str | None = None
     latitude: float = Field(ge=-90, le=90)
@@ -97,15 +100,8 @@ class CityMatch(BaseModel):
 
 async def city_matches(client, query, language="zh"):
     try:
-        response = await asyncio.wait_for(client.get(
-            GEOCODING_URL, params={"name": query, "count": 6, "language": language, "format": "json"}, timeout=5,
-        ), timeout=6)
-        response.raise_for_status()
-        document = response.json()
-        rows = document.get("results", []) if isinstance(document, dict) and not document.get("error") else None
-        if not isinstance(rows, list):
-            raise ValueError("invalid location data")
-    except (httpx.HTTPError, TimeoutError, ValueError):
+        rows = await search_locations(client, query, language, 6)
+    except (httpx.HTTPError, asyncio.TimeoutError, ValueError):
         raise HTTPException(502, "暂时无法查询城市，请稍后重试或手动填写") from None
 
     locations = []
@@ -115,6 +111,26 @@ async def city_matches(client, query, language="zh"):
         except ValidationError:
             continue
     return locations
+
+
+async def localized_cities(client, query, language):
+    alternate = "en" if language == "zh" else "zh"
+
+    async def add_names(place):
+        setattr(place, f"name_{language}", place.name)
+        if place.id is None:
+            return
+        try:
+            translated = await location_by_id(client, place.id, alternate)
+        except (httpx.HTTPError, asyncio.TimeoutError, ValueError):
+            return
+        name = translated.get("name")
+        if isinstance(name, str) and 0 < len(name.strip()) <= 100:
+            setattr(place, f"name_{alternate}", name.strip())
+
+    results = await city_matches(client, query, language)
+    await asyncio.gather(*(add_names(place) for place in results))
+    return results
 
 
 def config_view(settings: Settings, running: Settings, monitor=None, *, invalid_port=False):
@@ -212,6 +228,9 @@ def section_patch(document, patch):
                 current["sources"] = calendar_patch(current.get("sources", []), values["sources"])
             continue
         updates = values.copy()
+        if (section == "weather" and "city_name" in updates and updates["city_name"] != current.get("city_name")
+                and "city_name_en" not in updates):
+            current.pop("city_name_en", None)
         if section == "ai":
             key = updates.pop("api_key", None)
             if key is not None and not isinstance(key, str):
@@ -510,7 +529,7 @@ def setup_router(path: Path, running: Settings, power):
         query = q.strip()
         if not query:
             raise HTTPException(422, "请输入城市名")
-        return await city_matches(request.app.state.external_client, query, language)
+        return await localized_cities(request.app.state.external_client, query, language)
 
     @router.patch("/config")
     async def patch_config(request: Request):

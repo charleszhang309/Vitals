@@ -86,6 +86,27 @@ class MainInbox(Queue):
 
 
 @contextmanager
+def observe_sleep(on_sleep, on_wake):
+    try:
+        from AppKit import NSWorkspace, NSWorkspaceDidWakeNotification, NSWorkspaceWillSleepNotification
+    except ImportError:
+        yield
+        return
+
+    center = NSWorkspace.sharedWorkspace().notificationCenter()
+    observers = []
+    try:
+        for name, callback in ((NSWorkspaceWillSleepNotification, on_sleep), (NSWorkspaceDidWakeNotification, on_wake)):
+            # Deliver on the posting thread so invalidation does not wait behind a command.
+            observers.append(center.addObserverForName_object_queue_usingBlock_(
+                name, None, None, lambda _, callback=callback: callback()))
+        yield
+    finally:
+        for observer in observers:
+            center.removeObserver_(observer)
+
+
+@contextmanager
 def observe_activations(publish):
     try:
         from AppKit import NSWorkspace, NSWorkspaceApplicationKey, NSWorkspaceDidActivateApplicationNotification

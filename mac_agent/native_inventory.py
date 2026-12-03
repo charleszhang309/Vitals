@@ -232,7 +232,7 @@ def launch_app(app_id: str, *, check_fresh=None) -> None:
     raise UnknownApp("找不到该应用")
 
 
-def open_folder(folder: str, custom_folders: Mapping[str, str | Path] | None = None) -> None:
+def open_folder(folder: str, custom_folders: Mapping[str, str | Path] | None = None, *, check_fresh=None) -> None:
     if not isinstance(folder, str):
         raise ValueError("找不到该文件夹")
     kind = folder if folder in FOLDERS else "custom"
@@ -260,6 +260,8 @@ def open_folder(folder: str, custom_folders: Mapping[str, str | Path] | None = N
     except (KeyError, OSError, RuntimeError) as exc:
         logger.warning("Folder check failed (%s): %s", kind, type(exc).__name__)
         raise ValueError("找不到该文件夹或无法访问") from None
+    if check_fresh is not None:
+        check_fresh()
     try:
         native("/usr/bin/open", str(path))
     except NativeCommandError as exc:

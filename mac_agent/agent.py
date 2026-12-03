@@ -34,11 +34,11 @@ from mac_agent.playback import MEDIA_ACTIONS
 from mac_agent.native import osascript_per_minute
 from mac_agent.quick_controls import QuickControls, ScriptError
 from mac_agent.reminders import sync_once
-from mac_agent.scene_control import SceneCommandRejected
+from mac_agent.scene_clock import SceneCommandRejected, scene_now
 from mac_agent.screenshot import ScreenRecordingDenied, capture_mac
 from mac_agent.state import load_state, save_state, single_instance, state_directory
 from mac_agent.version import APP_VERSION
-from mac_agent.foreground import MainInbox, observe, observe_controls
+from mac_agent.foreground import MainInbox, observe, observe_controls, observe_sleep
 
 HEARTBEAT_SECONDS = 3
 REMINDERS_SECONDS = 30
@@ -67,6 +67,17 @@ class SceneInbox(MainInbox):
         self.latest_exchange = float("-inf")
         self.clock_samples = deque()
         self.hub_offset = None
+        self.clock_reset_at = float("-inf")
+        self.clock_generation = 0
+        self.sleeping = False
+
+    def invalidate_clock(self, *, sleeping=False):
+        with self.scene_lock:
+            self.sleeping = sleeping
+            self.clock_reset_at = scene_now()
+            self.clock_generation += 1
+            self.clock_samples.clear()
+            self.hub_offset = None
 
     def observe_response(self, headers, sent_at, received_at):
         hub_time = headers.get("X-Vitals-Hub-Time-Ms", "")
@@ -77,6 +88,8 @@ class SceneInbox(MainInbox):
         if not isinstance(epoch, str) or not SCENE_EPOCH.fullmatch(epoch):
             return
         with self.scene_lock:
+            if self.sleeping or sent_at < self.clock_reset_at:
+                return
             if epoch != self.epoch:
                 if epoch in self.retired_epochs or sent_at < self.latest_exchange:
                     return
@@ -105,30 +118,30 @@ class SceneInbox(MainInbox):
                     epoch, generation, deadline = (command.get(key) for key in (
                         "scene_epoch", "scene_generation", "scene_deadline_ms"))
                     identifier = command.get("id")
-                    if self.epoch is not None and isinstance(epoch, str) and epoch != self.epoch:
+                    if self.hub_offset is not None and isinstance(epoch, str) and epoch != self.epoch:
                         command["_scene_received"] = "stale"
                     elif (self.hub_offset is not None and epoch == self.epoch
                             and type(generation) is int and generation > 0
                             and type(deadline) is int and 0 < deadline < 2**53
                             and isinstance(identifier, str) and COMMAND_ID.fullmatch(identifier)):
                         self.generation = max(self.generation, generation)
-                        command["_scene_received"] = (epoch, generation, deadline)
+                        command["_scene_received"] = (epoch, generation, deadline, self.clock_generation)
                 stamped.append(command)
         super().put_nowait(stamped)
 
     def check(self, command):
         stamp = command.get("_scene_received")
-        if stamp is None:
-            raise SceneCommandRejected("expired")
-        if stamp == "stale":
-            raise SceneCommandRejected("stale")
-        epoch, generation, deadline = stamp
         with self.scene_lock:
+            if stamp is None or self.hub_offset is None:
+                raise SceneCommandRejected("expired")
+            if stamp == "stale":
+                raise SceneCommandRejected("stale")
+            epoch, generation, deadline, clock_generation = stamp
+            if clock_generation != self.clock_generation:
+                raise SceneCommandRejected("expired")
             if epoch != self.epoch or generation < self.generation:
                 raise SceneCommandRejected("stale")
-            if self.hub_offset is None:
-                raise SceneCommandRejected("expired")
-            remaining = deadline / 1000 - self.hub_offset - monotonic()
+            remaining = deadline / 1000 - self.hub_offset - scene_now()
             if remaining <= 0:
                 raise SceneCommandRejected("expired")
             return remaining
@@ -184,9 +197,9 @@ class SnapshotPublisher:
             "capabilities": ["screenshot", "deck_keyboard", "open_url", "keep_awake", "clipboard_set", "clipboard",
                              "scene_control_v2", "scene_commands_v1", *native["capabilities"]],
         }
-        sent_at = monotonic()
+        sent_at = scene_now()
         response = self.client.post(self.path + "/heartbeat", headers={"X-Vitals-Adaptive": "1"}, json=payload)
-        received_at = monotonic()
+        received_at = scene_now()
         response.raise_for_status()
         self.live = response.headers.get("X-Vitals-Sample-Detail") != "idle"
         self.interval = 25 if not self.live and response.headers.get("X-Vitals-Sample-Interval") == "25" else HEARTBEAT_SECONDS
@@ -271,12 +284,12 @@ def listen_commands(config, stopped, inbox, refresh_hint=None):
         while not stopped.is_set():
             connected_at = None
             try:
-                sent_at = monotonic()
+                sent_at = scene_now()
                 with client.stream("GET", path, headers={"Accept": "text/event-stream"}) as response:
                     response.raise_for_status()
                     if not response.headers.get("content-type", "").startswith("text/event-stream"):
                         raise ValueError("指令流响应格式不正确")
-                    connected_at = monotonic()
+                    connected_at = scene_now()
                     if isinstance(inbox, SceneInbox):
                         inbox.observe_response(response.headers, sent_at, connected_at)
                     logger.info("SSE 指令流已连接")
@@ -291,7 +304,7 @@ def listen_commands(config, stopped, inbox, refresh_hint=None):
                 logger.debug("指令流暂不可用（%s）", type(exc).__name__)
             if refresh_hint is not None:
                 refresh_hint.set()
-            if connected_at is not None and monotonic() - connected_at >= STREAM_KEEPALIVE_SECONDS:
+            if connected_at is not None and scene_now() - connected_at >= STREAM_KEEPALIVE_SECONDS:
                 retry = 0
             stopped.wait(STREAM_BACKOFF[retry])
             retry = min(retry + 1, len(STREAM_BACKOFF) - 1)
@@ -330,12 +343,27 @@ def process_screenshot(client, device_id, command_id, payload):
         pass
 
 
+class AppSyncWorker:
+    def __init__(self, executor, inbox):
+        self.executor, self.inbox = executor, inbox
+        self.pending = None
+
+    def submit(self, params, client, config, command_id):
+        if self.pending is not None:
+            raise RuntimeError("应用列表同步繁忙，请稍后重试")
+        job = self.executor.submit(native_bridge.dispatch, "apps_sync", params, client, config, command_id)
+        self.pending = (command_id, job)
+        job.add_done_callback(lambda _: self.inbox.put_nowait([]))
+
+
 def process_commands(client, config, commands, directory, caffeinate, quick, publisher, media_refresh,
-                     invalidate_volume=None, scene_inbox=None):
+                     invalidate_volume=None, scene_inbox=None, app_sync=None):
     path = directory / "command-receipts.json"
+    pending = app_sync.pending if app_sync is not None else None
+    pending_id = pending[0] if pending is not None else None
     now = time()
     stored = load_state(path, {})
-    receipts = {key: value for key, value in stored.items() if now - value["time"] < RECEIPT_TTL}
+    receipts = {key: value for key, value in stored.items() if key == pending_id or now - value["time"] < RECEIPT_TTL}
     if len(stored) != len(receipts):
         save_state(path, receipts)
     def send_clipboard():
@@ -354,7 +382,18 @@ def process_commands(client, config, commands, directory, caffeinate, quick, pub
             receipt["reported"] = True
             save_state(path, receipts)
 
-    retried = [(key, value) for key, value in receipts.items() if not value["reported"]]
+    retried = [(key, value) for key, value in receipts.items() if not value["reported"] and key != pending_id]
+    if pending is not None and pending[1].done():
+        command_id, job = pending
+        receipt = receipts[command_id]
+        try:
+            job.result()
+            receipt["result"] = {"ok": True, "message": "已完成"}
+        except FAILURES as exc:
+            receipt["result"] = {"ok": False, "message": str(exc)[:500]}
+        save_state(path, receipts)
+        app_sync.pending = None
+        report(command_id, receipt)
     for command in commands:
         if not isinstance(command, dict):
             continue
@@ -400,6 +439,7 @@ def process_commands(client, config, commands, directory, caffeinate, quick, pub
                 raise ValueError("action 必须是字符串")
             params = command.get("payload", {})
             started = monotonic()
+            freshness = {"check_fresh": check_fresh} if "scene_generation" in command else {}
             try:
                 check_fresh()
                 if action == "clipboard_set" and "kind" in params:
@@ -409,15 +449,17 @@ def process_commands(client, config, commands, directory, caffeinate, quick, pub
                         raise RuntimeError("剪贴板写入失败") from None
                 elif action == "scene_write":
                     update = scene_control.write(params, check_fresh=check_fresh)
-                elif action == "app_launch" and "scene_generation" in command:
-                    update = native_bridge.dispatch(action, params, client, config, command_id, check_fresh=check_fresh)
+                elif action == "apps_sync" and app_sync is not None:
+                    app_sync.submit(params, client, config, command_id)
+                    continue
                 elif action in {"apps_sync", "app_launch", "brightness_get", "brightness", "appearance", "dnd", "open_folder"}:
-                    update = native_bridge.dispatch(action, params, client, config, command_id)
+                    update = native_bridge.dispatch(action, params, client, config, command_id, **freshness)
                 elif action == "deck_keyboard":
                     update = execute_command(action, params, keyboard_identity=(
-                        keyboard_policy.hub_id(config.server_url), config.device_id))
+                        keyboard_policy.hub_id(config.server_url), config.device_id), **freshness)
                 else:
-                    update = execute_command(action, params, caffeinate=caffeinate, clipboard_push=send_clipboard, quick=quick)
+                    update = execute_command(action, params, caffeinate=caffeinate, clipboard_push=send_clipboard,
+                                             quick=quick, **freshness)
             except ScriptError as exc:
                 if exc.number != -1743 or action == "scene_write":
                     raise
@@ -425,10 +467,13 @@ def process_commands(client, config, commands, directory, caffeinate, quick, pub
                 # systems that granted Automation to osascript only.
                 logger.debug("进程内 AppleScript 权限受限，使用 osascript")
                 check_fresh()
-                update = execute_command(action, params, caffeinate=caffeinate, clipboard_push=send_clipboard)
+                update = execute_command(action, params, caffeinate=caffeinate, clipboard_push=send_clipboard, **freshness)
             logger.debug("指令 %s %s 本机执行耗时 %.1f ms", command_id, action, 1000 * (monotonic() - started))
             receipt["result"] = {"ok": True, "message": "已完成"}
             if action == "scene_write":
+                if update and update.pop("partial", False):
+                    # The Hub needs the valid readback even when only some setters succeeded.
+                    receipt["result"]["message"] = scene_control.PARTIAL_AUDIO_WRITE
                 receipt["result"]["value"] = update
             elif action == "keep_awake":
                 receipt["result"]["value"] = update["caffeinate"]
@@ -471,18 +516,21 @@ def process_commands(client, config, commands, directory, caffeinate, quick, pub
 
 def command_worker(client, config, directory, caffeinate, stopped, inbox, quick, publisher, media_refresh, receive=None,
                    invalidate_volume=None):
-    while not stopped.is_set():
-        try:
-            commands = (receive or inbox.get)(timeout=HEARTBEAT_SECONDS)
-        except Empty:
-            commands = []
-        if stopped.is_set():
-            break
-        try:
-            process_commands(client, config, commands, directory, caffeinate, quick, publisher, media_refresh,
-                             invalidate_volume, scene_inbox=inbox if isinstance(inbox, SceneInbox) else None)
-        except FAILURES as exc:
-            logger.warning("处理指令失败：%s", exc)
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="vitals-app-sync") as executor:
+        app_sync = AppSyncWorker(executor, inbox)
+        while not stopped.is_set():
+            try:
+                commands = (receive or inbox.get)(timeout=HEARTBEAT_SECONDS)
+            except Empty:
+                commands = []
+            if stopped.is_set():
+                break
+            try:
+                process_commands(client, config, commands, directory, caffeinate, quick, publisher, media_refresh,
+                                 invalidate_volume, scene_inbox=inbox if isinstance(inbox, SceneInbox) else None,
+                                 app_sync=app_sync)
+            except FAILURES as exc:
+                logger.warning("处理指令失败：%s", exc)
 
 
 def hardware_heartbeats(publisher, sampler, listener, stopped, refresh_hint):
@@ -564,7 +612,12 @@ def run_agent(config, directory, stopped):
                     except FAILURES as exc:
                         logger.warning("Audio notification refresh failed (%s)", type(exc).__name__)
 
-                with observe(inbox, publish) as receive:
+                def on_wake():
+                    inbox.invalidate_clock()
+                    refresh_hint.set()
+
+                with (observe_sleep(lambda: inbox.invalidate_clock(sleeping=True), on_wake),
+                      observe(inbox, publish) as receive):
                     controls = (observe_controls(sampler, media_refresh.set, lambda: sender.submit(publish_volume))
                                 if receive is not None else nullcontext())
                     with controls:

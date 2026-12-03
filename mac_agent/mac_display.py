@@ -13,6 +13,7 @@ from time import monotonic, sleep
 from typing import Callable
 
 from .native import native
+from .scene_clock import SceneCommandRejected
 
 DISPLAY_LIMIT = 32
 DDC_PATHS = ("/opt/homebrew/bin/m1ddc", "/usr/local/bin/m1ddc")
@@ -164,13 +165,17 @@ class BrightnessOutput:
                 return level
         raise RuntimeError("显示器未回报已设置的亮度")
 
-    def probe(self):
+    def probe(self, *, check_fresh=None):
         original = self.read()
+        if check_fresh is not None:
+            check_fresh()
         try:
             self.write_level(original)
             self.confirm(original, exact=True)
         except NATIVE_FAILURES:
             # Retry the original raw value in case a failed probe modified the panel.
+            if check_fresh is not None:
+                check_fresh()
             try:
                 self.write_level(original)
                 self.confirm(original, exact=True)
@@ -178,7 +183,7 @@ class BrightnessOutput:
                 pass
             raise
 
-    def change(self, mode, value):
+    def change(self, mode, value, *, check_fresh=None):
         current = self.read()
         percent = value if mode == "set" else min(100, max(0, self.percent(current) + value))
         if mode == "step" and value == 0:
@@ -189,6 +194,8 @@ class BrightnessOutput:
             target = round(target)
         if current == target:
             return current
+        if check_fresh is not None:
+            check_fresh()
         self.write_level(target)
         return self.confirm(target, exact=quantized)
 
@@ -209,7 +216,7 @@ class Brightness:
         self.outputs = {}
         self.probe_after = 0.0
 
-    def _refresh(self):
+    def _refresh(self, *, check_fresh=None):
         try:
             topology = _display_topology()
         except NATIVE_FAILURES:
@@ -220,8 +227,7 @@ class Brightness:
         if topology == self.topology and monotonic() < self.probe_after:
             return
 
-        self.topology = topology
-        self.outputs = {}
+        outputs = {}
         tool = _ddc_tool() if any(not builtin for _, _, builtin in topology) else None
         counts = Counter(identifier for _, identifier, _ in topology)
         for number, identifier, builtin in topology:
@@ -229,10 +235,14 @@ class Brightness:
                 continue
             try:
                 output = _output(number, identifier, builtin, tool)
-                output.probe()
+                output.probe(check_fresh=check_fresh)
+            except SceneCommandRejected:
+                raise
             except NATIVE_FAILURES:
                 continue
-            self.outputs[identifier] = output
+            outputs[identifier] = output
+        self.topology = topology
+        self.outputs = outputs
         self.probe_after = monotonic() + PROBE_INTERVAL
 
     def available(self):
@@ -257,7 +267,7 @@ class Brightness:
             self._refresh()
             return self._read_outputs()
 
-    def change(self, payload):
+    def change(self, payload, *, check_fresh=None):
         if not isinstance(payload, dict) or payload.keys() != {"display", "mode", "value"}:
             raise ValueError("亮度指令参数无效")
         identifier, mode, value = payload["display"], payload["mode"], payload["value"]
@@ -269,12 +279,14 @@ class Brightness:
             raise ValueError("亮度百分比必须为 0 到 100")
 
         with self.lock:
-            self._refresh()
+            self._refresh(check_fresh=check_fresh)
             output = self.outputs.get(identifier)
             if output is None:
                 raise RuntimeError("找不到可调节亮度的显示器")
             try:
-                level = output.change(mode, value)
+                level = output.change(mode, value, check_fresh=check_fresh)
+            except SceneCommandRejected:
+                raise
             except NATIVE_FAILURES as exc:
                 del self.outputs[identifier]
                 raise RuntimeError("无法确认屏幕亮度已设置") from exc
@@ -292,5 +304,5 @@ def read_brightness():
     return _brightness.read()
 
 
-def change_brightness(payload):
-    return _brightness.change(payload)
+def change_brightness(payload, *, check_fresh=None):
+    return _brightness.change(payload, check_fresh=check_fresh)

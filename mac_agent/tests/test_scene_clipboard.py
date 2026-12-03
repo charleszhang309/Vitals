@@ -13,8 +13,9 @@ import httpx
 from PIL import Image
 import pytest
 
-from mac_agent import agent, clipboard_transfer as transfer, scene_control
+from mac_agent import agent, clipboard_transfer as transfer, desktop_input, macos, native_mac, scene_clock, scene_control
 from mac_agent.core_audio import AudioPropertyError, CoreAudio
+from mac_agent.quick_controls import QuickControls, ScriptError
 
 
 HUB_ZERO_MS = 2_000_000_000_000
@@ -77,7 +78,7 @@ def test_agent_scene_current_device_compare_and_command_result(tmp_path, monkeyp
     commands = [scene_command("read", "scene_read", {"field": "percent"}),
                 scene_command("write", "scene_write", params)]
     inbox = agent.SceneInbox()
-    monkeypatch.setattr(agent, "monotonic", lambda: 100)
+    monkeypatch.setattr(agent, "scene_now", lambda: 100)
     inbox.observe_hub(CURRENT_EPOCH, HUB_ZERO_MS + 100_000, 100, 100)
     inbox.put_nowait(commands * 2)
     agent.process_commands(client, SimpleNamespace(device_id="mac"), inbox.get_nowait(), tmp_path, None, None,
@@ -106,12 +107,12 @@ def test_scene_media_normalizes_stdout_and_passes_track_and_state(monkeypatch, s
     before = "playing" if wanted == "paused" else "paused"
     params = {"field": "media", "expected": {"value": before, "identity": "music/track-id"}, "value": wanted}
     assert scene_control.write(params) == result
-    assert invoke.call_args.args[1:] == ("scene", "music", before, "track-id", wanted, "")
+    assert invoke.call_args.args[1:] == ("scene", "music", before, "track-id", wanted)
 
 
-def test_scene_media_passes_deadline_and_reports_expired(tmp_path, monkeypatch):
-    monkeypatch.setattr(agent, "monotonic", lambda: 105.75)
-    monkeypatch.setattr(scene_control, "time", lambda: 1_000)
+def test_scene_media_passes_remaining_budget_and_reports_expired(tmp_path, monkeypatch):
+    monkeypatch.setattr(agent, "scene_now", lambda: 105.75)
+    monkeypatch.setattr(scene_clock, "scene_now", lambda: 105.75)
     invoke = Mock(return_value="expired\n")
     monkeypatch.setattr(scene_control.playback, "javascript", invoke)
     inbox = agent.SceneInbox()
@@ -121,48 +122,67 @@ def test_scene_media_passes_deadline_and_reports_expired(tmp_path, monkeypatch):
     client = Mock()
     agent.process_commands(client, SimpleNamespace(device_id="mac"), inbox.get_nowait(), tmp_path, None, None,
                            None, None, scene_inbox=inbox)
-    assert invoke.call_args.args[1:] == ("scene", "music", "playing", "track", "paused", "1000250")
+    assert invoke.call_args.args[1:6] == ("scene", "music", "playing", "track", "paused")
+    assert invoke.call_args.args[6:8] == ("250", "105750.0")
     assert client.post.call_args.kwargs["json"] == {"ok": False, "code": "expired"}
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node is needed to exercise the JXA script on this host")
-@pytest.mark.parametrize("expected, wanted", [("playing", "paused"), ("paused", "playing")])
+@pytest.mark.parametrize("expected, wanted", [("playing", "paused"), ("paused", "playing"), ("playing", "nextTrack")])
 def test_jxa_uses_remaining_time_after_player_and_track_lookup(expected, wanted):
     fixture = """
 let now = 100;
-Date.now = () => now;
-const ObjC = {import() {}};
-const $ = {NSRunningApplication: {runningApplicationsWithBundleIdentifier() { return {count: 1}; }}};
+let wall = 100;
+Date.now = () => wall;
+const ObjC = {import() {}, bindFunction() {}};
+const $ = {
+    mach_continuous_time() { return String(now); },
+    NSRunningApplication: {runningApplicationsWithBundleIdentifier() { return {count: 1}; }}
+};
 let state = process.argv[1];
 let reads = 0;
 const app = {
-    running() { return true; },
-    currentTrack: {persistentID() { now += 100; return 'track'; }},
-    playerState() { if (++reads === 2) now += 100; return state; },
+    running() { now += 70; return true; },
+    currentTrack: {persistentID() { now += 60; return 'track'; }},
+    playerState() { now += 60; wall -= 10000; reads++; return state; },
     play() { state = 'playing'; },
-    pause() { state = 'paused'; }
+    pause() { state = 'paused'; },
+    nextTrack() { state = 'nextTrack'; }
 };
 function Application(id) {
     return id === 'com.apple.Music' ? app : {playerState() { return 'stopped'; }};
 }
 """
     verify = """
-const args = ['scene', 'music', state, 'track', process.argv[2]];
-console.log(JSON.stringify([run([...args, '300']), state]));
-now = 0;
+const action = process.argv[2];
+const args = action === 'nextTrack' ? [action, '', ''] : ['scene', 'music', state, 'track', action];
+console.log(JSON.stringify([run([...args, '100', '100', '1']), state]));
+now = 400;
 reads = 0;
-console.log(JSON.stringify([run([...args, '300']), state]));
+console.log(JSON.stringify([run([...args, '200', '100', '1']), state, reads]));
+console.log(JSON.stringify([run([...args, '300', '400', '1']) ?? action, state]));
 """
     result = subprocess.run([shutil.which("node"), "-e", fixture + scene_control.playback.MEDIA_SCRIPT + verify,
-                             expected, wanted], capture_output=True, text=True, check=True, timeout=5)
-    assert [json.loads(line) for line in result.stdout.splitlines()] == [["expired", expected], [wanted, wanted]]
+                             expected, wanted], capture_output=True, text=True, timeout=5)
+    assert result.returncode == 0, result.stderr
+    assert [json.loads(line) for line in result.stdout.splitlines()] == [
+        ["expired", expected], ["expired", expected, 0], [wanted, wanted],
+    ]
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Requires the macOS JXA bridge")
+def test_jxa_can_read_the_same_mach_clock_as_python():
+    probe = scene_control.playback.MEDIA_SCRIPT + "\nfunction run(args) { return expiry(args)(); }"
+    for remaining, expected in ((5, "false"), (0, "true")):
+        result = scene_control.playback.javascript(probe, *scene_clock.script_budget(lambda: remaining))
+        assert result.strip() == expected
 
 
 @pytest.mark.parametrize("wall_clock", [1, 2_000_000_000])
 def test_scene_agent_rejects_launch_delivered_after_hub_deadline(tmp_path, monkeypatch, wall_clock):
     inbox = agent.SceneInbox()
     clock = Mock(return_value=100)
-    monkeypatch.setattr(agent, "monotonic", clock)
+    monkeypatch.setattr(agent, "scene_now", clock)
     monkeypatch.setattr(agent, "time", lambda: wall_clock)
     inbox.observe_hub(CURRENT_EPOCH, HUB_ZERO_MS + 100_000, 100, 100)
     keyboard = Mock(return_value=None)
@@ -194,7 +214,7 @@ def test_scene_agent_rejects_launch_delivered_after_hub_deadline(tmp_path, monke
 
 def test_scene_agent_rejects_previous_hub_between_current_hub_commands(tmp_path, monkeypatch):
     inbox = agent.SceneInbox()
-    monkeypatch.setattr(agent, "monotonic", lambda: 100)
+    monkeypatch.setattr(agent, "scene_now", lambda: 100)
     native = Mock(return_value=None)
     monkeypatch.setattr(agent.native_bridge, "dispatch", native)
     inbox.observe_hub(CURRENT_EPOCH, HUB_ZERO_MS + 100_000, 100, 100)
@@ -212,7 +232,7 @@ def test_scene_agent_rejects_previous_hub_between_current_hub_commands(tmp_path,
 def test_scene_clock_uses_min_rtt_and_rejects_without_an_offset(monkeypatch):
     inbox = agent.SceneInbox()
     clock = Mock(return_value=105)
-    monkeypatch.setattr(agent, "monotonic", clock)
+    monkeypatch.setattr(agent, "scene_now", clock)
     command = scene_command("launch", "app_launch", {"app_id": "a" * 64})
     inbox.observe_hub(CURRENT_EPOCH, HUB_ZERO_MS + 100_000, 100, 103)
     inbox.put_nowait([command])
@@ -231,10 +251,225 @@ def test_scene_clock_uses_min_rtt_and_rejects_without_an_offset(monkeypatch):
     assert inbox.epoch == "b" * 32
 
 
+def test_scene_wake_expires_queued_work_and_rejects_pre_wake_exchange(monkeypatch):
+    inbox = agent.SceneInbox()
+    clock = Mock(return_value=100)
+    monkeypatch.setattr(agent, "scene_now", clock)
+    payload = {"app_id": "a" * 64}
+    inbox.observe_hub(CURRENT_EPOCH, HUB_ZERO_MS + 100_000, 100, 100)
+    inbox.put_nowait([scene_command("queued", "app_launch", payload)])
+    clock.return_value = 101
+    inbox.invalidate_clock(sleeping=True)
+    inbox.observe_hub(CURRENT_EPOCH, HUB_ZERO_MS + 101_000, 101, 101)
+    inbox.put_nowait([scene_command("asleep", "app_launch", payload)])
+    clock.return_value = 102
+    inbox.invalidate_clock()
+    inbox.observe_hub(CURRENT_EPOCH, HUB_ZERO_MS + 102_000, 101, 102)
+    inbox.put_nowait([scene_command("no-fresh-clock", "app_launch", payload)])
+    inbox.observe_hub(CURRENT_EPOCH, HUB_ZERO_MS + 102_000, 102, 102)
+    inbox.put_nowait([scene_command("fresh", "app_launch", payload, generation=2)])
+    for _ in range(3):
+        with pytest.raises(agent.SceneCommandRejected, match="expired"):
+            inbox.check(inbox.get_nowait()[0])
+    assert inbox.check(inbox.get_nowait()[0]) == 4
+
+
+@pytest.mark.parametrize("failure", ["setter", "expired"])
+def test_scene_agent_reports_partial_stereo_write_with_observed_channels(tmp_path, monkeypatch, failure):
+    clock = Mock(return_value=100)
+    monkeypatch.setattr(agent, "scene_now", clock)
+    inbox = agent.SceneInbox()
+    inbox.observe_hub(CURRENT_EPOCH, HUB_ZERO_MS + 100_000, 100, 100)
+    levels = {1: .2, 2: .8}
+    audio = CoreAudio.__new__(CoreAudio)
+
+    def read(device, selector, scope, kind, element=0):
+        if device == 1:
+            return 12
+        if selector != "volm" or element not in levels:
+            raise AudioPropertyError("Property unavailable")
+        return levels[element]
+
+    def write(device, selector, level, *, scope, element):
+        if element == 2:
+            assert failure == "setter"
+            raise AudioPropertyError("Channel setter failed")
+        levels[element] = level.value
+        if failure == "expired":
+            clock.return_value = 106
+
+    audio.read = read
+    audio.write = write
+    audio.property_settable = lambda *_: True
+    monkeypatch.setattr(macos, "core_audio", lambda: audio)
+    original = {"identity": "coreaudio:12", "value": {"1": 20, "2": 80}}
+    params = {"field": "percent", "expected": original, "value": 60}
+    inbox.put_nowait([scene_command("stereo", "scene_write", params)])
+    client = Mock()
+    agent.process_commands(client, SimpleNamespace(device_id="mac"), inbox.get_nowait(), tmp_path, None, None,
+                           Mock(), None, scene_inbox=inbox)
+    assert client.post.call_args.kwargs["json"] == {
+        "ok": True, "message": "partial_audio_write", "value": {"identity": "coreaudio:12", "value": {"1": 60, "2": 80}},
+    }
+
+
+@pytest.mark.parametrize("action, params", [
+    ("deck_keyboard", {"shortcut": "Cmd+A"}),
+    ("audio_device_set", {"device_id": "usb"}),
+    ("input_audio_device_set", {"device_id": "usb"}),
+    ("media_next", {}),
+    ("media_previous", {}),
+    ("media_fallback", {}),
+])
+def test_scene_expiring_during_native_preparation_does_not_write(tmp_path, monkeypatch, action, params):
+    clock = Mock(return_value=105)
+    monkeypatch.setattr(agent, "scene_now", clock)
+    monkeypatch.setattr(scene_clock, "scene_now", clock)
+    inbox = agent.SceneInbox()
+    inbox.observe_hub(CURRENT_EPOCH, HUB_ZERO_MS + 105_000, 105, 105)
+    quick = None
+    if action == "deck_keyboard":
+        quartz, foundation = Mock(), Mock()
+        libraries = iter((quartz, foundation))
+        monkeypatch.setattr(desktop_input.c, "CDLL", lambda _: next(libraries))
+        monkeypatch.setattr(desktop_input.keyboard_policy, "require_enabled", lambda: None)
+        monkeypatch.setattr(desktop_input.keyboard_policy, "audit", lambda *_: setattr(clock, "return_value", 106))
+        write = quartz.CGEventPost
+    elif action.endswith("device_set"):
+        monkeypatch.setattr(macos, "audio_tool", lambda: "SwitchAudioSource")
+
+        def devices(*_):
+            clock.return_value = 106
+            return {"usb": ("USB Audio", "12")}
+
+        monkeypatch.setattr(macos, "audio_devices", devices)
+        monkeypatch.setattr(macos, "current_audio_device", lambda *_: "usb")
+        monkeypatch.setattr(macos, "apple", Mock(return_value=""))
+        write = Mock()
+        monkeypatch.setattr(macos, "native", write)
+    else:
+        quick = QuickControls.__new__(QuickControls)
+        quick.pool = nullcontext
+        quick.running = lambda bundle: [Mock(processIdentifier=lambda: 17)] if bundle == "com.apple.Music" else []
+        descriptor = Mock()
+        write = descriptor.sendEventWithOptions_timeout_error_
+        if action == "media_fallback":
+            write.side_effect = ScriptError({"NSAppleScriptErrorNumber": -1743})
+            action = "media_previous"
+            script = Mock(return_value="expired")
+            monkeypatch.setattr(macos, "javascript", script)
+        else:
+            write.return_value = (None, None)
+
+        def prepare(*_):
+            if write.side_effect is None:
+                clock.return_value = 106
+            return descriptor
+
+        quick.descriptor = Mock()
+        quick.descriptor.appleEventWithEventClass_eventID_targetDescriptor_returnID_transactionID_.side_effect = prepare
+
+    client = Mock()
+    config = SimpleNamespace(device_id="mac", server_url="https://hub.example")
+    inbox.put_nowait([scene_command("expires", action, params)])
+    agent.process_commands(client, config, inbox.get_nowait(), tmp_path, None, quick, Mock(), Mock(), scene_inbox=inbox)
+    assert client.post.call_args.kwargs["json"] == {"ok": False, "code": "expired"}
+    if write.side_effect is None:
+        write.assert_not_called()
+    else:
+        assert script.call_args.args[1] == "previousTrack"
+        assert script.call_args.args[-3] == "1000"
+
+
+@pytest.mark.parametrize("action", ["appearance", "brightness", "brightness_probe", "dnd", "open_folder", "keep_awake"])
+def test_scene_rechecks_after_native_preparation(tmp_path, monkeypatch, action):
+    clock = Mock(return_value=105)
+    monkeypatch.setattr(agent, "scene_now", clock)
+    monkeypatch.setattr(scene_clock, "scene_now", clock)
+    inbox = agent.SceneInbox()
+    inbox.observe_hub(CURRENT_EPOCH, HUB_ZERO_MS + 105_000, 105, 105)
+
+    def expire(value=None):
+        clock.return_value = 106
+        return value
+
+    write = Mock(return_value="true")
+    caffeinate = None
+    if action == "appearance":
+        desktop = native_mac.mac_desktop
+        monkeypatch.setattr(desktop, "start_system_events", expire)
+        monkeypatch.setattr(desktop, "apple", write)
+        monkeypatch.setattr(desktop, "javascript", write, raising=False)
+        params = {"mode": "toggle"}
+    elif action.startswith("brightness"):
+        display = native_mac.mac_display
+        brightness = display.Brightness()
+        identifier = "A94057A1-87AB-4142-9415-6C54B9BA11FB"
+        monkeypatch.setattr(display, "_brightness", brightness)
+        topology = ((19, identifier, True),)
+        monkeypatch.setattr(display, "_display_topology", lambda: topology)
+        output = display.BrightnessOutput("Panel", "internal", lambda: expire(.4), write, 1.0)
+        if action == "brightness":
+            brightness.topology, brightness.probe_after = topology, float("inf")
+            brightness.outputs[identifier] = output
+        else:
+            monkeypatch.setattr(display, "_output", lambda *_: output)
+        action = "brightness"
+        params = {"display": identifier, "mode": "set", "value": 70}
+    elif action == "dnd":
+        desktop = native_mac.mac_desktop
+        monkeypatch.setattr(desktop, "local_options", lambda: {"dnd_shortcut": "Focus"})
+        monkeypatch.setattr(desktop, "read_dnd", lambda: expire(False))
+        monkeypatch.setattr(desktop, "native", write)
+        params = {"mode": "on"}
+    elif action == "open_folder":
+        inventory = native_mac.native_inventory
+        monkeypatch.setattr(inventory, "Path", Mock(home=lambda: expire(tmp_path)))
+        monkeypatch.setattr(native_mac.mac_desktop, "local_options", lambda: {})
+        (tmp_path / "Downloads").mkdir()
+        monkeypatch.setattr(inventory, "native", write)
+        params = {"folder": "downloads"}
+    else:
+        caffeinate = macos.Caffeinate()
+        caffeinate.process = Mock(poll=lambda: expire())
+        write = caffeinate.process.terminate
+        params = {"action": "off"}
+
+    client = Mock()
+    inbox.put_nowait([scene_command("expires", action, params)])
+    agent.process_commands(client, SimpleNamespace(device_id="mac"), inbox.get_nowait(), tmp_path,
+                           caffeinate, None, None, None, scene_inbox=inbox)
+    assert client.post.call_args.kwargs["json"] == {"ok": False, "code": "expired"}
+    write.assert_not_called()
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node is needed to exercise the JXA script on this host")
+def test_jxa_appearance_rechecks_after_reading_dark_mode():
+    fixture = """
+let now = 100;
+let dark = false;
+const ObjC = {bindFunction() {}};
+const $ = {mach_continuous_time: () => now};
+const preferences = {
+    get darkMode() { return () => { now += 80; return dark; }; },
+    set darkMode(value) { dark = value; }
+};
+function Application() { return {appearancePreferences: preferences}; }
+"""
+    verify = """
+console.log(JSON.stringify([run(['toggle', '100', '50', '1']), dark]));
+console.log(JSON.stringify([run(['toggle', '100', String(now), '1']), dark]));
+"""
+    result = subprocess.run([shutil.which("node"), "-e", fixture + native_mac.mac_desktop.SCENE_APPEARANCE + verify],
+                            capture_output=True, text=True, timeout=5)
+    assert result.returncode == 0, result.stderr
+    assert [json.loads(line) for line in result.stdout.splitlines()] == [["expired", False], [True, True]]
+
+
 @pytest.mark.parametrize("transport", ["heartbeat", "stream"])
 def test_scene_transport_samples_advertisement_before_queuing_commands(monkeypatch, transport):
     inbox, stopped = agent.SceneInbox(), Event()
-    monkeypatch.setattr(agent, "monotonic", lambda: 100)
+    monkeypatch.setattr(agent, "scene_now", lambda: 100)
     command = scene_command("launch", "app_launch", {"app_id": "a" * 64})
     headers = {"X-Vitals-Scene-Epoch": CURRENT_EPOCH, "X-Vitals-Hub-Time-Ms": str(HUB_ZERO_MS + 100_000)}
 

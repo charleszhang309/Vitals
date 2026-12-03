@@ -1,4 +1,4 @@
-import { localizedDate, localizedNumber, t } from './i18n/messages.js';
+import { getLocale, localizedDate, localizedNumber, t } from './i18n/messages.js';
 const numberFormats = new Map();
 const clock = localizedDate({ hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' });
 const dateTime = localizedDate({ year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
@@ -41,6 +41,14 @@ export function rateText(value) {
 export function time(value, date = false) {
   const epoch = typeof value === 'number' ? value : Date.parse(value);
   return Number.isFinite(epoch) ? (date ? dateTime : clock).format(epoch) : '—';
+}
+
+export function peripheralSleepLabel(updatedAt) {
+  const timestamp = Date.parse(updatedAt);
+  if (!Number.isFinite(timestamp)) return t('休眠中');
+  const minutes = Math.max(0, Math.floor((Date.now() - timestamp) / 60_000));
+  const age = new Intl.RelativeTimeFormat(getLocale(), { numeric: 'always' }).format(-minutes, 'minute');
+  return t('休眠中 · {p1}', { p1: age });
 }
 
 export function sleepTime(minutes) {

@@ -243,7 +243,8 @@ function HubStep({ onBack, onContinue, onRestart }) {
         const query = new URLSearchParams({ q: system.city, language: 'en' });
         const cities = system.city ? await request(`${setup}/geocode?${query}`) : [];
         const match = matchedCity(cities, system);
-        if (match) patch.weather = { city_name: match.name, latitude: match.latitude, longitude: match.longitude };
+        if (match) patch.weather = { city_name: match.name_zh ?? match.name, city_name_en: match.name_en ?? match.name,
+          latitude: match.latitude, longitude: match.longitude };
         else cityWarning = t('未找到与系统时区匹配的城市，请搜索或手动填写。');
       } catch (failure) {
         cityWarning = failure.message;

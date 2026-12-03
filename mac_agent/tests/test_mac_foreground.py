@@ -3,11 +3,30 @@ import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-from mac_agent.foreground import MainInbox, observe
+from mac_agent.foreground import MainInbox, observe, observe_sleep
 
 
 def application(identity, name):
     return SimpleNamespace(bundleIdentifier=lambda: identity, localizedName=lambda: name)
+
+
+def test_sleep_and_wake_observers_use_workspace_center_and_remove_tokens(monkeypatch):
+    center = Mock()
+    center.addObserverForName_object_queue_usingBlock_.side_effect = ["sleep-token", "wake-token"]
+    workspace = SimpleNamespace(notificationCenter=lambda: center)
+    kit = SimpleNamespace(NSWorkspace=SimpleNamespace(sharedWorkspace=lambda: workspace),
+                          NSWorkspaceWillSleepNotification="sleep", NSWorkspaceDidWakeNotification="wake")
+    monkeypatch.setitem(sys.modules, "AppKit", kit)
+    sleep, wake = Mock(), Mock()
+    with observe_sleep(sleep, wake):
+        sleep_call, wake_call = center.addObserverForName_object_queue_usingBlock_.call_args_list
+        assert sleep_call.args[:3] == ("sleep", None, None)
+        assert wake_call.args[:3] == ("wake", None, None)
+        sleep_call.args[3](None)
+        wake_call.args[3](None)
+        sleep.assert_called_once_with()
+        wake.assert_called_once_with()
+    assert [call.args for call in center.removeObserver_.call_args_list] == [("sleep-token",), ("wake-token",)]
 
 
 def test_activation_uses_main_queue_and_cancels_transient_changes(monkeypatch):

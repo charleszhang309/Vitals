@@ -148,11 +148,11 @@ function TemperatureTrack({ day, scale }) {
   </span>;
 }
 
-function WeatherPreview({ resource, wide }) {
+function WeatherPreview({ resource, wide, city }) {
   const reply = resource.data;
   const current = reply?.data?.current;
   const [CurrentIcon, description] = condition(current?.code);
-  const location = current ? [description, reply?.city_name].filter(Boolean).join(' · ')
+  const location = current ? [description, city].filter(Boolean).join(' · ')
     : resource.error || reply?.status === 'unavailable' ? t('天气暂不可用') : t('正在获取天气…');
   const temperature = (value) => Number.isFinite(value) ? `${number(value, 0)}°` : '—';
   const percent = (value) => Number.isFinite(value) ? wholePercent.format(value / 100) : '—';
@@ -474,18 +474,18 @@ function Health({ resource, weekly, dark }) {
   );
 }
 
-function TodayPage({ telemetry, media, hub, primaryDevice, waitingForPrimary, dark, openMonitor, openControl,
+function TodayPage({ telemetry, media, hub, primaryDevice, waitingForPrimary, dark, openMonitor, openControl, calendar,
   briefingEnabled, widgets, cardOrder, cardWidths }) {
-  useI18n();
+  const { locale } = useI18n();
   const [open, setOpen] = useState(null);
   const [usageSource, setUsageSource] = useState(null);
   const [usageReadAt, setUsageReadAt] = useState(null);
   const visible = (id) => widgets[id] !== false;
   const isWide = (id) => cardWidths[id] === 'wide';
   const weather = useResource('/api/weather', 60_000, visible('weather'));
+  const weatherCity = (locale === 'en-US' && weather.data?.city_name_en) || weather.data?.city_name;
   const health = useResource('/api/health/summary', 20_000, visible('health'));
   const healthWeek = useResource('/api/health/weekly-comparison', 60_000, visible('health') && (isWide('health') || open === 'health'));
-  const calendar = useResource('/api/calendar/events', 45_000, visible('calendar'));
   const todos = useResource('/api/todos', 15_000, visible('tasks'));
   const habits = useResource('/api/habits', 15_000, visible('tasks'));
   const countdowns = useResource('/api/countdowns', 30_000, visible('countdowns'));
@@ -497,7 +497,7 @@ function TodayPage({ telemetry, media, hub, primaryDevice, waitingForPrimary, da
   }, [aiUsage.data]);
 
   const previews = {
-    weather: <WeatherPreview resource={weather} wide={isWide('weather')} />,
+    weather: <WeatherPreview resource={weather} wide={isWide('weather')} city={weatherCity} />,
     health: <HealthPreview resource={health} wide={isWide('health')} weekly={healthWeek} />,
     calendar: <CalendarPreview resource={calendar} wide={isWide('calendar')} />,
     tasks: <TasksPreview todos={todos} habits={habits} wide={isWide('tasks')} />,
@@ -542,7 +542,7 @@ function TodayPage({ telemetry, media, hub, primaryDevice, waitingForPrimary, da
     <AnimatePresence>
       {selected?.id === 'calendar' && <CalendarDetails key="calendar" resource={calendar} onClose={() => setOpen(null)} />}
       {selected && selected.id !== 'calendar' && <Modal key={selected.id} id={`overview-${selected.id}`}
-        title={selected.id === 'weather' && weather.data?.city_name ? t('天气 · {p1}', { p1: weather.data.city_name }) : selected.title}
+        title={selected.id === 'weather' && weatherCity ? t('天气 · {p1}', { p1: weatherCity }) : selected.title}
         className={`detail-dialog overview-dialog ${selected.id}-dialog`} onClose={() => setOpen(null)}>{details[selected.id]}</Modal>}
     </AnimatePresence>
   </>;

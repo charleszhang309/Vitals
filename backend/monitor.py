@@ -439,15 +439,16 @@ def parse_lhm(tree: dict, fan_mapping: dict | None = None) -> Snapshot:
 
 
 def merge_hardware(sample, hardware):
-    sample.update(lhm_connected=hardware is not None, gpus=[], fans=[], fan_summary=[])
+    temperatures = hardware["cpu_temperatures"] if hardware is not None else {}
+    sample.update(lhm_connected=hardware is not None, cpu_temperatures=temperatures, gpus=[], fans=[], fan_summary=[])
     if hardware is None:
-        return {}
+        return temperatures
     sample["cpu"].update({key: value for key, value in hardware["cpu"].items() if value is not None})
     sample["memory"].update(hardware["memory"])
     if hardware["virtual_memory"]:
         sample["memory"]["virtual"] = {**hardware["virtual_memory"], "source": "lhm"}
     sample.update(gpus=hardware["gpus"], fans=hardware["fans"], fan_summary=hardware["fan_summary"])
-    return hardware["cpu_temperatures"]
+    return temperatures
 
 
 class Rules:

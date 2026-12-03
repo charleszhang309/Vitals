@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { ArrowDown, ArrowUp, ImagePlus, LayoutGrid, Plus, Sparkles, Trash2, X } from 'lucide-react';
 import { Button, IconButton, Modal, Segmented } from './ui.jsx';
 import { httpUrl, request } from './api.js';
@@ -50,6 +50,9 @@ const isWebUrl = (value) => {
   try { return ['http:', 'https:'].includes(new URL(value).protocol); } catch { return false; }
 };
 const plainAction = () => ({ id: 'mute', params: { direction: 'output' } });
+const sceneEnterAllowed = (item) => item.on_enter_allowed !== false && item.scene_enter !== false;
+const clientActions = new Set(['clipboard', 'focus', 'open_url', 'screenshot']);
+const screenshotPresets = new Set(['region_screenshot', 'screenshot_area', 'snipping_tool']);
 export const freshTile = () => ({ kind: 'action', title: '', icon: '', color: 'slate', span: 1, steps: [{ action: plainAction(), delay_ms: 0 }] });
 
 function name(label) {
@@ -162,18 +165,22 @@ function defaults(fields = []) {
   return Object.fromEntries(fields.filter((field) => field.default != null).map((field) => [field.id, field.default]));
 }
 
-function ActionFields({ action, catalog, audio, set, platform, target, onApp }) {
-  const builtins = catalog?.actions ?? [];
+function ActionFields({ action, catalog, audio, set, platform, target, onApp, sceneEnter }) {
+  const builtins = (catalog?.actions ?? []).filter((item) => !sceneEnter || (sceneEnterAllowed(item) && !clientActions.has(item.id)));
   const targetId = target ? encodeURIComponent(target.device_id) : '';
   const displays = useTargetList(`/api/display/brightness?target=${targetId}`, Boolean(target) && action.id === 'brightness');
   const sessions = useTargetList(`/api/audio/apps?target=${targetId}`, Boolean(target) && ['app_volume', 'app_mute'].includes(action.id));
   const unsupported = (id) => actionCapabilities[id] && target && !supports(target, actionCapabilities[id]);
   const option = (item) => <option key={item.id} value={item.id} disabled={unsupported(item.id) && item.id !== action.id}>
     {unsupported(item.id) ? t('{p1}（此设备不支持）', { p1: name(actionNames[item.id] ?? item.name) }) : name(actionNames[item.id] ?? item.name)}</option>;
-  const plugins = (catalog?.plugins ?? []).filter((plugin) => plugin.enabled);
+  const plugins = (catalog?.plugins ?? []).filter((plugin) => plugin.enabled).map((plugin) => sceneEnter
+    ? { ...plugin, actions: plugin.actions.filter(sceneEnterAllowed) } : plugin);
   const plugin = plugins.find((item) => item.id === action.params.plugin_id);
   const spec = action.id === 'plugin' ? plugin?.actions.find((item) => item.id === action.params.action_id)
     : builtins.find((item) => item.id === action.id);
+  const fields = sceneEnter ? spec?.parameters?.map((field) => field.id === 'preset' && field.options
+    ? { ...field, options: field.options.filter((item) => sceneEnterAllowed(item) && !screenshotPresets.has(item.value)) } : field)
+    : spec?.parameters;
   const selected = action.id === 'plugin' ? `plugin:${action.params.plugin_id}:${action.params.action_id}` : action.id;
   return <>
     <label className="deck-field"><span>{t('动作')}</span><select value={selected} onChange={(event) => {
@@ -198,11 +205,44 @@ function ActionFields({ action, catalog, audio, set, platform, target, onApp }) 
         {item.actions.map((definition) => <option key={definition.id} value={`plugin:${item.id}:${definition.id}`}>{name(definition.name)}</option>)}
       </optgroup>)}
     </select></label>
-    <Params fields={spec?.parameters} value={action.id === 'plugin' ? action.params.args ?? {} : action.params}
+    <Params fields={fields} value={action.id === 'plugin' ? action.params.args ?? {} : action.params}
       set={(params) => set({ ...action, params: action.id === 'plugin' ? { ...action.params, args: params } : params })}
-      catalog={catalog} audio={audio} platform={platform} target={target} onApp={onApp}
+      catalog={sceneEnter ? { ...catalog, launchers: catalog?.launchers?.filter((item) => sceneEnterAllowed(item) && item.kind !== 'url') } : catalog}
+      audio={audio} platform={platform} target={target} onApp={onApp}
       lists={{ displays: displays?.displays, sessions: sessions?.sessions }} />
+    {sceneEnter && spec?.restorable === false && <small className="muted">{t('不会恢复')}</small>}
     {unsupported(action.id) && <small className="deck-field-error">{t('当前目标主机不支持此动作')}</small>}
+  </>;
+}
+
+function StepEditor({ steps, set, catalog, audio, platform, target, onApp, sceneEnter = false, children }) {
+  const replace = (index, next) => set(steps.map((step, i) => i === index ? next : step));
+  function shift(index, offset) {
+    const next = [...steps];
+    [next[index], next[index + offset]] = [next[index + offset], next[index]];
+    set(next);
+  }
+  return <>
+    {steps.map((step, index) => <fieldset key={index} className="deck-step">
+      <legend>{t('步骤 {p1}', { p1: index + 1 })}</legend>
+      {(sceneEnter || steps.length > 1) && <div className="deck-step-tools">
+        <IconButton label={t('上移')} disabled={!index} onClick={() => shift(index, -1)}><ArrowUp size={15} /></IconButton>
+        <IconButton label={t('下移')} disabled={index === steps.length - 1} onClick={() => shift(index, 1)}><ArrowDown size={15} /></IconButton>
+        <IconButton label={t('删除步骤')} onClick={() => set(steps.filter((_, i) => i !== index))}><Trash2 size={15} /></IconButton>
+      </div>}
+      <ActionFields action={step.action} catalog={catalog} audio={audio} platform={platform} target={target} sceneEnter={sceneEnter}
+        set={(action) => replace(index, { ...step, action })} onApp={onApp?.(index) ?? ((app) =>
+          replace(index, { ...step, action: { id: 'app', params: { app_id: app.id } } }))} />
+      {(sceneEnter || steps.length > 1 || step.delay_ms > 0) && <label className="deck-field"><span>{t('步骤前延迟（毫秒）')}</span>
+        <input type="number" min="0" max="3000" step="1" value={step.delay_ms}
+          onChange={(event) => replace(index, { ...step, delay_ms: Math.max(0, Math.min(3000, Number.parseInt(event.target.value, 10) || 0)) })} />
+      </label>}
+    </fieldset>)}
+    <div className="deck-editor-actions">
+      {(sceneEnter || steps.length > 0) && <Button disabled={steps.length >= 8}
+        onClick={() => set([...steps, { action: plainAction(), delay_ms: 0 }])}><Plus size={15} />{t('添加步骤')}</Button>}
+      {children}
+    </div>
   </>;
 }
 
@@ -264,7 +304,6 @@ export function TileEditor({ tile, set, onClose, onRemove, scenes, scene, ensure
   const iconFileRef = useRef(null);
   const upload = useRef(null);
   const cover = CUSTOM_ICON_RE.test(tile.icon);
-  const setStep = (index, next) => set({ ...tile, steps: tile.steps.map((item, i) => i === index ? next : item) });
 
   useEffect(() => () => upload.current?.abort(), []);
 
@@ -301,11 +340,6 @@ export function TileEditor({ tile, set, onClose, onRemove, scenes, scene, ensure
     const executable = kind === 'action' || kind === 'toggle';
     set({ ...tile, kind, steps: executable ? tile.steps.length ? tile.steps : freshTile().steps : [],
       live: kind === 'live' ? 'cpu' : null, live_source: null, page: kind === 'folder' ? target.id : null, feedback: null });
-  }
-  function shift(index, offset) {
-    const steps = [...tile.steps];
-    [steps[index], steps[index + offset]] = [steps[index + offset], steps[index]];
-    set({ ...tile, steps });
   }
   return <aside className="deck-editor surface" aria-label={t('配置按键')} onKeyDown={(event) => {
     if (event.key === 'Escape' && !event.nativeEvent.isComposing) { event.stopPropagation(); onClose(); }
@@ -359,32 +393,18 @@ export function TileEditor({ tile, set, onClose, onRemove, scenes, scene, ensure
     </select></label>}
     {['live', 'toggle'].includes(tile.kind) && <FeedbackFields tile={tile} catalog={catalog} set={set} audio={audio}
       target={target} canExpand={canExpand} />}
-    {tile.steps.map((step, index) => <fieldset key={index} className="deck-step">
-      <legend>{t('步骤 {p1}', { p1: index + 1 })}</legend>
-      {tile.steps.length > 1 && <div className="deck-step-tools">
-        <IconButton label={t('上移')} disabled={!index} onClick={() => shift(index, -1)}><ArrowUp size={15} /></IconButton>
-        <IconButton label={t('下移')} disabled={index === tile.steps.length - 1} onClick={() => shift(index, 1)}><ArrowDown size={15} /></IconButton>
-        <IconButton label={t('删除步骤')} onClick={() => set({ ...tile, steps: tile.steps.filter((_, i) => i !== index) })}><Trash2 size={15} /></IconButton>
-      </div>}
-      <ActionFields action={step.action} catalog={catalog} audio={audio} platform={platform} target={target}
-        set={(action) => setStep(index, { ...step, action })} onApp={Object.assign((app) => set({
+    <StepEditor steps={tile.steps} set={(steps) => set({ ...tile, steps })} catalog={catalog} audio={audio} platform={platform} target={target}
+      onApp={(index) => Object.assign((app) => set({
           ...tile, title: tile.title || app.name, icon: CUSTOM_ICON_RE.test(tile.icon ?? '') ? tile.icon : `app:${app.id}`,
           steps: tile.steps.map((item, i) => i === index ? { ...item, action: { id: 'app', params: { app_id: app.id } } } : item),
-        }), { label: tile.title || null })} />
-      {(tile.steps.length > 1 || step.delay_ms > 0) && <label className="deck-field"><span>{t('步骤前延迟（毫秒）')}</span>
-        <input type="number" min="0" max="3000" step="1" value={step.delay_ms}
-          onChange={(event) => setStep(index, { ...step, delay_ms: Math.max(0, Math.min(3000, Number.parseInt(event.target.value, 10) || 0)) })} />
-      </label>}
-    </fieldset>)}
-    <div className="deck-editor-actions">
-      {tile.steps.length > 0 && <Button disabled={tile.steps.length >= 8}
-        onClick={() => set({ ...tile, steps: [...tile.steps, { action: plainAction(), delay_ms: 0 }] })}><Plus size={15} />{t('添加步骤')}</Button>}
+        }), { label: tile.title || null })}>
       <Button onClick={onRemove}><Trash2 size={15} />{t('删除按键')}</Button>
-    </div>
+    </StepEditor>
   </aside>;
 }
 
-export function SceneEditor({ scene, set, add, remove, hasFolder, canAdd, canRemove, layout, target, foreground }) {
+export function SceneEditor({ scene, set, add, remove, hasFolder, canAdd, canRemove, layout, target, foreground, catalog, audio }) {
+  const restoreHelp = useId();
   const [picker, setPicker] = useState(null);
   const [conflict, setConflict] = useState('');
   const [pickedNames, setPickedNames] = useState({});
@@ -427,6 +447,19 @@ export function SceneEditor({ scene, set, add, remove, hasFolder, canAdd, canRem
           onClick={() => set({ ...scene, auto_apps: apps.filter((app) => app !== id) })}>{name} ×</button>;
       })}<Button disabled={apps.length >= 16} onClick={() => { setConflict(''); setPicker('apps'); }}>{t('添加应用')}</Button></div>
     </section>
+    <details className="deck-auto-settings deck-enter-settings">
+      <summary>{t('进入场景时')}</summary>
+      <div className="deck-enter-fields">
+        <StepEditor sceneEnter steps={scene.on_enter ?? []} set={(on_enter) => set({ ...scene, on_enter })}
+          catalog={catalog} audio={audio} target={target} platform={target.platform ?? target.os} />
+        <label className="settings-row">
+          <span>{t('离开场景时恢复')}</span>
+          <input className="toggle-switch" type="checkbox" role="switch" aria-describedby={restoreHelp} checked={Boolean(scene.restore_on_leave)}
+            onChange={(event) => set({ ...scene, restore_on_leave: event.target.checked })} />
+        </label>
+        <small className="muted" id={restoreHelp}>{t('只恢复此场景改动过的设置；你在场景中手动改过的不会被覆盖。')}</small>
+      </div>
+    </details>
     {picker === 'apps' && <AppPickerList identities target={target.device_id} targetName={target.name}
       inventory={discovery ? inventory : { ...inventory, loading: false, apps: [] }}
       foreground={foreground} conflict={conflict} onPick={pick} onClose={() => setPicker(null)} />}

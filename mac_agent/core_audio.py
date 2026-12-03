@@ -5,8 +5,11 @@ from itertools import chain
 import logging
 from threading import Lock
 
+from .scene_clock import SceneCommandRejected
+
 logger = logging.getLogger(__name__)
 VOLUME_SELECTORS = ("volm", "vmvc")
+PARTIAL_AUDIO_WRITE = "partial_audio_write"
 
 
 def fourcc(value):
@@ -146,6 +149,7 @@ class CoreAudio:
                 return reading({el: self.read(device, selector, scope, kind(), el) for el in values})
 
             observed = reading(values)
+            partial = False
             if expected is not None:
                 if observed != expected["value"]:
                     return None
@@ -153,20 +157,24 @@ class CoreAudio:
                     raise ValueError("Scene audio channels changed")
                 if self.read(1, default, "glob", C.c_uint32()) != device or read_value() != expected["value"]:
                     return None
-                if check_fresh is not None:
-                    check_fresh()
                 for index, element in enumerate(values):
                     level = value[str(element)] if isinstance(value, dict) else value
                     native_value = kind(level if muted else level / 100)
                     try:
+                        if check_fresh is not None:
+                            check_fresh()
                         self.write(device, selector, native_value, scope=scope, element=element)
-                    except AudioPropertyError:
+                    except (AudioPropertyError, SceneCommandRejected):
                         if index == 0:
                             raise
                         logger.warning("Scene audio applied to only some channels on %s", identity)
+                        partial = True
                         break
                 observed = read_value()
-            return {"identity": identity, "value": observed}
+            result = {"identity": identity, "value": observed}
+            if partial:
+                result["partial"] = True
+            return result
 
 
 class OutputListener:
@@ -228,3 +236,4 @@ class OutputListener:
             values = [self.audio.read(device, selector, "outp", kind(), el) for el in elements]
             result[field] = round(100 * sum(values) / len(values)) if field == "percent" else all(values)
         return result
+

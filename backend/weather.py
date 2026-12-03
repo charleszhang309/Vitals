@@ -4,6 +4,7 @@ import asyncio
 from bisect import bisect_right
 from datetime import datetime
 import logging
+from math import cos, hypot, radians
 from time import monotonic
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -17,8 +18,64 @@ from .monitor import utc_now
 logger = logging.getLogger(__name__)
 FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
 AIR_URL = "https://air-quality-api.open-meteo.com/v1/air-quality"
+GEOCODING_URL = "https://geocoding-api.open-meteo.com/v1/search"
+GEOCODING_GET_URL = "https://geocoding-api.open-meteo.com/v1/get"
 FRESH_SECONDS = 20 * 60
 RETRY_SECONDS = 60
+
+
+async def search_locations(client, query, language, count):
+    response = await asyncio.wait_for(client.get(
+        GEOCODING_URL, params={"name": query, "count": count, "language": language, "format": "json"}, timeout=5,
+    ), timeout=6)
+    response.raise_for_status()
+    document = response.json()
+    rows = document.get("results", []) if isinstance(document, dict) and not document.get("error") else None
+    if not isinstance(rows, list):
+        raise ValueError("invalid location data")
+    return [row for row in rows[:count] if isinstance(row, dict)]
+
+
+async def location_by_id(client, location_id, language):
+    response = await asyncio.wait_for(client.get(
+        GEOCODING_GET_URL, params={"id": location_id, "language": language}, timeout=5,
+    ), timeout=6)
+    response.raise_for_status()
+    document = response.json()
+    if not isinstance(document, dict) or document.get("error"):
+        raise ValueError("invalid location data")
+    return document
+
+
+def nearest_location(rows, latitude, longitude):
+    """The nearest row within ~25 km, so places sharing a name stay apart."""
+    scale = cos(radians(latitude))
+    matches = []
+    for row in rows:
+        lat, lon = row.get("latitude"), row.get("longitude")
+        if type(lat) in (int, float) and -90 <= lat <= 90 and type(lon) in (int, float) and -180 <= lon <= 180:
+            distance = hypot(lat - latitude, ((lon - longitude + 180) % 360 - 180) * scale)
+            if distance <= 0.25:
+                matches.append((distance, id(row), row))
+    return min(matches)[2] if matches else None
+
+
+def english_location(rows, latitude, longitude):
+    # Only nearby matches qualify when several places share a name. Longitude
+    # degrees get closer together toward the poles.
+    scale = cos(radians(latitude))
+    matches = []
+    for row in rows:
+        name, lat, lon = row.get("name"), row.get("latitude"), row.get("longitude")
+        if not (isinstance(name, str) and 0 < len(name.strip()) <= 100 and
+                type(lat) in (int, float) and -90 <= lat <= 90 and
+                type(lon) in (int, float) and -180 <= lon <= 180):
+            continue
+        longitude_gap = (lon - longitude + 180) % 360 - 180
+        distance = hypot(lat - latitude, longitude_gap * scale)
+        if distance <= 0.25:
+            matches.append((distance, name.strip()))
+    return min(matches)[1] if matches else None
 
 
 class Feed:
@@ -90,8 +147,27 @@ class Weather:
         self.config = config
         self.forecast = Feed()
         self.air = Feed()
+        self.city_name_en = config.city_name_en
+        self.english_lookup: asyncio.Task | None = None
+
+    async def resolve_english_name(self, client):
+        try:
+            # Open-Meteo only matches a name in its own language: search the stored
+            # (usually Chinese) name, then read the matched place's English name by id.
+            rows = await search_locations(client, self.config.city_name, "zh", 20)
+            match = nearest_location(rows, self.config.latitude, self.config.longitude)
+            if match is not None and isinstance(match.get("id"), int):
+                place = await location_by_id(client, match["id"], "en")
+                self.city_name_en = english_location([place], self.config.latitude, self.config.longitude)
+            else:
+                rows = await search_locations(client, self.config.city_name, "en", 20)
+                self.city_name_en = english_location(rows, self.config.latitude, self.config.longitude)
+        except (httpx.HTTPError, asyncio.TimeoutError, ValueError, RuntimeError):
+            logger.info("天气城市英文名暂不可用")
 
     async def summary(self, client: httpx.AsyncClient):
+        if self.city_name_en is None and self.english_lookup is None:
+            self.english_lookup = asyncio.create_task(self.resolve_english_name(client))
         params = {"latitude": self.config.latitude, "longitude": self.config.longitude, "timeformat": "unixtime", "timezone": "auto"}
 
         async def forecast():
@@ -111,7 +187,8 @@ class Weather:
             return {"time": data["time"], "us_aqi": data["us_aqi"]}
 
         weather, quality = await asyncio.gather(self.forecast.read(forecast), self.air.read(air))
-        return {"city_name": self.config.city_name, **weather, "air_quality": quality}
+        return {"city_name": self.config.city_name, "city_name_en": self.city_name_en or self.config.city_name,
+                **weather, "air_quality": quality}
 
 
 def weather_router(weather: Weather) -> APIRouter:

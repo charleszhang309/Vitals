@@ -12,15 +12,18 @@ function Field({ label, ...props }) {
 export function setupWeatherPatch(data, timezoneOnly = false) {
   const health = { timezone: data.get('timezone').trim() };
   if (timezoneOnly) return { health };
+  const cityNameEn = data.get('city_name_en')?.trim();
   return {
     health,
-    weather: { city_name: data.get('city_name').trim(), latitude: Number(data.get('latitude')), longitude: Number(data.get('longitude')) },
+    weather: { city_name: (data.get('city_name_zh') || data.get('city_name')).trim(),
+      ...(cityNameEn ? { city_name_en: cityNameEn } : {}), latitude: Number(data.get('latitude')), longitude: Number(data.get('longitude')) },
   };
 }
 
 export default function SetupWeatherFields({ weather, timezone, systemTimezone }) {
   const { locale } = useI18n();
-  const [fields, setFields] = useState(() => ({ ...weather, timezone }));
+  const [fields, setFields] = useState(() => ({ ...weather, timezone, city_name_zh: weather.city_name,
+    city_name: (locale === 'en-US' && weather.city_name_en) || weather.city_name }));
   const [matches, setMatches] = useState(null);
   const [searching, setSearching] = useState(false);
   const [searchError, setSearchError] = useState('');
@@ -48,7 +51,8 @@ export default function SetupWeatherFields({ weather, timezone, systemTimezone }
   useEffect(() => () => lookup.current?.abort(), []);
 
   function edit(key, value) {
-    setFields((current) => ({ ...current, [key]: value }));
+    setFields((current) => ({ ...current, [key]: value,
+      ...(key === 'city_name' ? { city_name_zh: '', city_name_en: '' } : {}) }));
     if (key === 'city_name') {
       lookup.current?.abort();
       setMatches(null);
@@ -58,6 +62,8 @@ export default function SetupWeatherFields({ weather, timezone, systemTimezone }
   }
 
   return <>
+    <input type="hidden" name="city_name_en" value={fields.city_name_en ?? ''} />
+    <input type="hidden" name="city_name_zh" value={fields.city_name_zh ?? ''} />
     <div className="host-city-search">
       <Field label={t('城市名')} name="city_name" value={fields.city_name} maxLength={100}
         onChange={(event) => edit('city_name', event.target.value)} onKeyDown={(event) => {
@@ -73,11 +79,11 @@ export default function SetupWeatherFields({ weather, timezone, systemTimezone }
     {searchError && <p className="feedback error" role="alert">{searchError}</p>}
     {matches?.length === 0 && <p className="feedback" role="status">{t('未找到匹配城市，可以换个名称或手动填写。')}</p>}
     {!!matches?.length && <ul className="host-city-matches" aria-label={t('城市匹配结果')}>
-      {matches.map(({ name, admin1, country, timezone: cityTimezone, latitude, longitude }) => <li key={
+      {matches.map(({ name, name_en, name_zh, admin1, country, timezone: cityTimezone, latitude, longitude }) => <li key={
         JSON.stringify([name, admin1, country, latitude, longitude])
       }>
         <Button onClick={() => {
-          setFields({ city_name: name, latitude, longitude, timezone: cityTimezone });
+          setFields({ city_name: name, city_name_zh: name_zh, city_name_en: name_en, latitude, longitude, timezone: cityTimezone });
           setMatches(null);
         }}>
           {[name, admin1, country, cityTimezone].filter(Boolean).join(' · ')}
