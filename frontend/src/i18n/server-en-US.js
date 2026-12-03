@@ -43,6 +43,10 @@ export default {
   "硬件监控尚未启动": "Hardware monitoring hasn’t started.",
   "无法保存采样模式，请检查服务端配置文件后重试": "Couldn’t save the sampling mode. Check the server configuration file and try again.",
   "暂时无法从 GitHub 查找更新，请稍后重试": "Couldn’t check for updates on GitHub. Try again later.",
+  "无法读取已保存的 AI 指令。": "Couldn’t read the saved AI instructions.",
+  "AI 指令必须是有效的 UTF-8 文本，不能为空，且不能超过 32 KiB。": "AI instructions must be valid UTF-8 text, be nonempty, and be at most 32 KiB.",
+  "无法保存 AI 指令，请检查数据目录后重试。": "Couldn’t save AI instructions. Check the data directory and try again.",
+  "无法恢复内置 AI 指令，请检查数据目录后重试。": "Couldn’t restore the built-in AI instructions. Check the data directory and try again.",
 
   // Calendar
   "结束时间须晚于开始时间，非全天日程须带时区": "End time must follow start time. Timed events need a time zone.",

@@ -5,13 +5,14 @@ import App from '../src/App.jsx';
 import { I18nProvider } from '../src/i18n/index.jsx';
 import { t } from '../src/i18n/messages.js';
 
-const release = vi.hoisted(() => ({ enabled: false, hasUpdate: false }));
+const release = vi.hoisted(() => ({ enabled: false, hasUpdate: false, channel: 'beta', selected: 'beta' }));
 vi.mock('../src/appearance.jsx', () => ({
   AppearanceFrame: ({ children }) => children,
   AppearanceDialog: () => null,
   useAppearance: () => ({
     preferences: { defaultDevice: 'hub', widgets: {}, cardOrder: [], cardWidths: {}, autoUpdateCheck: release.enabled },
-    updates: { result: { has_update: release.hasUpdate } },
+    updateChannel: release.selected,
+    updates: { result: { channel: release.channel, has_update: release.hasUpdate } },
   }),
 }));
 vi.mock('../src/Clock.jsx', () => ({ HeaderClock: () => null, FocusNotice: () => null, ClockDialog: () => null }));
@@ -31,6 +32,7 @@ afterEach(() => {
   vi.restoreAllMocks();
   release.enabled = false;
   release.hasUpdate = false;
+  release.selected = release.channel = 'beta';
 });
 
 it('marks the settings button only when automatic release checks report an update', () => {
@@ -43,6 +45,12 @@ it('marks the settings button only when automatic release checks report an updat
   rerender(<I18nProvider><App /></I18nProvider>);
   expect(screen.getByRole('button', { name: settings }).querySelector('.header-update-dot')).toBeNull();
   release.hasUpdate = true;
+  rerender(<I18nProvider><App /></I18nProvider>);
+  expect(screen.getByRole('button', { name: withUpdate }).querySelector('.header-update-dot')).toBeTruthy();
+  release.selected = 'stable';
+  rerender(<I18nProvider><App /></I18nProvider>);
+  expect(screen.getByRole('button', { name: settings }).querySelector('.header-update-dot')).toBeNull();
+  release.channel = 'stable';
   rerender(<I18nProvider><App /></I18nProvider>);
   expect(screen.getByRole('button', { name: withUpdate }).querySelector('.header-update-dot')).toBeTruthy();
   release.enabled = false;

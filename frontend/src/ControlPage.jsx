@@ -68,6 +68,12 @@ const emptyPlayback = {
   get mac_media_unavailable() { return t('macOS 媒体会话暂不可用'); },
 };
 
+function MediaUnavailable({ retry }) {
+  return <p className="section-empty" role="status">{t('媒体信息暂时不可用')}{' '}
+    <button type="button" className="text-link" onClick={retry}>{t('重试')}</button>
+  </p>;
+}
+
 function PlayerCard({ media, onOpen, onAction }) {
   const { track } = media;
   const [pending, setPending] = useState(false);
@@ -96,7 +102,8 @@ function PlayerCard({ media, onOpen, onAction }) {
           <h3>{track.title || t('未命名媒体')}</h3>
           {track.artist && <p>{track.artist}</p>}
           <span className="muted media-playback-status">{[track.player, playbackLabels[track.status]].filter(Boolean).join(' · ')}</span>
-        </> : <p className="section-empty">{media.offlineLabel ?? emptyPlayback[media.reason] ?? t('当前未在播放媒体')}</p>}
+        </> : media.unavailable || media.stale ? <MediaUnavailable retry={media.reload} />
+          : <p className="section-empty">{media.offlineLabel ?? emptyPlayback[media.reason] ?? t('当前未在播放媒体')}</p>}
       </div>
     </div>
     {track?.duration_seconds > 0 && <PlaybackProgress track={track} received={media.received} compact />}
@@ -358,7 +365,8 @@ export function NowPlaying({ media, sound, lyricsPreferred, onLyrics, onClose, o
         <div className="now-identity">
           <MediaCover track={track} />
           <div className="now-track">
-            <h3>{track ? track.title || t('未命名媒体') : emptyPlayback[media.reason] ?? t('当前未在播放媒体')}</h3>
+            {!track && (media.unavailable || media.stale) ? <MediaUnavailable retry={media.reload} />
+              : <h3>{track ? track.title || t('未命名媒体') : emptyPlayback[media.reason] ?? t('当前未在播放媒体')}</h3>}
             {track?.artist && <p>{track.artist}</p>}
             {track?.album && <p className="muted">{track.album}</p>}
           </div>

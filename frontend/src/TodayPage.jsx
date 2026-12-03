@@ -199,7 +199,17 @@ function SleepStageTrack({ sleep }) {
     <span key={key} className={`stage-${key}`} style={{ width: `${sleep.stages[key] / scale * 100}%` }} />)}</div>;
 }
 
-function HealthPreviewDetails({ sleep, weekly }) {
+function sleepStatus(summary) {
+  if (summary?.sleep_status === 'not_recorded') return t('未记录');
+  if (summary?.sleep_status !== 'pending_sync') return null;
+  if (summary.no_data_today) return t('今天还没有收到健康数据');
+  const sync = Date.parse(summary.last_health_sync);
+  if (!Number.isFinite(sync)) return t('尚未同步');
+  const clock = localizedDate({ hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: summary.timezone });
+  return t('尚未同步 · 最近同步 {p1}', { p1: clock.format(sync) });
+}
+
+function HealthPreviewDetails({ sleep, status, weekly }) {
   const sleepStages = stages.filter(([key]) => sleep?.stages?.[key] > 0);
   const trends = weeklyMeasures.flatMap(([key, label, unit, format, short]) => {
     const metric = weekly?.data?.metrics?.[key];
@@ -219,7 +229,7 @@ function HealthPreviewDetails({ sleep, weekly }) {
         <ul className="health-preview-stages">{sleepStages.map(([key, label]) => <li key={key}>
           <i className={`stage-${key}`} aria-hidden="true" />{t(label)}<strong className="numeric">{t('{p1}分', { p1: number(sleep.stages[key], 0) })}</strong>
         </li>)}</ul>
-      </> : <p className="widget-muted">{t('暂无分期数据')}</p>}
+      </> : <p className="widget-muted">{status ?? t('暂无分期数据')}</p>}
     </div>
     <div>
       <p className="preview-caption">{t('近 7 天')}</p>
@@ -231,11 +241,13 @@ function HealthPreviewDetails({ sleep, weekly }) {
 }
 
 function HealthPreview({ resource, wide, weekly }) {
-  const { totals, heart_rate: heart, sleep } = resource.data ?? {};
+  const { totals, heart_rate: heart, sleep, sleep_status, sleep_minutes } = resource.data ?? {};
+  const status = sleepStatus(resource.data);
+  const minutes = sleep_status ? sleep_minutes : sleep?.total_minutes;
   const rings = [
     [t('活动能量'), totals?.active_energy, 500, '#FF3B30', 39],
     [t('步数'), totals?.step_count, 8000, '#34C759', 28],
-    [t('睡眠'), sleep?.total_minutes, 480, '#5856D6', 17],
+    [t('睡眠'), minutes, 480, '#5856D6', 17],
   ];
   const metrics = <div className="widget-health">
     <svg viewBox="0 0 88 88" className="health-rings" fill="none" strokeWidth="8" role="img" aria-label={rings.map(
@@ -251,12 +263,13 @@ function HealthPreview({ resource, wide, weekly }) {
       })}
     </svg>
     <dl>{[
-    [t('步数'), measure(totals?.step_count, t('步'), 0)], [t('睡眠'), sleepTime(sleep?.total_minutes)],
+    [t('步数'), measure(totals?.step_count, t('步'), 0)], [t('睡眠'), sleepTime(minutes), status],
     [t('心率'), measure(heart?.current, t('次/分'), 0)], [t('活动能量'), measure(totals?.active_energy, 'kcal', 0)],
-    ].map(([label, value]) => <div key={label}><dt>{label}</dt><dd className="numeric">{value}</dd></div>)}</dl>
+    ].map(([label, value, note]) => <div key={label}><dt>{label}</dt>
+      <dd className={note ? 'widget-muted health-sleep-status' : 'numeric'}>{note ?? value}</dd></div>)}</dl>
   </div>;
   return wide ? <div className="preview-split health-preview-split">
-    {metrics}<HealthPreviewDetails sleep={sleep} weekly={weekly} />
+    {metrics}<HealthPreviewDetails sleep={status ? null : sleep} status={status} weekly={weekly} />
   </div> : metrics;
 }
 
@@ -334,13 +347,14 @@ function Weather({ resource, dark }) {
   );
 }
 
-function HealthTile({ title, Icon, tone, value, unit, details, onOpen }) {
+function HealthTile({ title, Icon, tone, value, unit, status, details, onOpen }) {
   return <section className={`surface metric health-metric detail-tile tone-${tone}`}>
     <div className="metric-header flex items-center gap-3"><span className="metric-icon"><Icon size={22} aria-hidden="true" /></span><h3>{title}</h3></div>
-    <div className="metric-reading numeric">{value}{unit && value !== '—' && <span>{unit}</span>}</div>
-    <dl className="metric-details">
+    {status ? <p className="section-empty">{status}</p>
+      : <div className="metric-reading numeric">{value}{unit && value !== '—' && <span>{unit}</span>}</div>}
+    {details.length > 0 && <dl className="metric-details">
       {details.map(([label, item]) => <div key={label} className="flex items-center gap-2"><dt>{label}</dt><dd className="numeric">{item}</dd></div>)}
-    </dl>
+    </dl>}
     <DetailLink title={title} onClick={onOpen} />
   </section>;
 }
@@ -352,7 +366,7 @@ function VitalTile({ title, value, onOpen }) {
   </section>;
 }
 
-function SleepCard({ sleep }) {
+function SleepCard({ sleep, status }) {
   return <section className="surface panel sleep-card">
     <div className="panel-header"><h3>{t('睡眠阶段')}</h3>{sleep?.adjusted && <span className="muted panel-note">{t('时长已校正')}</span>}</div>
     {sleep ? <>
@@ -361,7 +375,7 @@ function SleepCard({ sleep }) {
       <dl className="sleep-legend">{stages.map(([key, label]) => <div key={key}>
         <dt><span className={`stage-${key}`} aria-hidden="true" />{t(label)}</dt><dd className="numeric">{sleepTime(sleep.stages[key])}</dd>
       </div>)}</dl>
-    </> : <p className="section-empty">{t('暂无睡眠数据')}</p>}
+    </> : <p className="section-empty">{status ?? t('暂无睡眠数据')}</p>}
   </section>;
 }
 
@@ -400,7 +414,9 @@ function Health({ resource, weekly, dark }) {
   const totals = data?.totals;
   const latest = data?.latest;
   const heart = data?.heart_rate;
-  const sleep = data?.sleep;
+  const status = sleepStatus(data);
+  const sleep = status ? null : data?.sleep;
+  const minutes = data?.sleep_status ? data.sleep_minutes : sleep?.total_minutes;
   return (
     <section className="today-detail-content" aria-label={t('健康概览')}>
       <p className="muted health-import-status">{data?.available ? t('最近导入 {p1}', { p1: time(data.updated_at, true) }) : error ? t('暂不可用') : data ? t('暂无健康数据') : t('正在读取健康数据…')}</p>
@@ -415,16 +431,15 @@ function Health({ resource, weekly, dark }) {
         <HealthTile title={t('步数')} Icon={Footprints} tone="green" value={number(totals?.step_count, 0)} unit={t('步')} onOpen={() => setDetail('steps')} details={[
           [t('步行与跑步'), measure(totals?.walking_running_distance, 'km', 2)],
         ]} />
-        <HealthTile title={t('睡眠')} Icon={MoonStar} tone="purple" value={sleepTime(sleep?.total_minutes)} onOpen={() => setDetail('sleep')} details={[
-          [t('深睡'), sleepTime(sleep?.stages.deep)], ['REM', sleepTime(sleep?.stages.rem)],
-        ]} />
+        <HealthTile title={t('睡眠')} Icon={MoonStar} tone="purple" value={sleepTime(minutes)} status={status} onOpen={() => setDetail('sleep')}
+          details={status ? [] : [[t('深睡'), sleepTime(sleep?.stages?.deep)], ['REM', sleepTime(sleep?.stages?.rem)]]} />
       </div>
       <WeeklyComparison resource={weekly} />
       <div className="health-detail-grid">
         <section className="surface panel heart-trend">
           <HealthTrend metric="heart" title={t('心率趋势')} dark={dark} />
         </section>
-        <div className="health-side"><SleepCard sleep={sleep} />
+        <div className="health-side"><SleepCard sleep={sleep} status={status} />
           <div className="health-extra-grid">
             <VitalTile title={t('血氧')} value={measure(latest?.blood_oxygen_saturation, '%', 1)} onOpen={() => setDetail('oxygen')} />
             <VitalTile title={t('呼吸频率')} value={measure(latest?.respiratory_rate, t('呼吸次数/分'), 1)} onOpen={() => setDetail('respiratory')} />

@@ -704,6 +704,10 @@ div.deck-key[data-empty="true"] .deck-key-empty-plus { display: none; }
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.deck-key-reading .deck-live-hint[data-tone="warm"] {
+  color: color-mix(in srgb, var(--tone) 70%, var(--deck-key-foreground));
+  white-space: normal;
+}
 
 .deck-sys-grid {
   display: grid;

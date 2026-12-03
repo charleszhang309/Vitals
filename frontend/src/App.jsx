@@ -32,8 +32,7 @@ const setupWizardKey = 'vitals.setup-wizard.seen';
 const views = [{ value: 'today', get label() { return t('今日概览'); } }, { value: 'control', get label() { return t('控制'); } },
   { value: 'scratchpad', get label() { return t('中转站'); } }];
 
-function useHostUpdate() {
-  const host = useOverviewResource('/api/system/version', 300_000, true, 30_000).data;
+function useHostUpdate(host) {
   const initial = useRef(null);
   const [available, setAvailable] = useState(false);
   useEffect(() => {
@@ -86,10 +85,12 @@ export default function App() {
   const [offlineNotice, setOfflineNotice] = useState('');
   const [agentActive, setAgentActive] = useState(false);
   const [deckDevice, setDeckDevice] = useState(null);
-  const hostUpdated = useHostUpdate();
+  const hostIdentity = useOverviewResource('/api/system/version', 300_000, true, 30_000);
+  const hostUpdated = useHostUpdate(hostIdentity.data);
   const immersiveView = deckOpen ? 'deck' : clockOpen ? 'clock' : view === 'control' && playerOpen ? 'player' : null;
-  const appearance = useAppearance(immersiveView);
-  const updateAvailable = appearance.preferences.autoUpdateCheck && appearance.updates?.result?.has_update;
+  const appearance = useAppearance(immersiveView, hostIdentity.data, Boolean(hostIdentity.data || hostIdentity.error));
+  const release = appearance.updates?.result;
+  const updateAvailable = appearance.preferences.autoUpdateCheck && release?.channel === appearance.updateChannel && release?.has_update;
   const { widgets, cardOrder, cardWidths, defaultDevice } = appearance.preferences;
   const watchAgents = deckOpen || view === 'control' || monitorOpen || settings ||
     (view === 'today' && defaultDevice !== HUB_DEVICE_ID && (widgets.host !== false || widgets.media !== false));

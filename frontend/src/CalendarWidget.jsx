@@ -1,10 +1,12 @@
 import { localizedDate, t } from './i18n/messages.js';
 import { useEffect, useState } from 'react';
-import { Plus, RefreshCw } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Plus, RefreshCw } from 'lucide-react';
 import { request, sendJson } from './api.js';
 import { Button, IconButton, Modal } from './ui.jsx';
 
 const endpoint = '/api/calendar/events';
+// The event list covers today and the next 14 days in the calendar's time zone.
+const synchronizedDays = 15;
 const timeZoneOptions = { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' };
 const weekday = localizedDate({ weekday: 'short', timeZone: 'UTC' });
 const namedDate = localizedDate({ month: 'long', day: 'numeric', weekday: 'long', timeZone: 'UTC' });
@@ -28,6 +30,12 @@ function calendarDate(value, zone) {
 
 function dayAfter(day, offset = 1) {
   return new Date(Date.parse(`${day}T00:00:00Z`) + offset * 86_400_000).toISOString().slice(0, 10);
+}
+
+function matchesWrite(listed, saved) {
+  if (!listed || !saved) return !listed && !saved;
+  return ['title', 'all_day', 'location', 'notes'].every((key) => listed[key] === saved[key]) &&
+    ['start', 'end'].every((key) => Date.parse(listed[key]) === Date.parse(saved[key]));
 }
 
 function eventsOn(events, dates, zone) {
@@ -182,27 +190,91 @@ function CalendarForm({ event, data, day, onSave, onCancel, busy, savingError })
 export function CalendarDetails({ resource, onClose }) {
   const { data, error, replace, retry } = resource;
   const sources = data?.sources ?? [];
+  const [windowStart, setWindowStart] = useState(null);
   const [selectedDay, setSelectedDay] = useState(null);
+  const [writes, setWrites] = useState(() => new Map());
   const [editing, setEditing] = useState(null);
   const [confirm, setConfirm] = useState(null);
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState('');
+  const [notice, setNotice] = useState('');
+
+  useEffect(() => {
+    if (!data?.events) return;
+    const listed = new Map(data.events.map((event) => [eventPath(event), event]));
+    setWrites((current) => {
+      const pending = new Map([...current].filter(([key, event]) => !matchesWrite(listed.get(key), event)));
+      return pending.size === current.size ? current : pending;
+    });
+  }, [data]);
+
   async function change(action) {
     setBusy(true);
     setFailure('');
+    setNotice('');
     try { await action(); }
     catch (problem) { setFailure(problem.message); }
     finally { setBusy(false); }
   }
   function open(event) {
-    setFailure(''); setConfirm(null); setEditing({ event });
+    setFailure(''); setNotice(''); setConfirm(null); setEditing({ event });
   }
   const today = localDateTime(Date.now(), data?.timezone).slice(0, 10);
-  const days = Array.from({ length: 7 }, (_, index) => dayAfter(today, index));
-  const groups = eventsOn(data?.events ?? [], days, data?.timezone);
-  const day = groups.has(selectedDay) ? selectedDay : today;
+  const firstDay = windowStart ?? today;
+  const days = Array.from({ length: 7 }, (_, index) => dayAfter(firstDay, index));
+  const listed = new Map((data?.events ?? []).map((event) => [eventPath(event), event]));
+  for (const [key, event] of writes) {
+    if (event) listed.set(key, event);
+    else listed.delete(key);
+  }
+  const events = [...listed.values()];
+  if (writes.size) events.sort((left, right) => Date.parse(left.start) - Date.parse(right.start));
+  const groups = eventsOn(events, days, data?.timezone);
+  const day = groups.has(selectedDay) ? selectedDay : firstDay;
   const items = groups.get(day);
+  const outsideSync = data?.date && (day < data.date || day >= dayAfter(data.date, synchronizedDays));
+  const navigationDisabled = busy || Boolean(editing);
+
+  function navigate(offset) {
+    setWindowStart(dayAfter(firstDay, offset));
+    setSelectedDay(dayAfter(day, offset));
+    setConfirm(null);
+    setFailure('');
+    setNotice('');
+  }
+
+  function saveEvent(payload, event) {
+    return change(async () => {
+      const saved = await sendJson(event ? 'PATCH' : 'POST', event ? eventPath(event) : endpoint, payload);
+      const date = saved.date ?? calendarDate(saved.start, data.timezone);
+      setWrites((current) => {
+        const next = new Map(current);
+        if (event && eventPath(event) !== eventPath(saved)) next.set(eventPath(event), null);
+        return next.set(eventPath(saved), saved);
+      });
+      if (!groups.has(date)) {
+        const offset = (Date.parse(date) - Date.parse(firstDay)) / 86_400_000;
+        setWindowStart(dayAfter(firstDay, Math.floor(offset / 7) * 7));
+      }
+      setSelectedDay(date);
+      setEditing(null);
+      setNotice(t('日程已保存'));
+      retry();
+    });
+  }
+
+  function deleteEvent(event) {
+    return change(async () => {
+      await request(eventPath(event), { method: 'DELETE' });
+      setWrites((current) => new Map(current).set(eventPath(event), null));
+      setConfirm(null);
+      retry();
+    });
+  }
+
   const headerActions = <>
+    <IconButton label={t('上一周')} disabled={navigationDisabled} onClick={() => navigate(-7)}><ChevronLeft size={17} /></IconButton>
+    <IconButton label={t('下一周')} disabled={navigationDisabled} onClick={() => navigate(7)}><ChevronRight size={17} /></IconButton>
     <IconButton label={t('刷新同步')} disabled={busy || Boolean(editing)}
       onClick={() => change(async () => replace(await request(`${endpoint}?refresh=1`)))}><RefreshCw size={17} /></IconButton>
     <IconButton label={t('新建日程')} disabled={busy || Boolean(editing) || !sources.some((source) => source.writable)}
@@ -210,14 +282,14 @@ export function CalendarDetails({ resource, onClose }) {
   </>;
   return <Modal id="overview-calendar" title={t('日历')} className="detail-dialog overview-dialog calendar-dialog" onClose={onClose} headerActions={headerActions}>
     <div className="widget-detail-stack">
-      <div className="calendar-week" role="group" aria-label={t('未来 7 天')}>
+      <div className="calendar-week" role="group" aria-label={t('显示的 7 天')}>
         {days.map((date) => {
           const instant = new Date(date);
           const count = groups.get(date).length;
           return <Button className="calendar-day" key={date} disabled={busy || Boolean(editing)}
             aria-pressed={date === day} aria-current={date === today ? 'date' : undefined}
             aria-label={`${namedDate.format(instant)} · ${count ? t('{p1} 项日程', { p1: count }) : t('暂无日程')}`}
-            onClick={() => { setSelectedDay(date); setConfirm(null); setFailure(''); }}>
+            onClick={() => { setSelectedDay(date); setConfirm(null); setFailure(''); setNotice(''); }}>
             <span>{weekday.format(instant)}</span><strong className="numeric">{instant.getUTCDate()}</strong>
             <i className={count ? 'has-events' : ''} aria-hidden="true" />
           </Button>;
@@ -225,28 +297,24 @@ export function CalendarDetails({ resource, onClose }) {
       </div>
       {sources.length > 0 && <ul className="calendar-sources" aria-label={t('日历来源')}>{sources.map((source) => <li key={source.id}><Dot color={source.color} />{source.name}{!source.writable && t(' · 只读')}{source.status === 'stale' && t(' · 缓存')}{source.status === 'unavailable' && t(' · 暂不可用')}</li>)}</ul>}
       {editing?.event === null && <CalendarForm data={data} day={day} busy={busy} savingError={failure} onCancel={() => setEditing(null)}
-        onSave={(payload) => change(async () => {
-          await sendJson('POST', endpoint, payload);
-          setSelectedDay(calendarDate(payload.start, data.timezone));
-          setEditing(null);
-          retry();
-        })} />}
+        onSave={(payload) => saveEvent(payload)} />}
       {!editing && (failure || error) && <p className="feedback error" role="alert">{failure || error}</p>}
+      {notice && <p className="feedback" role="status">{notice}</p>}
       <section className="widget-detail-stack calendar-group" aria-labelledby="calendar-day-heading">
         <h3 id="calendar-day-heading">{relativeDay(day, today)}</h3>
         {!items.length && <p className="section-empty">{!data ? (error ? t('日历暂不可用') : t('正在读取日程…'))
-          : sources.length ? t('当天暂无日程') : t('请在服务端配置日历来源。')}</p>}
+          : !sources.length ? t('请在服务端配置日历来源。') : outsideSync ? t('这一天不在日历同步范围内。') : t('当天暂无日程')}</p>}
         {items.map((event) => {
           const key = `${event.source_id}:${event.id}`;
           const active = editing?.event && eventPath(editing.event) === eventPath(event);
           return <article className="widget-list-row calendar-event" key={key}>
             {active ? <CalendarForm key={key} event={editing.event} data={data} busy={busy} savingError={failure} onCancel={() => setEditing(null)}
-              onSave={(payload) => change(async () => { await sendJson('PATCH', eventPath(event), payload); setEditing(null); retry(); })} /> : <>
+              onSave={(payload) => saveEvent(payload, event)} /> : <>
               <div className="calendar-event-title"><Dot color={event.color} /><strong>{event.title}</strong></div>
               <p className="muted numeric">{eventTime(event, data.timezone)} · {event.source_name}{event.location && ` · ${event.location}`}</p>
               {event.notes && <p className="calendar-notes">{event.notes}</p>}
               {event.writable && <div className="widget-actions">{confirm === key ? <>
-                <Button disabled={busy} onClick={() => change(async () => { await request(eventPath(event), { method: 'DELETE' }); setConfirm(null); retry(); })}>{t('确认删除')}</Button>
+                <Button disabled={busy} onClick={() => deleteEvent(event)}>{t('确认删除')}</Button>
                 <Button disabled={busy} onClick={() => setConfirm(null)}>{t('取消')}</Button>
               </> : <><Button disabled={busy || Boolean(editing)} aria-label={t('编辑日程 {p1}', { p1: event.title })} onClick={() => open(event)}>{t('编辑')}</Button>
                 <Button disabled={busy || Boolean(editing)} aria-label={t('删除日程 {p1}', { p1: event.title })} onClick={() => setConfirm(key)}>{t('删除')}</Button></>}</div>}

@@ -285,6 +285,8 @@ export function tileState(tile, { sample, audio, media, focus, ai, feedback, per
   const params = tile.steps[0]?.action.params;
   const action = tile.steps[0]?.action.id;
   if (tile.feedback) {
+    if (feedback?.error === 'plugin_unavailable') return { warning: t('插件不可用') };
+    if (feedback?.error === 'plugin_error') return { warning: t('插件出错') };
     const scalar = typeof feedback === 'object' && feedback !== null ? feedback.value ?? feedback.active : feedback;
     const active = typeof feedback === 'object' && feedback !== null ? feedback.active ?? scalar === true : scalar === true;
     return { value: typeof scalar === 'boolean' ? t(scalar ? '开启' : '关闭') :

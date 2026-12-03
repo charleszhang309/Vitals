@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import DeckPage from '../src/DeckPage.jsx';
 import { MacPermissions } from '../src/RemoteDevice.jsx';
@@ -43,6 +43,29 @@ function renderDeck(device) {
 }
 
 const notice = /hasn't granted keyboard control yet/;
+
+it('shows plugin errors as compact warnings on feedback and variable keys', async () => {
+  const pluginTiles = [
+    { kind: 'toggle', color: 'slate', title: 'Source state', steps: [], feedback: { plugin_id: 'obs', feedback_id: 'active' } },
+    { kind: 'live', color: 'slate', title: 'Source name', steps: [], feedback: { plugin_id: 'obs', variable_id: 'name' } },
+  ];
+  const pluginLayout = { scenes: [{ ...layout.scenes[0], tiles: [...pluginTiles, null, null, null, null] }] };
+  vi.mocked(fetch).mockImplementation(async (url) => {
+    const path = new URL(url).pathname;
+    if (path === '/api/deck') return Response.json({ revision: 1, device: 'mac', source: 'mac', layout: pluginLayout });
+    if (path === '/api/deck/catalog') return Response.json({ actions: [], launchers: [], plugins: [] });
+    if (path === '/api/deck/feedback') return Response.json({ values: { 0: { error: 'plugin_unavailable' }, 1: { error: 'plugin_error' } } });
+    return Response.json({});
+  });
+  renderDeck(mac({ post_event: true }));
+  for (const [title, warning] of [['Source state', 'Plugin unavailable'], ['Source name', 'Plugin error']]) {
+    const keycap = (await screen.findByText(title)).closest('.deck-key');
+    const label = await within(keycap).findByText(warning);
+    expect(label.classList.contains('deck-live-hint')).toBe(true);
+    expect(label.dataset.tone).toBe('warm');
+    expect(keycap.textContent).not.toMatch(/plugin_(?:error|unavailable)|\[object Object\]/);
+  }
+});
 
 describe('Deck keyboard permission status', () => {
   it('marks only keyboard-type keys and shows one notice for a blocked Mac target', async () => {

@@ -7,7 +7,7 @@ import { Button, IconButton, Modal, Segmented } from './ui.jsx';
 import { defaultCardOrder, orderedCards, overviewStrips, readCardOrder, readCardWidths, readOverviewWidgets } from './overviewCards.js';
 import { clockStyles } from './Clock.jsx';
 import { DeviceDot, HUB_DEVICE_ID } from './RemoteDevice.jsx';
-import { AboutSettings, useReleaseUpdates } from './AboutSettings.jsx';
+import { AboutSettings, useReleaseIdentity, useReleaseUpdates } from './AboutSettings.jsx';
 import SamplingModeSettings from './SamplingModeSettings.jsx';
 import { DockSetting, KeyboardControlEntry } from './DesktopChrome.jsx';
 import { useI18n } from './i18n/index.jsx';
@@ -21,7 +21,7 @@ const HostSetup = lazyWithRetry(() => import('./HostSetup.jsx'), 'HostSetup');
 
 const STORAGE_KEY = 'pcc-appearance';
 const defaults = { theme: 'light', material: 'glass', opacity: 46, strength: 60, clockStyle: 'flip', widgets: readOverviewWidgets(null),
-  cardOrder: defaultCardOrder, cardWidths: {}, defaultDevice: HUB_DEVICE_ID, autoUpdateCheck: true };
+  cardOrder: defaultCardOrder, cardWidths: {}, defaultDevice: HUB_DEVICE_ID, autoUpdateCheck: true, updateChannel: null };
 const level = (value, fallback) => Number.isFinite(value) ? Math.max(0, Math.min(100, value)) : fallback;
 const themes = [{ value: 'system', get label() { return t('跟随系统'); } }, { value: 'light', get label() { return t('浅色'); } }, { value: 'dark', get label() { return t('深色'); } }];
 const systemColorScheme = '(prefers-color-scheme: dark)';
@@ -165,7 +165,7 @@ function DesktopLaunchAtLogin() {
 function LanguageSettings() {
   const { language, setLanguage, t } = useI18n();
   const options = [{ value: 'auto', label: t('language.auto') },
-    { value: 'zh-CN', label: '简体中文' }, { value: 'en-US', label: 'English' }];
+    { value: 'zh-CN', label: t('简体中文') }, { value: 'en-US', label: 'English' }];
   return <div className="settings-row">
     <span>{t('language.title')}</span>
     <Segmented id="language-preference" label={t('language.title')} value={language} onChange={setLanguage} options={options} />
@@ -187,13 +187,14 @@ function initialPreferences() {
       defaultDevice: typeof stored?.defaultDevice === 'string' && /^[a-z0-9][a-z0-9._-]{0,63}$/i.test(stored.defaultDevice)
         ? stored.defaultDevice : defaults.defaultDevice,
       autoUpdateCheck: stored?.autoUpdateCheck !== false,
+      updateChannel: stored?.updateChannel === 'stable' || stored?.updateChannel === 'beta' ? stored.updateChannel : null,
     };
   } catch {
     return defaults;
   }
 }
 
-export function useAppearance(immersiveView) {
+export function useAppearance(immersiveView, hubIdentity, hubIdentityReady) {
   const [preferences, setPreferences] = useState(initialPreferences);
   const [systemDark, setSystemDark] = useState(() => window.matchMedia(systemColorScheme).matches);
   const [wallpaper, setWallpaper] = useState(null);
@@ -202,7 +203,10 @@ export function useAppearance(immersiveView) {
   const changing = useRef(false);
   const revision = useRef(0);
   const theme = preferences.theme === 'system' ? (systemDark ? 'dark' : 'light') : preferences.theme;
-  const updates = useReleaseUpdates(preferences.autoUpdateCheck);
+  const releaseIdentity = useReleaseIdentity(hubIdentity, hubIdentityReady);
+  const updateChannel = preferences.updateChannel ?? releaseIdentity.defaultChannel;
+  const canCheckUpdates = Boolean(preferences.updateChannel || releaseIdentity.ready);
+  const updates = useReleaseUpdates(preferences.autoUpdateCheck, canCheckUpdates ? updateChannel : null);
 
   useLayoutEffect(() => {
     if (preferences.theme !== 'system') return undefined;
@@ -305,7 +309,8 @@ export function useAppearance(immersiveView) {
     setPreferences((current) => ({ ...current, cardOrder: defaults.cardOrder, cardWidths: defaults.cardWidths }));
   }
 
-  return { preferences, theme, wallpaper, busy, appearanceError, update, changeWallpaper, updates, moveCard, resetCardLayout };
+  return { preferences, theme, wallpaper, busy, appearanceError, update, changeWallpaper, updates, updateChannel,
+    releaseIdentity, moveCard, resetCardLayout };
 }
 
 export function AppearanceFrame({ appearance, children }) {
@@ -655,7 +660,8 @@ export function AppearanceDialog({ appearance, onClose, ai, telemetry, deviceSet
             </SectionBoundary>
             : <p className="muted" role="status">{t('正在加载主机配置…')}</p>)}
           {category === 'about' && <AboutSettings updates={appearance.updates} enabled={preferences.autoUpdateCheck}
-            onToggle={(value) => update('autoUpdateCheck', value)} />}
+            releaseIdentity={appearance.releaseIdentity} channel={appearance.updateChannel}
+            onChannel={(value) => update('updateChannel', value)} onToggle={(value) => update('autoUpdateCheck', value)} />}
           {category === 'ai' && <div className="settings-switches">
               <label className="settings-row"><span>{t('启用 AI 助手')}</span>
                 <input className="toggle-switch" type="checkbox" role="switch" checked={ai.settings?.enabled ?? false}

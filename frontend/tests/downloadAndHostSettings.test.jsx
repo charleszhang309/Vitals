@@ -125,6 +125,19 @@ it('shows a Scratchpad clear error inside the confirmation and omits the size fo
 const slots = { silent: 'eco', balanced: 'standard', performance: null };
 const plans = [{ guid: 'eco', name: 'Eco', active: false }, { guid: 'standard', name: 'Standard', active: true }];
 
+it('shows a power-plan load failure and lets the user retry without leaving Settings', async () => {
+  vi.mocked(request).mockRejectedValueOnce(new Error('Power plans unavailable'))
+    .mockResolvedValueOnce({ plans, slots, overlay: { supported: false } });
+  render(<PowerModeSettings />);
+  expect(screen.getByRole('status').textContent).toBe('Loading…');
+  expect((await screen.findByRole('alert')).textContent).toBe('Couldn’t load power plans');
+  fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+  expect(screen.getByRole('status').textContent).toBe('Loading…');
+  expect((await screen.findByRole('combobox', { name: 'Silent' })).value).toBe('eco');
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(request).toHaveBeenCalledTimes(2);
+});
+
 it('saves a hidden power slot as null alongside the other assignments', async () => {
   vi.mocked(request).mockResolvedValue({ plans, slots, overlay: { supported: false } });
   vi.mocked(sendJson).mockResolvedValue({ slots: { ...slots, silent: null } });

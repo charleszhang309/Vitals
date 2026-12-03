@@ -716,7 +716,10 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
                         <span className="deck-key-name">{label}</span></div>
                     </> : <>
                       <KeyIcon tile={tile} state={state} deviceId={audioTarget} />
-                      {(tile || editing) && <span className="deck-key-name">{label}</span>}
+                      {state.warning ? <div className="deck-key-reading">
+                        <span className="deck-key-name">{label}</span>
+                        <span className="deck-live-hint" data-tone="warm">{state.warning}</span>
+                      </div> : (tile || editing) && <span className="deck-key-name">{label}</span>}
                     </>}
                   </>;
                   const hasCover = CUSTOM_ICON_RE.test(tile?.icon || '') || undefined;

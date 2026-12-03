@@ -405,7 +405,7 @@ export default function SetupWizard({ desktop, onClose, onRemember, onOpenHost }
   }
   return <Modal id="vitals-setup-wizard" title={t('Vitals 设置向导')} className="detail-dialog wizard-dialog" onClose={() => !busy && onClose()}
     headerActions={<Button title={t('language.switch')} aria-label={t('language.switch')}
-      onClick={() => setLanguage(locale === 'zh-CN' ? 'en-US' : 'zh-CN')}>中 / EN</Button>}>
+      onClick={() => setLanguage(locale === 'zh-CN' ? 'en-US' : 'zh-CN')}>{t('中 / EN')}</Button>}>
     <ol ref={progress} className="wizard-progress" aria-label={t('设置步骤')} tabIndex={-1}>
       {stepNames.map((label, index) => <li key={label} aria-current={step === index ? 'step' : undefined}>
         <span className="wizard-step-number">{index < step ? <Check size={14} aria-hidden="true" /> : index + 1}</span>{t(label)}
