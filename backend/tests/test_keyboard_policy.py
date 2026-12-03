@@ -162,7 +162,7 @@ def test_deck_limits_macro_starts_per_ip_and_target(monkeypatch):
     app = FastAPI()
     app.state.media_client = None
     store, actions = Mock(), Mock()
-    store.read.return_value = {"revision": 0, "layout": deck.Layout.model_validate(
+    store.read.return_value = {"revision": 0, "source": "hub", "layout": deck.Layout.model_validate(
         {"scenes": [{"id": "test", "title": "Test", "tiles": [{"steps": [{"action": {"id": "mute"}}] * 8}]}]})}
     actions.invoke = AsyncMock(return_value={})
     app.include_router(deck.deck_router(store, actions))
@@ -170,34 +170,33 @@ def test_deck_limits_macro_starts_per_ip_and_target(monkeypatch):
     other = TestClient(app, client=("127.0.0.2", 102))
     def run(client=first, **fields):
         return client.post("/api/deck/run", json={"revision": 0, "scene": "test", "slot": 0, **fields})
+    generation = first.get("/api/deck/scene/active").json()["generation"]
     for _ in range(56):
         assert run().is_success
     for _ in range(4):
         for step in range(8):
-            assert run(step=step).is_success
-    assert run(step=0).status_code == run(step=7).status_code == 429
+            assert run(step=step, generation=generation).is_success
+    assert run(step=0).status_code == 429
+    assert run(step=7, generation=generation).status_code == 409
     assert run(other).is_success
     assert run(target="mac").is_success
     now[0] += 1
     assert run().is_success
 
     assert run(step=0).is_success
-    for _ in range(58):
-        assert run(step=7).is_success  # Orphaned steps consume admission.
-    assert run(step=2).status_code == 429
+    assert run(step=7, generation=generation).status_code == 409
+    assert run(step=2, generation=generation).status_code == 409
     now[0] += 76
-    for _ in range(60):
-        assert run(step=7).is_success
-    assert run(step=1).status_code == 429  # Expired continuation.
+    assert run(step=1, generation=generation).status_code == 409  # Expired continuation.
 
     now[0] += 1
     for _ in range(58):
         assert run().is_success
     # Two tabs on the same device can start the same tile independently.
     for step in range(8):
-        assert run(step=step).is_success
-        assert run(step=step).is_success
-    assert run(step=1).status_code == 429
+        assert run(step=step, generation=generation).is_success
+        assert run(step=step, generation=generation).is_success
+    assert run(step=1, generation=generation).status_code == 409
 
 
 def test_host_origin_and_cors_guard(monkeypatch):

@@ -15,7 +15,7 @@ from time import monotonic
 
 import psutil
 
-from .core_audio import AudioPropertyError, CoreAudio, OutputListener
+from .core_audio import AudioPropertyError, CoreAudio, OutputListener, VOLUME_SELECTORS, audio_properties
 from .deck_url import validate_url
 from .desktop_input import dispatch_input
 from .native import apple, javascript, native
@@ -127,15 +127,10 @@ class AudioInventory:
 def input_level():
     audio = core_audio()
     device = audio.read(1, "dIn ", "glob", C.c_uint32())
-    for elements in ((0,), (1, 2)):
-        levels = []
-        for element in elements:
-            try:
-                levels.append(audio.read(device, "volm", "inpt", C.c_float(), element))
-            except AudioPropertyError:
-                continue
-        if levels:
-            return round(100 * sum(levels) / len(levels))
+    reading = next(audio_properties(audio, device, "inpt", VOLUME_SELECTORS, C.c_float), None)
+    if reading is not None:
+        levels = reading[1]
+        return round(100 * sum(levels.values()) / len(levels))
 
 
 def volume(inventory=None, settings=None) -> dict | None:

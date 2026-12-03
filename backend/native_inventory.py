@@ -172,7 +172,7 @@ class NativeInventory:
             if snapshot.deadline <= monotonic():
                 self.evict(target)
 
-    async def refresh(self, target, device):
+    async def refresh(self, target):
         if target == "hub":
             native = getattr(self.native, "list_apps", None)
             if not native:
@@ -209,7 +209,7 @@ class NativeInventory:
             return cached.apps
         task = self.refreshing.get(target)
         if task is None:
-            task = self.refreshing[target] = asyncio.create_task(self.refresh(target, device))
+            task = self.refreshing[target] = asyncio.create_task(self.refresh(target))
             def done(finished):
                 self.refreshing.pop(target, None)
                 if not finished.cancelled():
@@ -243,9 +243,12 @@ class NativeInventory:
             raise HTTPException(404, "该应用没有图标")
         return data
 
-    async def launch(self, target, app_id):
+    async def launch(self, target, app_id, *, scene=None):
         if target != "hub":
             self.remote(target, "app_launch")
+            if scene is not None:
+                # The Agent resolves the stored ID against installed apps before launch.
+                return await scene.remote(AppLaunchCommand(payload={"app_id": app_id}))
         elif not callable(getattr(self.native, "launch_app", None)):
             raise HTTPException(409, "该设备不支持启动应用")
         if app_id not in {app.id for app in (await self.apps(target)).apps}:

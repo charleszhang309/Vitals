@@ -114,7 +114,8 @@ def topmost():
     return enabled
 
 
-def _group_sessions(sessions, app=None, *, percent=None, muted=None, step=None, toggle=False, errors=()):
+def _group_sessions(sessions, app=None, *, percent=None, muted=None, step=None, toggle=False,
+                    individual=False, stream=None, expected=None, errors=()):
     groups = defaultdict(list)
     for session in sessions:
         try:
@@ -124,11 +125,15 @@ def _group_sessions(sessions, app=None, *, percent=None, muted=None, step=None, 
             key = process.name().lower()
             if (app is not None and key != app) or not re.fullmatch(r'[^/\\<>:"|?*\x00-\x1f]{1,251}\.exe', key):
                 continue
+            instance = session.InstanceIdentifier if individual or stream is not None else None
+            if stream is not None and stream != instance:
+                continue
             volume = session.SimpleAudioVolume
             label = session.DisplayName
             if not label or label.startswith("@") or "\\" in label or "/" in label:
                 label = key[:-4]
             groups[key].append((volume, {"app": key, "name": label[:256], "active": session.State == 1,
+                                        **({"stream": instance} if individual else {}),
                                         "percent": round(100 * volume.GetMasterVolume()),
                                         "muted": bool(volume.GetMute())}))
         except errors:
@@ -137,7 +142,11 @@ def _group_sessions(sessions, app=None, *, percent=None, muted=None, step=None, 
         return {"sessions": [_summary(groups[key]) for key in sorted(groups)]}
     group = groups.get(app)
     if not group:
+        if stream is not None:
+            return None
         raise HTTPException(409, "该应用当前没有播放音频")
+    if individual:
+        return [row for _, row in group]
     current = _summary(group)
     if step is not None:
         percent = min(100, max(0, current["percent"] + step))
@@ -145,9 +154,13 @@ def _group_sessions(sessions, app=None, *, percent=None, muted=None, step=None, 
         muted = not current["muted"]
     for volume, row in group:
         if percent is not None:
+            if expected is not None and round(100 * volume.GetMasterVolume()) != expected:
+                return None
             volume.SetMasterVolume(percent / 100, None)
             row["percent"] = round(100 * volume.GetMasterVolume())
         if muted is not None:
+            if expected is not None and bool(volume.GetMute()) != expected:
+                return None
             volume.SetMute(int(muted), None)
             row["muted"] = bool(volume.GetMute())
     return _summary(group)

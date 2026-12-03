@@ -5,6 +5,7 @@ import logging
 from time import monotonic
 
 from mac_agent import keyboard_policy, screenshot
+from . import deck_windows
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +67,9 @@ class HostFeatures:
             self.refresh(), asyncio.to_thread(native_state, platform), return_exceptions=True
         )
         capabilities = set(labels) if isinstance(labels, list) else set()
+        capabilities.discard("clipboard")
+        if platform == "macos" or (platform == "windows" and await asyncio.to_thread(deck_windows.interactive_clipboard_available)):
+            capabilities.add("clipboard")
         if platform == "windows":
             # Battery reports refresh more often than the other hardware probes.
             if self.inventory.has_peripherals():

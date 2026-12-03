@@ -16,6 +16,7 @@ import socket
 import sys
 from tempfile import NamedTemporaryFile
 from time import monotonic
+from typing import Literal
 from uuid import uuid4
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Response
@@ -24,7 +25,7 @@ import uvicorn
 
 from .audio_windows import COMError, ENDPOINT_ERRORS, NOT_FOUND, audio_session, device_key, run_audio
 from .media import (EMPTY_STATE, EMPTY_VOLUME, MAX_ARTWORK, ArtworkVersion, MediaAction, SessionId,
-                    VolumeChange, desktop_connection_file)
+                    SceneAudioChange, SceneMediaChange, VolumeChange, desktop_connection_file)
 
 
 PLAYER_NAMES = {
@@ -118,6 +119,18 @@ class Entry:
     artwork_retry_at: float = 0
 
 
+def track_metadata(props, app_id):
+    title, artist, album = ((getattr(props, key, "") or "").strip()[:400] for key in ("title", "artist", "album_title"))
+    # Apple Music for Windows reports "Artist — Album" in the artist field and leaves the album empty.
+    if not album and " — " in artist and any(
+        name == "Apple Music" and fragment in app_id.casefold() for fragment, name in PLAYER_NAMES.items()
+    ):
+        artist, album = (part.strip() for part in artist.split(" — ", 1))
+    names = (title, artist, album)
+    identity = sha256(json.dumps(names, ensure_ascii=False).encode()).hexdigest() if names[0] else None
+    return names, identity
+
+
 class WindowsMedia:
     def __init__(self):
         self.manager = None
@@ -140,11 +153,10 @@ class WindowsMedia:
             play = playback_snapshot(session.get_playback_info(), session.get_timeline_properties(), datetime.now(timezone.utc))
         except NATIVE_ERRORS:
             return None
-        with suppress(*NATIVE_ERRORS):
+        try:
             props = await wait_native(session.try_get_media_properties_async(), 0.65)
-            names = tuple((getattr(props, key, "") or "").strip()[:400] for key in ("title", "artist", "album_title"))
-            track_id = sha256(json.dumps(names, ensure_ascii=False).encode()).hexdigest()
-            if track_id != entry.track_id:
+            names, track_id = track_metadata(props, entry.app_id)
+            if track_id != entry.track_id or names != (entry.title, entry.artist, entry.album):
                 entry.title, entry.artist, entry.album = names
                 entry.track_id = track_id
                 entry.artwork = entry.artwork_version = None
@@ -160,8 +172,10 @@ class WindowsMedia:
                         entry.artwork = await wait_native(artwork_bytes(thumbnail), 0.75)
                         if entry.artwork:
                             entry.artwork_version = sha256(entry.artwork).hexdigest()
+        except NATIVE_ERRORS:
+            track_id = None  # A stale cached title cannot identify the current track.
         return {"session_id": entry.id, "app_id": entry.app_id, "player": player_name(entry.app_id),
-                "title": entry.title, "artist": entry.artist, "album": entry.album, "track_id": entry.track_id,
+                "title": entry.title, "artist": entry.artist, "album": entry.album, "track_id": track_id,
                 "has_artwork": entry.artwork is not None, "artwork_version": entry.artwork_version, **play}
 
     async def refresh(self):
@@ -195,9 +209,9 @@ class WindowsMedia:
             self.latest = {**EMPTY_STATE, "reason": "media_unavailable"}
         self.refresh_after = monotonic() + 0.7
 
-    async def state(self):
+    async def state(self, fresh: bool = False):
         async with self.lock:
-            if monotonic() >= self.refresh_after:
+            if fresh or monotonic() >= self.refresh_after:
                 await self.refresh()
             return self.latest
 
@@ -234,8 +248,73 @@ class WindowsMedia:
             self.refresh_after = 0
             return {"accepted": True}
 
+    async def scene_media(self, change):
+        async with self.lock:
+            await self.refresh()
+            if self.latest.get("reason") == "media_unavailable":
+                raise HTTPException(503, "Windows 媒体会话未响应")
+            entry = next((item for item in self.entries if item.id == change.session_id), None)
+            if entry is None:
+                return False
+            if not any(session["session_id"] == change.session_id for session in self.latest["sessions"]):
+                raise HTTPException(503, "Windows 媒体会话未响应")
+            if self.latest["current_session_id"] != change.session_id:
+                return False
+            session = entry.session
+            try:
+                if change.track_id:
+                    props = await wait_native(session.try_get_media_properties_async(), 0.65)
+                    if track_metadata(props, entry.app_id)[1] != change.track_id:
+                        return False
+                expected_status = 4 if change.expected == "playing" else 5
+                if int(session.get_playback_info().playback_status) != expected_status:
+                    return False
+                execute = session.try_play_async if change.value == "playing" else session.try_pause_async
+                accepted = await wait_native(execute(), 1.1)
+            except NATIVE_ERRORS:
+                raise HTTPException(503, "Windows 媒体会话未响应") from None
+            if not accepted:
+                raise HTTPException(409, "播放器未接受该动作")
+            self.refresh_after = 0
+            return True
+
 
 class WindowsAudio:
+    @staticmethod
+    def _scene_audio(cache, field, change):
+        flow = cache.capture if field.startswith("input_") else cache.render
+        current = cache.default_device(flow, cache.endpoints(flow))
+        if current is None:
+            return None
+        identity = device_key(current.id)
+        if change is not None and identity != change.expected.identity:
+            return None
+        endpoint = current.EndpointVolume
+        muted = field.endswith("muted")
+
+        def read():
+            return bool(endpoint.GetMute()) if muted else round(endpoint.GetMasterVolumeLevelScalar() * 100)
+
+        observed = read()
+        if change is None:
+            return {"identity": identity, "value": observed}
+        if observed != change.expected.value:
+            return None
+        selected = cache.default_device(flow, cache.endpoints(flow))
+        if selected is None or selected.id != current.id or read() != change.expected.value:
+            return None
+        if muted:
+            endpoint.SetMute(int(change.value), None)
+        else:
+            endpoint.SetMasterVolumeLevelScalar(change.value / 100, None)
+        return read()
+
+    def scene_audio(self, field, change=None):
+        try:
+            return run_audio(self._scene_audio, field, change)
+        except (*NATIVE_ERRORS, *ENDPOINT_ERRORS):
+            raise HTTPException(503, "Windows 默认音频设备不可用") from None
+
     def endpoint_volume(self, cache, flow, label, *, device_id=None, percent=None, muted=None):
         requested = any(value is not None for value in (device_id, percent, muted))
         original_endpoint = None
@@ -332,6 +411,18 @@ def desktop_app(token, media, audio):
     def set_volume(change: VolumeChange):
         return audio.volume(change)
 
+    @app.get("/scene/audio")
+    def read_scene_audio(field: Literal["percent", "muted", "input_percent", "input_muted"]):
+        return {"reading": audio.scene_audio(field)}
+
+    @app.post("/scene/audio")
+    def scene_audio(change: SceneAudioChange):
+        return {"observed": audio.scene_audio(change.field, change)}
+
+    @app.post("/scene/media")
+    async def scene_media(change: SceneMediaChange):
+        return {"applied": await media.scene_media(change)}
+
     @app.get("/artwork")
     async def artwork(session_id: SessionId, version: ArtworkVersion):
         image = await media.artwork(session_id, version)
@@ -377,8 +468,8 @@ class InteractiveMediaBridge:
             finally:
                 self.audio = None
 
-    async def state(self, client):
-        return await self.player.state()
+    async def state(self, client, *, fresh=False):
+        return await self.player.state(fresh=True) if fresh else await self.player.state()
 
     async def action(self, client, change):
         return await self.player.act(change)
@@ -388,6 +479,15 @@ class InteractiveMediaBridge:
 
     async def set_volume(self, client, change):
         return await run_in_threadpool(self.audio.volume, change)
+
+    async def read_scene_audio(self, client, field):
+        return await run_in_threadpool(self.audio.scene_audio, field)
+
+    async def scene_audio(self, client, change):
+        return await run_in_threadpool(self.audio.scene_audio, change.field, change)
+
+    async def scene_media(self, client, change):
+        return await self.player.scene_media(change)
 
     async def artwork(self, client, session_id, version):
         return await self.player.artwork(session_id, version)

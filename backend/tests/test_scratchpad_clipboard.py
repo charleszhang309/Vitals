@@ -1,0 +1,272 @@
+import asyncio
+import ctypes
+from datetime import datetime, timezone
+from io import BytesIO
+from struct import pack
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+from uuid import UUID
+
+from fastapi import FastAPI, Header, HTTPException
+from fastapi.testclient import TestClient
+import httpx
+from PIL import Image
+import pytest
+
+from backend import deck_windows
+from backend.agents import AgentRegistry, CommandResult, Heartbeat
+from backend.host_features import HostFeatures
+from backend.scratchpad import Scratchpad
+from backend.scratchpad_clipboard import clipboard_router
+from mac_agent import clipboard_transfer as transfer
+
+
+def setup(tmp_path, platform="windows"):
+    store = Scratchpad(tmp_path)
+    store.initialize()
+    registry = AgentRegistry()
+    def authenticate(authorization: str = Header(default="")):
+        if authorization != "Bearer test":
+            raise HTTPException(401)
+    app = FastAPI()
+    app.include_router(clipboard_router(store, registry, authenticate, platform))
+    return TestClient(app), store, registry
+
+
+def image_item(store, fmt="JPEG", size=(4, 5)):
+    data = BytesIO()
+    Image.new("RGB", size, "red").save(data, fmt)
+    data.seek(0)
+    return store.add_file(data, "test.bin", len(data.getvalue()), "application/octet-stream")["id"]
+
+
+def push(client, item, target="hub"):
+    return client.post(f"/api/scratchpad/{item}/clipboard", json={"target": target})
+
+
+@pytest.mark.parametrize("platform", ["windows", "macos"])
+def test_text_images_and_limits(tmp_path, monkeypatch, platform):
+    client, store, _ = setup(tmp_path, platform)
+    writer = Mock()
+    if platform == "windows":
+        monkeypatch.setattr(deck_windows, "interactive_clipboard_available", lambda: True)
+        monkeypatch.setattr(deck_windows, "set_clipboard", writer)
+    else:
+        monkeypatch.setattr(transfer, "write_mac", writer)
+    text = "🍎" * (transfer.TEXT_BYTES // 4)
+    assert push(client, store.add_text(text)["id"]).json() == {"target": "hub", "command_id": None, "status": "succeeded"}
+    writer.assert_called_once_with(text=text)
+    for fmt in ("PNG", "JPEG", "GIF", "WEBP"):
+        assert push(client, image_item(store, fmt)).status_code == 200
+        args = writer.call_args.kwargs
+        assert Image.open(BytesIO(args["png"])).size == (4, 5)
+        if platform == "windows":
+            assert int.from_bytes(args["dib"][:4], "little") == 40
+    assert push(client, store.add_text(text + "x")["id"]).status_code == 413
+    assert push(client, image_item(store, "BMP")).status_code == 415
+    assert push(client, store.add_file(BytesIO(b"bad"), "photo.png", 3, "image/png")["id"]).status_code == 415
+    monkeypatch.setattr(transfer, "IMAGE_BYTES", 59)
+    assert push(client, image_item(store)).status_code == 413
+    monkeypatch.setattr(transfer, "PIXELS", 4)
+    assert push(client, image_item(store, size=(1, 5))).status_code == 413
+    assert push(client, 999).status_code == 404
+
+
+def test_windows_native_formats_retry_and_busy(tmp_path, monkeypatch):
+    client, store, _ = setup(tmp_path)
+    kernel, user = Mock(), Mock()
+    monkeypatch.setattr(deck_windows, "interactive_clipboard_available", lambda: True)
+    buffer = ctypes.create_string_buffer(1024)
+    kernel.GlobalAlloc.side_effect = [1, 2, 3]
+    kernel.GlobalLock.return_value = ctypes.addressof(buffer)
+    user.RegisterClipboardFormatW.return_value = 49321
+    user.OpenClipboard.side_effect = [False, True]
+    monkeypatch.setattr(ctypes, "WinDLL", lambda name, **_: kernel if name == "kernel32" else user, raising=False)
+    monkeypatch.setattr(deck_windows, "sleep", lambda _: None)
+    assert push(client, image_item(store)).status_code == 200
+    assert [call.args for call in user.SetClipboardData.call_args_list] == [(49321, 1), (8, 2)]
+    user.OpenClipboard.side_effect = [False] * 6
+    denied = push(client, store.add_text("private")["id"])
+    assert denied.status_code == 409 and denied.json()["detail"] == "剪贴板被其他程序占用"
+    kernel.GlobalFree.assert_called_once_with(3)
+
+
+@pytest.mark.parametrize("console,session,visible,available", [(2, 2, True, True), (2, 0, True, False),
+                                                             (2, 2, False, False), (0xFFFFFFFF, 2, True, False)])
+def test_windows_clipboard_requires_active_interactive_station(tmp_path, monkeypatch, console, session, visible, available):
+    kernel, user = Mock(), Mock()
+    kernel.WTSGetActiveConsoleSessionId.return_value = console
+    kernel.ProcessIdToSessionId.side_effect = lambda _, output: setattr(output._obj, "value", session) or True
+    user.GetUserObjectInformationW.side_effect = lambda _, index, output, *_args: setattr(output._obj, "flags", visible) or True
+    monkeypatch.setattr(ctypes, "WinDLL", lambda name, **_: kernel if name == "kernel32" else user, raising=False)
+    assert deck_windows.interactive_clipboard_available() is available
+    monkeypatch.setattr("backend.host_features.native_state", lambda _: {})
+    monkeypatch.setattr("backend.host_features.control_capabilities", lambda _: [])
+    features = HostFeatures({"platform": "windows"}, SimpleNamespace(capabilities=AsyncMock(return_value=[]),
+                                                                     has_peripherals=lambda: False))
+    assert ("clipboard" in asyncio.run(features.info())["capabilities"]) is available
+    client, store, _ = setup(tmp_path)
+    writer = Mock()
+    monkeypatch.setattr(deck_windows, "set_clipboard", writer)
+    reply = push(client, store.add_text("valid text")["id"])
+    if available:
+        assert reply.status_code == 200
+        writer.assert_called_once()
+    else:
+        assert reply.status_code == 409 and "Windows" in reply.json()["detail"]
+        writer.assert_not_called()
+
+
+@pytest.mark.parametrize("chunk,payload", [
+    (b"VP8X", bytes(4) + (7000 - 1).to_bytes(3, "little") * 2),
+    (b"VP8L", b"\x2f" + pack("<I", ((3000 - 1) << 14) | (3000 - 1))),
+    (b"VP8 ", bytes(3) + b"\x9d\x01\x2a" + pack("<HH", 3000, 3000)),
+])
+def test_oversized_webp_header_rejected_before_pillow_open(tmp_path, monkeypatch, chunk, payload):
+    client, store, _ = setup(tmp_path, "macos")
+    webp = b"WEBP" + chunk + pack("<I", len(payload)) + payload + bytes(len(payload) % 2)
+    data = b"RIFF" + pack("<I", len(webp)) + webp
+    opened = Mock(side_effect=AssertionError("Pillow decoder reached"))
+    monkeypatch.setattr(Image, "open", opened)
+    item = store.add_file(BytesIO(data), "large.webp", len(data), "image/webp")["id"]
+    assert push(client, item).status_code == 413
+    opened.assert_not_called()
+
+
+def test_jpeg_orientation_applied_before_png_and_dib():
+    jpeg = BytesIO()
+    image = Image.new("RGB", (4, 7), "red")
+    exif = image.getexif()
+    exif[274] = 6
+    image.save(jpeg, "JPEG", exif=exif)
+    jpeg.seek(0)
+    png, dib = transfer.image_data(jpeg, dib=True)
+    with Image.open(BytesIO(png)) as converted:
+        assert converted.size == (7, 4) and 274 not in converted.getexif()
+    assert int.from_bytes(dib[4:8], "little") == 7
+    assert int.from_bytes(dib[8:12], "little") == 4
+
+
+def test_agent_png_header_checked_before_open(monkeypatch):
+    data = BytesIO()
+    Image.new("RGBA", (4, 5)).save(data, "PNG")
+    data.seek(0)
+    monkeypatch.setattr(transfer, "IMAGE_BYTES", 79)
+    opened = Mock(side_effect=AssertionError("PNG decoder reached"))
+    monkeypatch.setattr(Image, "open", opened)
+    with pytest.raises(transfer.ClipboardTooLarge):
+        transfer.image_data(data, png_only=True)
+    opened.assert_not_called()
+
+
+@pytest.mark.parametrize("placement", ["before_idat", "after_iend", "not_first"])
+def test_png_requires_one_ihdr_first_before_open(monkeypatch, placement):
+    from zlib import crc32
+
+    def chunk(kind, body):
+        return pack(">I", len(body)) + kind + body + pack(">I", crc32(kind + body))
+
+    source = BytesIO()
+    Image.new("RGB", (2, 3), "red").save(source, "PNG", save_all=True,
+        append_images=[Image.new("RGB", (2, 3), "blue")], disposal=1)
+    data = source.getvalue()
+    if placement == "not_first":
+        data = data[:8] + chunk(b"tEXt", b"Title\0Test") + data[8:]
+    else:
+        offset = len(data) if placement == "after_iend" else data.index(b"IDAT") - 4
+        second = chunk(b"IHDR", pack(">II", 10000, 10000) + data[24:29])
+        data = data[:offset] + second + data[offset:]
+    opened = Mock(side_effect=AssertionError("Pillow decoder reached"))
+    monkeypatch.setattr(Image, "open", opened)
+    with pytest.raises(ValueError):
+        transfer.image_data(BytesIO(data), png_only=True)
+    opened.assert_not_called()
+
+
+@pytest.mark.parametrize("fmt, oversized_canvas", [("GIF", True), ("GIF", False), ("PNG", True), ("PNG", False)])
+def test_animated_canvas_and_frame_are_bounded_before_open(monkeypatch, fmt, oversized_canvas):
+    from zlib import crc32
+
+    source = BytesIO()
+    Image.new("RGB", (2, 3), "red").save(
+        source, fmt, save_all=True, append_images=[Image.new("RGB", (2, 3), "blue")],
+        disposal=2 if fmt == "GIF" else 1)
+    original = source.getvalue()
+    png, _ = transfer.image_data(BytesIO(original), png_only=fmt == "PNG")
+    with Image.open(BytesIO(png)) as image:
+        assert image.size == (2, 3)
+
+    data = bytearray(original)
+    if fmt == "GIF":
+        # The logical screen contains two frames. Change the second rectangle.
+        offset = 6 if oversized_canvas else original.rindex(b",") + 5
+        data[offset:offset + 4] = pack("<HH", 10000, 10000)
+    else:
+        chunk = 12 if oversized_canvas else original.rindex(b"fcTL")
+        offset = chunk + (4 if oversized_canvas else 8)
+        length = int.from_bytes(data[chunk - 4:chunk], "big")
+        data[offset:offset + 8] = pack(">II", 10000, 10000)
+        crc = chunk + 4 + length
+        data[crc:crc + 4] = pack(">I", crc32(data[chunk:crc]))
+
+    opened = Mock(side_effect=AssertionError("Pillow decoder reached"))
+    monkeypatch.setattr(Image, "open", opened)
+    with pytest.raises(transfer.ClipboardTooLarge):
+        transfer.image_data(BytesIO(data), png_only=fmt == "PNG")
+    opened.assert_not_called()
+
+
+def test_agent_pending_authenticated_image_and_result(tmp_path, monkeypatch):
+    client, store, registry = setup(tmp_path)
+    heartbeat = Heartbeat(name="Mac", os="macos", timestamp=datetime.now(timezone.utc), capabilities=["clipboard"])
+    registry.heartbeat("mac", heartbeat)
+    item = image_item(store)
+    monkeypatch.setattr(registry, "wait_result", AsyncMock(return_value=None))
+    pending = push(client, item, "mac")
+    assert pending.status_code == 202 and pending.json()["status"] == "pending"
+    cmd_id = pending.json()["command_id"]
+    url = f"/api/agents/mac/commands/{cmd_id}/clipboard-image"
+    auth = {"Authorization": "Bearer test"}
+    assert client.get(url, headers=auth).status_code == 404
+    assert registry.heartbeat("mac", heartbeat)["commands"] == [
+        {"id": cmd_id, "action": "clipboard_set", "payload": {"kind": "image", "item_id": item}}]
+    assert client.get(url).status_code == 401
+    assert client.get(url.replace("/mac/", "/other/"), headers=auth).status_code == 404
+    assert Image.open(BytesIO(client.get(url, headers=auth).content)).format == "PNG"
+    registry.result("mac", UUID(cmd_id), CommandResult(ok=True))
+    assert client.get(url, headers=auth).status_code == 404
+    monkeypatch.setattr(registry, "wait_result", AsyncMock(return_value=CommandResult(ok=False, message="private")))
+    response = push(client, item, "mac")
+    assert response.status_code == 409 and "private" not in response.text
+    heartbeat.os = "iPadOS"
+    registry.heartbeat("ipad", heartbeat)
+    assert push(client, item, "ipad").status_code == 409
+    heartbeat.os, heartbeat.capabilities = "macos", ["clipboard_set"]
+    registry.heartbeat("old", heartbeat)
+    assert push(client, item, "old").status_code == 409
+    assert push(client, item, "unknown").status_code == 404
+
+
+def test_acknowledgement_wakes_waiting_request(tmp_path, monkeypatch):
+    client, store, registry = setup(tmp_path)
+    item = store.add_text("clipboard text")["id"]
+    heartbeat = Heartbeat(name="Mac", os="macos", timestamp=datetime.now(timezone.utc), capabilities=["clipboard"])
+    registry.heartbeat("mac", heartbeat)
+    async def check():
+        enqueued = asyncio.Event()
+        original = registry.enqueue
+        def enqueue(*args):
+            receipt = original(*args)
+            enqueued.set()
+            return receipt
+        monkeypatch.setattr(registry, "enqueue", enqueue)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=client.app), base_url="http://test") as api:
+            waiting = asyncio.create_task(api.post(f"/api/scratchpad/{item}/clipboard", json={"target": "mac"}))
+            await asyncio.wait_for(enqueued.wait(), 2)
+            cmd, = registry.heartbeat("mac", heartbeat)["commands"]
+            assert cmd["payload"] == {"kind": "text", "text": "clipboard text"}
+            await asyncio.to_thread(registry.result, "mac", UUID(cmd["id"]), CommandResult(ok=True))
+            reply = await asyncio.wait_for(waiting, 2)
+            assert reply.json() == {"status": "succeeded", "target": "mac", "command_id": cmd["id"]}
+            assert registry.devices["mac"].commands[UUID(cmd["id"])].payload == {}
+    asyncio.run(check())

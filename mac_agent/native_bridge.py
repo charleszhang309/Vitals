@@ -50,7 +50,7 @@ class NativeSnapshot:
             return fallback
 
 
-def dispatch(action, params, client, config, command_id):
+def dispatch(action, params, client, config, command_id, *, check_fresh=None):
     try:
         native = adapter()
     except ImportError:
@@ -79,6 +79,9 @@ def dispatch(action, params, client, config, command_id):
         if (not isinstance(params, dict) or set(params) != {"app_id"} or not isinstance(params["app_id"], str)
                 or not re.fullmatch(r"[a-z0-9]{8,64}", params["app_id"])):
             raise ValueError("应用标识无效")
-        native.launch_app(params["app_id"])
+        if check_fresh is not None:
+            native.launch_app(params["app_id"], check_fresh=check_fresh)
+        else:
+            native.launch_app(params["app_id"])
         return None
     return native.execute(action, params, folders=getattr(config, "folders", {}))

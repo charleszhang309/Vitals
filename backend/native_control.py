@@ -99,7 +99,7 @@ async def _native_call(method, *args, capability, **kwargs):
         raise HTTPException(409, UNAVAILABLE[capability]) from None
 
 
-async def execute(engine, action, args, target):
+async def execute(engine, action, args, target, *, scene=None):
     platform, remote = engine.target(target)
     cap = CAPABILITIES[action]
     folders = None
@@ -116,7 +116,9 @@ async def execute(engine, action, args, target):
                 return {"displays": []}
             raise HTTPException(409, UNAVAILABLE[cap])
         command = _REMOTE[action](payload=args)
-        if platform == "macos" and action == "appearance":
+        if scene is not None:
+            result = await scene.remote(command)
+        elif platform == "macos" and action == "appearance":
             # The agent can spend five seconds starting System Events and ten
             # waiting for the AppleScript. Allow time to deliver its receipt.
             result = await engine.remote(target, command, result_wait=18)

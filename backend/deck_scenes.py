@@ -1,0 +1,237 @@
+"""Scene undo records. Only the running hub owns these, and only until the layout changes."""
+
+import asyncio
+from dataclasses import dataclass, field
+import logging
+from time import monotonic
+from uuid import UUID
+
+from fastapi import HTTPException
+
+from . import controls_windows
+from .agents import ReadSceneCommand, SceneDispatch, WriteSceneCommand
+from .media import SceneAudioChange, SceneMediaChange
+from mac_agent import scene_control
+
+
+logger = logging.getLogger(__name__)
+RESTORABLE = {"power", "volume", "mute", "app_volume", "app_mute", "media"}
+SCENE_PENDING_AFTER = 6
+SCENE_TRANSITION_TIMEOUT = 15
+
+
+@dataclass(frozen=True)
+class Setting:
+    name: str
+    identity: str = ""
+    app: str = ""
+
+
+@dataclass
+class ActiveScene:
+    scene: str
+    changes: dict = field(default_factory=dict)
+    enter_error: dict | None = None
+    restore: list = field(default_factory=list)
+
+    def record(self, setting, before, after):
+        if before == after:
+            return
+        previous = self.changes.pop(setting, None)
+        if previous and previous[1] == before:
+            before = previous[0]
+        if before != after and (setting.name != "media" or (
+            not setting.identity.endswith("/") and (before, after) == ("playing", "paused")
+        )):
+            self.changes[setting] = before, after
+
+
+@dataclass
+class Transition:
+    key: tuple[str, str]
+    scene: str
+    late: asyncio.Future
+    dispatch: SceneDispatch
+    generation: str
+    task: asyncio.Task | None = None
+    command_id: str | None = None
+
+
+class SceneCommandError(HTTPException):
+    def __init__(self, detail, command_id=None):
+        super().__init__(504 if detail in {"timeout", "unknown"} else 409, detail)
+        self.command_id = command_id
+
+    def report(self):
+        return {"detail": self.detail, **({"command_id": self.command_id} if self.command_id else {})}
+
+
+class SceneControls:
+    def __init__(self, actions, target, client, transition, still_active):
+        self.actions, self.target, self.client = actions, target, client
+        self.transition = transition
+        self.still_active = still_active
+
+    def remaining(self):
+        return max(0, self.transition.dispatch.expires_at - monotonic())
+
+    async def delay(self, seconds):
+        if self.target == "hub":
+            await asyncio.sleep(seconds)
+            return
+        try:
+            async with asyncio.timeout(self.remaining()):
+                await asyncio.sleep(seconds)
+        except TimeoutError:
+            raise SceneCommandError("timeout") from None
+
+    async def read(self, name, app=""):
+        if app:
+            rows = await asyncio.to_thread(controls_windows.app_audio, app, individual=True)
+            rows.sort(key=lambda row: (row["active"], row["percent"], row["name"]), reverse=True)
+            return {Setting(name, row["stream"], app): row[name] for row in rows}
+        if self.target != "hub":
+            result = await self.remote(ReadSceneCommand(payload={"field": name}))
+            return {Setting(name, result.identity): result.value} if result is not None else {}
+        if name == "power":
+            state = await asyncio.to_thread(self.actions.power.active_power)
+            return {Setting(name): (state["guid"], state["mode"], state["overlay"]["active"])}
+        if self.actions.platform == "macos":
+            reading = await asyncio.to_thread(scene_control.read, name)
+            return {Setting(name, reading["identity"]): reading["value"]} if reading is not None else {}
+        if name == "media":
+            state = await self.actions.media.state(self.client, fresh=True)
+            if state.get("reason") in {"desktop_unavailable", "media_unavailable"}:
+                raise HTTPException(503, "Windows 媒体会话未响应")
+            for track in state["sessions"]:
+                if track["session_id"] == state["current_session_id"]:
+                    identity = track["session_id"] + "/" + (track.get("track_id") or "")
+                    return {Setting(name, identity): track["status"]}
+            return {}
+        reading = await self.actions.media.read_scene_audio(self.client, name)
+        return {Setting(name, reading["identity"]): reading["value"]} if reading is not None else {}
+
+    async def remote(self, command, *, on_late=None):
+        agents = self.actions.agents
+        transition = self.transition
+        if not self.remaining():
+            raise SceneCommandError("timeout")
+        receipt = agents.enqueue(self.target, command, scene=transition.dispatch)
+        transition.command_id = receipt["id"]
+        identifier = UUID(receipt["id"])
+        try:
+            remaining = self.remaining()
+            wait = min(remaining, SCENE_PENDING_AFTER) if not transition.late.done() else remaining
+            result = await agents.wait_result(self.target, identifier, wait)
+            if result is None and wait < remaining:
+                transition.late.set_result(None)
+                result = await agents.wait_result(self.target, identifier, self.remaining())
+            if result is None:
+                status, result = agents.finish_scene_wait(self.target, identifier, on_late)
+                if result is None:
+                    raise SceneCommandError(status, str(identifier))
+            if result.code is not None:
+                raise SceneCommandError(result.code, str(identifier))
+            if not result.ok:
+                raise HTTPException(409, result.message or "设备执行 Deck 动作失败")
+            return result.value
+        finally:
+            transition.command_id = None
+
+    async def write(self, setting, before, wanted, *, active=None):
+        name = setting.name
+        if setting.app:
+            row = await asyncio.to_thread(controls_windows.app_audio, setting.app, stream=setting.identity,
+                                         expected=before, **{name: wanted})
+            return row[name] if row else None
+        if name == "power":
+            return await asyncio.to_thread(self.actions.power.scene_power, before, wanted)
+        payload = {"field": name, "value": wanted, "expected": {"identity": setting.identity, "value": before}}
+        if self.target != "hub":
+            def late(result):
+                if result.ok and result.value is not False and self.still_active(active):
+                    active.record(setting, before, result.value.value)
+
+            reading = await self.remote(WriteSceneCommand(payload=payload), on_late=late if active else None)
+            return reading.value if reading is not False else None
+        if self.actions.platform == "macos":
+            reading = await asyncio.to_thread(scene_control.write, payload)
+            return reading["value"] if reading is not False else None
+        if name == "media":
+            session, track = setting.identity.split("/", 1)
+            changed = await self.actions.media.scene_media(self.client, SceneMediaChange(
+                session_id=session, track_id=track or None, expected=before, value=wanted))
+            return wanted if changed else None
+        return await self.actions.media.scene_audio(self.client, SceneAudioChange(**payload))
+
+    async def enter(self, action, active, snapshot):
+        if self.target != "hub" and not self.remaining():
+            raise SceneCommandError("timeout")
+        op, args = action.id, action.params
+        platform, _ = self.actions.target(self.target)
+        conditional = snapshot or (self.target != "hub" and op in {"volume", "mute", "media"})
+        if (not conditional or op not in RESTORABLE or (op == "media" and args["action"] != "toggle")
+                or (op in {"app_volume", "app_mute", "power"} and (platform != "windows" or self.target != "hub"))):
+            options = {"scene": self} if self.target != "hub" else {}
+            if op == "launcher":
+                options["on_enter"] = True
+            return await self.actions.invoke(action, self.target, self.client, **options)
+        name = {"volume": "percent", "mute": "muted", "app_volume": "percent", "app_mute": "muted"}.get(op, op)
+        if args.get("direction") == "input":
+            name = "input_" + name
+        app = args.get("app", "")
+        readings = await self.read(name, app)
+        if not readings:
+            raise HTTPException(409, "无法读取当前设备状态")
+        for setting, before in readings.items():
+            if name == "power":
+                wanted = args["mode"]
+            elif name == "media":
+                wanted = "paused" if before == "playing" else "playing"
+            elif name.endswith("muted"):
+                wanted = not all(scene_control.audio_level(name, value) for value in readings.values())
+            else:
+                level = next(iter(readings.values())) if app else scene_control.audio_level(name, before)
+                if isinstance(before, dict) and not args["step"]:
+                    continue
+                wanted = max(0, min(100, round(level + args["step"])))
+            if wanted == before or (isinstance(before, dict) and all(level == wanted for level in before.values())):
+                continue
+            applied = await self.write(setting, before, wanted, active=active if snapshot else None)
+            if applied is None:
+                raise HTTPException(409, "执行期间设备状态已变化")
+            if snapshot:
+                active.record(setting, before, applied)
+        return {}
+
+    async def restore(self, previous):
+        reports = []
+        for setting, (before, applied) in reversed(previous.changes.items()):
+            row = {"field": setting.name, "app": setting.app or None}
+            try:
+                observed = await self.write(setting, applied, before)
+                if observed is None:
+                    status = "skipped"
+                else:
+                    if setting.name.endswith("percent"):
+                        if isinstance(before, dict):
+                            matched = isinstance(observed, dict) and observed.keys() == before.keys() and all(
+                                type(observed[key]) is int and abs(observed[key] - level) <= 1
+                                for key, level in before.items())
+                        else:
+                            matched = type(observed) is int and abs(observed - before) <= 1
+                    elif setting.name == "power":
+                        matched = observed[0] == before[0] and (before[2] is None or observed[2] == before[2])
+                    else:
+                        matched = type(observed) is type(before) and observed == before
+                    status = "restored" if matched else "failed"
+                    if not matched:
+                        row["detail"] = "readback_mismatch"
+            except SceneCommandError as error:
+                status = "failed"
+                row.update(error.report())
+            except Exception as error:
+                logger.warning("Scene restore failed for %s on %s (%s)", setting.name, self.target, type(error).__name__)
+                status = "failed"
+            reports.append({**row, "status": status})
+        return reports

@@ -26,6 +26,9 @@ def test_catalog_advertises_platforms_live_sources_and_url_field():
     catalog = asyncio.run(engine().catalog())
     assert catalog["live_sources"] == ["cpu", "gpu", "system", "focus", "ai", "peripherals", "memory", "network"]
     fields = {action["id"]: action["parameters"] for action in catalog["actions"]}
+    flags = {action["id"]: action for action in catalog["actions"]}
+    assert all(not flags[key]["on_enter_allowed"] for key in ("clipboard", "focus", "open_url", "screenshot"))
+    assert flags["mute"]["on_enter_allowed"] and flags["mute"]["restorable"]
     assert fields["open_url"] == [{"id": "url", "name": "网址", "type": "url"}]
     assert fields["clipboard"] == []
     options = {option["value"]: option for option in fields["preset"][0]["options"]}
@@ -36,6 +39,7 @@ def test_catalog_advertises_platforms_live_sources_and_url_field():
     }
     assert {key: option["shortcuts"] for key, option in options.items()} == offered
     assert options["task_manager"]["label"] == "任务管理器"
+    assert not options["region_screenshot"]["on_enter_allowed"] and options["task_manager"]["on_enter_allowed"]
     assert options["spotlight"]["platforms"] == ["macos"]
     assert options["show_desktop"]["platforms"] == ["windows", "macos"]
 

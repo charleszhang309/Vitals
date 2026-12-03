@@ -54,6 +54,7 @@ from .notification_test import NotificationTest
 from .rates import RatePins, Rates, rates_router
 from .rate_history import RateHistory
 from .scratchpad import Scratchpad, scratchpad_router
+from .scratchpad_clipboard import clipboard_router
 from .setup_api import (TAILSCALE_ERRORS, direct_setup_request, has_proxy_headers, loopback_host, setup_router,
                         tailscale_candidates, tailscale_json)
 from .screenshot import screenshot_router
@@ -410,6 +411,7 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
     app.include_router(launchers_router(config_path, settings.launchers, identity["platform"]))
     app.include_router(screenshot_router(agents, agent_auth, identity["platform"]))
     app.include_router(scratchpad_router(store, settings.upload_limit_mib * MIB))
+    app.include_router(clipboard_router(store, agents, agent_auth, identity["platform"]))
     app.include_router(alerts_router(store, settings, config_path))
     app.include_router(wallpaper_router(data_dir, wallpaper_lock))
     app.include_router(backup_router(backups))

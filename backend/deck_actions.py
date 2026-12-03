@@ -21,6 +21,7 @@ from .config import load_settings
 from . import control_models as controls
 from .inventory_models import AppID
 from .deck_plugins import DeckPluginError
+from .deck_scenes import RESTORABLE
 from . import deck_windows
 from .launchers import launch_app
 from .media import MediaAction, VolumeChange
@@ -160,6 +161,13 @@ BUILTINS = {
     "open_folder": ("打开常用文件夹", controls.OpenFolder, [field("folder", "文件夹", "folder", default="downloads")]),
     "screenshot": ("看一眼屏幕", Arguments, []),
 }
+CLIENT_ACTIONS = {"clipboard", "focus", "open_url", "screenshot"}
+SCREENSHOT_PRESETS = {"region_screenshot", "screenshot_area", "snipping_tool"}
+
+
+def on_enter_allowed(action_id, args):
+    return action_id not in CLIENT_ACTIONS and not (
+        action_id == "preset" and args.get("preset") in SCREENSHOT_PRESETS)
 
 
 def parameters(action_id, args):
@@ -214,11 +222,25 @@ class DeckActions:
 
     async def catalog(self):
         settings = await asyncio.to_thread(self.settings_now)
+        plugins = self.plugins.catalog()
+        for plugin in plugins:
+            for action in plugin.get("actions", []):
+                action["restorable"] = False
+                action["on_enter_allowed"] = True
+        actions = []
+        for id_, (name, _, fields) in BUILTINS.items():
+            if id_ == "preset":
+                fields = [{**option_field, "options": [
+                    {**option, "on_enter_allowed": on_enter_allowed(id_, {"preset": option["value"]})}
+                    for option in option_field["options"]]} for option_field in fields]
+            actions.append({"id": id_, "name": name, "parameters": fields, "restorable": id_ in RESTORABLE,
+                            "on_enter_allowed": on_enter_allowed(id_, {})})
         return {
-            "actions": [{"id": id_, "name": name, "parameters": fields} for id_, (name, _, fields) in BUILTINS.items() if id_ != "screenshot"],
-            "plugins": self.plugins.catalog(),
+            "actions": actions,
+            "plugins": plugins,
             "webhooks": [{ "id": entry.id, "name": entry.name, "method": entry.method } for entry in settings.deck.webhooks],
-            "launchers": [entry.model_dump(exclude={"target"}) for entry in settings.launchers],
+            "launchers": [{**entry.model_dump(exclude={"target"}), "on_enter_allowed": entry.kind == "app"}
+                          for entry in settings.launchers],
             "folders": [{"id": folder.id, "name": folder.name} for folder in settings.deck.folders],
             "power_modes": [name for name, mode in settings.power_modes.items() if mode.guid is not None],
             "live_sources": ["cpu", "gpu", "system", "focus", "ai", "peripherals", "memory", "network"],
@@ -284,7 +306,7 @@ class DeckActions:
             except DeckPluginError as error:
                 raise PluginCallError(error.code) from None
 
-    async def invoke(self, action, target, client, clipboard=None):
+    async def invoke(self, action, target, client, clipboard=None, *, on_enter=False, scene=None):
         action_id = action.id
         try:
             args = parameters(action_id, action.params)
@@ -293,25 +315,34 @@ class DeckActions:
             raise HTTPException(422, detail) from None
         platform, remote = self.target(target)
         is_remote = remote is not None
+
+        async def dispatch(command, *, wait=True):
+            if scene is not None:
+                return await scene.remote(command)
+            return await self.remote(target, command, wait=wait)
+
         if action_id == "app":
             if self.inventory is None:
                 raise HTTPException(409, "该设备不支持启动应用")
-            await self.inventory.launch(target, args.app_id)
+            if scene is not None:
+                await self.inventory.launch(target, args.app_id, scene=scene)
+            else:
+                await self.inventory.launch(target, args.app_id)
             return {}
         if action_id in {"brightness", "appearance", "dnd", "app_volume", "app_mute", "window_topmost", "open_folder"}:
             from .native_control import execute
-            return await execute(self, action_id, args, target)
+            return await execute(self, action_id, args, target, scene=scene)
         if action_id in {"hotkey", "preset", "text"}:
             if action_id == "preset" and platform not in PRESETS[args.preset]:
                 raise HTTPException(409, "此平台不支持该桌面预设")
             payload = args.model_dump()
             if is_remote:
-                await self.remote(target, DeckKeyboardCommand(payload=payload))
+                await dispatch(DeckKeyboardCommand(payload=payload))
             else:
                 await asyncio.to_thread(dispatch_input, platform, **payload)
         elif action_id == "open_url":
             if is_remote:
-                await self.remote(target, OpenUrlCommand(payload=args))
+                await dispatch(OpenUrlCommand(payload=args))
             elif platform == "windows":
                 await asyncio.to_thread(os.startfile, args.url)
             elif platform == "macos":
@@ -324,7 +355,7 @@ class DeckActions:
             return {"effect": "opened"}
         elif action_id == "keep_awake":
             if is_remote:
-                active = await self.remote(target, KeepAwakeCommand(payload=args))
+                active = await dispatch(KeepAwakeCommand(payload=args))
                 if type(active) is not bool:
                     raise HTTPException(409, "设备执行 Deck 动作失败")
             elif platform == "windows":
@@ -338,7 +369,7 @@ class DeckActions:
             if not isinstance(clipboard, str) or not 1 <= len(clipboard) <= 20000:
                 raise HTTPException(422, "剪贴板内容为空或过长")
             if is_remote:
-                await self.remote(target, ClipboardSetCommand(payload={"text": clipboard}))
+                await dispatch(ClipboardSetCommand(payload={"text": clipboard}))
             elif platform == "windows":
                 await asyncio.to_thread(deck_windows.set_clipboard, clipboard)
             elif platform == "macos":
@@ -390,13 +421,13 @@ class DeckActions:
                 change = {"device_id": device_id}
                 command = AudioDeviceCommand(action=prefix + "audio_device_set", payload=change) if is_remote else None
             if is_remote:
-                await self.remote(target, command)
+                await dispatch(command)
             else:
                 await self.media.set_volume(client, VolumeChange(**{prefix + key: value for key, value in change.items()}))
         elif action_id == "media":
             if is_remote:
                 kind = {"toggle": "play_pause", "next": "next", "previous": "previous"}[args.action]
-                await self.remote(target, ButtonCommand(action="media_" + kind))
+                await dispatch(ButtonCommand(action="media_" + kind))
             else:
                 session = (await self.media.state(client)).get("current_session_id")
                 if not session:
@@ -412,13 +443,15 @@ class DeckActions:
             if entry is None:
                 raise HTTPException(404, "找不到该启动项")
             if entry.kind == "url":
+                if on_enter:
+                    raise HTTPException(422, "场景进入动作不能打开客户端链接")
                 return {"effect": "link", "id": entry.id}
             if is_remote:
                 raise HTTPException(409, "应用启动项仅在主中心运行")
             await asyncio.to_thread(launch_app, entry, platform)
         elif action_id == "desktop":
             if is_remote:
-                await self.remote(target, ButtonCommand(action="lock" if args.action == "lock" else "display_sleep"), wait=False)
+                await dispatch(ButtonCommand(action="lock" if args.action == "lock" else "display_sleep"), wait=False)
             else:
                 await asyncio.to_thread(self.power.confirmed_host_action, args.action)
         elif action_id == "focus":

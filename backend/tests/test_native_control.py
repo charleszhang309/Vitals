@@ -124,6 +124,24 @@ def test_wasapi_multiple_sessions_per_exe():
         get(sessions, "gone.exe", percent=50)
 
 
+@pytest.mark.parametrize("field, expected, wanted, getter, setter, readings", [
+    ("percent", 40, 50, "GetMasterVolume", "SetMasterVolume", [.4, .45]),
+    ("muted", False, True, "GetMute", "SetMute", [0, 1]),
+])
+def test_scene_app_audio_rechecks_matched_stream(field, expected, wanted, getter, setter, readings):
+    from unittest.mock import Mock
+
+    volume = Mock()
+    volume.GetMasterVolume.return_value = .4
+    volume.GetMute.return_value = 0
+    getattr(volume, getter).side_effect = readings
+    stream = SimpleNamespace(Process=SimpleNamespace(name=lambda: "player.exe"), DisplayName="", State=1,
+                             InstanceIdentifier="stream", SimpleAudioVolume=volume)
+    assert controls_windows._group_sessions([stream], "player.exe", stream="stream",
+                                            expected=expected, **{field: wanted}) is None
+    getattr(volume, setter).assert_not_called()
+
+
 def test_wmi_only_uses_selected_instance_and_applies_relative_steps(monkeypatch):
     level = [40, 95]
     def driver(change):

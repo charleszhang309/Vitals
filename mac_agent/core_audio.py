@@ -1,6 +1,12 @@
 """Small Core Audio HAL adapter for output volume and hardware mute controls."""
 
 import ctypes as C
+from itertools import chain
+import logging
+from threading import Lock
+
+logger = logging.getLogger(__name__)
+VOLUME_SELECTORS = ("volm", "vmvc")
 
 
 def fourcc(value):
@@ -18,6 +24,20 @@ class AudioPropertyError(RuntimeError):
 ListenerProc = C.CFUNCTYPE(C.c_int32, C.c_uint32, C.c_uint32, C.POINTER(PropertyAddress), C.c_void_p)
 # A driver can reject removal after unplug. HAL may still reference the C trampoline.
 _retired_callbacks = set()
+_write_lock = Lock()
+
+
+def audio_properties(audio, device, scope, selectors, kind):
+    for selector in selectors:
+        for elements in ((0,), (1, 2)):
+            available = {}
+            for element in elements:
+                try:
+                    available[element] = audio.read(device, selector, scope, kind(), element)
+                except AudioPropertyError:
+                    continue
+            if available:
+                yield selector, available
 
 
 class CoreAudio:
@@ -48,26 +68,31 @@ class CoreAudio:
             raise AudioPropertyError(f"Core Audio 读取 {selector} 失败（{status}）")
         return value.value
 
-    def write(self, device, selector, value, *, scope="outp"):
-        address = PropertyAddress(fourcc(selector), fourcc(scope), 0)
+    def write(self, device, selector, value, *, scope="outp", element=0):
+        address = PropertyAddress(fourcc(selector), fourcc(scope), element)
         status = self.set(device, C.byref(address), 0, None, C.sizeof(value), C.byref(value))
         if status != 0:
             raise AudioPropertyError(f"Core Audio 设置 {selector} 失败（{status}）")
 
     def volume(self, *, percent=None, muted=None):
-        device = self.read(1, "dOut", "glob", C.c_uint32())
-        if percent is not None:
-            self.write(device, "vmvc", C.c_float(percent / 100))
-        if muted is not None:
-            self.write(device, "mute", C.c_uint32(muted))
-        level = self.read(device, "vmvc", "outp", C.c_float())
-        is_muted = self.read(device, "mute", "outp", C.c_uint32())
-        return {"percent": round(level * 100), "muted": bool(is_muted)}
+        with _write_lock:
+            device = self.read(1, "dOut", "glob", C.c_uint32())
+            if percent is not None:
+                self.write(device, "vmvc", C.c_float(percent / 100))
+            if muted is not None:
+                self.write(device, "mute", C.c_uint32(muted))
+            level = self.read(device, "vmvc", "outp", C.c_float())
+            is_muted = self.read(device, "mute", "outp", C.c_uint32())
+            return {"percent": round(level * 100), "muted": bool(is_muted)}
 
     def default_devices(self):
         return tuple(self.read(1, selector, "glob", C.c_uint32()) for selector in ("dOut", "dIn "))
 
     def input_mute(self, *, muted=None):
+        with _write_lock:
+            return self._input_mute(muted)
+
+    def _input_mute(self, muted):
         device = self.read(1, "dIn ", "glob", C.c_uint32())
         address = PropertyAddress(fourcc("mute"), fourcc("inpt"), 0)
         settable = C.c_ubyte()
@@ -79,6 +104,69 @@ class CoreAudio:
         if muted is not None and current != muted:
             raise AudioPropertyError("系统未确认麦克风静音状态")
         return current
+
+    def property_settable(self, device, selector, scope, element):
+        address = PropertyAddress(fourcc(selector), fourcc(scope), element)
+        settable = C.c_ubyte()
+        return self.is_settable(device, C.byref(address), C.byref(settable)) == 0 and bool(settable.value)
+
+    def scene_audio(self, field, *, expected=None, value=None, check_fresh=None):
+        is_input = field.startswith("input_")
+        scope = "inpt" if is_input else "outp"
+        default = "dIn " if is_input else "dOut"
+        muted = field.endswith("muted")
+        selectors, kind = (("mute",), C.c_uint32) if muted else (VOLUME_SELECTORS, C.c_float)
+        normalize = bool if muted else lambda level: round(100 * level)
+        with _write_lock:
+            device = self.read(1, default, "glob", C.c_uint32())
+            if not device:
+                return None
+            identity = f"coreaudio:{device}"
+            if expected is not None and expected["identity"] != identity:
+                return None
+
+            properties = audio_properties(self, device, scope, selectors, kind)
+            first = next(properties, None)
+            if first is None:
+                raise AudioPropertyError("Default audio device has no observable scene control")
+            for selector, values in chain((first,), properties):
+                if all(self.property_settable(device, selector, scope, el) for el in values):
+                    break
+            else:
+                if expected is not None:
+                    raise AudioPropertyError("Default audio device has no writable scene control")
+                selector, values = first
+
+            def reading(levels):
+                if 0 in levels:
+                    return normalize(levels[0])
+                return {str(element): normalize(level) for element, level in levels.items()}
+
+            def read_value():
+                return reading({el: self.read(device, selector, scope, kind(), el) for el in values})
+
+            observed = reading(values)
+            if expected is not None:
+                if observed != expected["value"]:
+                    return None
+                if isinstance(value, dict) and (not isinstance(observed, dict) or value.keys() != observed.keys()):
+                    raise ValueError("Scene audio channels changed")
+                if self.read(1, default, "glob", C.c_uint32()) != device or read_value() != expected["value"]:
+                    return None
+                if check_fresh is not None:
+                    check_fresh()
+                for index, element in enumerate(values):
+                    level = value[str(element)] if isinstance(value, dict) else value
+                    native_value = kind(level if muted else level / 100)
+                    try:
+                        self.write(device, selector, native_value, scope=scope, element=element)
+                    except AudioPropertyError:
+                        if index == 0:
+                            raise
+                        logger.warning("Scene audio applied to only some channels on %s", identity)
+                        break
+                observed = read_value()
+            return {"identity": identity, "value": observed}
 
 
 class OutputListener:
@@ -114,18 +202,13 @@ class OutputListener:
         self.closed = True
         self._remove(0)
 
-    def _bind(self, device, selector, kind):
-        for elements in ((0,), (1, 2)):
-            available = []
-            for element in elements:
-                try:
-                    self.audio.read(device, selector, "outp", kind(), element)
-                except AudioPropertyError:
-                    continue
+    def _bind(self, device, selectors, kind):
+        reading = next(audio_properties(self.audio, device, "outp", selectors, kind), None)
+        if reading is not None:
+            selector, available = reading
+            for element in available:
                 self._add(device, selector, "outp", element)
-                available.append(element)
-            if available:
-                return selector, available, kind
+            return selector, list(available), kind
 
     def snapshot(self):
         if not self.registrations:
@@ -134,8 +217,8 @@ class OutputListener:
         if device != self.device:
             self._remove(1)
             self.device = None
-            level = self._bind(device, "volm", C.c_float) or self._bind(device, "vmvc", C.c_float)
-            mute = self._bind(device, "mute", C.c_uint32)
+            level = self._bind(device, VOLUME_SELECTORS, C.c_float)
+            mute = self._bind(device, ("mute",), C.c_uint32)
             if not level or not mute:
                 raise AudioPropertyError("Default output lacks observable volume or mute")
             self.properties = {"percent": level, "muted": mute}

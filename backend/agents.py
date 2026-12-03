@@ -7,9 +7,10 @@ from hashlib import sha256
 from hmac import compare_digest
 from io import BytesIO
 import json
+import logging
 import re
 from threading import Lock
-from time import monotonic
+from time import monotonic, time
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
@@ -19,6 +20,8 @@ from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
 from mac_agent.keyboard_policy import DISABLED, NOT_GRANTED
+from mac_agent.clipboard_transfer import TEXT_BYTES, checked_text
+from mac_agent.scene_control import audio_level
 from .command_limits import BurstLimit
 from .control_models import DisplayList
 from .inventory_models import AgentPeripheral, live_peripherals
@@ -35,6 +38,10 @@ KEEPALIVE_SECONDS = 20
 STREAM_FALLBACK_DELAY = 0.75
 MAX_DEVICES = 32
 MAX_COMMANDS = 32
+MAX_LATE_SCENE_COMMANDS = 128
+SCENE_RECEIPT_TTL = 48 * 3600
+SCENE_COMMAND_CAPABILITY = "scene_commands_v1"
+SCENE_VALIDITY_SECONDS = 6
 DEVICE_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
 HASH_PATTERN = r"^[a-f0-9]{64}$"
 MAX_ARTWORK = 512 * 1024
@@ -45,6 +52,8 @@ DECK_CAPABILITY_ERRORS = {
     "clipboard_set": "此设备不支持剪贴板写入",
 }
 NATIVE_COMMAND_CAPABILITIES = {
+    "scene_read": ("scene_control_v2", "请更新 Mac Agent 以使用场景恢复"),
+    "scene_write": ("scene_control_v2", "请更新 Mac Agent 以使用场景恢复"),
     "apps_sync": ("apps", "该设备不支持应用列表"),
     "app_launch": ("app_launch", "该设备不支持启动应用"),
     "brightness_get": ("brightness", "该设备不支持亮度控制"),
@@ -61,6 +70,7 @@ Percent = Annotated[float, Field(ge=0, le=100, allow_inf_nan=False)]
 Bytes = Annotated[int, Field(ge=0, strict=True)]
 Speed = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 bearer = HTTPBearer(auto_error=False)
+logger = logging.getLogger(__name__)
 
 
 def require_agent_token(config):
@@ -280,18 +290,71 @@ class ClipboardSetCommand(EmptyPayload):
     payload: ClipboardSet
 
 
+class ScratchpadClipboardText(EmptyPayload):
+    kind: Literal["text"]
+    text: Annotated[str, Field(strict=True, max_length=TEXT_BYTES), AfterValidator(checked_text)]
+
+
+class ScratchpadClipboardImage(EmptyPayload):
+    kind: Literal["image"]
+    item_id: int = Field(gt=0, strict=True)
+
+
+class ScratchpadClipboardCommand(EmptyPayload):
+    action: Literal["clipboard_set"] = "clipboard_set"
+    payload: Annotated[ScratchpadClipboardText | ScratchpadClipboardImage, Field(discriminator="kind")]
+
+
+ScenePercent = Annotated[int, Field(strict=True, ge=0, le=100)]
+SceneChannel = Literal["1", "2"]
+SceneChannelLevels = Annotated[dict[SceneChannel, ScenePercent] | dict[SceneChannel, StrictBool], Field(min_length=1)]
+SceneValue = StrictBool | ScenePercent | Literal["playing", "paused"] | SceneChannelLevels
+
+
+class SceneReading(EmptyPayload):
+    identity: str = Field(max_length=512)
+    value: SceneValue
+
+
+class SceneField(EmptyPayload):
+    field: Literal["percent", "input_percent", "muted", "input_muted", "media"]
+
+
+class SceneWrite(SceneField):
+    expected: SceneReading
+    value: SceneValue
+
+
+class ReadSceneCommand(EmptyPayload):
+    action: Literal["scene_read"] = "scene_read"
+    payload: SceneField
+
+
+class WriteSceneCommand(EmptyPayload):
+    action: Literal["scene_write"] = "scene_write"
+    payload: SceneWrite
+
+
 Command = Annotated[VolumeCommand | MuteCommand | AudioDeviceCommand | ButtonCommand, Field(discriminator="action")]
 
 
 class CommandResult(EmptyPayload):
     ok: StrictBool
     message: str = Field(default="", max_length=500)
-    value: StrictBool | DisplayList | None = None
+    value: StrictBool | DisplayList | SceneReading | None = None
+    code: Literal["expired", "stale"] | None = None
 
 
 class AliasChange(EmptyPayload):
     device_id: str = Field(pattern=DEVICE_PATTERN)
     alias: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)] | None
+
+
+@dataclass(frozen=True)
+class SceneDispatch:
+    epoch: str
+    generation: int
+    expires_at: float
 
 
 @dataclass
@@ -302,11 +365,25 @@ class AgentCommand:
     sent_at: float | None = None
     result: CommandResult | None = None
     completed_at: datetime | None = None
+    waiter: asyncio.Future | None = None
+    scene: SceneDispatch | None = None
+    scene_deadline_ms: int | None = None
+    late_receipt: tuple | None = None
+
+    def public_result(self):
+        if self.result is None:
+            return {}
+        result = self.result.model_dump(exclude_none=True)
+        if isinstance(self.result.value, SceneReading) and isinstance(self.result.value.value, dict):
+            result["value"]["value"] = audio_level(self.payload["field"], self.result.value.value)
+        return result
 
     def status(self, now):
         if self.result is not None:
             return "succeeded" if self.result.ok else "failed"
         if self.sent_at is None:
+            if self.scene is not None and now >= min(self.queued_at + SCENE_VALIDITY_SECONDS, self.scene.expires_at):
+                return "expired"
             return "queued" if now - self.queued_at <= OFFLINE_AFTER else "expired"
         return "delivered" if now - self.sent_at <= RESULT_TIMEOUT else "expired"
 
@@ -318,6 +395,7 @@ class Device:
     heartbeat_at: float
     foreground_app: dict | None = None
     commands: dict[UUID, AgentCommand] = field(default_factory=dict)
+    late_scene_commands: dict[UUID, AgentCommand] = field(default_factory=dict)
     artwork: tuple[str, bytes] | None = None
     stream_wake: asyncio.Event | None = None
     stream_loop: asyncio.AbstractEventLoop | None = None
@@ -336,16 +414,28 @@ class Device:
             for identifier, command in self.commands.items():
                 if command.status(now) == "queued" and now - command.queued_at >= minimum_age:
                     command.sent_at = now
-                    yield {"id": str(identifier), "action": command.action, "payload": command.payload}
+                    envelope = {"id": str(identifier), "action": command.action, "payload": command.payload}
+                    if scene := command.scene:
+                        envelope.update(scene_epoch=scene.epoch, scene_generation=scene.generation,
+                                        scene_deadline_ms=command.scene_deadline_ms)
+                    yield envelope
 
 
 class AgentRegistry:
     def __init__(self, connect=None):
+        self.scene_epoch = uuid4().hex
+        self.epoch_origin = time() - monotonic()
         self.devices: dict[str, Device] = {}
         self._aliases: dict[str, str] = {}
         self.connect = connect
         self.lock = Lock()
         self.profile_lock = Lock()
+
+    def hub_time_ms(self, now):
+        return int((self.epoch_origin + now) * 1000)
+
+    def scene_clock_headers(self):
+        return {"X-Vitals-Scene-Epoch": self.scene_epoch, "X-Vitals-Hub-Time-Ms": str(self.hub_time_ms(monotonic()))}
 
     def restore_profiles(self):
         with self.connect() as db:
@@ -522,16 +612,16 @@ class AgentRegistry:
                  "agent_outdated": agent_is_outdated(device.snapshot.get("agent_version")),
                  "snapshot": self.public_snapshot(device), "last_seen": device.last_seen.isoformat(), "online": device.online(now),
                  "commands": [{"id": str(identifier), "action": command.action, "status": command.status(now),
-                               **(command.result.model_dump(exclude_none=True) if command.result else {}),
+                               **command.public_result(),
                                **({"completed_at": command.completed_at.isoformat()} if command.completed_at else {})}
                               for identifier, command in device.commands.items() if command.action != "screenshot"]}
                 for device_id, device in self.devices.items()
             ]
 
-    def enqueue(self, device_id, payload):
-        return self.enqueue_batch(device_id, [payload])[0]
+    def enqueue(self, device_id, payload, *, scene=None):
+        return self.enqueue_batch(device_id, [payload], scene=scene)[0]
 
-    def enqueue_batch(self, device_id, payloads):
+    def enqueue_batch(self, device_id, payloads, *, scene=None):
         # 从异步 POST 路由调用，使 Event.set 在流所在的事件循环执行。
         with self.lock:
             now = monotonic()
@@ -540,6 +630,8 @@ class AgentRegistry:
                 raise HTTPException(404, "找不到该设备")
             if not device.online(now):
                 raise HTTPException(409, "设备已休眠或离线")
+            if scene is not None and SCENE_COMMAND_CAPABILITY not in device.snapshot["capabilities"]:
+                raise HTTPException(409, "请更新 Mac Agent 以安全执行 Deck 场景")
             volume = device.snapshot["volume"] or {}
             for payload in payloads:
                 if payload.action == "deck_keyboard":
@@ -551,7 +643,10 @@ class AgentRegistry:
                 native = NATIVE_COMMAND_CAPABILITIES.get(payload.action)
                 if native and native[0] not in device.snapshot.get("capabilities", ()):
                     raise HTTPException(409, native[1])
-                if payload.action in DECK_CAPABILITY_ERRORS and payload.action not in device.snapshot["capabilities"]:
+                if isinstance(payload, ScratchpadClipboardCommand):
+                    if device.snapshot["os"] != "macos" or "clipboard" not in device.snapshot["capabilities"]:
+                        raise HTTPException(409, "该设备不支持中转站剪贴板写入")
+                elif payload.action in DECK_CAPABILITY_ERRORS and payload.action not in device.snapshot["capabilities"]:
                     raise HTTPException(409, DECK_CAPABILITY_ERRORS[payload.action])
                 if payload.action == "deck_keyboard" and (
                     device.snapshot["os"] != "macos" or "deck_keyboard" not in device.snapshot["capabilities"]
@@ -574,15 +669,18 @@ class AgentRegistry:
             device.rate.take(now, len(payloads))
             extra = len(device.commands) + len(payloads) - MAX_COMMANDS
             if extra > 0:
-                removable = [key for key, command in device.commands.items() if command.status(now) not in {"queued", "delivered"}]
+                removable = [key for key, command in device.commands.items()
+                             if command.status(now) not in {"queued", "delivered"}]
                 if len(removable) < extra:
                     raise HTTPException(429, "设备指令队列已满")
                 for key in removable[:extra]:
                     del device.commands[key]
             queued = []
+            deadline = None if scene is None else self.hub_time_ms(min(now + SCENE_VALIDITY_SECONDS, scene.expires_at))
             for payload in payloads:
                 identifier = uuid4()
-                device.commands[identifier] = AgentCommand(payload.action, payload.payload.model_dump(), now)
+                device.commands[identifier] = AgentCommand(payload.action, payload.payload.model_dump(), now,
+                                                           scene=scene, scene_deadline_ms=deadline)
                 queued.append({"id": str(identifier), "status": "queued"})
             if device.stream_wake is not None:
                 device.stream_wake.set()
@@ -594,6 +692,25 @@ class AgentRegistry:
             command = device.commands.get(cmd_id) if device else None
             if command is None or command.action != action or command.status(monotonic()) != "delivered":
                 raise HTTPException(404, "设备请求已失效")
+            return command.payload.copy()
+
+    async def wait_result(self, device_id, cmd_id, timeout):
+        with self.lock:
+            device = self.devices.get(device_id)
+            command = device.commands.get(cmd_id) if device else None
+            if command is None:
+                return None
+            if command.result is not None:
+                return command.result
+            waiter = asyncio.get_running_loop().create_future()
+            command.waiter = waiter
+        try:
+            return await asyncio.wait_for(waiter, timeout)
+        except TimeoutError:
+            return None
+        finally:
+            with self.lock:
+                command.waiter = None
 
     def require_screenshot_delivery(self, device_id, cmd_id):
         with self.lock:
@@ -626,6 +743,30 @@ class AgentRegistry:
             command = device.commands.get(command_id) if device else None
             if command and command.sent_at is None:
                 del device.commands[command_id]
+                return True
+            return False
+
+    def finish_scene_wait(self, device_id, command_id, on_late):
+        with self.lock:
+            device = self.devices.get(device_id)
+            command = device.commands.get(command_id) if device else None
+            if command is None:
+                return "unknown", None
+            if command.result is not None:
+                return command.status(monotonic()), command.result
+            del device.commands[command_id]
+            if command.sent_at is None:
+                return "timeout", None
+            history = device.late_scene_commands
+            now = monotonic()
+            while history:
+                oldest = next(iter(history))
+                if len(history) < MAX_LATE_SCENE_COMMANDS and now - history[oldest].sent_at < SCENE_RECEIPT_TTL:
+                    break
+                del history[oldest]
+            command.late_receipt = (asyncio.get_running_loop(), on_late)
+            history[command_id] = command
+            return "unknown", None
 
     async def stream(self, device_id):
         wake = asyncio.Event()
@@ -677,19 +818,48 @@ class AgentRegistry:
     def result(self, device_id, cmd_id, result):
         with self.lock:
             device = self.devices.get(device_id)
-            command = device.commands.get(cmd_id) if device else None
+            command = (device.commands.get(cmd_id) or device.late_scene_commands.get(cmd_id)) if device else None
             if command is None or command.sent_at is None or command.action == "screenshot":
                 raise HTTPException(404, "找不到该设备的已下发指令")
+            if result.code is not None and (command.scene is None or result.ok or result.value is not None):
+                raise HTTPException(422, "设备指令结果无效")
             if result.ok and command.action in {"brightness", "brightness_get"}:
                 if not isinstance(result.value, DisplayList):
                     raise HTTPException(422, "显示器状态无效")
-            elif isinstance(result.value, DisplayList):
+            elif result.ok and command.action == "scene_read":
+                if result.value is not None and not isinstance(result.value, SceneReading):
+                    raise HTTPException(422, "场景状态无效")
+            elif result.ok and command.action == "scene_write":
+                if result.value is not False:
+                    expected = command.payload["expected"]
+                    if not isinstance(result.value, SceneReading) or result.value.identity != expected["identity"]:
+                        raise HTTPException(422, "场景状态无效")
+                    before, observed = expected["value"], result.value.value
+                    if type(observed) is not type(before) or (isinstance(before, dict) and (
+                        observed.keys() != before.keys() or any(type(observed[key]) is not type(before[key]) for key in before)
+                    )):
+                        raise HTTPException(422, "场景状态无效")
+            elif isinstance(result.value, (DisplayList, SceneReading)):
                 raise HTTPException(422, "设备指令结果无效")
             if command.result is not None and command.result != result:
                 raise HTTPException(409, "已记录该指令的结果")
             if command.result is None:
                 command.result = result
                 command.completed_at = datetime.now(timezone.utc)
+                if command.action == "clipboard_set":
+                    command.payload = {}
+                if waiter := command.waiter:
+                    def notify():
+                        if not waiter.done():
+                            waiter.set_result(result)
+                    waiter.get_loop().call_soon_threadsafe(notify)
+                if late := command.late_receipt:
+                    loop, callback = late
+                    command.late_receipt = None
+                    logger.info("Late scene receipt %s on %s (%s)", cmd_id, device_id,
+                                result.code or ("succeeded" if result.ok else "failed"))
+                    if callback and not loop.is_closed():
+                        loop.call_soon_threadsafe(callback, result)
 
 
 def agent_is_outdated(version: str | None) -> bool:
@@ -735,6 +905,7 @@ def agents_router(registry, authenticate, on_peripherals=None, on_foreground=Non
                 on_foreground(device_id, registry.devices[device_id].foreground_app)
         if on_peripherals is not None and payload.peripherals:
             await on_peripherals(device_id, payload.peripherals)
+        response.headers.update(registry.scene_clock_headers())
         return result
 
     @router.post("/{device_id}/artwork", status_code=204, dependencies=[Depends(authenticate)])
@@ -775,7 +946,8 @@ def agents_router(registry, authenticate, on_peripherals=None, on_foreground=Non
     async def command_stream(device_id: DeviceId):
         registry.require_device(device_id)
         return EventStreamResponse(registry.stream(device_id), media_type="text/event-stream",
-                                   headers={"Cache-Control": "no-store, no-transform", "X-Accel-Buffering": "no"})
+                                   headers={"Cache-Control": "no-store, no-transform", "X-Accel-Buffering": "no",
+                                            **registry.scene_clock_headers()})
 
     @router.post("/{device_id}/commands/{cmd_id}/result", status_code=204, dependencies=[Depends(authenticate)])
     def result(device_id: DeviceId, cmd_id: UUID, payload: CommandResult):

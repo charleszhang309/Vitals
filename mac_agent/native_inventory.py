@@ -221,10 +221,12 @@ def icon_for_app_id(app_id: str) -> bytes | None:
     return render_app_icon(app) if app is not None else None
 
 
-def launch_app(app_id: str) -> None:
+def launch_app(app_id: str, *, check_fresh=None) -> None:
     if isinstance(app_id, str) and APP_ID.fullmatch(app_id):
         for app in scan_apps():
             if app.id == app_id:
+                if check_fresh is not None:
+                    check_fresh()
                 native("/usr/bin/open", "-b", app.bundle_id)
                 return
     raise UnknownApp("找不到该应用")

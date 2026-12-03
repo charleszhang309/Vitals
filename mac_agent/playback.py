@@ -50,9 +50,27 @@ function run(args) {
     });
     const target = args[1] ? players.find(p => p.source === args[1]) :
         players.find(p => p.status === "playing") || players.find(p => p.status === "paused") || players[0];
-    if (args.length) {
-        if (!target || !target.app.running()) throw new Error("Music / Spotify is not available");
+    const sceneRead = args[0] === "scene_read";
+    if (args.length && !sceneRead) {
+        if (!target || !target.app.running()) {
+            if (args[0] === "scene" && !failure) return "skipped";
+            throw new Error("Music / Spotify is not available");
+        }
         switch (args[0]) {
+            case "scene": {
+                const [expected, identity, action, deadline] = args.slice(2);
+                const {app, source} = target;
+                const active = players.find(p => p.status === "playing") || players.find(p => p.status === "paused");
+                if (active !== target) return "skipped";
+                if (identity && read(() => source === "music" ? app.currentTrack.persistentID() : app.currentTrack.id(), "") !== identity)
+                    return "skipped";
+                if (app.playerState() !== expected) return "skipped";
+                if (deadline && Date.now() >= Number(deadline)) return "expired";
+                if (action === "playing") app.play();
+                else if (action === "paused") app.pause();
+                else throw new Error("Unknown scene media action");
+                return app.playerState();
+            }
             case "play": target.app.play(); break;
             case "pause": target.app.pause(); break;
             case "playpause": target.app.playpause(); break;
@@ -72,6 +90,11 @@ function run(args) {
     if (!target) return "null";
     const {app, player, source, status} = target;
     const result = {player, source, status};
+    if (sceneRead) {
+        const track = app.currentTrack;
+        result.identity = read(() => source === "music" ? track.persistentID() : track.id(), "");
+        return JSON.stringify(result);
+    }
     if (status === "playing" || status === "paused") {
         const track = app.currentTrack;
         try {
@@ -146,9 +169,9 @@ class ReadFailed:
     reason: str
 
 
-def read_playback():
+def read_playback(*, allow_unidentified=False):
     try:
-        raw = json.loads(javascript(MEDIA_SCRIPT))
+        raw = json.loads(javascript(MEDIA_SCRIPT, *(["scene_read"] if allow_unidentified else [])))
         if isinstance(raw, dict) and raw.get("failure") in ("script_error", "permission_denied", "incomplete_metadata"):
             return ReadFailed(raw["failure"])
         if raw is None or raw["status"] == "stopped":
@@ -156,7 +179,7 @@ def read_playback():
         if raw["status"] not in ("playing", "paused"):
             return ReadFailed("script_error")
         track = normalize_track(raw)
-        if not (track["title"].strip() or track["artist"].strip()):
+        if not allow_unidentified and not (track["title"].strip() or track["artist"].strip()):
             return ReadFailed("incomplete_metadata")
         return ActiveTrack(track, raw)
     except subprocess.TimeoutExpired:

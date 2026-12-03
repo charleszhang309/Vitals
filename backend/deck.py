@@ -4,17 +4,19 @@ import asyncio
 import json
 import re
 from collections import deque
+from time import monotonic
 from typing import Annotated, Literal
+from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Request, Response
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints, ValidationInfo, field_validator, model_validator
 
-from .agents import DEVICE_PATTERN
-from time import monotonic
+from .agents import DEVICE_PATTERN, SceneDispatch
 
 from .command_limits import BurstLimit
-from .deck_actions import DeckActions, PluginCallError, execute_macro, parameters
+from .deck_actions import DeckActions, PluginCallError, execute_macro, on_enter_allowed, parameters
 from .deck_icons import MAX_ICON_VALUE_LENGTH, validate_icon_value
+from .deck_scenes import SCENE_TRANSITION_TIMEOUT, ActiveScene, SceneCommandError, SceneControls, Transition
 from .streaming import EventStreamResponse
 
 
@@ -22,6 +24,7 @@ GRIDS = {"3x2": 6, "4x3": 12, "5x3": 15, "6x3": 18}
 PALETTES = ("slate", "blue", "teal", "green", "amber", "pink", "purple", "red")
 Key = Annotated[str, StringConstraints(pattern=r"^[a-zA-Z0-9_-]{1,48}$")]
 DeviceKey = Annotated[str, StringConstraints(pattern=DEVICE_PATTERN)]
+Generation = Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{32}$")]
 AutoApp = Annotated[str, StringConstraints(min_length=1, max_length=128, pattern=r"^[^/\\:\x00-\x1f]+$")]
 REVISION_CONFLICT = "Deck 已在另一台设备修改，请重新载入后再保存"
 MAX_PROFILES = 32
@@ -105,6 +108,8 @@ class Tile(Model):
 
 class Scene(Model):
     id: Key
+    on_enter: list[Step] = Field(default_factory=list, max_length=8)
+    restore_on_leave: bool = False
     icon: str = Field(default="", max_length=16)
     color: Literal[PALETTES] = "slate"
     auto_apps: list[AutoApp] = Field(default_factory=list, max_length=16)
@@ -122,7 +127,11 @@ class Scene(Model):
         return normalized
 
     @model_validator(mode="after")
-    def capacity(self):
+    def capacity(self, info: ValidationInfo):
+        if sum(step.delay_ms for step in self.on_enter) > 10_000:
+            raise ValueError("场景进入动作总延时不能超过 10 秒")
+        if not (info.context or {}).get("stored") and not self.allows_on_enter():
+            raise ValueError("场景进入动作不能包含客户端操作")
         if len(self.tiles) > GRIDS[self.grid] or not self.title.strip():
             raise ValueError("Deck 场景配置无效")
         columns = int(self.grid[0])
@@ -131,6 +140,9 @@ class Scene(Model):
                                            (index + 1 < len(self.tiles) and self.tiles[index + 1])):
                 raise ValueError("宽键需要同一行右侧有空位")
         return self
+
+    def allows_on_enter(self):
+        return all(on_enter_allowed(step.action.id, step.action.params) for step in self.on_enter)
 
 
 class Layout(Model):
@@ -202,6 +214,15 @@ class Run(Selection):
     target: DeviceKey = "hub"
     step: int | None = Field(default=None, ge=0, lt=8)
     clipboard: str | None = Field(default=None, max_length=20000)
+    generation: Generation | None = None
+
+
+class Activate(Model):
+    revision: int = Field(ge=0)
+    device: DeviceKey | None = None
+    target: DeviceKey = "hub"
+    scene: Key
+    expected_generation: Generation
 
 
 class FeedbackRequest(Model):
@@ -255,7 +276,7 @@ class DeckStore:
         profiles = [row[0] for row in db.execute(
             "SELECT device_id FROM deck_profiles ORDER BY device_id='hub' DESC, device_id")]
         return {"revision": revision, "device": device, "source": source, "profiles": profiles,
-                "layout": Layout.model_validate_json(document)}
+                "layout": Layout.model_validate_json(document, context={"stored": True})}
 
     def read(self, device="hub"):
         with self.connect() as db:
@@ -330,12 +351,43 @@ class DeckStore:
 def deck_router(store: DeckStore, actions: DeckActions):
     router = APIRouter(prefix="/api/deck", tags=["deck"])
     executing = set()
+    active = {}
+    entering = {}
+    generations = {}
+    initial_generation = uuid4().hex
+    scene_sequence = 0
+    layout_lock = asyncio.Lock()
+
+    def affected(device, source, target):
+        return source == device or (source == "hub" and target == device)
+
+    async def edit(device, method, *args):
+        async with layout_lock:
+            if any(affected(device, *transition.key) for transition in entering.values()):
+                raise HTTPException(409, "该设备正在切换 Deck 场景")
+            result = await asyncio.to_thread(method, *args)
+            for key in list(active):
+                if affected(device, *key):
+                    previous = active.pop(key)
+                    if key[0] == device == result["source"] and any(
+                        scene.id == previous.scene for scene in result["layout"].scenes
+                    ):
+                        active[key] = ActiveScene(previous.scene)
+            await store.publish(result["revision"])
+            return result
     # All mutations happen on the router's event loop, without intervening awaits.
     run_rates = {}
     continuations = {}
     next_sweep = 0
 
-    def admit(payload, client_ip):
+    def generation(target):
+        return generations.get(target, initial_generation)
+
+    def client_key(request, target):
+        client_ip = request.scope.get("vitals.client_ip") or (request.client.host if request.client else "local")
+        return client_ip, target
+
+    def admit(client, *, continuation=None):
         nonlocal next_sweep
         now = monotonic()
         if now >= next_sweep:
@@ -348,18 +400,32 @@ def deck_router(store: DeckStore, actions: DeckActions):
                 if not deadlines:
                     del continuations[key]
             next_sweep = now + 1
-        client = (client_ip, payload.target)
-        key = (*client, payload.scene, payload.slot, payload.revision)
-        if deadlines := continuations.get((*key, payload.step)):
+        if continuation is not None:
+            deadlines = continuations.get(continuation)
             while deadlines:
                 if deadlines.popleft() > now:
-                    return key, True
+                    return
+            raise HTTPException(409, "stale")
         if client not in run_rates:
             run_rates[client] = BurstLimit(60)
         run_rates[client].take(now)
-        # A standalone indexed step stays compatible, but cannot grant further
-        # exemptions. Only a successful start or ordered continuation may do so.
-        return key, payload.step == 0
+
+    async def check_launchers(scenes):
+        ids = {step.action.params.get("id") for scene in scenes for step in scene.on_enter if step.action.id == "launcher"}
+        if ids:
+            settings = await asyncio.to_thread(actions.settings_now)
+            if any(entry.kind == "url" and entry.id in ids for entry in settings.launchers):
+                raise HTTPException(422, "场景进入动作不能打开客户端链接")
+
+    async def load_profile(device, target):
+        selected = device or target
+        loaded = await asyncio.to_thread(store.read, selected)
+        if selected != target and selected != loaded["source"]:
+            raise HTTPException(404, "找不到该 Deck 配置")
+        return loaded
+
+    def pending_info(transition):
+        return {"device": transition.key[0], "scene": transition.scene, "command_id": transition.command_id}
 
     def current(revision, device):
         loaded = store.read(device)
@@ -374,20 +440,18 @@ def deck_router(store: DeckStore, actions: DeckActions):
 
     @router.put("")
     async def save(payload: WriteLayout, device: DeviceKey = "hub"):
-        result = await asyncio.to_thread(store.write, payload, device)
-        await store.publish(result["revision"])
-        return result
+        await check_launchers(payload.layout.scenes)
+        return await edit(device, store.write, payload, device)
 
     @router.delete("/profiles/{device}")
     async def remove_profile(device: DeviceKey, revision: Annotated[int, Field(ge=0)]):
-        result = await asyncio.to_thread(store.delete, device, revision)
-        await store.publish(result["revision"])
-        return result
+        return await edit(device, store.delete, device, revision)
 
     @router.post("/validate")
-    def validate(document: Layout):
+    async def validate(document: Layout):
         if len(document.model_dump_json().encode()) > MAX_LAYOUT_BYTES:
             raise HTTPException(413, "Deck 布局超过大小限制")
+        await check_launchers(document.scenes)
         return document
 
     @router.get("/events")
@@ -411,13 +475,117 @@ def deck_router(store: DeckStore, actions: DeckActions):
         volume = await actions.set_faders(target, request.app.state.media_client, change.model_dump(exclude_none=True))
         return Response(status_code=204) if volume is None else volume
 
+    @router.get("/scene/active")
+    async def active_scene(response: Response, target: DeviceKey = "hub", device: DeviceKey | None = None):
+        response.headers["Cache-Control"] = "no-store"
+        async with layout_lock:
+            loaded = await load_profile(device, target)
+            key = loaded["source"], target
+            previous = active.get(key)
+            transition = entering.get(target)
+            return {"device": key[0], "target": target, "revision": loaded["revision"],
+                    "generation": generation(target), "scene": previous.scene if previous else None,
+                    "pending": pending_info(transition) if transition else None,
+                    "restore": previous.restore if previous else [], "enter_error": previous.enter_error if previous else None}
+
+    @router.post("/scene/activate")
+    async def activate(payload: Activate, request: Request, response: Response):
+        nonlocal scene_sequence
+        target = payload.target
+        platform, _ = actions.target(target)
+        if target != "hub" and platform != "macos":
+            raise HTTPException(409, "场景激活仅支持主机和 Mac Agent")
+
+        async def switch():
+            current = ActiveScene(scene.id)
+
+            def still_active(candidate):
+                pending = entering.get(target)
+                return candidate is current and (pending is transition or (
+                    pending is None and active.get(key) is current and generation(target) == transition.generation
+                ))
+
+            controls = SceneControls(actions, target, request.app.state.media_client, transition, still_active)
+            results = []
+            try:
+                if previous:
+                    current.restore = await controls.restore(previous)
+                for index, step in enumerate(scene.on_enter):
+                    try:
+                        if step.delay_ms:
+                            await controls.delay(step.delay_ms / 1000)
+                        results.append(await controls.enter(step.action, current, scene.restore_on_leave))
+                    except SceneCommandError as error:
+                        current.enter_error = {"step": index, **error.report()}
+                        break
+                    except Exception as error:
+                        current.enter_error = {"step": index, "detail": error.detail if isinstance(error, HTTPException)
+                                               else "Deck 场景动作执行失败"}
+                        break
+                active[key] = current
+                generations[target] = transition.generation
+                return {**base, "generation": generations[target], "noop": False, "results": results,
+                        "restore": current.restore, "enter_error": current.enter_error}
+            finally:
+                entering.pop(target, None)
+                executing.discard(target)
+
+        async with layout_lock:
+            loaded = await load_profile(payload.device, target)
+            if payload.expected_generation != generation(target):
+                raise HTTPException(409, "stale")
+            if payload.revision != loaded["revision"]:
+                raise HTTPException(409, REVISION_CONFLICT)
+            scene = next((item for item in loaded["layout"].scenes if item.id == payload.scene), None)
+            if scene is None:
+                raise HTTPException(404, "找不到该 Deck 场景")
+            key = loaded["source"], target
+            base = {"device": key[0], "target": target, "scene": scene.id, "revision": payload.revision}
+            previous = active.get(key)
+            transition = entering.get(target)
+            duplicate = transition is not None and transition.key == key and transition.scene == scene.id
+            if transition is None and previous and previous.scene == scene.id:
+                return {**base, "generation": generation(target), "noop": True, "results": [], "restore": [],
+                        "enter_error": previous.enter_error}
+            if not duplicate:
+                if target in executing:
+                    raise HTTPException(409, "该设备正在执行 Deck 动作")
+                if not scene.allows_on_enter():
+                    raise HTTPException(422, "场景进入动作不能包含客户端操作")
+                await check_launchers([scene])
+                # Reading launcher settings can yield to a tile run.
+                if target in executing:
+                    raise HTTPException(409, "该设备正在执行 Deck 动作")
+                if scene.on_enter or (previous and previous.changes):
+                    admit(client_key(request, target))
+                scene_sequence += 1
+                epoch = actions.agents.scene_epoch if target != "hub" else initial_generation
+                dispatch = SceneDispatch(epoch, scene_sequence, monotonic() + SCENE_TRANSITION_TIMEOUT)
+                transition = Transition(key, scene.id, asyncio.get_running_loop().create_future(), dispatch, uuid4().hex)
+                entering[target] = transition
+                executing.add(target)
+                transition.task = asyncio.create_task(switch())
+
+        # An HTTP disconnect must not interrupt a partially applied scene.
+        await asyncio.wait({transition.task, transition.late}, return_when=asyncio.FIRST_COMPLETED)
+        if transition.task.done():
+            result = transition.task.result()
+            return {**result, "noop": True, "results": [], "restore": []} if duplicate else result
+        response.status_code = 202
+        return {**base, "generation": payload.expected_generation, "status": "pending", "command_id": transition.command_id}
+
     @router.post("/run")
     async def run(payload: Run, request: Request):
         actions.target(payload.target)
+        run_generation = generation(payload.target)
+        continuation = payload.step is not None and payload.step > 0
+        if (payload.generation is not None or continuation) and payload.generation != run_generation:
+            raise HTTPException(409, "stale")
         if payload.target in executing:
             raise HTTPException(409, "该设备正在执行 Deck 动作")
-        client_ip = request.scope.get("vitals.client_ip") or (request.client.host if request.client else "local")
-        key, admitted_macro = admit(payload, client_ip)
+        client_key_ = client_key(request, payload.target)
+        key = (*client_key_, payload.scene, payload.slot, payload.revision, run_generation)
+        admit(client_key_, continuation=(*key, payload.step) if continuation else None)
         executing.add(payload.target)
         try:
             loaded = await asyncio.to_thread(current, payload.revision, payload.target)
@@ -438,11 +606,11 @@ def deck_router(store: DeckStore, actions: DeckActions):
                 result = await execute_macro(steps, invoke)
             except (ValueError, OSError, RuntimeError) as error:
                 raise HTTPException(409, str(error) if type(error) in {ValueError, RuntimeError} else "Deck 动作执行失败") from None
-            if admitted_macro and payload.step + 1 < len(tile.steps):
+            if payload.step is not None and payload.step + 1 < len(tile.steps):
                 # The client can wait for a UI effect (e.g. Screen Peek) before
                 # sending the next step. Match its 75-second request deadline.
                 continuations.setdefault((*key, payload.step + 1), deque()).append(monotonic() + 75)
-            return {"results": result}
+            return {"results": result, **({"generation": run_generation} if payload.step is not None else {})}
         finally:
             executing.discard(payload.target)
 

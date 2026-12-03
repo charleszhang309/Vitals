@@ -16,7 +16,7 @@ from fastapi import APIRouter, HTTPException, Query, Request, Response
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 
-from .agents import DEVICE_PATTERN
+from .agents import DEVICE_PATTERN, SceneField, SceneReading, SceneValue
 from .config import ROOT
 from .lyrics import EMPTY_LYRICS, LyricsCache
 
@@ -63,6 +63,27 @@ class VolumeChange(BaseModel):
         return self
 
 
+class SceneAudioChange(SceneField):
+    field: Literal["percent", "muted", "input_percent", "input_muted"]
+    expected: SceneReading
+    value: SceneValue
+
+    @model_validator(mode="after")
+    def validate_field_value(self):
+        value_type = bool if self.field.endswith("muted") else int
+        if type(self.value) is not value_type or type(self.expected.value) is not value_type:
+            raise ValueError("场景音频参数无效")
+        return self
+
+
+class SceneMediaChange(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    session_id: SessionId
+    track_id: ArtworkVersion | None
+    expected: Literal["playing", "paused"]
+    value: Literal["playing", "paused"]
+
+
 def desktop_connection_file():
     local = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
     install = sha256(str(ROOT).casefold().encode()).hexdigest()[:16]
@@ -95,8 +116,8 @@ class MediaBridge:
         except (OSError, ValueError, TypeError, KeyError, httpx.HTTPError):
             return None
 
-    async def state(self, client):
-        response = await self.call(client, "GET", "/state")
+    async def state(self, client, *, fresh=False):
+        response = await self.call(client, "GET", "/state?fresh=true" if fresh else "/state")
         if response is not None and response.is_success:
             with suppress(ValueError):
                 return response.json()
@@ -108,6 +129,18 @@ class MediaBridge:
             with suppress(ValueError):
                 return response.json()
         return EMPTY_VOLUME.copy()
+
+    async def read_scene_audio(self, client, field):
+        response = await self.call(client, "GET", "/scene/audio", params={"field": field})
+        return self.command_result(response)["reading"]
+
+    async def scene_audio(self, client, change):
+        response = await self.call(client, "POST", "/scene/audio", json=change.model_dump())
+        return self.command_result(response)["observed"]
+
+    async def scene_media(self, client, change):
+        response = await self.call(client, "POST", "/scene/media", json=change.model_dump())
+        return self.command_result(response)["applied"]
 
     async def action(self, client, action):
         response = await self.call(client, "POST", "/action", json=action.model_dump(exclude_none=True))
@@ -150,12 +183,17 @@ class MacMediaBridge(MediaBridge):
         self.last_state = None
         self.sampled_at = 0
 
-    def _state(self):
-        if self.last_state is not None and monotonic() - self.sampled_at < 0.5:
+    def _state(self, *, fresh=False):
+        if not fresh and self.last_state is not None and monotonic() - self.sampled_at < 0.5:
             return self.last_state
         from mac_agent.macos import read_optional
 
-        media = read_optional("desktop media", self.playback.sample)
+        if fresh:
+            from mac_agent.playback import ActiveTrack, read_playback
+            observed = read_playback()
+            media = observed.track if isinstance(observed, ActiveTrack) else None
+        else:
+            media = read_optional("desktop media", self.playback.sample)
         if media is None:
             self.last_state = {**EMPTY_STATE, "reason": "no_media"}
         else:
@@ -167,12 +205,12 @@ class MacMediaBridge(MediaBridge):
         self.sampled_at = monotonic()
         return self.last_state
 
-    def _read_state(self):
+    def _read_state(self, fresh=False):
         with self.lock:
-            return self._state()
+            return self._state(fresh=True) if fresh else self._state()
 
-    async def state(self, client):
-        return await asyncio.to_thread(self._read_state)
+    async def state(self, client, *, fresh=False):
+        return await asyncio.to_thread(self._read_state, fresh)
 
     def _artwork(self, session_id, version):
         with self.lock:

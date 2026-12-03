@@ -11,7 +11,7 @@ import re
 import stat
 import subprocess
 from tempfile import NamedTemporaryFile
-from threading import Lock, Thread
+from threading import Lock, RLock, Thread
 from time import monotonic, sleep, time
 from typing import Literal
 from uuid import UUID, uuid4
@@ -319,7 +319,7 @@ class PowerControl:
         self.settings = settings
         self.sensor_file = sensor_file
         self.config_path = config_path
-        self.lock = Lock()
+        self.lock = RLock()
         self.desktop_lock = Lock()
         self.latest: dict | None = None
         self.dispatched_fan_mode: tuple[str, str, Path, Path] | None = None
@@ -466,6 +466,41 @@ class PowerControl:
             if self.sensor_file is not None:
                 update_fan_mode_sensor(self.sensor_file, matching)
             return self.latest
+
+    def scene_power(self, expected, wanted):
+        def snapshot():
+            state = self.active_power()
+            return state["guid"], state["mode"], state["overlay"]["active"]
+
+        with self.lock:
+            if snapshot() != expected:
+                return None
+            if isinstance(wanted, str):
+                self.set_power(wanted)
+                return snapshot()
+
+            guid, mode, overlay = wanted
+            if expected[0] != guid:
+                powercfg("/setactive", str(UUID(guid)))
+            if overlay is not None:
+                current, setter = overlay_state()
+                if current["active"] != overlay:
+                    if setter is None:
+                        raise HTTPException(503, "无法恢复 Windows 电源覆盖模式")
+                    set_power_overlay(setter, overlay)
+
+            self.dispatched_fan_mode = None
+            preset = self.settings.power_modes.get(mode)
+            if self.sensor_file is None and preset is not None:
+                fan = dispatch_fan_profile(self.settings.fancontrol_exe, preset.fan_profile)
+                if fan["status"] == "failed":
+                    raise HTTPException(503, "无法恢复 FanControl 配置")
+                if fan["status"] == "dispatched" and self._fan_only(mode, preset):
+                    self.dispatched_fan_mode = (guid, mode, self.settings.fancontrol_exe, preset.fan_profile)
+            observed = snapshot()
+            if observed[0] != guid or (overlay is not None and observed[2] != overlay):
+                raise HTTPException(503, "Windows 未确认恢复电源计划")
+            return observed
 
     def set_power(self, mode: str):
         with self.lock:

@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import UUID
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 import pytest
 
@@ -27,6 +27,37 @@ def power_client(controller):
     app = FastAPI()
     app.include_router(control.control_router(controller))
     return TestClient(app)
+
+
+def test_scene_restores_captured_plan_and_overlay_under_lock(monkeypatch):
+    controller = control.PowerControl(Settings())
+    controller.settings.power_modes["balanced"].guid = UUID(CUSTOM)
+    state = {"guid": CUSTOM, "mode": "balanced", "overlay": "performance"}
+    native = Mock()
+
+    def snapshot():
+        assert controller.lock._is_owned()
+        return {**state, "overlay": {"active": state["overlay"]}}
+
+    def powercfg(verb, guid):
+        assert controller.lock._is_owned() and verb == "/setactive"
+        native(guid)
+        state["guid"] = guid
+
+    monkeypatch.setattr(controller, "active_power", snapshot)
+    monkeypatch.setattr(control, "powercfg", powercfg)
+    monkeypatch.setattr(control, "overlay_state", lambda: ({"active": state["overlay"]}, object()))
+    monkeypatch.setattr(control, "set_power_overlay", lambda _, name: state.update(overlay=name))
+    previous = (BALANCED, "balanced", "efficiency")
+    scene = (CUSTOM, "balanced", "performance")
+    assert controller.scene_power((CUSTOM, "balanced", "efficiency"), previous) is None
+    native.assert_not_called()
+    assert controller.scene_power(scene, previous) == previous
+    native.assert_called_once_with(BALANCED)
+
+    monkeypatch.setattr(control, "powercfg", Mock())  # The OS leaves the plan as-is.
+    with pytest.raises(HTTPException, match="Windows 未确认恢复电源计划"):
+        controller.scene_power(previous, scene)
 
 
 @pytest.mark.parametrize("output, names", [

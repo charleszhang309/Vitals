@@ -72,6 +72,10 @@ def test_launch_only_uses_the_installed_bundle_identifier(tmp_path, monkeypatch)
 
     inventory.launch_app(sha256(b"org.example.app").hexdigest())
     native.assert_called_once_with("/usr/bin/open", "-b", "org.example.app")
+    expired = Mock(side_effect=RuntimeError("expired"))
+    with pytest.raises(RuntimeError, match="expired"):
+        inventory.launch_app(sha256(b"org.example.app").hexdigest(), check_fresh=expired)
+    expired.assert_called_once_with()
     for app_id in ("org.example.app", sha256(b"org.example.absent").hexdigest()):
         with pytest.raises(inventory.UnknownApp):
             inventory.launch_app(app_id)
