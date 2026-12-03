@@ -155,7 +155,12 @@ class Weather:
             # Open-Meteo only matches a name in its own language: search the stored
             # (usually Chinese) name, then read the matched place's English name by id.
             rows = await search_locations(client, self.config.city_name, "zh", 20)
-            match = nearest_location(rows, self.config.latitude, self.config.longitude)
+            # Prefer the place whose name is exactly the stored name: "多伦多" must not
+            # resolve to the nearer "多伦多华埠" (Chinatown) when saved coordinates are downtown.
+            stored = self.config.city_name.strip()
+            exact = [row for row in rows if isinstance(row.get("name"), str) and row["name"].strip() == stored]
+            match = (nearest_location(exact, self.config.latitude, self.config.longitude)
+                     or nearest_location(rows, self.config.latitude, self.config.longitude))
             if match is not None and isinstance(match.get("id"), int):
                 place = await location_by_id(client, match["id"], "en")
                 self.city_name_en = english_location([place], self.config.latitude, self.config.longitude)

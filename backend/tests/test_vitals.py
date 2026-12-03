@@ -172,6 +172,27 @@ class WeatherTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await service.summary(client))["city_name_en"], "Toronto")
         self.assertEqual(lookups, ["zh", ("get", "6167865", "en")])
 
+    async def test_english_name_prefers_exact_city_over_nearer_district(self):
+        requested = []
+
+        def upstream(request):
+            if request.url.path == "/v1/search":
+                return httpx.Response(200, json={"results": [
+                    {"id": 6167865, "name": "多伦多", "latitude": 43.7064, "longitude": -79.3986},
+                    {"id": 7870785, "name": "多伦多华埠", "latitude": 43.6509, "longitude": -79.3972},
+                ]})
+            if request.url.path == "/v1/get":
+                requested.append(request.url.params["id"])
+                names = {"6167865": "Toronto", "7870785": "Chinatown"}
+                return httpx.Response(200, json={"id": int(request.url.params["id"]), "name": names[request.url.params["id"]],
+                                                 "latitude": 43.68, "longitude": -79.40})
+            return httpx.Response(503)
+
+        service = Weather(WeatherConfig(city_name="多伦多", latitude=43.6532, longitude=-79.3832))
+        async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+            await service.resolve_english_name(client)
+        self.assertEqual((service.city_name_en, requested), ("Toronto", ["6167865"]))
+
     async def test_english_lookup_failure_keeps_stored_name_without_retrying(self):
         lookups = []
 
