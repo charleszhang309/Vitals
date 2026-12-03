@@ -22,10 +22,12 @@ from pydantic import StrictBool, ValidationError
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers
 from starlette.responses import JSONResponse
+import uvicorn
 from websockets.exceptions import ConnectionClosed
 
 from .agents import PROFILE_INTERVAL, AgentRegistry, agents_router, require_agent_token
 from .alerts import alerts_router
+from .audio_windows import audio_session, stop_audio
 from .ai import AiState, DailyBriefing, ai_router
 from .ai_tools import AiTools
 from .ai_usage import AiUsage, UsageLedger, usage_router
@@ -55,6 +57,7 @@ from .scratchpad import Scratchpad, scratchpad_router
 from .setup_api import (TAILSCALE_ERRORS, direct_setup_request, has_proxy_headers, loopback_host, setup_router,
                         tailscale_candidates, tailscale_json)
 from .screenshot import screenshot_router
+from .streaming import HubServer
 from .updates import updates_router
 from .wallpaper import wallpaper_router
 from .weather import Weather, weather_router
@@ -302,6 +305,7 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
     else:
         media = MacMediaBridge() if macos else MediaBridge()
         media_session = nullcontext
+    native_audio_session = audio_session if sys.platform == "win32" else nullcontext
     ai_tools = AiTools(life, health, calendar, rates, store, power, media, agents)
     deck = DeckStore(store.connect)
     plugin_path = (config_path.parent if config_path else ROOT) / "plugins"
@@ -333,7 +337,10 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        with backups.session(), media_session():
+        app.state.stream_shutdown = asyncio.Event()
+        if sys.platform == "win32":
+            app.state.stop_audio = stop_audio
+        with backups.session(), media_session(), native_audio_session():
             await asyncio.to_thread(initialize_data)
             monitor = Monitor(settings, identity, alert_store=store)
             app.state.monitor = monitor
@@ -374,6 +381,7 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
                 try:
                     yield
                 finally:
+                    app.state.stream_shutdown.set()
                     if observer:
                         observer.close()
                     for worker in workers:
@@ -386,6 +394,7 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
                     await asyncio.to_thread(agents.flush_profiles)
 
     app = FastAPI(title="Vitals", lifespan=lifespan, redoc_url=None)
+    app.state.stream_shutdown = asyncio.Event()
     app.state.host_platform = identity["platform"]
     app.state.notification_test = NotificationTest()
     app.add_middleware(PrivateNetwork, local_only=loopback_host(settings.host))
@@ -483,14 +492,15 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
                     continue
                 monitor.set_client_state(queue, visible=state.visible, active_telemetry=state.active_telemetry)
 
-        tasks = [asyncio.create_task(send_snapshots()), asyncio.create_task(receive_client_states())]
+        shutdown = asyncio.create_task(websocket.app.state.stream_shutdown.wait())
+        tasks = [asyncio.create_task(send_snapshots()), asyncio.create_task(receive_client_states()), shutdown]
         try:
             done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             results = await asyncio.gather(*done, return_exceptions=True)
             for result in results:
                 if isinstance(result, BaseException) and not isinstance(result, DISCONNECT_ERRORS + (asyncio.TimeoutError,)):
                     raise result
-            if any(isinstance(result, asyncio.TimeoutError) for result in results):
+            if shutdown not in done and any(isinstance(result, asyncio.TimeoutError) for result in results):
                 # 半开连接的关闭帧也可能卡住，最多等待两秒。
                 with suppress(Exception):
                     await asyncio.wait_for(websocket.close(code=1013), timeout=2)
@@ -499,6 +509,9 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+        if shutdown in done:
+            with suppress(*DISCONNECT_ERRORS, asyncio.TimeoutError):
+                await asyncio.wait_for(websocket.close(code=1012), timeout=0.2)
 
     if (static_dir / "index.html").is_file():
         app.mount("/", FrontendFiles(directory=static_dir, html=True), name="frontend")
@@ -545,8 +558,6 @@ def desktop_access_errors(record: logging.LogRecord) -> bool:
 
 
 def main():
-    import uvicorn
-
     parser = argparse.ArgumentParser(description="Start the Vitals hub")
     parser.add_argument("--config", type=Path, default=ROOT / "config.json")
     parser.add_argument("--data-dir", type=Path, default=ROOT / "data")
@@ -575,7 +586,7 @@ def main():
         if args.desktop_stdio:
             logging.getLogger("uvicorn.access").addFilter(desktop_access_errors)
         logger.info("Vitals 正在监听 %s:%s", settings.host, settings.port)
-        server = uvicorn.Server(config)
+        server = HubServer(config)
         if args.desktop_stdio:
             # The tray owns the write end. EOF also shuts down the hub if the tray crashes.
             def wait_for_desktop():

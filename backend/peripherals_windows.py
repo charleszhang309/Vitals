@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 import re
 from uuid import UUID
 
+from .inventory_models import VENDOR_SLEEP_LIMIT
 from .inventory_windows import key
 
 
@@ -218,7 +219,7 @@ async def bluetooth_rows(include_phones):
     return pnp
 
 
-def collect(vendor_hid=True, include_phones=False):
+def collect(vendor_hid=True, include_phones=False, *, vendor_batteries=None):
     devices = {}
     def append(rows):
         for item in rows:
@@ -226,9 +227,33 @@ def collect(vendor_hid=True, include_phones=False):
                 devices[item["id"]] = item
     with suppress(Exception):
         append(asyncio.run(bluetooth_rows(include_phones)))
+    if vendor_batteries is None:
+        vendor_batteries = {}
     if vendor_hid:
         from .peripheral_hid import battery_reports
-        with suppress(Exception):
-            append(row(path, name, level, vendor, kind=kind, charging=charging)
-                   for path, name, kind, level, charging, vendor in battery_reports())
-    return sorted(devices.values(), key=lambda item: (item["name"].casefold(), item["id"]))[:16]
+        present = set()
+        single_devices = {}
+        try:
+            for receiver, (path, name, kind, level, charging, vendor), single_device in battery_reports(present):
+                sample = row(path, name, level, vendor, kind=kind, charging=charging)
+                if sample:
+                    vendor_batteries[sample["id"]] = receiver, sample
+                    devices[sample["id"]] = sample
+                    if single_device:
+                        single_devices[receiver] = sample["id"]
+        except Exception:
+            present = None  # A failed enumeration cannot confirm an unplug.
+        cutoff = datetime.now(timezone.utc) - VENDOR_SLEEP_LIMIT
+        for device_id, (receiver, sample) in list(vendor_batteries.items()):
+            replaced = receiver in single_devices and single_devices[receiver] != device_id
+            if replaced or sample["updated_at"] <= cutoff or (present is not None and receiver not in present):
+                del vendor_batteries[device_id]
+            elif device_id not in devices:
+                devices[device_id] = {**sample, "asleep": True}
+    else:
+        vendor_batteries.clear()
+    def display_order(item):
+        return item["name"].casefold(), item["id"]
+
+    selected = sorted(devices.values(), key=lambda item: (item.get("asleep", False), *display_order(item)))[:16]
+    return sorted(selected, key=display_order)

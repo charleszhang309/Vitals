@@ -1,7 +1,6 @@
 """远程设备快照、一次性指令下发及共享 Agent 鉴权。"""
 
 import asyncio
-from contextlib import aclosing
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -18,12 +17,12 @@ from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Res
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field, IPvAnyAddress, StrictBool, StringConstraints, ValidationError
 from starlette.concurrency import run_in_threadpool
-from starlette.responses import StreamingResponse
 
 from mac_agent.keyboard_policy import DISABLED, NOT_GRANTED
 from .command_limits import BurstLimit
 from .control_models import DisplayList
-from .inventory_models import Peripheral, live_peripherals
+from .inventory_models import AgentPeripheral, live_peripherals
+from .streaming import EventStreamResponse
 from mac_agent.deck_url import validate_url
 from .lyrics import metadata_track_id
 from . import updates
@@ -188,7 +187,7 @@ class Heartbeat(BaseModel):
     media: Media | None = None
     caffeinate: StrictBool | None = None
     capabilities: list[Label] = Field(default_factory=list, max_length=32)
-    peripherals: list[Peripheral] = Field(default_factory=list, max_length=16)
+    peripherals: list[AgentPeripheral] = Field(default_factory=list, max_length=16)
     appearance: Literal["light", "dark"] | None = None
     dnd: StrictBool | None = None
 
@@ -693,13 +692,6 @@ class AgentRegistry:
                 command.completed_at = datetime.now(timezone.utc)
 
 
-class AgentStreamResponse(StreamingResponse):
-    async def stream_response(self, send):
-        # 发送协程被取消时也立刻释放本设备的流注册。
-        async with aclosing(self.body_iterator):
-            await super().stream_response(send)
-
-
 def agent_is_outdated(version: str | None) -> bool:
     try:
         return updates.semver_key(version) < updates.semver_key(updates.APP_VERSION)
@@ -782,7 +774,7 @@ def agents_router(registry, authenticate, on_peripherals=None, on_foreground=Non
     @router.get("/{device_id}/commands/stream", dependencies=[Depends(authenticate)])
     async def command_stream(device_id: DeviceId):
         registry.require_device(device_id)
-        return AgentStreamResponse(registry.stream(device_id), media_type="text/event-stream",
+        return EventStreamResponse(registry.stream(device_id), media_type="text/event-stream",
                                    headers={"Cache-Control": "no-store, no-transform", "X-Accel-Buffering": "no"})
 
     @router.post("/{device_id}/commands/{cmd_id}/result", status_code=204, dependencies=[Depends(authenticate)])

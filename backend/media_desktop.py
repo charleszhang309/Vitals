@@ -15,7 +15,6 @@ from secrets import token_hex
 import socket
 import sys
 from tempfile import NamedTemporaryFile
-from threading import Lock
 from time import monotonic
 from uuid import uuid4
 
@@ -23,6 +22,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Response
 from starlette.concurrency import run_in_threadpool
 import uvicorn
 
+from .audio_windows import COMError, ENDPOINT_ERRORS, NOT_FOUND, audio_session, device_key, run_audio
 from .media import (EMPTY_STATE, EMPTY_VOLUME, MAX_ARTWORK, ArtworkVersion, MediaAction, SessionId,
                     VolumeChange, desktop_connection_file)
 
@@ -236,89 +236,80 @@ class WindowsMedia:
 
 
 class WindowsAudio:
-    def __init__(self):
-        # 在主线程首次导入，工作线程每次操作独立配对初始化和释放 COM。
-        self.lock = Lock()
-        try:
-            from comtypes import COMError, CoInitialize, CoUninitialize
-            from pycaw.constants import DEVICE_STATE, EDataFlow, ERole
-            from pycaw.pycaw import AudioUtilities
-        except NATIVE_ERRORS:
-            self.speakers = None
-        else:
-            self.endpoint_errors = (OSError, COMError)
-            self.audio_errors = NATIVE_ERRORS + (COMError,)
-            self.initialize, self.uninitialize, self.speakers = CoInitialize, CoUninitialize, AudioUtilities.GetSpeakers
-            self.outputs = lambda: AudioUtilities.GetAllDevices(EDataFlow.eRender.value, DEVICE_STATE.ACTIVE.value)
-            self.microphone = lambda: AudioUtilities.CreateDevice(AudioUtilities.GetMicrophone())
-            self.inputs = lambda: AudioUtilities.GetAllDevices(EDataFlow.eCapture.value, DEVICE_STATE.ACTIVE.value)
-            self.switch = lambda device_id: AudioUtilities.SetDefaultDevice(device_id, [ERole.eConsole, ERole.eMultimedia])
-
-    @staticmethod
-    def device_key(device):
-        return sha256(device.id.encode()).hexdigest()
-
-    def endpoint_volume(self, enumerate_devices, default_device, label, *, device_id=None, percent=None, muted=None):
-        active = []
+    def endpoint_volume(self, cache, flow, label, *, device_id=None, percent=None, muted=None):
         requested = any(value is not None for value in (device_id, percent, muted))
-        current = None
-        try:
-            devices = {self.device_key(device): device for device in enumerate_devices()}
-            active = [{"id": key, "name": device.FriendlyName or f"音频{label}"} for key, device in devices.items()]
-            if devices:
-                with suppress(*self.endpoint_errors):
-                    current = default_device()
-            if device_id is not None:
-                target = devices.get(device_id)
-                if target is None:
+        original_endpoint = None
+        for attempt in range(2):
+            active, current = [], None
+            confirming = False
+            try:
+                snapshot = cache.endpoints(flow)
+                active = [{"id": key, "name": name or f"音频{label}"} for key, (name, _) in snapshot.devices.items()]
+                if device_id is not None and device_id not in snapshot.devices:
+                    if attempt == 0:
+                        cache.invalidate()
+                        continue
                     raise HTTPException(409, f"该{label}设备已断开或不可用")
-                if current is None or self.device_key(current) != device_id:
-                    self.switch(target.id)
-                    current = default_device()
-                    if current is None or self.device_key(current) != device_id:
+                current = cache.default_device(flow, snapshot)
+                if device_id is not None and (current is None or device_key(current.id) != device_id):
+                    cache.switch(snapshot.devices[device_id][1].id)
+                    confirming = True
+                    current = cache.default_device(flow, snapshot, confirming=True)
+                    confirming = False
+                    if current is None or device_key(current.id) != device_id:
                         raise HTTPException(409, f"Windows 尚未确认{label}设备切换")
-            if current is not None:
-                endpoint = current.EndpointVolume
-                if percent is not None:
-                    endpoint.SetMasterVolumeLevelScalar(percent / 100, None)
-                if muted is not None:
-                    endpoint.SetMute(int(muted), None)
-                return {"available": True, "percent": round(endpoint.GetMasterVolumeLevelScalar() * 100),
-                        "muted": bool(endpoint.GetMute()), "device_id": self.device_key(current), "devices": active}
-        except self.audio_errors:
-            if requested:
-                raise HTTPException(503, f"Windows 默认音频{label}设备不可用") from None
+                if current is not None:
+                    if original_endpoint is not None and original_endpoint != current.id:
+                        break  # The default changed after we attempted a write.
+                    endpoint = current.EndpointVolume
+                    if percent is not None or muted is not None:
+                        original_endpoint = current.id
+                    if percent is not None:
+                        endpoint.SetMasterVolumeLevelScalar(percent / 100, None)
+                    if muted is not None:
+                        if percent is not None:
+                            current = cache.default_device(flow, snapshot)
+                            if current is None or current.id != original_endpoint:
+                                break
+                            endpoint = current.EndpointVolume
+                        endpoint.SetMute(int(muted), None)
+                    return {"available": True, "percent": round(endpoint.GetMasterVolumeLevelScalar() * 100),
+                            "muted": bool(endpoint.GetMute()), "device_id": device_key(current.id), "devices": active}
+            except ENDPOINT_ERRORS as error:
+                cache.invalidate()
+                if attempt == 0 and not (confirming and getattr(error, "hresult", None) == NOT_FOUND):
+                    continue
+            except NATIVE_ERRORS:
+                pass
+            break
         if requested:
             raise HTTPException(503, f"Windows 默认音频{label}设备不可用")
         return {"available": False, "percent": None, "muted": None,
-                "device_id": self.device_key(current) if current is not None else None, "devices": active}
+                "device_id": device_key(current.id) if current is not None else None, "devices": active}
 
     def current_volume(self, change):
+        return run_audio(self._current_volume, change)
+
+    def _current_volume(self, cache, change):
         fields = {} if change is None else change.model_dump(exclude_none=True)
-        output = self.endpoint_volume(self.outputs, self.speakers, "输出",
+        output = self.endpoint_volume(cache, cache.render, "输出",
                                       **{key: value for key, value in fields.items() if not key.startswith("input_")})
-        capture = self.endpoint_volume(self.inputs, self.microphone, "输入",
+        capture = self.endpoint_volume(cache, cache.capture, "输入",
                                        **{key.removeprefix("input_"): value for key, value in fields.items()
                                           if key.startswith("input_")})
         return {**output, "muted": bool(output["muted"]), "input_devices": capture["devices"],
                 "input_device_id": capture["device_id"], "input_percent": capture["percent"], "input_muted": capture["muted"]}
 
     def volume(self, change=None):
-        if self.speakers is None:
-            if change is not None:
-                raise HTTPException(503, "Windows 音频服务不可用")
-            return EMPTY_VOLUME.copy()
         try:
-            self.initialize()
-            try:
-                with self.lock:
-                    return self.current_volume(change)
-            finally:
-                self.uninitialize()
-        except self.audio_errors:
+            return self.current_volume(change)
+        except ImportError:
+            if change is not None:
+                raise HTTPException(503, "Windows 音频服务不可用") from None
+        except (*NATIVE_ERRORS, COMError):
             if change is not None:
                 raise HTTPException(503, "Windows 默认音频设备不可用") from None
-            return EMPTY_VOLUME.copy()
+        return EMPTY_VOLUME.copy()
 
 
 def desktop_app(token, media, audio):
@@ -419,7 +410,7 @@ def main():
         if code == 183:
             return
         token = token_hex(32)
-        with media_apartment(), socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        with media_apartment(), audio_session(), socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
             listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
             listener.bind(("127.0.0.1", 0))
             listener.listen()

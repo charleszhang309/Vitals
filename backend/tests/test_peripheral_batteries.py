@@ -6,8 +6,8 @@ from unittest.mock import Mock
 
 import pytest
 
-from backend import native_inventory, peripheral_hid
-from backend.agents import AgentRegistry
+from backend import native_inventory, peripheral_hid, peripherals_windows
+from backend.agents import AgentRegistry, Heartbeat
 from backend.inventory_models import Peripheral, live_peripherals
 from backend.peripherals_windows import BluetoothEndpoint, pnp_sample
 from backend.peripheral_queries import (
@@ -75,6 +75,138 @@ def test_windows_poll_budgets_one_round_per_minute_and_drops_previous_rows(monke
         assert inventory.native.peripherals.call_count == 2
 
     asyncio.run(check())
+
+
+@pytest.mark.parametrize("disconnect", ["unplug", "expire"])
+def test_vendor_receiver_sleep_wake_and_retention(monkeypatch, disconnect):
+    elapsed = 0
+    receiver = peripheral_hid.Interface(
+        "hid#receiver#instance&col02", 0x046D, 0xC54D, 0, 0xFF00, 2, "LIGHTSPEED", 20, 20, 0,
+    )
+    plugged = True
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz):
+            return NOW + timedelta(seconds=elapsed)
+
+    def interfaces(present):
+        if plugged:
+            present.add(receiver.path)
+            yield receiver
+
+    read = Mock(side_effect=[[("slot-1", "PRO X2 SUPERSTRIKE", "mouse", 95, True, "logitech")], TimeoutError(),
+                             [("slot-1", "PRO X2 SUPERSTRIKE", "mouse", 92, False, "logitech")],
+                             *[TimeoutError() for _ in range(3)]])
+
+    async def bluetooth(_):
+        return []
+
+    monkeypatch.setattr(native_inventory, "monotonic", lambda: elapsed)
+    monkeypatch.setattr("backend.inventory_models.datetime", Clock)
+    monkeypatch.setattr(peripherals_windows, "datetime", Clock)
+    monkeypatch.setattr(peripherals_windows, "bluetooth_rows", bluetooth)
+    monkeypatch.setattr(peripheral_hid, "interfaces", interfaces)
+    monkeypatch.setattr(peripheral_hid, "logitech", read)
+    monkeypatch.setattr(peripheral_hid, "_failed", set())
+    inventory = native_inventory.NativeInventory("windows", AgentRegistry())
+
+    async def check():
+        nonlocal elapsed, plugged
+        awake = (await inventory.peripherals("hub")).devices[0]
+        assert awake.battery == 95 and awake.charging and not awake.asleep
+        elapsed = 60
+        asleep = (await inventory.peripherals("hub")).devices[0]
+        assert asleep.model_dump() == {**awake.model_dump(), "asleep": True}
+        assert (await inventory.peripherals("hub")).devices == [asleep]
+        assert read.call_count == 2
+        elapsed = 120
+        fresh = (await inventory.peripherals("hub")).devices[0]
+        assert (fresh.id, fresh.battery, fresh.charging, fresh.asleep) == (awake.id, 92, False, False)
+        assert fresh.updated_at == NOW + timedelta(seconds=elapsed)
+        elapsed = 180
+        assert (await inventory.peripherals("hub")).devices[0].asleep
+        if disconnect == "unplug":
+            elapsed = 240
+            plugged = False
+        else:
+            elapsed = 120 + 3599
+            assert (await inventory.peripherals("hub")).devices[0].asleep
+            elapsed += 1  # Expire even between polls.
+        assert (await inventory.peripherals("hub")).devices == []
+        assert read.call_count == (4 if disconnect == "unplug" else 5)
+
+    asyncio.run(check())
+
+
+def test_fresh_peripherals_get_capacity_before_sleeping_rows(monkeypatch):
+    cache = {}
+    sleepy_mouse = ("receiver", ("slot-1", "A sleeping mouse", "mouse", 95, True, "logitech"), False)
+    readings = iter([[sleepy_mouse], []])
+
+    def reports(present):
+        present.add("receiver")
+        yield from next(readings)
+
+    fresh = []
+
+    async def bluetooth(_):
+        return fresh
+
+    monkeypatch.setattr(peripheral_hid, "battery_reports", reports)
+    monkeypatch.setattr(peripherals_windows, "bluetooth_rows", bluetooth)
+    assert len(peripherals_windows.collect(vendor_batteries=cache)) == 1
+
+    names = [f"B keyboard {index:02}" for index in range(15)] + ["Z low battery mouse"]
+    fresh.extend(peripherals_windows.row(name, name, 9 if name.startswith("Z") else 80, "bluetooth")
+                 for name in reversed(names))
+    devices = peripherals_windows.collect(vendor_batteries=cache)
+    assert [row["name"] for row in devices] == names
+    assert devices[-1]["battery"] == 9 and not devices[-1].get("asleep")
+
+
+def test_repaired_razer_dock_evicts_the_old_mouse_but_keeps_other_receivers(monkeypatch):
+    dock = peripheral_hid.Interface(
+        "hid#dock&col03", 0x1532, peripheral_hid.queries.RAZER_DOCK, 3, 0x000C, 1, "Dock", 0, 0, 91,
+    )
+    receiver = peripheral_hid.Interface(
+        "hid#receiver&col02", 0x046D, 0xC54D, 0, 0xFF00, 2, "LIGHTSPEED", 20, 20, 0,
+    )
+
+    def interfaces(present):
+        present.update([dock.path, receiver.path])
+        return [dock, receiver]
+
+    def dock_sample(serial):
+        return [(f"{dock.key}:00e3:{serial}", "Basilisk", "mouse", 70, None, "razer")]
+
+    slot_one = ("slot-1", "First mouse", "mouse", 50, None, "logitech")
+    slot_two = ("slot-2", "Second mouse", "mouse", 60, None, "logitech")
+    monkeypatch.setattr(peripheral_hid, "interfaces", interfaces)
+    monkeypatch.setattr(peripheral_hid, "razer_dock", Mock(
+        side_effect=[dock_sample("old"), TimeoutError(), dock_sample("new")]))
+    monkeypatch.setattr(peripheral_hid, "logitech", Mock(side_effect=[[slot_one], TimeoutError(), [slot_two]]))
+    monkeypatch.setattr(peripheral_hid, "_failed", set())
+
+    async def bluetooth(_):
+        return []
+
+    monkeypatch.setattr(peripherals_windows, "bluetooth_rows", bluetooth)
+    cache = {}
+    original = peripherals_windows.collect(vendor_batteries=cache)
+    assert [row["name"] for row in original] == ["Basilisk", "First mouse"]
+    assert all(row["asleep"] for row in peripherals_windows.collect(vendor_batteries=cache))
+    repaired = peripherals_windows.collect(vendor_batteries=cache)
+    assert [row["name"] for row in repaired] == ["Basilisk", "First mouse", "Second mouse"]
+    assert repaired[0]["id"] != original[0]["id"] and original[0]["id"] not in cache
+    assert not repaired[0].get("asleep") and repaired[1]["asleep"] and not repaired[2].get("asleep")
+
+
+def test_agent_peripheral_snapshot_keeps_its_existing_shape():
+    row = {"id": "mouse", "name": "Mouse", "kind": "mouse", "battery": 70, "charging": False,
+           "parts": None, "source": "apple", "updated_at": NOW}
+    heartbeat = Heartbeat(name="Mac", os="macos", timestamp=NOW, peripherals=[row])
+    assert "asleep" not in heartbeat.model_dump(mode="json")["peripherals"][0]
 
 
 def test_queries_reject_other_operations_before_transport():

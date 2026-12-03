@@ -7,7 +7,6 @@ from collections import deque
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, HTTPException, Request, Response
-from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints, field_validator, model_validator
 
 from .agents import DEVICE_PATTERN
@@ -16,6 +15,7 @@ from time import monotonic
 from .command_limits import BurstLimit
 from .deck_actions import DeckActions, PluginCallError, execute_macro, parameters
 from .deck_icons import MAX_ICON_VALUE_LENGTH, validate_icon_value
+from .streaming import EventStreamResponse
 
 
 GRIDS = {"3x2": 6, "4x3": 12, "5x3": 15, "6x3": 18}
@@ -392,7 +392,7 @@ def deck_router(store: DeckStore, actions: DeckActions):
 
     @router.get("/events")
     async def events(device: DeviceKey | None = None):
-        return StreamingResponse(store.events(device), media_type="text/event-stream",
+        return EventStreamResponse(store.events(device), media_type="text/event-stream",
                                  headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
 
     @router.get("/catalog")

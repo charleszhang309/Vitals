@@ -62,7 +62,7 @@ class BatteryPart(InventoryModel):
     charging: StrictBool | None
 
 
-class Peripheral(BatteryPart):
+class AgentPeripheral(BatteryPart):
     id: PeripheralID
     name: Name
     kind: Literal["mouse", "keyboard", "headset", "earbuds", "controller", "other"]
@@ -79,11 +79,23 @@ class Peripheral(BatteryPart):
         return self
 
 
+class Peripheral(AgentPeripheral):
+    asleep: StrictBool = False
+
+
+VENDOR_SLEEP_LIMIT = timedelta(hours=1)
+
+
 def live_peripherals(rows, now=None):
-    cutoff = (now or datetime.now(timezone.utc)) - timedelta(minutes=10)
+    now = now or datetime.now(timezone.utc)
+    cutoff = now - timedelta(minutes=10)
     for row in rows:
         if isinstance(row, dict):  # Serialized, already validated Agent snapshot.
             connected, seen = row["connected"], datetime.fromisoformat(row["last_seen"])
+        elif isinstance(row, Peripheral) and row.asleep:
+            if row.connected and now - row.updated_at < VENDOR_SLEEP_LIMIT:
+                yield row
+            continue
         else:
             connected, seen = row.connected, row.last_seen
         if connected and seen >= cutoff:

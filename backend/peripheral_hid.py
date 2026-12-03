@@ -88,19 +88,23 @@ def open_shared(path, access=0, flags=0):
         kernel.CloseHandle(handle)
 
 
-def interfaces():
+def interfaces(present):
     hid, cfg, _ = libraries()
     guid, length = (ct.c_ubyte * 16)(), wt.ULONG()
     hid.HidD_GetHidGuid(guid)
-    if cfg.CM_Get_Device_Interface_List_SizeW(ct.byref(length), guid, None, 0) or not 1 < length.value < 1024 * 1024:
+    if cfg.CM_Get_Device_Interface_List_SizeW(ct.byref(length), guid, None, 0) or length.value >= 1024 * 1024:
+        raise OSError("HID interface list unavailable")
+    if length.value <= 1:
         return
     paths = ct.create_unicode_buffer(length.value)
     if cfg.CM_Get_Device_Interface_ListW(guid, None, paths, length, 0):
-        return
+        raise OSError("HID interface list unavailable")
     for path in paths[:].split("\0"):
         match = MATCH.search(path)
-        if match is None or not path.casefold().startswith("\\\\?\\hid#vid_"):
+        normalized = path.casefold()
+        if match is None or not normalized.startswith("\\\\?\\hid#vid_"):
             continue
+        present.add(normalized)
         vendor, product, number = (int(value, 16) if value else None for value in match.groups())
         try:
             with open_shared(path) as handle:
@@ -298,10 +302,15 @@ def rog_omni(devices):
     return result
 
 
-def battery_reports():
+def battery_reports(present):
     omni = defaultdict(dict)
     lightspeed = defaultdict(dict)
-    for interface in list(interfaces())[:256]:
+
+    def read(interface, label, query, *, single_device=False):
+        for reading in queries.read_receiver(label, query, _failed):
+            yield interface.path.casefold(), reading, single_device
+
+    for interface in list(interfaces(present))[:256]:
         vid, pid, number = interface.vid, interface.pid, interface.number
         signature = interface.page, interface.usage, interface.input_size, interface.output_size
         if (vid == 0x046D and pid in queries.LOGITECH_RECEIVER_IDS
@@ -310,15 +319,15 @@ def battery_reports():
         elif (vid == 0x1532 and number == 3
               and signature == (0x000C, 1, 0, 0) and interface.feature_size == 91):
             if pid in queries.RAZER_VIPER:
-                yield from queries.read_receiver(f"Razer {pid:04x}", lambda: razer_viper(interface), _failed)
+                yield from read(interface, f"Razer {pid:04x}", lambda: razer_viper(interface))
             elif pid == queries.RAZER_DOCK:
-                yield from queries.read_receiver(f"Razer {pid:04x}", lambda: razer_dock(interface), _failed)
+                yield from read(interface, f"Razer {pid:04x}", lambda: razer_dock(interface), single_device=True)
         elif (vid == 0x0B05 and pid == queries.ROG_OMNI and number == 2 and interface.usage == 1
               and signature in {(0xFF02, 1, 64, 64), (0xFF01, 1, 64, 64), (0xFF00, 1, 64, 64)}):
             omni[interface.key][interface.page] = interface
     for (pid, _), group in lightspeed.items():
         if 2 in group:
-            yield from queries.read_receiver(f"Logitech {pid:04x}", lambda: logitech(group[2], group.get(1)), _failed)
+            yield from read(group[2], f"Logitech {pid:04x}", lambda: logitech(group[2], group.get(1)))
     for group in omni.values():
         if 0xFF02 in group:
-            yield from queries.read_receiver("ROG 1ace", lambda: rog_omni(group), _failed)
+            yield from read(group[0xFF02], "ROG 1ace", lambda: rog_omni(group))

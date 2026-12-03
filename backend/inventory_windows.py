@@ -230,6 +230,7 @@ def shell_icon(target):
 class WindowsInventory:
     def __init__(self):
         self.entries = {}
+        self.vendor_batteries = {}
         self.lock = Lock()
 
     def can_launch(self):
@@ -271,4 +272,4 @@ class WindowsInventory:
 
     def peripherals(self, vendor_hid=True, include_phones=False):
         from .peripherals_windows import collect
-        return collect(vendor_hid, include_phones)
+        return collect(vendor_hid, include_phones, vendor_batteries=self.vendor_batteries)

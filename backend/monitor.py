@@ -21,7 +21,7 @@ import httpx
 import psutil
 
 from .config import AlertConfig, GIB, LhmConfig, MIB, SamplingMode, Settings, TaskConfig, WebhookConfig
-from .inventory_models import Peripheral, live_peripherals
+from .inventory_models import AgentPeripheral, Peripheral, live_peripherals
 
 
 logger = logging.getLogger(__name__)
@@ -580,12 +580,14 @@ class Rules:
             self.last_alerts[kind] = event
             events.append(event)
 
-    def evaluate_peripherals(self, device_id: str, peripherals: list[Peripheral], timestamp: str,
+    def evaluate_peripherals(self, device_id: str, peripherals: list[AgentPeripheral], timestamp: str,
                              now: float) -> list[AlertEvent]:
         events = []
         kind = "peripheral_battery"
         threshold = self.alerts.peripheral_battery_percent
         for row in peripherals:
+            if isinstance(row, Peripheral) and row.asleep:
+                continue
             key = (device_id, row.id)
             battery = row.battery
             if row.charging or (battery is not None and battery >= threshold + 5):
@@ -742,7 +744,7 @@ class Monitor:
                 except asyncio.TimeoutError:
                     pass
 
-    async def on_peripherals(self, device_id: str, rows: list[Peripheral]):
+    async def on_peripherals(self, device_id: str, rows: list[AgentPeripheral]):
         events = self.rules.evaluate_peripherals(device_id, list(live_peripherals(rows)), utc_now(), monotonic())
         await self.record_and_notify(events, device_id)
 

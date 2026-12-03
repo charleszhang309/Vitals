@@ -1,19 +1,29 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import aclosing, asynccontextmanager, contextmanager
+from contextlib import aclosing, asynccontextmanager, contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 import json
+import logging
 from threading import Event
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 from zoneinfo import ZoneInfo
 
 import httpx
+import h11
 import pytest
+import uvicorn
+from uvicorn.protocols.http.flow_control import FlowControl
+from uvicorn.protocols.http.h11_impl import RequestResponseCycle
 
 from backend.agents import AgentRegistry, ButtonCommand, Heartbeat
 from backend.config import Settings
+from backend.deck import DeckStore
 from backend.life import LifeStore
 from backend.main import create_app
+from backend.monitor import Monitor
 from backend.scratchpad import Scratchpad
+from backend.streaming import EventStreamResponse, HubServer
 
 
 AUTH = {"Authorization": "Bearer fixture-agent-token"}
@@ -332,6 +342,171 @@ async def connect_command_stream(app, path):
     finally:
         incoming.put_nowait({"type": "http.disconnect"})
         await asyncio.wait_for(task, 1)
+
+
+@pytest.mark.parametrize("blocked_websocket_close", [False, True])
+def test_hub_shutdown_drains_three_sse_streams_and_metrics_websocket(tmp_path, monkeypatch, caplog,
+                                                                   blocked_websocket_close):
+    async def verify():
+        settings = Settings(agents={"token": "fixture-agent-token"},
+                            ai={"enabled": True, "api_key": "test-key", "include_vitals_context": False})
+        app = create_app(settings, tmp_path, static_dir=tmp_path / "no-static")
+        store = Scratchpad(tmp_path)
+        store.initialize()
+        DeckStore(store.connect).initialize()
+        monitor = app.state.monitor = Monitor(settings)
+        monitor.latest = {"sample": True}
+        upstream_waiting, upstream_closed = asyncio.Event(), asyncio.Event()
+
+        async def chat_rounds(*args):
+            try:
+                upstream_waiting.set()
+                await asyncio.Future()
+                yield "unexpected"
+            finally:
+                upstream_closed.set()
+
+        monkeypatch.setattr("backend.ai.chat_rounds", chat_rounds)
+        async with client_for_app(app) as client:
+            (await client.post(AGENT + "/heartbeat", headers=AUTH, json=SNAPSHOT)).raise_for_status()
+
+        server = HubServer(uvicorn.Config(app, timeout_graceful_shutdown=5))
+        server.servers = []  # Exercise Uvicorn's task drain in-process without listeners.
+        server.lifespan = SimpleNamespace(shutdown=AsyncMock())
+        audio_worker = SimpleNamespace(wait_for_stop=Mock())
+        app.state.stop_audio = Mock(return_value=audio_worker)
+        tasks = []
+        close_attempted = asyncio.Event()
+
+        def connect(path, *, payload=None, headers=(), websocket=False):
+            incoming, outgoing = asyncio.Queue(), asyncio.Queue()
+            scope = {
+                "type": "websocket" if websocket else "http", "asgi": {"version": "3.0", "spec_version": "2.3"},
+                "http_version": "1.1", "scheme": "ws" if websocket else "http",
+                "path": path, "raw_path": path.encode(), "query_string": b"", "root_path": "",
+                "server": ("127.0.0.1", 80), "client": ("127.0.0.1", 1234),
+                "headers": [(b"host", b"127.0.0.1"), *headers],
+            }
+            if websocket:
+                scope["subprotocols"] = []
+                incoming.put_nowait({"type": "websocket.connect"})
+            else:
+                scope["method"] = "POST" if payload else "GET"
+                incoming.put_nowait({"type": "http.request", "body": payload or b""})
+            async def send(message):
+                if websocket and message["type"] == "websocket.close":
+                    close_attempted.set()
+                    if blocked_websocket_close:
+                        await asyncio.Future()
+                await outgoing.put(message)
+
+            task = asyncio.create_task(app(scope, incoming.get, send))
+            tasks.append(task)
+            server.server_state.tasks.add(task)
+            task.add_done_callback(server.server_state.tasks.discard)
+            return outgoing
+
+        streams = [connect("/api/deck/events"),
+                   connect(AGENT + "/commands/stream", headers=[(b"authorization", AUTH["Authorization"].encode())]),
+                   connect("/api/ai/chat", payload=b'{"message":"hello"}', headers=[(b"content-type", b"application/json")])]
+        websocket = connect("/ws/metrics", websocket=True)
+        try:
+            for stream in streams:
+                assert (await asyncio.wait_for(stream.get(), 1))["status"] == 200
+                assert (await asyncio.wait_for(stream.get(), 1))["more_body"]
+            assert (await asyncio.wait_for(websocket.get(), 1))["type"] == "websocket.accept"
+            assert (await asyncio.wait_for(websocket.get(), 1))["type"] == "websocket.send"
+            await asyncio.wait_for(upstream_waiting.wait(), 1)
+
+            await asyncio.wait_for(server.shutdown(), 0.95)
+            for stream in streams:
+                assert stream.get_nowait() == {"type": "http.response.body", "body": b"", "more_body": False}
+            assert close_attempted.is_set()
+            if blocked_websocket_close:
+                assert websocket.empty()
+            else:
+                assert websocket.get_nowait()["code"] == 1012
+            assert not monitor.subscribers and upstream_closed.is_set()
+            app.state.stop_audio.assert_called_once()
+            audio_worker.wait_for_stop.assert_called_once()
+            server.lifespan.shutdown.assert_awaited_once()
+            assert "CancelledError" not in caplog.text and "timeout graceful shutdown exceeded" not in caplog.text
+            await asyncio.gather(*tasks)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    asyncio.run(verify())
+
+
+def test_sse_shutdown_aborts_an_http_transport_with_a_blocked_final_send(monkeypatch, caplog):
+    async def verify():
+        shutdown, connected, closed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def events():
+            try:
+                yield b": connected\n\n"
+                connected.set()
+                await asyncio.Future()
+            finally:
+                closed.set()
+
+        async def app(scope, receive, send):
+            scope["app"] = SimpleNamespace(state=SimpleNamespace(stream_shutdown=shutdown))
+            await EventStreamResponse(events(), media_type="text/event-stream")(scope, receive, send)
+
+        config = uvicorn.Config(app, log_config=None)
+        config.load()
+        monkeypatch.setattr(uvicorn.Server, "startup", AsyncMock())  # No listeners.
+        await HubServer(config).startup()
+        transport = Mock()
+        flow = FlowControl(transport)
+        flow.drain = AsyncMock(wraps=flow.drain)
+        conn = h11.Connection(h11.SERVER)
+        conn.receive_data(b"GET /events HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        assert isinstance(conn.next_event(), h11.Request)
+        scope = {"type": "http", "method": "GET", "asgi": {"spec_version": "2.3"}, "headers": []}
+        logger = logging.getLogger("uvicorn.error")
+        cycle = RequestResponseCycle(scope, conn, transport, flow, logger, logger, False, [], asyncio.Event(), lambda: None)
+        task = asyncio.create_task(cycle.run_asgi(config.loaded_app))
+        try:
+            await asyncio.wait_for(connected.wait(), 1)
+            flow.pause_writing()
+            shutdown.set()
+            await asyncio.wait_for(task, 0.95)
+            flow.drain.assert_awaited_once()
+            transport.abort.assert_called_once_with()
+            assert cycle.disconnected and not cycle.response_complete and closed.is_set()
+            assert "ASGI callable returned without completing response" not in caplog.text
+            assert "Exception in ASGI application" not in caplog.text
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(verify())
+
+
+@pytest.mark.parametrize("desktop_stdio", [False, True])
+def test_only_desktop_stdio_has_a_graceful_request_deadline(tmp_path, monkeypatch, desktop_stdio):
+    from backend import main
+
+    args = ["vitals", "--config", str(tmp_path / "hub.json"), "--data-dir", str(tmp_path / "hub-data")]
+    if desktop_stdio:
+        args.append("--desktop-stdio")
+    monkeypatch.setattr(main.sys, "argv", args)
+    monkeypatch.setattr(main, "load_settings", Mock(return_value=Settings()))
+    monkeypatch.setattr(main, "bound_sockets", lambda *args, **kwargs: nullcontext([]))
+    monkeypatch.setattr(main, "create_app", Mock())
+    monkeypatch.setattr(main, "Thread", Mock())
+    server = Mock()
+    monkeypatch.setattr(main, "HubServer", server)
+    monkeypatch.setattr("backend.foreground_macos.run_hub_server", Mock())
+    access_logger = logging.getLogger("uvicorn.access")
+    monkeypatch.setattr(access_logger, "addFilter", Mock())
+
+    main.main()
+    assert server.call_args.args[0].timeout_graceful_shutdown == (5 if desktop_stdio else None)
 
 
 def test_command_stream_wakes_the_target_without_waiting_for_a_heartbeat(tmp_path):

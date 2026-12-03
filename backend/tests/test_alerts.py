@@ -56,6 +56,21 @@ def test_peripheral_hysteresis_and_cooldown_are_per_device():
     assert len(tick(128, 18)) == 1
 
 
+def test_sleeping_peripheral_neither_alerts_nor_clears_the_latch():
+    rules = Rules(Settings(alerts={"cooldown_seconds": 60}))
+
+    def tick(now, level, *, asleep=False, charging=False):
+        row = peripheral(level, charging=charging).model_copy(update={"asleep": asleep})
+        return rules.evaluate_peripherals("hub", [row], "stamp", now)
+
+    assert tick(1, 10, asleep=True) == []
+    assert len(tick(2, 10)) == 1
+    assert tick(63, 90, asleep=True, charging=True) == []
+    assert tick(64, 10) == []
+    assert tick(65, 90, charging=True) == []
+    assert len(tick(66, 10)) == 1
+
+
 def test_monitor_records_all_alert_kinds_and_prunes_with_scratchpad_retention_off(store):
     settings = Settings(alerts={"temperature_seconds": 0}, webhook={"kind": "json", "json_url": "https://example.com"})
     monitor = Monitor(settings, {"platform": "windows"}, alert_store=store)
@@ -147,7 +162,7 @@ def test_history_api_and_peripherals_without_push(store, tmp_path):
     app.include_router(alerts_router(store, settings, tmp_path / "settings.json"))
     with TestClient(app) as client:
         payload = {"name": "Mac", "os": "macos", "timestamp": utc_now(),
-                   "peripherals": [peripheral(12).model_dump(mode="json")]}
+                   "peripherals": [peripheral(12).model_dump(mode="json", exclude={"asleep"})]}
         heartbeat = client.post("/api/agents/mac-test/heartbeat", json=payload)
         assert heartbeat.status_code == 200
         assert heartbeat.json() == {"commands": []}

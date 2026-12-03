@@ -17,7 +17,6 @@ from fastapi import APIRouter, HTTPException, Request, Response
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
-from starlette.responses import StreamingResponse
 
 from .ai_instructions import AgentInstructions
 from .ai_tools import AiTools, HostArgs, SKILLS, allowed_writes
@@ -25,6 +24,7 @@ from .config import AiConfig, WebhookConfig, save_ai_preferences
 from .control import OVERLAY_MODES, PowerControl
 from .monitor import Rules, send_webhook, utc_now
 from .scratchpad import Scratchpad
+from .streaming import EventStreamResponse
 
 
 logger = logging.getLogger(__name__)
@@ -591,7 +591,7 @@ def ai_router(state: AiState, store: Scratchpad, control: PowerControl, briefing
                     logger.info("AI 聊天暂不可用（%s）", type(error).__name__)
                     yield sse("error", {"message": "AI 回复未完成，请检查服务器 OpenAI 配置或稍后重试。"})
 
-        return StreamingResponse(events(), media_type="text/event-stream",
+        return EventStreamResponse(events(), media_type="text/event-stream",
                                  headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
 
     @router.post("/analyze")

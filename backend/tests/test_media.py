@@ -2,10 +2,12 @@
 
 import asyncio
 from base64 import b64encode
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 from hashlib import sha256
-from threading import Lock
+import sys
+from threading import Event, get_ident
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, call, patch
 
@@ -13,6 +15,7 @@ import httpx
 import pytest
 from fastapi import HTTPException
 
+from backend import audio_windows, controls_windows
 from backend.config import Settings
 from backend.main import create_app
 from backend.lyrics import LyricsCache, Track, candidate_score, parse_lrc, resolve_source, search_qq, fetch_qq, search_title
@@ -83,22 +86,60 @@ async def test_smtc_keeps_late_artwork_for_the_same_track():
         read.assert_awaited_once()
 
 
-def test_audio_uses_per_call_com_initialization_and_preserves_unspecified_settings():
+@pytest.fixture
+def wasapi(monkeypatch):
+    audio_windows.close_audio()
+    devices = {0: [], 1: []}
+    defaults = {}
+    threads = []
+
+    def record(name):
+        return Mock(side_effect=lambda *args: threads.append((name, get_ident())))
+
+    initialize, uninitialize = record("initialize"), record("uninitialize")
+    enumerator = SimpleNamespace(
+        GetDefaultAudioEndpoint=Mock(side_effect=lambda flow, _: defaults.get(flow)),
+        RegisterEndpointNotificationCallback=record("register"), UnregisterEndpointNotificationCallback=record("unregister"),
+    )
+
+    def switch(native_id, _roles):
+        for flow, endpoints in devices.items():
+            if any(device.id == native_id for device in endpoints):
+                defaults[flow] = SimpleNamespace(GetId=lambda: native_id)
+                return
+        raise OSError("unplugged")
+
+    utilities = SimpleNamespace(
+        GetAllDevices=Mock(side_effect=lambda flow, _: devices[flow]), GetDeviceEnumerator=Mock(return_value=enumerator),
+        SetDefaultDevice=Mock(side_effect=switch), CreateDevice=Mock(),
+    )
+    value = lambda n: SimpleNamespace(value=n)
+    modules = {
+        "comtypes": SimpleNamespace(CoInitializeEx=initialize, CoUninitialize=uninitialize, COINIT_MULTITHREADED=0),
+        "pycaw.utils": SimpleNamespace(AudioUtilities=utilities, AudioSession=lambda control: control),
+        "pycaw.api.audiopolicy": SimpleNamespace(IAudioSessionControl2=object()),
+        "pycaw.constants": SimpleNamespace(EDataFlow=SimpleNamespace(eRender=value(0), eCapture=value(1)),
+                                           ERole=SimpleNamespace(eMultimedia=value(1), eConsole=value(0)),
+                                           DEVICE_STATE=SimpleNamespace(ACTIVE=value(1))),
+        "pycaw.callbacks": SimpleNamespace(MMNotificationClient=object),
+    }
+    for name, module in modules.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    with audio_windows.audio_session():
+        yield SimpleNamespace(devices=devices, defaults=defaults, utilities=utilities, enumerator=enumerator,
+                              initialize=initialize, uninitialize=uninitialize, threads=threads)
+
+
+def test_audio_uses_one_apartment_and_preserves_unspecified_settings(wasapi):
     endpoint = SimpleNamespace(SetMasterVolumeLevelScalar=Mock(), SetMute=Mock(),
                                GetMasterVolumeLevelScalar=lambda: .73, GetMute=lambda: 1)
-    audio = WindowsAudio.__new__(WindowsAudio)
-    audio.lock = Lock()
-    audio.audio_errors = audio.endpoint_errors = (OSError,)
-    audio.initialize, audio.uninitialize = Mock(), Mock()
+    audio = WindowsAudio()
     speakers = SimpleNamespace(id="native-speakers", FriendlyName="Speakers", EndpointVolume=endpoint)
     headphones_endpoint = SimpleNamespace(GetMasterVolumeLevelScalar=lambda: .26, GetMute=lambda: 0)
     headphones = SimpleNamespace(id="native-headphones", FriendlyName="Headphones", EndpointVolume=headphones_endpoint)
-    audio.outputs = Mock(return_value=[speakers, headphones])
-    audio.speakers = Mock(return_value=speakers)
-    audio.inputs = Mock(return_value=[])
-    audio.microphone = Mock(return_value=None)
-    audio.switch = Mock(side_effect=lambda _: setattr(audio.speakers, "return_value", headphones))
-    speakers_id, headphones_id = audio.device_key(speakers), audio.device_key(headphones)
+    wasapi.devices[0] = [speakers, headphones]
+    wasapi.defaults[0] = SimpleNamespace(GetId=lambda: speakers.id)
+    speakers_id, headphones_id = map(audio_windows.device_key, (speakers.id, headphones.id))
     assert audio.volume(VolumeChange(percent=73)) == {
         "available": True, "percent": 73, "muted": True, "device_id": speakers_id,
         "devices": [{"id": speakers_id, "name": "Speakers"}, {"id": headphones_id, "name": "Headphones"}],
@@ -108,43 +149,296 @@ def test_audio_uses_per_call_com_initialization_and_preserves_unspecified_settin
     endpoint.SetMute.assert_not_called()
     audio.volume(VolumeChange(muted=False))
     endpoint.SetMute.assert_called_once_with(0, None)
+    assert wasapi.utilities.GetAllDevices.call_args_list == [call(0, 1), call(1, 1)]
+    assert wasapi.enumerator.GetDefaultAudioEndpoint.call_args_list == [call(0, 1), call(1, 1)] * 2
     switched = audio.volume(VolumeChange(device_id=headphones_id))
     assert (switched["device_id"], switched["percent"], switched["muted"]) == (headphones_id, 26, False)
     with pytest.raises(HTTPException) as disconnected:
         audio.volume(VolumeChange(device_id="e" * 64))
     assert disconnected.value.status_code == 409
-    audio.switch.assert_called_once_with("native-headphones")
-    audio.speakers.side_effect = OSError("endpoint disappeared")
+    assert wasapi.utilities.SetDefaultDevice.call_args.args[0] == "native-headphones"
+    del wasapi.defaults[0]
+    wasapi.enumerator.RegisterEndpointNotificationCallback.call_args.args[0].on_device_state_changed(headphones.id, "disabled", 2)
     snapshot = audio.volume()
     assert not snapshot["available"] and len(snapshot["devices"]) == 2
-    assert audio.initialize.call_count == audio.uninitialize.call_count == 5
+    audio_windows.close_audio()
+    assert [name for name, _ in wasapi.threads] == ["initialize", "register", "unregister", "uninitialize"]
+    owner = {thread for _, thread in wasapi.threads}
+    assert len(owner) == 1 and get_ident() not in owner
+    wasapi.enumerator.UnregisterEndpointNotificationCallback.assert_called_once_with(
+        wasapi.enumerator.RegisterEndpointNotificationCallback.call_args.args[0])
 
 
-def test_windows_audio_switches_default_capture_and_changes_only_microphone_controls():
-    audio = WindowsAudio.__new__(WindowsAudio)
-    audio.lock = Lock()
-    audio.audio_errors = audio.endpoint_errors = (OSError,)
-    audio.initialize, audio.uninitialize = Mock(), Mock()
+def test_windows_audio_switches_default_capture_and_changes_only_microphone_controls(wasapi):
+    audio = WindowsAudio()
     endpoint = Mock(GetMasterVolumeLevelScalar=Mock(return_value=.17), GetMute=Mock(return_value=1))
     usb = SimpleNamespace(id="native-usb-mic", FriendlyName="USB mic", EndpointVolume=endpoint)
     built_in = SimpleNamespace(id="native-mic", FriendlyName="Microphone")
-    audio.outputs = Mock(side_effect=OSError("render endpoints unavailable"))
-    audio.speakers = Mock()
-    audio.inputs = Mock(return_value=[built_in, usb])
-    audio.microphone = Mock(side_effect=[built_in, usb])
-    audio.switch = Mock()
-    usb_id = audio.device_key(usb)
+    wasapi.devices[1] = [built_in, usb]
+    wasapi.defaults[1] = SimpleNamespace(GetId=lambda: built_in.id)
+
+    def enumerate_devices(flow, _state):
+        if flow == 0:
+            raise OSError("render endpoints unavailable")
+        return wasapi.devices[flow]
+
+    wasapi.utilities.GetAllDevices.side_effect = enumerate_devices
+    usb_id = audio_windows.device_key(usb.id)
     result = audio.volume(VolumeChange(input_device_id=usb_id, input_percent=17, input_muted=True))
     assert not result["available"]
-    assert result["input_devices"] == [{"id": audio.device_key(built_in), "name": "Microphone"},
+    assert result["input_devices"] == [{"id": audio_windows.device_key(built_in.id), "name": "Microphone"},
                                        {"id": usb_id, "name": "USB mic"}]
     assert result["input_device_id"] == usb_id and result["input_percent"] == 17 and result["input_muted"] is True
-    audio.speakers.assert_not_called()
-    audio.switch.assert_called_once_with("native-usb-mic")
+    assert wasapi.enumerator.GetDefaultAudioEndpoint.call_args_list == [call(1, 1)] * 3
+    assert wasapi.utilities.SetDefaultDevice.call_args.args[0] == "native-usb-mic"
     endpoint.SetMasterVolumeLevelScalar.assert_called_once_with(.17, None)
     endpoint.SetMute.assert_called_once_with(1, None)
-    audio.initialize.assert_called_once()
-    audio.uninitialize.assert_called_once()
+
+
+@pytest.mark.parametrize("notifications", [True, False])
+def test_default_microphone_is_rechecked_without_a_notification(wasapi, notifications):
+    audio = WindowsAudio()
+    first, second = [SimpleNamespace(id=name, FriendlyName=name, EndpointVolume=Mock(
+        GetMasterVolumeLevelScalar=lambda: .25, GetMute=lambda: False)) for name in ("first", "second")]
+    wasapi.devices[1] = [first, second]
+    if not notifications:
+        wasapi.enumerator.RegisterEndpointNotificationCallback.side_effect = OSError("registration failed")
+
+    def default(device):
+        wasapi.defaults[1] = SimpleNamespace(GetId=lambda: device.id)
+
+    default(first)
+    assert audio.current_volume(None)["input_device_id"] == audio_windows.device_key(first.id)
+    default(second)
+    assert audio.current_volume(None)["input_device_id"] == audio_windows.device_key(second.id)
+    default(first)
+    assert audio.current_volume(None)["input_device_id"] == audio_windows.device_key(first.id)
+    default(second)  # No callback arrives before the write.
+    audio.volume(VolumeChange(input_muted=True))
+    first.EndpointVolume.SetMute.assert_not_called()
+    second.EndpointVolume.SetMute.assert_called_once_with(1, None)
+    assert wasapi.utilities.GetAllDevices.call_args_list == [call(0, 1), call(1, 1)]
+
+    default(first)  # The most recent read or write saw the second device.
+    second_id = audio_windows.device_key(second.id)
+    assert audio.volume(VolumeChange(input_device_id=second_id))["input_device_id"] == second_id
+    wasapi.utilities.SetDefaultDevice.assert_called_once()
+    assert wasapi.utilities.SetDefaultDevice.call_args.args[0] == second.id
+
+
+def test_combined_audio_write_stops_if_the_default_changes_mid_request(wasapi):
+    first, second = [SimpleNamespace(id=name, FriendlyName=name, EndpointVolume=Mock()) for name in ("first", "second")]
+    wasapi.devices[1] = [first, second]
+    wasapi.defaults[1] = SimpleNamespace(GetId=lambda: first.id)
+    first.EndpointVolume.SetMasterVolumeLevelScalar.side_effect = lambda *args: wasapi.defaults.update(
+        {1: SimpleNamespace(GetId=lambda: second.id)})
+
+    with pytest.raises(HTTPException, match="503"):
+        WindowsAudio().volume(VolumeChange(input_percent=20, input_muted=True))
+    first.EndpointVolume.SetMasterVolumeLevelScalar.assert_called_once_with(.2, None)
+    first.EndpointVolume.SetMute.assert_not_called()
+    second.EndpointVolume.SetMute.assert_not_called()
+
+
+def test_switch_confirmation_maps_native_endpoint_not_found_to_503(wasapi):
+    class MissingDefault(audio_windows.COMError):
+        hresult = audio_windows.NOT_FOUND
+
+    first, second = [SimpleNamespace(id=name, FriendlyName=name) for name in ("first", "second")]
+    wasapi.devices[0] = [first, second]
+    wasapi.enumerator.GetDefaultAudioEndpoint.side_effect = [
+        SimpleNamespace(GetId=lambda: first.id), MissingDefault(audio_windows.NOT_FOUND, "endpoint not found", None),
+    ]
+
+    with pytest.raises(HTTPException) as unavailable:
+        WindowsAudio().volume(VolumeChange(device_id=audio_windows.device_key(second.id)))
+    assert (unavailable.value.status_code, unavailable.value.detail) == (503, "Windows 默认音频输出设备不可用")
+    wasapi.utilities.SetDefaultDevice.assert_called_once()
+    assert wasapi.enumerator.GetDefaultAudioEndpoint.call_args_list == [call(0, 1)] * 2
+
+
+def test_audio_replaces_disconnected_enumerator_on_its_worker(wasapi):
+    speaker = SimpleNamespace(id="speaker", FriendlyName="Speaker", EndpointVolume=Mock(
+        GetMasterVolumeLevelScalar=lambda: .42, GetMute=lambda: False))
+    wasapi.devices[0] = [speaker]
+    wasapi.defaults[0] = SimpleNamespace(GetId=lambda: speaker.id)
+    audio = WindowsAudio()
+    assert audio.current_volume(None)["percent"] == 42
+    owner = next(thread for name, thread in wasapi.threads if name == "initialize")
+
+    def assert_owner(*args):
+        assert get_ident() == owner
+
+    replacement = SimpleNamespace(
+        GetDefaultAudioEndpoint=Mock(side_effect=lambda flow, _: wasapi.defaults.get(flow)),
+        RegisterEndpointNotificationCallback=Mock(side_effect=assert_owner),
+        UnregisterEndpointNotificationCallback=Mock(side_effect=assert_owner),
+    )
+    def recreate():
+        assert_owner()
+        return replacement
+
+    wasapi.utilities.GetDeviceEnumerator.side_effect = recreate
+    wasapi.enumerator.GetDefaultAudioEndpoint.side_effect = OSError("enumerator disconnected")
+    assert audio.current_volume(None)["percent"] == 42
+    assert wasapi.utilities.GetDeviceEnumerator.call_count == 2
+    wasapi.enumerator.UnregisterEndpointNotificationCallback.assert_called_once()
+    replacement.RegisterEndpointNotificationCallback.assert_called_once()
+    audio_windows.close_audio()
+    replacement.UnregisterEndpointNotificationCallback.assert_called_once_with(
+        replacement.RegisterEndpointNotificationCallback.call_args.args[0])
+
+
+@pytest.mark.parametrize("public_error", [True, False])
+def test_audio_rebuilds_worker_exceptions_without_native_tracebacks(wasapi, public_error):
+    released = []
+
+    class NativeObject:
+        def __del__(self):
+            released.append(get_ident())
+
+    def fail(_cache):
+        native = NativeObject()
+        if public_error:
+            raise HTTPException(409, "session gone")
+        raise OSError(native)
+
+    with pytest.raises(HTTPException if public_error else OSError) as caught:
+        audio_windows.run_audio(fail)
+    if public_error:
+        assert (caught.value.status_code, caught.value.detail) == (409, "session gone")
+    else:
+        assert caught.value.args == ("Windows audio native operation failed",)
+    assert [item.name for item in caught.traceback] == [
+        "test_audio_rebuilds_worker_exceptions_without_native_tracebacks", "run_audio"]
+    assert caught.value.__context__ is None
+    assert released == [next(thread for name, thread in wasapi.threads if name == "initialize")]
+
+
+def test_audio_shutdown_rejects_queued_work_and_releases_stuck_callers(wasapi, monkeypatch):
+    entered, release = Event(), Event()
+    monkeypatch.setattr(audio_windows, "AUDIO_SHUTDOWN_TIMEOUT", .05)
+
+    def active(_cache):
+        entered.set()
+        release.wait(5)
+
+    queued = Mock()
+    with ThreadPoolExecutor(max_workers=2) as requests:
+        first = requests.submit(audio_windows.run_audio, active)
+        assert entered.wait(1)
+        worker = audio_windows._worker
+        second = requests.submit(audio_windows.run_audio, queued)
+        try:
+            with worker.condition:
+                assert worker.condition.wait_for(lambda: bool(worker.pending), timeout=1)
+            audio_windows.close_audio()
+            assert worker.thread.daemon and worker.thread.is_alive()
+            for request in (first, second):
+                with pytest.raises(HTTPException, match="503"):
+                    request.result(timeout=1)
+            with pytest.raises(HTTPException, match="503"):
+                audio_windows.run_audio(queued)
+            queued.assert_not_called()
+            wasapi.uninitialize.assert_not_called()
+        finally:
+            release.set()
+            worker.thread.join(1)
+    wasapi.uninitialize.assert_called_once()
+    assert len({thread for _, thread in wasapi.threads}) == 1
+
+
+def test_audio_callback_refreshes_shared_render_devices_and_default(wasapi):
+    sessions = Mock(GetCount=Mock(return_value=0))
+    speaker = SimpleNamespace(id="first", FriendlyName="First", EndpointVolume=Mock(
+        GetMasterVolumeLevelScalar=lambda: .4, GetMute=lambda: False), AudioSessionManager=Mock(
+        GetSessionEnumerator=Mock(return_value=sessions)))
+    wasapi.devices[0] = [speaker]
+    wasapi.defaults[0] = SimpleNamespace(GetId=lambda: speaker.id)
+    audio = WindowsAudio()
+    assert audio.current_volume(None)["percent"] == 40
+    assert controls_windows.app_audio() == {"sessions": []}
+    assert controls_windows.app_audio() == {"sessions": []}
+    assert wasapi.utilities.GetAllDevices.call_args_list == [call(0, 1), call(1, 1)]
+    assert speaker.AudioSessionManager.GetSessionEnumerator.call_count == 2
+
+    replacement = SimpleNamespace(id="second", FriendlyName="Second", EndpointVolume=Mock(
+        GetMasterVolumeLevelScalar=lambda: .6, GetMute=lambda: True))
+    wasapi.devices[0] = [replacement]
+    wasapi.defaults[0] = SimpleNamespace(GetId=lambda: replacement.id)
+    notification = wasapi.enumerator.RegisterEndpointNotificationCallback.call_args.args[0]
+    notification.on_default_device_changed("eRender", 0, "eMultimedia", 1, replacement.id)
+    snapshot = audio.current_volume(None)
+    assert snapshot["percent"] == 60 and snapshot["muted"]
+    assert snapshot["devices"] == [{"id": audio_windows.device_key(replacement.id), "name": "Second"}]
+
+
+def test_audio_ttl_applies_when_notification_registration_fails(wasapi, monkeypatch):
+    clock = 100
+    monkeypatch.setattr(audio_windows, "monotonic", lambda: clock)
+    wasapi.enumerator.RegisterEndpointNotificationCallback.side_effect = OSError("registration failed")
+    audio = WindowsAudio()
+    audio.current_volume(None)
+    clock = 109.9
+    audio.current_volume(None)
+    assert wasapi.utilities.GetAllDevices.call_count == 2
+    clock = 110
+    audio.current_volume(None)
+    assert wasapi.utilities.GetAllDevices.call_args_list == [call(0, 1), call(1, 1)] * 2
+    wasapi.enumerator.RegisterEndpointNotificationCallback.assert_called_once()
+
+
+def test_audio_retries_stale_endpoint_and_cached_session_manager(wasapi):
+    stale_endpoint = Mock(GetMasterVolumeLevelScalar=lambda: .2, GetMute=Mock(return_value=False))
+    first = SimpleNamespace(id="speaker", FriendlyName="Speaker", EndpointVolume=stale_endpoint)
+    wasapi.devices[0] = [first]
+    wasapi.defaults[0] = SimpleNamespace(GetId=lambda: first.id)
+    audio = WindowsAudio()
+    assert audio.current_volume(None)["percent"] == 20
+    stale_endpoint.GetMute.side_effect = OSError("stale cached endpoint")
+    stale_manager = Mock(GetSessionEnumerator=Mock(side_effect=OSError("stale session manager")))
+    wasapi.devices[0] = [SimpleNamespace(id=first.id, FriendlyName=first.FriendlyName, AudioSessionManager=stale_manager,
+                                         EndpointVolume=Mock(GetMasterVolumeLevelScalar=lambda: .8, GetMute=lambda: False))]
+    assert audio.current_volume(None)["percent"] == 80
+    assert stale_endpoint.GetMute.call_count == 2
+    assert wasapi.utilities.GetAllDevices.call_args_list == [call(0, 1), call(1, 1)] * 2
+
+    refreshed_manager = Mock(GetSessionEnumerator=Mock(return_value=Mock(GetCount=lambda: 0)))
+    wasapi.devices[0] = [SimpleNamespace(id=first.id, FriendlyName=first.FriendlyName, AudioSessionManager=refreshed_manager)]
+    assert controls_windows.app_audio() == {"sessions": []}
+    stale_manager.GetSessionEnumerator.assert_called_once()
+    refreshed_manager.GetSessionEnumerator.assert_called_once()
+    assert wasapi.utilities.GetAllDevices.call_args_list[-1] == call(0, 1)
+
+
+@pytest.mark.parametrize("notification", [False, True])
+def test_bad_session_manager_is_quarantined_without_flushing_other_caches(wasapi, monkeypatch, notification):
+    clock = 100
+    monkeypatch.setattr(controls_windows, "monotonic", lambda: clock)
+    empty_sessions = Mock(GetCount=lambda: 0)
+    unavailable = Mock(side_effect=OSError("cannot access this endpoint"))
+    healthy = Mock(return_value=empty_sessions)
+    wasapi.devices[0] = [SimpleNamespace(id=name, FriendlyName=name, AudioSessionManager=SimpleNamespace(
+        GetSessionEnumerator=read)) for name, read in [("bad", unavailable), ("good", healthy)]]
+    audio = WindowsAudio()
+    audio.current_volume(None)
+
+    for _ in range(3):
+        assert controls_windows.app_audio() == {"sessions": []}
+    audio.current_volume(None)
+    assert unavailable.call_count == 2
+    assert healthy.call_count == 3
+    assert wasapi.utilities.GetAllDevices.call_args_list == [call(0, 1), call(1, 1), call(0, 1)]
+
+    unavailable.side_effect = None
+    unavailable.return_value = empty_sessions
+    if notification:
+        callback = wasapi.enumerator.RegisterEndpointNotificationCallback.call_args.args[0]
+        callback.on_device_state_changed("bad", "active", 1)
+    else:
+        clock += controls_windows.SESSION_MANAGER_RETRY
+    assert controls_windows.app_audio() == {"sessions": []}
+    assert unavailable.call_count == 3
 
 
 @async_test

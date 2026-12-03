@@ -7,16 +7,19 @@ import os
 from pathlib import Path
 import re
 from threading import Lock
+from time import monotonic
 from uuid import UUID
 
 from fastapi import HTTPException
 import psutil
 
+from .audio_windows import ENDPOINT_ERRORS, run_audio
+
 
 _PERSONALIZE = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
 _THEME_VALUES = ("AppsUseLightTheme", "SystemUsesLightTheme")
 _THEME_LOCK = Lock()
-_AUDIO_LOCK = Lock()
+SESSION_MANAGER_RETRY = 10
 _FOLDER_IDS = {
     "desktop": "b4bfcc3a-db2c-424c-b029-7fe99a87c641",
     "downloads": "374de290-123f-4565-9164-39c4925e467b",
@@ -158,36 +161,42 @@ def _summary(group):
     return {**primary, "muted": all(row["muted"] for row in rows)}
 
 
-def _sessions(app, changes):
-    from comtypes import COMError
+def _sessions(cache, app, changes):
     from pycaw.api.audiopolicy import IAudioSessionControl2
-    from pycaw.constants import DEVICE_STATE, EDataFlow
-    from pycaw.utils import AudioSession, AudioUtilities
+    from pycaw.utils import AudioSession
 
-    errors = (OSError, COMError, psutil.Error)
-    sessions, reachable = [], False
-    for device in AudioUtilities.GetAllDevices(EDataFlow.eRender.value, DEVICE_STATE.ACTIVE.value):
+    for attempt in range(2):
+        sessions, reachable = [], False
         try:
-            enumerator = device.AudioSessionManager.GetSessionEnumerator()
-            count = enumerator.GetCount()
-            reachable = True
-            for i in range(count):
-                control = enumerator.GetSession(i)
-                if control:
-                    sessions.append(AudioSession(control.QueryInterface(IAudioSessionControl2)))
-        except errors:
-            continue
+            snapshot = cache.endpoints(cache.render, refresh=bool(attempt))
+            for key, (_, device) in snapshot.devices.items():
+                if monotonic() < snapshot.session_retry_after.get(key, 0):
+                    continue
+                try:
+                    enumerator = device.AudioSessionManager.GetSessionEnumerator()
+                    count = enumerator.GetCount()
+                except ENDPOINT_ERRORS:
+                    if attempt == 0:
+                        raise
+                    snapshot.session_retry_after[key] = monotonic() + SESSION_MANAGER_RETRY
+                    continue
+                reachable = True
+                for i in range(count):
+                    try:
+                        control = enumerator.GetSession(i)
+                        if control:
+                            sessions.append(AudioSession(control.QueryInterface(IAudioSessionControl2)))
+                    except ENDPOINT_ERRORS:
+                        continue  # A live session can disappear after GetCount().
+        except ENDPOINT_ERRORS:
+            if attempt == 0:
+                continue
+            raise
+        break
     if not reachable:
         raise HTTPException(409, "该设备不支持分应用音量")
-    return _group_sessions(sessions, app, **changes, errors=errors)
+    return _group_sessions(sessions, app, **changes, errors=(*ENDPOINT_ERRORS, psutil.Error))
 
 
 def app_audio(app=None, **changes):
-    from comtypes import CoInitialize, CoUninitialize
-
-    with _AUDIO_LOCK:
-        CoInitialize()
-        try:
-            return _sessions(app, changes)
-        finally:
-            CoUninitialize()
+    return run_audio(_sessions, app, changes)
