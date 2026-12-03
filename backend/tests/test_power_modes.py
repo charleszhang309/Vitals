@@ -1,4 +1,6 @@
 import ctypes
+from pathlib import Path
+import stat
 from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import UUID
@@ -129,6 +131,81 @@ def test_active_power_names_unmapped_vendor_plan(monkeypatch):
             "modes": ["silent", "balanced", "performance"], "overlay": UNSUPPORTED,
             "vendor_managed_hint": True,
         }
+
+
+def test_fan_only_mode_tracks_successful_dispatch_until_the_plan_changes(tmp_path, monkeypatch):
+    exe = tmp_path / "FanControl.exe"
+    quiet, cool = tmp_path / "quiet.json", tmp_path / "cool.json"
+    settings = Settings(fancontrol_exe=exe, power_modes={
+        "balanced": {"guid": BALANCED}, "performance": {"guid": CUSTOM},
+        "quiet": {"guid": None, "fan_profile": quiet}, "cool": {"guid": None, "fan_profile": cool},
+    })
+    active = [BALANCED]
+
+    def powercfg(command, *args):
+        if command == "/list":
+            return "\n".join(f"Power Scheme GUID: {guid} ({name}){' *' if active[0] == guid else ''}"
+                             for guid, name in [(BALANCED, "Balanced"), (CUSTOM, "Performance")])
+        assert command == "/getactivescheme"
+        return f"Power Scheme GUID: {active[0]} (Active)"
+
+    dispatch = Mock(side_effect=[{"status": "failed"}, {"status": "dispatched"}, {"status": "failed"}])
+    monkeypatch.setattr(control, "dispatch_fan_profile", dispatch)
+    monkeypatch.setattr(control, "powercfg", powercfg)
+    monkeypatch.setattr(control, "overlay_state", lambda: (UNSUPPORTED, None))
+    power = control.PowerControl(settings)
+    assert power.set_power("quiet")["fan_control"]["status"] == "failed"
+    assert power.latest["mode"] == "balanced"
+    assert power.set_power("quiet")["fan_control"]["status"] == "dispatched"
+    assert power.active_power()["mode"] == "quiet"
+    assert power.set_power("cool")["fan_control"]["status"] == "failed"
+    assert power.latest["mode"] == power.active_power()["mode"] == "quiet"
+    active[0] = CUSTOM
+    assert power.active_power()["mode"] == "performance"
+    active[0] = BALANCED
+    assert power.active_power()["mode"] == "balanced"
+
+
+@pytest.mark.parametrize("replace_exe", [True, False])
+def test_fan_dispatch_rechecks_saved_targets_are_regular_files(tmp_path, monkeypatch, replace_exe):
+    exe, profile = tmp_path / "FanControl.exe", tmp_path / "quiet.json"
+    exe.touch()
+    profile.touch()
+    control.check_fancontrol_file(exe, ".exe", "fancontrol_exe")
+    control.check_fancontrol_file(profile, ".json", "fan_profile")
+    changed = exe if replace_exe else profile
+    changed.unlink()
+    changed.mkdir()
+    popen = Mock()
+    monkeypatch.setattr(control.subprocess, "Popen", popen)
+    assert control.dispatch_fan_profile(exe, profile)["status"] == "failed"
+    popen.assert_not_called()
+
+
+def test_fan_dispatch_does_not_follow_a_reparse_point_in_a_saved_path(tmp_path, monkeypatch):
+    exe = tmp_path / "FanControl.exe"
+    redirected = tmp_path / "redirected"
+    exe.touch()
+    original_lstat = Path.lstat
+
+    def lstat(path):
+        if path == redirected:
+            return SimpleNamespace(st_mode=stat.S_IFDIR, st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        assert redirected not in path.parents
+        return original_lstat(path)
+
+    popen = Mock()
+    monkeypatch.setattr(Path, "lstat", lstat)
+    monkeypatch.setattr(control.subprocess, "Popen", popen)
+    assert control.dispatch_fan_profile(exe, redirected / "quiet.json")["status"] == "failed"
+    popen.assert_not_called()
+
+
+def test_fan_dispatch_rejects_unsafe_saved_profile_before_probing_either_path(tmp_path, monkeypatch):
+    probe = Mock(side_effect=AssertionError("unsafe fan path reached filesystem validation"))
+    monkeypatch.setattr(control, "regular_fan_file", probe)
+    assert control.dispatch_fan_profile(tmp_path / "FanControl.exe", tmp_path / ".." / "quiet.json")["status"] == "failed"
+    probe.assert_not_called()
 
 
 def test_power_endpoints_keep_non_windows_behavior(monkeypatch):

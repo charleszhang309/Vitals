@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import os
 from pathlib import Path
 import plistlib
@@ -10,7 +11,6 @@ import secrets
 import shutil
 import subprocess
 import sys
-from time import monotonic
 from typing import Literal
 from urllib.parse import quote, urlsplit
 
@@ -21,11 +21,12 @@ from pydantic import BaseModel, Field, ValidationError, field_validator
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse
 
-from .config import CalendarSource, HealthConfig, LhmConfig, OPENAI_HOSTS, Settings, WebhookConfig, load_settings, update_settings_file
+from .config import (CalendarSource, HealthConfig, LhmConfig, OPENAI_HOSTS, ServePortChange, Settings,
+                     WebhookConfig, load_saved_settings, update_settings_file)
 from .control import check_fancontrol_file
-from .monitor import Rules, send_webhook, utc_now
 
 
+logger = logging.getLogger(__name__)
 LOOPBACK = {"127.0.0.1", "::1"}
 LISTENER_HOSTS = LOOPBACK | {"0.0.0.0", "::"}
 PRIVATE = {"Cache-Control": "no-store", "Pragma": "no-cache"}
@@ -42,6 +43,11 @@ CALENDAR_SECRETS = {
 CALENDAR_FIELDS = {"id", "name", "type", "color", "writable", "calendar_id", "tenant"}
 AI_USAGE_KEYS = ("deepseek_api_key", "openai_admin_key", "anthropic_admin_key")
 INTEGER_FIELDS = {"port": (1024, 65535), "upload_limit_mib": (1, 2048)}
+# WHATWG Fetch bad ports within the settings endpoint's allowed range.
+# https://fetch.spec.whatwg.org/#port-blocking
+BROWSER_BLOCKED_PORTS = {1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566,
+                         6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080}
+SERVE_PORT_CONFLICT = "请先在 Tailscale 中更新或关闭现有的 Serve 规则，再更改 Vitals 端口"
 SECTION_FIELDS = {
     "weather": {"city_name", "latitude", "longitude"},
     "health": {"timezone"},
@@ -105,13 +111,14 @@ async def city_matches(client, query, language="zh"):
     return locations
 
 
-def config_view(settings: Settings, running: Settings, monitor=None):
+def config_view(settings: Settings, running: Settings, monitor=None, *, invalid_port=False):
     webhook = settings.webhook
     latest = getattr(monitor, "latest", None) or {}
     return {
         "host": settings.host,
         "port": settings.port,
         "effective_port": running.port,
+        "config_error": "已保存的端口无效，当前使用实际监听端口，请保存有效的端口" if invalid_port else None,
         "upload_limit_mib": settings.upload_limit_mib,
         "lhm": settings.lhm.model_dump(mode="json"),
         "lhm_fan_sensor_ids": list(dict.fromkeys(fan["id"] for fan in latest.get("fans", []))),
@@ -170,6 +177,8 @@ def section_patch(document, patch):
             minimum, maximum = INTEGER_FIELDS[section]
             if type(values) is not int or not minimum <= values <= maximum:
                 raise HTTPException(422, f"{section} 须为 {minimum} 至 {maximum} 的整数")
+            if section == "port" and values in BROWSER_BLOCKED_PORTS:
+                raise HTTPException(422, f"浏览器禁止访问端口 {values}，请选择其他端口")
             document[section] = values
             continue
         if section == "host":
@@ -183,7 +192,7 @@ def section_patch(document, patch):
             document[section] = values
             continue
         if section == "fancontrol_exe":
-            check_fancontrol_file(values, ".exe", section, absolute=True)
+            check_fancontrol_file(values, ".exe", section)
             document[section] = values
             continue
         if section == "launchers" and isinstance(values, list):
@@ -291,9 +300,9 @@ def calendar_patch(existing, sources):
     return updated
 
 
-def write_config(path, update):
+def write_config(path, update, *, fallback_port=None):
     try:
-        return update_settings_file(path, update)
+        return update_settings_file(path, update, fallback_port=fallback_port)
     except ValidationError as error:
         # Avoid returning the submitted values or user-defined dictionary keys.
         section = error.errors(include_input=False)[0]["loc"]
@@ -374,7 +383,7 @@ def proxy_matches(handler, port):
                                     for host in ("127.0.0.1", "localhost") for slash in ("", "/")}
 
 
-def tailscale_status(candidates, port):
+def tailscale_status(candidates, port, *, port_change=False):
     result = {"installed": bool(candidates), "logged_in": False, "ip_addresses": [], "dns_name": None,
               "serve_enabled": False, "https_url": None, "blocked": False, "error": None}
     for exe in candidates:
@@ -412,11 +421,60 @@ def tailscale_status(candidates, port):
         result["serve_enabled"] = bool(root is not None and proxy_matches(root, port) and listener.get("HTTPS") and not public)
         result["blocked"] = bool(public or (root is not None and not result["serve_enabled"])
                                  or (listener and not listener.get("HTTPS")))
+        if port_change and not result["serve_enabled"]:
+            result["blocked"] |= any(config.get(key) for key in ("TCP", "Web", "AllowFunnel", "Foreground", "Services"))
         if result["serve_enabled"]:
             result["https_url"] = f"https://{dns}/"
     except (ValueError, OSError, subprocess.TimeoutExpired, AttributeError, TypeError):
         result["error"] = "已连接 Tailscale，但无法读取 Serve HTTPS 设置"
     return exe, result
+
+
+def stage_serve_port_change(document, previous, merged, running_port, *, desktop):
+    new_port = merged.port
+    if new_port == running_port:
+        document.pop("serve_port_change", None)
+        return
+    if new_port == previous.port:
+        return
+    _, current = tailscale_status(tailscale_candidates(), running_port, port_change=True)
+    if (current["blocked"] or current["error"]
+            or current["installed"] and not (current["logged_in"] and current["dns_name"])):
+        raise HTTPException(409, SERVE_PORT_CONFLICT)
+    if current["serve_enabled"]:
+        if not desktop and merged.host not in {"0.0.0.0", "127.0.0.1", "localhost"}:
+            raise HTTPException(409, "Serve 需要 IPv4 回环监听，请先更新或关闭 Serve，再更改 Vitals 端口")
+        document["serve_port_change"] = ServePortChange(
+            old_port=running_port, new_port=new_port, dns_name=current["dns_name"],
+        ).model_dump()
+    else:
+        document.pop("serve_port_change", None)
+
+
+def apply_serve_port_change(path: Path, running: Settings):
+    pending = running.serve_port_change
+    if pending is None or running.port != pending.new_port:
+        return
+
+    def update(document, previous):
+        if previous.serve_port_change != pending or previous.port != running.port:
+            return
+        exe, current = tailscale_status(tailscale_candidates(), pending.old_port)
+        if not exe or current["error"] or not (current["logged_in"] and current["dns_name"]):
+            raise OSError("Tailscale Serve status unavailable")
+        # Respect changes made outside Vitals since the port was saved.
+        if current["dns_name"] == pending.dns_name and current["serve_enabled"]:
+            result = run_tailscale(exe, "serve", "--bg", str(pending.new_port))
+            _, updated = tailscale_status((exe,), pending.new_port)
+            if result.returncode or updated["error"] or not updated["serve_enabled"]:
+                raise OSError("Tailscale Serve retarget failed")
+        document.pop("serve_port_change", None)
+
+    try:
+        update_settings_file(path, update)
+    except TAILSCALE_ERRORS as error:
+        # Keep the pending change for a later restart when the daemon is reachable.
+        logger.warning("Tailscale Serve 端口更新未完成（%s）", type(error).__name__)
 
 
 def lhm_status(platform, monitor):
@@ -442,20 +500,19 @@ def save_agent_token(path, *, overwrite):
     return write_config(path, update)
 
 
-def setup_router(path: Path, running: Settings, power):
+def setup_router(path: Path, running: Settings, power, serve_lock: asyncio.Lock, *, desktop=False):
     router = APIRouter(prefix="/api/setup", include_in_schema=False)
-    serve_lock = asyncio.Lock()
     config_lock = asyncio.Lock()
-    next_notification_test = float("-inf")
 
     def read_config():
         try:
-            return load_settings(path)
+            return load_saved_settings(path, running.port)
         except (ValueError, OSError):
             raise HTTPException(409, "无法读取主机配置文件") from None
 
-    def view(settings, request):
-        return JSONResponse(config_view(settings, running, getattr(request.app.state, "monitor", None)), headers=PRIVATE)
+    def view(settings, request, *, invalid_port=False):
+        return JSONResponse(config_view(settings, running, getattr(request.app.state, "monitor", None),
+                                        invalid_port=invalid_port), headers=PRIVATE)
 
     @router.get("/status")
     def status():
@@ -464,7 +521,7 @@ def setup_router(path: Path, running: Settings, power):
     @router.get("/wizard")
     def wizard_status(request: Request):
         state = request.app.state
-        settings = read_config()
+        settings, _ = read_config()
         defaults = Settings()
         return JSONResponse({
             "initialized": settings != defaults,
@@ -486,7 +543,8 @@ def setup_router(path: Path, running: Settings, power):
 
     @router.get("/config")
     def get_config(request: Request):
-        return view(read_config(), request)
+        settings, invalid_port = read_config()
+        return view(settings, request, invalid_port=invalid_port)
 
     @router.get("/geocode")
     async def geocode(request: Request, q: str = Query(max_length=100),
@@ -502,21 +560,30 @@ def setup_router(path: Path, running: Settings, power):
 
         def update(document, previous):
             section_patch(document, values)
+            if "port" not in values and "base_url" not in values.get("ai", {}):
+                return
+            merged = Settings.model_validate(document)
             if "base_url" in values.get("ai", {}):
-                url = Settings.model_validate(document).ai.base_url
+                url = merged.ai.base_url
                 if url.scheme != "https" or url.host not in OPENAI_HOSTS or url.port not in (None, 443) or (url.path or "").rstrip("/") != "/v1":
                     raise HTTPException(422, "OpenAI 地址须为官方 HTTPS /v1 接口")
+            if "port" in values:
+                stage_serve_port_change(document, previous, merged, running.port, desktop=desktop)
 
         def save():
             if "fancontrol_exe" not in values:
-                return write_config(path, update)
+                return write_config(path, update, fallback_port=running.port)
             with power.lock:
-                saved = write_config(path, update)
+                saved = write_config(path, update, fallback_port=running.port)
                 running.fancontrol_exe = saved.fancontrol_exe
                 return saved
 
         async with config_lock:
-            saved = await run_in_threadpool(save)
+            if "port" in values:
+                async with serve_lock:
+                    saved = await run_in_threadpool(save)
+            else:
+                saved = await run_in_threadpool(save)
             if "lhm" in values and saved.lhm != running.lhm:
                 monitor = getattr(request.app.state, "monitor", None)
                 if monitor is not None:
@@ -533,7 +600,7 @@ def setup_router(path: Path, running: Settings, power):
         if payload["regenerate"]:
             settings = await run_in_threadpool(save_agent_token, path, overwrite=True)
         else:
-            settings = await run_in_threadpool(read_config)
+            settings, _ = await run_in_threadpool(read_config)
         token = settings.agents.token
         return JSONResponse({"token": token.get_secret_value() if token else None,
                              "restart_required": settings.agents != running.agents}, headers=PRIVATE)
@@ -543,8 +610,9 @@ def setup_router(path: Path, running: Settings, power):
         await json_object(request)
         result = await test_notification(request, bark_only=True)
         if not result["ok"]:
-            status = 429 if result["code"] == "rate_limited" else 502
-            raise HTTPException(status, "Bark 未接受推送，请检查 Device Key 或连接")
+            if result["code"] == "rate_limited":
+                raise HTTPException(429, "通知测试过于频繁，请稍后重试", headers={"Retry-After": "10"})
+            raise HTTPException(502, "Bark 未接受推送，请检查 Device Key 或连接")
         return JSONResponse({"sent": True}, headers=PRIVATE)
 
     @router.post("/notifications/test")
@@ -557,26 +625,14 @@ def setup_router(path: Path, running: Settings, power):
         return JSONResponse(result, status_code=status, headers=headers)
 
     async def test_notification(request, *, bark_only=False):
-        nonlocal next_notification_test
-        if monotonic() < next_notification_test:
+        tester = request.app.state.notification_test
+        if tester.rate_limited():
             return {"ok": False, "code": "rate_limited"}
-        config = (await run_in_threadpool(read_config)).webhook
+        settings, _ = await run_in_threadpool(read_config)
+        config = settings.webhook
         if bark_only and config.kind != "bark":
             raise HTTPException(409, "请先保存并启用 Bark")
-        if config.kind == "disabled":
-            return {"ok": False, "code": "disabled"}
-        now = monotonic()
-        if now < next_notification_test:
-            return {"ok": False, "code": "rate_limited"}
-        next_notification_test = now + 10
-        event = Rules.event("test", "Vitals 推送测试", "收到这条消息，说明 Vitals 通知已接通。", utc_now())
-        try:
-            await asyncio.wait_for(send_webhook(request.app.state.external_client, config, event), config.timeout_seconds)
-        except (TimeoutError, httpx.TimeoutException):
-            return {"ok": False, "code": "timeout"}
-        except Exception:
-            return {"ok": False, "code": "delivery_failed"}
-        return {"ok": True, "code": None}
+        return await tester.deliver(request, config)
 
     @router.get("/tailscale")
     def get_tailscale():

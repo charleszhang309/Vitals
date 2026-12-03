@@ -4,9 +4,11 @@ import asyncio
 import ctypes
 from datetime import datetime, timedelta, timezone
 import logging
+import ntpath
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
+import stat
 import subprocess
 from tempfile import NamedTemporaryFile
 from threading import Lock, Thread
@@ -17,8 +19,7 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError
 
-from .config import POWER_MODE_NAME, ROOT, ConfigModel, PowerMode, Settings, save_power_slots, update_settings_file
-from .monitor import Rules, send_webhook, utc_now
+from .config import POWER_MODE_NAME, ROOT, ConfigModel, Settings, save_power_slots, update_settings_file
 
 
 logger = logging.getLogger(__name__)
@@ -47,29 +48,60 @@ class PowerSlots(BaseModel):
     performance: UUID | None
 
 
-class CustomPowerMode(PowerMode):
+class CustomPowerMode(ConfigModel):
     guid: UUID | None = None
+    fan_profile: str | None = None
 
 
 class PowerModesUpdate(ConfigModel):
     custom_modes: dict[str, CustomPowerMode] = Field(default_factory=dict, max_length=8)
-    fan_profiles: dict[Literal["silent", "balanced", "performance"], Path | None] = Field(default_factory=dict)
+    fan_profiles: dict[Literal["silent", "balanced", "performance"], str | None] = Field(default_factory=dict)
 
 
-def check_fancontrol_file(value, suffix, field, *, absolute=False):
+def local_fan_path(value, suffix):
+    if not isinstance(value, (str, Path)):
+        raise ValueError(f"须指向 {suffix} 文件")
+    raw = str(value).replace("\\", "/")
+    if raw.startswith("//") or ".." in raw.split("/"):
+        raise ValueError("须使用本机绝对路径，禁止网络路径、设备路径及 ..")
+    path = Path(value)
+    if path.suffix.lower() != suffix:
+        raise ValueError(f"须指向 {suffix} 文件")
+    if not path.is_absolute():
+        raise ValueError("须使用本机绝对路径")
+    if os.name == "nt":
+        parts = path.parts[1:]
+        is_reserved = getattr(ntpath, "isreserved", lambda part: PureWindowsPath(part).is_reserved())
+        if any(":" in part or part.endswith((" ", ".")) or is_reserved(part) for part in parts):
+            raise ValueError("须使用本机普通文件路径")
+    return path
+
+
+def regular_fan_file(path):
+    if os.name == "nt":
+        drive_type = ctypes.windll.kernel32.GetDriveTypeW(ctypes.c_wchar_p(path.anchor))
+        if drive_type not in {2, 3, 5, 6}:  # Removable, fixed, optical, and RAM disks.
+            raise ValueError("须使用本机磁盘路径")
+    # Do not follow symlinks or junctions to discover whether a target is local.
+    # Both executables and profiles must use absolute paths without redirects.
+    for component in (*reversed(path.parents), path):
+        info = component.lstat()
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise ValueError("禁止使用符号链接或重解析点")
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("指定的路径须为普通文件")
+    return path
+
+
+def check_fancontrol_file(value, suffix, field):
     if value is None:
         return
-    if not isinstance(value, (str, Path)) or Path(value).suffix.lower() != suffix:
-        raise HTTPException(422, f"{field} 须指向 {suffix} 文件")
-    path = Path(value)
-    if absolute and not path.is_absolute():
-        raise HTTPException(422, f"{field} 须使用绝对路径")
     try:
-        if (ROOT / path).is_file():
-            return
-    except (OSError, ValueError):
-        pass
-    raise HTTPException(422, f"{field} 指定的文件不存在或无法访问")
+        regular_fan_file(local_fan_path(value, suffix))
+    except ValueError as error:
+        raise HTTPException(422, f"{field} {error}") from None
+    except OSError:
+        raise HTTPException(422, f"{field} 指定的文件不存在或无法访问") from None
 
 
 def parse_modes_update(payload):
@@ -226,10 +258,10 @@ def dispatch_fan_profile(exe: Path | None, profile: Path | None) -> dict[str, st
     if exe is None or profile is None:
         return {"status": "skipped"}
     try:
-        exe = (ROOT / exe).resolve(strict=True)
-        profile = (ROOT / profile).resolve(strict=True)
-        if not exe.is_file() or not profile.is_file():
-            raise OSError("FanControl 可执行文件或配置文件无效")
+        exe = local_fan_path(exe, ".exe")
+        profile = local_fan_path(profile, ".json")
+        exe = regular_fan_file(exe)
+        profile = regular_fan_file(profile)
         # FanControl 可能会启动一个长期运行的实例，API 只等待命令派发。
         flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS if os.name == "nt" else 0
         process = subprocess.Popen(
@@ -284,6 +316,7 @@ class PowerControl:
         self.lock = Lock()
         self.desktop_lock = Lock()
         self.latest: dict | None = None
+        self.dispatched_fan_mode: tuple[str, str, Path, Path] | None = None
         self.shutdown_at: datetime | None = None
         self.shutdown_task: asyncio.Task | None = None
 
@@ -301,6 +334,22 @@ class PowerControl:
         return (name not in OVERLAY_MODES and preset is not None and preset.guid is None
                 and preset.fan_profile is not None and self.sensor_file is None
                 and self.settings.fancontrol_exe is not None)
+
+    def _active_fan_mode(self, guid):
+        if self.dispatched_fan_mode is None:
+            return None
+        plan_guid, mode, exe, profile = self.dispatched_fan_mode
+        preset = self.settings.power_modes.get(mode)
+        if (str(guid) == plan_guid and self._fan_only(mode, preset)
+                and self.settings.fancontrol_exe == exe and preset.fan_profile == profile):
+            return mode
+        self.dispatched_fan_mode = None
+        return None
+
+    def _plan_mode(self, guid, overlay, plans):
+        if len(plans) == 1 and overlay["active"] is not None:
+            return next(key for key, value in OVERLAY_MODES.items() if value == overlay["active"])
+        return next((key for key, preset in self.settings.power_modes.items() if preset.guid == guid), None)
 
     def list_power_plans(self):
         with self.lock:
@@ -369,16 +418,13 @@ class PowerControl:
                 guid, name = parse_active_scheme(output)
             except ValueError as error:
                 raise HTTPException(502, "无法解析 Windows 电源计划") from error
-            modes = self.settings.power_modes
-            matching = next((key for key, preset in modes.items() if preset.guid == guid), None)
             overlay, _ = overlay_state()
             plans = power_plans() if name is None or overlay["supported"] and overlay["active"] is not None else []
             if name is None:
                 name = next((plan["name"] for plan in plans if plan["guid"] == str(guid)), None)
                 if name is None:
                     raise HTTPException(502, "无法读取当前 Windows 电源计划名称")
-            if len(plans) == 1 and overlay["active"] is not None:
-                matching = next(key for key, value in OVERLAY_MODES.items() if value == overlay["active"])
+            matching = self._active_fan_mode(guid) or self._plan_mode(guid, overlay, plans)
             self.latest = self._power_status(guid, name, matching, overlay)
             if self.sensor_file is not None:
                 update_fan_mode_sensor(self.sensor_file, matching)
@@ -409,11 +455,19 @@ class PowerControl:
                 powercfg("/setactive", guid)
                 overlay, _ = overlay_state()
                 via = "plan"
-            self.latest = self._power_status(plan["guid"], plan["name"], mode, overlay)
             if self.sensor_file is not None:
                 fan = update_fan_mode_sensor(self.sensor_file, mode)
             else:
                 fan = dispatch_fan_profile(self.settings.fancontrol_exe, preset.fan_profile if preset else None)
+            guid = plan["guid"]
+            active_mode = mode
+            if via == "fan_profile":
+                if fan["status"] == "dispatched":
+                    self.dispatched_fan_mode = (guid, mode, self.settings.fancontrol_exe, preset.fan_profile)
+                active_mode = self._active_fan_mode(guid) or self._plan_mode(UUID(guid), overlay, plans)
+            else:
+                self.dispatched_fan_mode = None
+            self.latest = self._power_status(guid, plan["name"], active_mode, overlay)
         return {"guid": plan["guid"], "mode": mode, "fan_control": fan, "via": via}
 
     def confirmed_host_action(self, action: str):
@@ -557,14 +611,13 @@ def control_router(control: PowerControl) -> APIRouter:
     @router.post("/webhook/test")
     async def test_webhook(request: Request):
         config = control.settings.webhook
-        if config.kind == "disabled":
+        result = await request.app.state.notification_test.deliver(request, config)
+        if result["code"] == "rate_limited":
+            raise HTTPException(429, "通知测试过于频繁，请稍后重试", headers={"Retry-After": "10"})
+        if result["code"] == "disabled":
             raise HTTPException(409, "请在服务器配置并启用 Webhook")
-        event = Rules.event("test", "Vitals 推送测试", "收到这条消息，说明 Vitals 通知已接通。", utc_now())
-        try:
-            await asyncio.wait_for(send_webhook(request.app.state.external_client, config, event), config.timeout_seconds)
-        except Exception as error:
-            logger.info("测试推送失败（%s）", type(error).__name__)
-            raise HTTPException(502, "推送未被接收，请检查服务器的 Webhook 配置") from None
+        if not result["ok"]:
+            raise HTTPException(502, "推送未被接收，请检查服务器的 Webhook 配置")
         return {"sent": True, "provider": config.kind}
 
     return router

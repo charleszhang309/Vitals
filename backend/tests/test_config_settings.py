@@ -1,18 +1,24 @@
 import asyncio
 import json
+import subprocess
+import sys
+from time import monotonic, sleep
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 from fastapi.testclient import TestClient
 import httpx
 import pytest
 
-from backend import control, main, setup_api
-from backend.config import Settings, load_settings
+from backend import control, main, notification_test, setup_api
+from backend.config import Settings, load_settings, update_settings_file
 from backend.monitor import Monitor, utc_now
 
 
 SETUP = "/api/setup/config"
 NOTIFICATIONS = "/api/setup/notifications/test"
+BARK_TEST = "/api/setup/webhook/test"
+LEGACY_TEST = "/api/control/webhook/test"
 TASK = "/api/alerts/task"
 RATES = "/api/rates/settings"
 MODES = "/api/control/power/modes"
@@ -22,7 +28,9 @@ CUSTOM = "e32f284b-858e-4df8-8efb-e93f3af90b42"
 
 
 @pytest.fixture
-def hub(tmp_path):
+def hub(tmp_path, monkeypatch):
+    monkeypatch.setattr(setup_api, "tailscale_candidates", lambda: ())
+
     def create(config=None, *, running=None, peer="127.0.0.1"):
         path = tmp_path / "hub-settings.json"
         path.write_text(json.dumps(config or {}), encoding="utf-8")
@@ -38,6 +46,8 @@ def hub(tmp_path):
     ("192.0.2.4", {"host": "127.0.0.1:3993"}),
     ("127.0.0.1", {"x-forwarded-for": "100.80.1.2"}),
     ("127.0.0.1", {"tailscale-user-login": "test@example.test"}),
+    ("127.0.0.1", {"host": "vitals.example.ts.net", "x-forwarded-proto": "https"}),
+    ("127.0.0.1", {"origin": "https://other.example"}),
 ])
 def test_new_host_settings_require_the_existing_direct_loopback_boundary(hub, peer, headers):
     client, path, _ = hub(peer=peer)
@@ -45,7 +55,8 @@ def test_new_host_settings_require_the_existing_direct_loopback_boundary(hub, pe
     response = client.get(SETUP, headers=headers)
     assert response.status_code == 403
     assert response.json() == {"detail": "主机配置仅允许本机直连访问"}
-    for method, endpoint in [("PATCH", SETUP), ("POST", NOTIFICATIONS), ("PUT", MODES), ("PUT", SLOTS)]:
+    for method, endpoint in [("PATCH", SETUP), ("POST", NOTIFICATIONS), ("POST", BARK_TEST),
+                             ("POST", LEGACY_TEST), ("PUT", MODES), ("PUT", SLOTS)]:
         assert client.request(method, endpoint, json={}, headers=headers).status_code == 403
     assert path.read_bytes() == original
 
@@ -80,6 +91,161 @@ def test_desktop_cli_port_override_can_boot_with_an_invalid_saved_port(tmp_path)
     path.write_text('{"port":3993,"upload_limit_mib":0}', encoding="utf-8")
     with pytest.raises(ValueError):
         load_settings(path, port_override=3993)
+
+
+@pytest.mark.parametrize("invalid_port", ["wrong", 0, 65536, True])
+def test_setup_reports_and_repairs_invalid_saved_port(hub, invalid_port):
+    client, path, _ = hub({"port": invalid_port, "agents": {"token": "preserve-me"}},
+                          running=Settings(port=4242, agents={"token": "preserve-me"}))
+    before = path.read_bytes()
+    response = client.get(SETUP)
+    assert response.status_code == 200
+    view = response.json()
+    assert view["port"] == view["effective_port"] == 4242
+    assert "端口无效" in view["config_error"]
+    assert "preserve-me" not in response.text
+    assert client.patch(SETUP, json={"upload_limit_mib": 100}).status_code == 422
+    assert path.read_bytes() == before
+    repaired = client.patch(SETUP, json={"port": 4242})
+    assert repaired.status_code == 200
+    assert repaired.json()["config_error"] is None and not repaired.json()["restart_required"]
+    assert json.loads(path.read_bytes()) == {"port": 4242, "agents": {"token": "preserve-me"}}
+
+
+@pytest.mark.parametrize("port", [1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566,
+                                  6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080])
+def test_setup_rejects_browser_blocked_port(hub, port):
+    client, path, _ = hub()
+    before = path.read_bytes()
+    response = client.patch(SETUP, json={"port": port})
+    assert response.status_code == 422
+    assert f"浏览器禁止访问端口 {port}" in response.json()["detail"]
+    assert path.read_bytes() == before
+
+
+@pytest.fixture
+def serve_cli(monkeypatch):
+    dns = "vitals.example.ts.net"
+    handlers = {"/": {"Proxy": "http://127.0.0.1:3993"}, "/other": {"Proxy": "http://127.0.0.1:8000"}}
+    serve = {"TCP": {"443": {"HTTPS": True}},
+             "Web": {f"{dns}:443": {"Handlers": handlers}}, "AllowFunnel": {}}
+    updates = []
+
+    def run(exe, *args):
+        assert exe == "tailscale"
+        if args == ("status", "--json"):
+            document = {"BackendState": "Running", "Self": {"Online": True, "DNSName": dns + "."}}
+        elif args == ("serve", "status", "--json"):
+            document = serve
+        else:
+            assert args == ("serve", "--bg", "4242")
+            updates.append(args)
+            handlers["/"] = {"Proxy": "http://127.0.0.1:4242"}
+            document = {}
+        return SimpleNamespace(returncode=0, stdout=json.dumps(document))
+
+    monkeypatch.setattr(setup_api, "tailscale_candidates", lambda: ("tailscale",))
+    monkeypatch.setattr(setup_api, "run_tailscale", run)
+    return handlers, serve, updates
+
+
+def test_port_change_retargets_owned_serve_rule_only_after_restart(hub, serve_cli):
+    handlers, _, updates = serve_cli
+    client, path, running = hub()
+    response = client.patch(SETUP, json={"port": 4242})
+    assert response.status_code == 200 and response.json()["restart_required"]
+    assert response.json()["effective_port"] == 3993
+    assert "serve_port_change" not in response.json()
+    pending = load_settings(path).serve_port_change
+    assert (pending.old_port, pending.new_port) == (3993, 4242)
+    setup_api.apply_serve_port_change(path, running)
+    setup_api.apply_serve_port_change(path, load_settings(path, port_override=5050))
+    assert not updates and handlers["/"]["Proxy"].endswith(":3993")
+    restarted = load_settings(path)
+    setup_api.apply_serve_port_change(path, restarted)
+    setup_api.apply_serve_port_change(path, restarted)  # No second CLI write after completion.
+    assert updates == [("serve", "--bg", "4242")]
+    assert handlers == {"/": {"Proxy": "http://127.0.0.1:4242"}, "/other": {"Proxy": "http://127.0.0.1:8000"}}
+    assert load_settings(path).serve_port_change is None
+
+
+@pytest.mark.parametrize("conflict", ["wrong_port", "unrelated_mount", "funnel"])
+def test_foreign_serve_rule_blocks_port_change_without_saving(hub, serve_cli, conflict):
+    handlers, serve, updates = serve_cli
+    if conflict == "wrong_port":
+        handlers["/"] = {"Proxy": "http://127.0.0.1:8001"}
+    elif conflict == "unrelated_mount":
+        del handlers["/"]
+    else:
+        serve["AllowFunnel"]["vitals.example.ts.net:443"] = True
+    client, path, _ = hub()
+    before = path.read_bytes()
+    response = client.patch(SETUP, json={"port": 4242, "upload_limit_mib": 100})
+    assert response.status_code == 409
+    assert "更新或关闭" in response.json()["detail"]
+    assert path.read_bytes() == before and not updates
+
+
+def test_serve_port_change_requires_a_compatible_listener(hub, serve_cli):
+    client, path, _ = hub()
+    before = path.read_bytes()
+    response = client.patch(SETUP, json={"host": "::1", "port": 4242})
+    assert response.status_code == 409
+    assert "IPv4" in response.json()["detail"]
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("replacement", [None, {"Proxy": "http://127.0.0.1:8001"}])
+def test_pending_serve_change_respects_manual_changes_before_restart(hub, serve_cli, replacement):
+    handlers, _, updates = serve_cli
+    client, path, _ = hub()
+    assert client.patch(SETUP, json={"port": 4242}).status_code == 200
+    del handlers["/"]
+    if replacement:
+        handlers["/"] = replacement
+    setup_api.apply_serve_port_change(path, load_settings(path))
+    assert not updates and handlers.get("/") == replacement
+    assert load_settings(path).serve_port_change is None
+
+
+def test_config_writers_serialize_across_processes_and_preserve_both_updates(tmp_path):
+    path = tmp_path / "hub-settings.json"
+    path.write_text('{"agents":{"token":"old-token"}}', encoding="utf-8")
+    waiting = tmp_path / "writer-waiting"
+    command = [
+        sys.executable, "-c",
+        """from pathlib import Path
+import sys
+from backend.config import config_file_lock, update_settings_file
+path, waiting = map(Path, sys.argv[1:])
+try:
+    with config_file_lock(path, timeout=0.1):
+        raise AssertionError("the first writer did not hold the process lock")
+except TimeoutError:
+    waiting.touch()
+update_settings_file(path, lambda document, _: document.update(upload_limit_mib=100))
+""",
+        str(path), str(waiting),
+    ]
+    writer = None
+
+    def rotate(document, _):
+        nonlocal writer
+        writer = subprocess.Popen(command)
+        deadline = monotonic() + 5
+        while not waiting.exists() and writer.poll() is None and monotonic() < deadline:
+            sleep(0.01)
+        assert waiting.exists()
+        document["agents"]["token"] = "new-token"
+
+    try:
+        update_settings_file(path, rotate)
+        assert writer.wait(timeout=5) == 0
+    finally:
+        if writer is not None and writer.poll() is None:
+            writer.kill()
+            writer.wait(timeout=5)
+    assert json.loads(path.read_bytes()) == {"agents": {"token": "new-token"}, "upload_limit_mib": 100}
 
 
 @pytest.mark.parametrize("invalid", [
@@ -198,6 +364,7 @@ def test_fancontrol_executable_and_modes_apply_live_and_sensor_switch_requires_r
     assert running.power_modes == load_settings(path).power_modes
     assert "quiet" in client.get("/api/control/power").json()["modes"]
     assert client.post("/api/control/power", json={"mode": "quiet"}).json()["via"] == "fan_profile"
+    assert client.get("/api/control/power").json()["mode"] == "quiet"
     dispatch.assert_called_once_with(exe, profile)
     assert not any(call.args[0] == "/setactive" for call in powercfg.call_args_list)
 
@@ -222,11 +389,11 @@ def test_fancontrol_executable_and_modes_apply_live_and_sensor_switch_requires_r
     ({"custom_modes": {"work": {"guid": "bad-uuid"}}}, "GUID"),
     ({"custom_modes": {"work": {"guid": CUSTOM}}}, "电源计划不存在"),
     ({"custom_modes": {"work": {"fan_profile": "wrong.txt"}}}, ".json"),
-    ({"custom_modes": {"work": {"fan_profile": "missing-fan.json"}}}, "文件不存在"),
+    ({"custom_modes": {"work": {"fan_profile": "missing-fan.json"}}}, "本机绝对路径"),
     ({"custom_modes": {"work": {"extra": True}}}, "只能包含"),
     ({"fan_profiles": {"turbo": None}}, "仅支持"),
     ({"fan_profiles": {"silent": "wrong.exe"}}, ".json"),
-    ({"fan_profiles": {"performance": "missing-fan.json"}}, "文件不存在"),
+    ({"fan_profiles": {"performance": "missing-fan.json"}}, "本机绝对路径"),
     ({"silent": {"guid": CUSTOM}}, "仅支持"),
 ])
 def test_advanced_power_validation_does_not_modify_existing_slots(hub, monkeypatch, payload, message):
@@ -283,7 +450,7 @@ def test_task_validation_checks_partial_thresholds_against_saved_settings(hub, i
 def test_saved_notification_test_masks_credentials_and_shares_one_rate_limit(hub, monkeypatch):
     client, path, running = hub()
     now = [100.0]
-    monkeypatch.setattr(setup_api, "monotonic", lambda: now[0])
+    monkeypatch.setattr(notification_test, "monotonic", lambda: now[0])
     sent = []
 
     def deliver(request):
@@ -314,15 +481,17 @@ def test_saved_notification_test_masks_credentials_and_shares_one_rate_limit(hub
     assert sent[0].method == "POST" and json.loads(sent[0].content)["type"] == "test"
 
     assert client.patch(SETUP, json={"webhook": {"kind": "bark", "device_key": "secret/key"}}).status_code == 200
-    assert client.post("/api/setup/webhook/test", json={}).status_code == 429
+    assert client.post(BARK_TEST, json={}).status_code == 429
+    assert client.post(LEGACY_TEST).status_code == 429
     now[0] += 9.99
     limited = client.post(NOTIFICATIONS)
     assert limited.status_code == 429 and limited.json() == {"ok": False, "code": "rate_limited"}
     assert len(sent) == 1
     now[0] = 110.0
-    assert client.post("/api/setup/webhook/test", json={}).json() == {"sent": True}
+    assert client.post(BARK_TEST, json={}).json() == {"sent": True}
     assert sent[1].method == "GET" and str(sent[1].url).startswith("https://api.day.app/secret%2Fkey/")
     assert client.post(NOTIFICATIONS).status_code == 429
+    assert client.post(LEGACY_TEST).status_code == 429
     response = client.patch(SETUP, json={"webhook": {"bark_url_template": "https://bark.example.test/hidden/{title}/{body}"}})
     assert response.status_code == 200 and "hidden" not in response.text
     now[0] += 10
@@ -337,6 +506,40 @@ def test_saved_notification_test_masks_credentials_and_shares_one_rate_limit(hub
         assert response.status_code == 502 and response.json() == {"ok": False, "code": code}
         assert "private-token" not in response.text
         assert client.post(NOTIFICATIONS).status_code == 429
+
+
+def test_legacy_notification_uses_running_destination_and_limits_both_setup_routes(hub, monkeypatch):
+    client, _, _ = hub({"webhook": {"kind": "json", "json_url": "https://running.example.test/test"}})
+    monkeypatch.setattr(notification_test, "monotonic", lambda: 100.0)
+    sent = []
+
+    def deliver(request):
+        sent.append(request.url.host)
+        return httpx.Response(200)
+
+    client.app.state.external_client = httpx.AsyncClient(transport=httpx.MockTransport(deliver))
+    assert client.patch(SETUP, json={"webhook": {"kind": "bark", "device_key": "saved-only"}}).status_code == 200
+    response = client.post(LEGACY_TEST, headers={"origin": "http://127.0.0.1:3993", "sec-fetch-site": "same-origin"})
+    assert response.json() == {"sent": True, "provider": "json"}
+    assert client.post(BARK_TEST, json={}).status_code == 429
+    assert client.post(NOTIFICATIONS).status_code == 429
+    assert sent == ["running.example.test"]
+
+
+@pytest.mark.parametrize("unsafe", [
+    r"\\server\share\file", "//server/share/file", r"\\.\C:\folder\file",
+    r"\\?\C:\folder\file", "subdir/../file", r"subdir\..\file",
+])
+def test_fancontrol_settings_reject_unsafe_paths_before_checking_files(hub, monkeypatch, unsafe):
+    client, path, _ = hub()
+    probe = Mock(side_effect=AssertionError("unsafe fan path reached filesystem validation"))
+    monkeypatch.setattr(control, "regular_fan_file", probe)
+    before = path.read_bytes()
+    assert client.patch(SETUP, json={"fancontrol_exe": unsafe + ".exe"}).status_code == 422
+    assert client.put(MODES, json={"custom_modes": {"quiet": {"fan_profile": unsafe + ".json"}}}).status_code == 422
+    assert client.put(MODES, json={"fan_profiles": {"silent": unsafe + ".json"}}).status_code == 422
+    assert path.read_bytes() == before
+    probe.assert_not_called()
 
 
 def test_tailnet_rates_save_validates_against_provider_catalog_and_requires_restart(hub):

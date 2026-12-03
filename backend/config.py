@@ -1,17 +1,22 @@
 """从项目目录加载并校验本机配置。"""
 
+from contextlib import contextmanager
+import errno
 import ipaddress
 import json
+import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 from string import Formatter
 from tempfile import NamedTemporaryFile
 from threading import Lock
+from time import monotonic, sleep
 from typing import Literal
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import BaseModel, ConfigDict, Field, HttpUrl, SecretStr, StrictBool, TypeAdapter, field_validator, model_validator
+from pydantic import (BaseModel, ConfigDict, Field, HttpUrl, SecretStr, StrictBool, TypeAdapter, ValidationError,
+                      field_validator, model_validator)
 
 from .control_models import CUSTOM_FOLDER_ID
 
@@ -105,6 +110,12 @@ class PowerMode(ConfigModel):
         if path is not None and path.suffix.lower() != ".json":
             raise ValueError("风扇配置文件必须是 .json")
         return path
+
+
+class ServePortChange(ConfigModel):
+    old_port: int = Field(strict=True, ge=1, le=65535)
+    new_port: int = Field(strict=True, ge=1, le=65535)
+    dns_name: str
 
 
 class WeatherConfig(ConfigModel):
@@ -307,6 +318,7 @@ class Settings(ConfigModel):
     # 仅绑定 Tailscale 接口时，将 host 改为本机的 Tailscale IP。
     host: str = "0.0.0.0"
     port: int = Field(default=3993, strict=True, ge=1, le=65535)
+    serve_port_change: ServePortChange | None = None
     upload_limit_mib: int = Field(default=50, strict=True, gt=0)
     sampling_mode: SamplingMode = "smart"
     peripherals_vendor_hid: bool = Field(default=True, strict=True)
@@ -371,18 +383,78 @@ def load_settings(path: Path = ROOT / "config.json", *, port_override: int | Non
     return Settings.model_validate_json(raw)
 
 
-def update_settings_file(path: Path, update) -> Settings:
+def settings_with_port_fallback(document, fallback_port: int | None) -> tuple[Settings, bool]:
+    try:
+        return Settings.model_validate(document), False
+    except ValidationError as error:
+        if fallback_port is None or any(issue["loc"] != ("port",) for issue in error.errors(include_input=False)):
+            raise
+        return Settings.model_validate({**document, "port": fallback_port}), True
+
+
+def load_saved_settings(path: Path, fallback_port: int) -> tuple[Settings, bool]:
+    try:
+        document = json.loads(path.read_bytes())
+    except FileNotFoundError:
+        document = {}
+    return settings_with_port_fallback(document, fallback_port)
+
+
+@contextmanager
+def config_file_lock(path: Path, *, timeout: float = 5.0):
+    # Keep the lock file in place so all writers lock the same file across replacements.
+    with path.with_name(path.name + ".lock").open("a+b") as stream:
+        stream.seek(0)
+        fd = stream.fileno()
+        if os.name == "nt":
+            import msvcrt
+
+            def acquire():
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+
+            def release():
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            def acquire():
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+            def release():
+                fcntl.flock(fd, fcntl.LOCK_UN)
+
+        deadline = monotonic() + timeout
+        while True:
+            try:
+                acquire()
+                break
+            except OSError as error:
+                if error.errno not in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
+                    raise
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("等待配置文件写入锁超时") from None
+                sleep(min(0.05, remaining))
+        try:
+            yield
+        finally:
+            release()
+
+
+def update_settings_file(path: Path, update, *, fallback_port: int | None = None) -> Settings:
+    path = path.resolve()
     with _config_write_lock:
-        return _update_settings_file(path, update)
+        with config_file_lock(path):
+            return _update_settings_file(path, update, fallback_port)
 
 
-def _update_settings_file(path: Path, update) -> Settings:
+def _update_settings_file(path: Path, update, fallback_port: int | None) -> Settings:
     original = path.read_bytes() if path.exists() else None
     document = json.loads(original) if original is not None else {}
-    previous = Settings.model_validate(document)
+    previous, invalid_port = settings_with_port_fallback(document, fallback_port)
     update(document, previous)
     result = Settings.model_validate(document)
-    if result == previous:
+    if not invalid_port and result == previous:
         return result
     pending = None
     try:

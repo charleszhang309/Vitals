@@ -122,6 +122,7 @@ The scripts automatically create `.venv`, install dependencies, copy `config.exa
 - `webhook`: `kind: "bark"`, `bark_url_template` (`https://api.day.app/<DEVICE_KEY>/{title}/{body}`), `daily_briefing_time`.
 - `agents.token`: Shared pairing token for remote desktop agents.
 - `launchers`: Whitelisted quick launchers (`[{"id": "steam", "name": "Steam", "kind": "app", "target": "..."}]`).
+- `fancontrol_exe` and `power_modes.<mode>.fan_profile`: Use absolute paths to existing local `.exe` and `.json` files. Use the files' actual locations on a local drive. Network shares, device paths, `..` components, symlinks, and junctions are rejected.
 
 #### 4. Manual Tailscale Serve HTTPS
 ```bash

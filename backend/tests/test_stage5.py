@@ -20,8 +20,8 @@ from backend.monitor import Rules, send_webhook
 from backend.scratchpad import Scratchpad
 
 
-def client_for(app):
-    return httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://localhost")
+def client_for(app, *, base_url="http://localhost"):
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url=base_url)
 
 
 def data(metric, units, *samples):
@@ -375,11 +375,15 @@ class BarkTests(IsolatedAsyncioTestCase):
                 calls.append(request.url.path.split("/", 3)[2])
                 return httpx.Response(200, json={"code": code, "message": "private-value"})
 
-            async with client_for(app) as client, httpx.AsyncClient(transport=httpx.MockTransport(provider)) as external:
+            now = [100.0]
+            self.enterContext(patch("backend.notification_test.monotonic", side_effect=lambda: now[0]))
+            async with (client_for(app, base_url="http://127.0.0.1") as client,
+                        httpx.AsyncClient(transport=httpx.MockTransport(provider)) as external):
                 app.state.external_client = external
                 response = await client.post("/api/control/webhook/test")
                 self.assertEqual(response.json(), {"sent": True, "provider": "bark"})
                 code = 400
+                now[0] += 10
                 rejected = await client.post("/api/control/webhook/test")
                 self.assertEqual(rejected.status_code, 502)
                 self.assertNotIn("private-value", rejected.text)
@@ -398,7 +402,7 @@ class BarkTests(IsolatedAsyncioTestCase):
                 for event in events:
                     await send_webhook(external, settings.webhook, event)
                 self.assertEqual(set(calls[2:]), {"CPU 温度告警", "GPU 温度告警", "磁盘空间告警", "任务已完工"})
-            async with client_for(create_app(Settings(), root)) as client:
+            async with client_for(create_app(Settings(), root), base_url="http://127.0.0.1") as client:
                 self.assertEqual((await client.post("/api/control/webhook/test")).status_code, 409)
 
 

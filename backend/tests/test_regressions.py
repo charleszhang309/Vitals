@@ -447,7 +447,8 @@ class ControlTests(unittest.TestCase):
 
     def test_fan_process_uses_detached_standard_handles_and_is_reaped(self):
         with TemporaryDirectory() as folder:
-            exe, profile = Path(folder) / "FanControl.exe", Path(folder) / "profile.json"
+            directory = Path(folder).resolve()
+            exe, profile = directory / "FanControl.exe", directory / "profile.json"
             exe.touch()
             profile.write_text("{}", encoding="utf-8")
             with patch("backend.control.subprocess.Popen") as popen, patch("backend.control.Thread") as thread:
