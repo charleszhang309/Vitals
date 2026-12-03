@@ -209,6 +209,25 @@ function sleepStatus(summary) {
   return t('尚未同步 · 最近同步 {p1}', { p1: clock.format(sync) });
 }
 
+function overnightSleep(summary) {
+  const sleep = summary?.sleep;
+  if (!summary?.sleep_status) return { sleep, minutes: sleep?.total_minutes };
+  if (summary.sleep_status !== 'recorded') return { sleep: null, minutes: null };
+  const minutes = summary.sleep_minutes;
+  // The Hub exposes last night's total but attaches its latest session, which can be a nap.
+  const start = Date.parse(sleep?.in_bed_start ?? sleep?.start);
+  const end = Date.parse(sleep?.end ?? sleep?.in_bed_end);
+  if (sleep?.total_minutes !== minutes || !Number.isFinite(start) || !Number.isFinite(end) || !summary.date) {
+    return { sleep: null, minutes };
+  }
+  const calendar = new Intl.DateTimeFormat('en-CA', { timeZone: summary.timezone, year: 'numeric', month: '2-digit', day: '2-digit' });
+  const onDate = (value) => {
+    const parts = Object.fromEntries(calendar.formatToParts(value).map(({ type, value: part }) => [type, part]));
+    return `${parts.year}-${parts.month}-${parts.day}`;
+  };
+  return { sleep: onDate(start) < summary.date && onDate(end) === summary.date ? sleep : null, minutes };
+}
+
 function HealthPreviewDetails({ sleep, status, weekly }) {
   const sleepStages = stages.filter(([key]) => sleep?.stages?.[key] > 0);
   const trends = weeklyMeasures.flatMap(([key, label, unit, format, short]) => {
@@ -241,9 +260,9 @@ function HealthPreviewDetails({ sleep, status, weekly }) {
 }
 
 function HealthPreview({ resource, wide, weekly }) {
-  const { totals, heart_rate: heart, sleep, sleep_status, sleep_minutes } = resource.data ?? {};
+  const { totals, heart_rate: heart } = resource.data ?? {};
   const status = sleepStatus(resource.data);
-  const minutes = sleep_status ? sleep_minutes : sleep?.total_minutes;
+  const { sleep, minutes } = overnightSleep(resource.data);
   const rings = [
     [t('活动能量'), totals?.active_energy, 500, '#FF3B30', 39],
     [t('步数'), totals?.step_count, 8000, '#34C759', 28],
@@ -269,7 +288,7 @@ function HealthPreview({ resource, wide, weekly }) {
       <dd className={note ? 'widget-muted health-sleep-status' : 'numeric'}>{note ?? value}</dd></div>)}</dl>
   </div>;
   return wide ? <div className="preview-split health-preview-split">
-    {metrics}<HealthPreviewDetails sleep={status ? null : sleep} status={status} weekly={weekly} />
+    {metrics}<HealthPreviewDetails sleep={sleep} status={status} weekly={weekly} />
   </div> : metrics;
 }
 
@@ -366,16 +385,16 @@ function VitalTile({ title, value, onOpen }) {
   </section>;
 }
 
-function SleepCard({ sleep, status }) {
+function SleepCard({ sleep, minutes, status }) {
   return <section className="surface panel sleep-card">
     <div className="panel-header"><h3>{t('睡眠阶段')}</h3>{sleep?.adjusted && <span className="muted panel-note">{t('时长已校正')}</span>}</div>
     {sleep ? <>
       <p className="muted sleep-summary numeric">{sleep.start && sleep.end ? `${time(sleep.start, true)} – ${time(sleep.end)}` : t('最近一次睡眠')}{t('· 在床 {p1}', { p1: sleepTime(sleep.in_bed_minutes) })}</p>
       <SleepStageTrack sleep={sleep} />
       <dl className="sleep-legend">{stages.map(([key, label]) => <div key={key}>
-        <dt><span className={`stage-${key}`} aria-hidden="true" />{t(label)}</dt><dd className="numeric">{sleepTime(sleep.stages[key])}</dd>
+        <dt><span className={`stage-${key}`} aria-hidden="true" />{t(label)}</dt><dd className="numeric">{sleepTime(sleep.stages?.[key])}</dd>
       </div>)}</dl>
-    </> : <p className="section-empty">{status ?? t('暂无睡眠数据')}</p>}
+    </> : <p className="section-empty">{status ?? (Number.isFinite(minutes) ? t('暂无分期数据') : t('暂无睡眠数据'))}</p>}
   </section>;
 }
 
@@ -415,8 +434,7 @@ function Health({ resource, weekly, dark }) {
   const latest = data?.latest;
   const heart = data?.heart_rate;
   const status = sleepStatus(data);
-  const sleep = status ? null : data?.sleep;
-  const minutes = data?.sleep_status ? data.sleep_minutes : sleep?.total_minutes;
+  const { sleep, minutes } = overnightSleep(data);
   return (
     <section className="today-detail-content" aria-label={t('健康概览')}>
       <p className="muted health-import-status">{data?.available ? t('最近导入 {p1}', { p1: time(data.updated_at, true) }) : error ? t('暂不可用') : data ? t('暂无健康数据') : t('正在读取健康数据…')}</p>
@@ -432,14 +450,14 @@ function Health({ resource, weekly, dark }) {
           [t('步行与跑步'), measure(totals?.walking_running_distance, 'km', 2)],
         ]} />
         <HealthTile title={t('睡眠')} Icon={MoonStar} tone="purple" value={sleepTime(minutes)} status={status} onOpen={() => setDetail('sleep')}
-          details={status ? [] : [[t('深睡'), sleepTime(sleep?.stages?.deep)], ['REM', sleepTime(sleep?.stages?.rem)]]} />
+          details={sleep ? [[t('深睡'), sleepTime(sleep.stages?.deep)], ['REM', sleepTime(sleep.stages?.rem)]] : []} />
       </div>
       <WeeklyComparison resource={weekly} />
       <div className="health-detail-grid">
         <section className="surface panel heart-trend">
           <HealthTrend metric="heart" title={t('心率趋势')} dark={dark} />
         </section>
-        <div className="health-side"><SleepCard sleep={sleep} status={status} />
+        <div className="health-side"><SleepCard sleep={sleep} minutes={minutes} status={status} />
           <div className="health-extra-grid">
             <VitalTile title={t('血氧')} value={measure(latest?.blood_oxygen_saturation, '%', 1)} onOpen={() => setDetail('oxygen')} />
             <VitalTile title={t('呼吸频率')} value={measure(latest?.respiratory_rate, t('呼吸次数/分'), 1)} onOpen={() => setDetail('respiratory')} />
@@ -448,7 +466,8 @@ function Health({ resource, weekly, dark }) {
       </div>
       <AnimatePresence>
         {detail && <SectionBoundary key={detail} overlay onBack={closeDetail}>
-          <Suspense fallback={null}><HealthDetails category={detail} dark={dark} onClose={closeDetail} /></Suspense>
+          <Suspense fallback={null}><HealthDetails category={detail} dark={dark} onClose={closeDetail}
+            sleepSummary={detail === 'sleep' ? { sleep, minutes, status } : undefined} /></Suspense>
         </SectionBoundary>}
       </AnimatePresence>
     </section>

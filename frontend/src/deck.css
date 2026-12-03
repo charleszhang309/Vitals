@@ -30,6 +30,7 @@
   --cap-drop: rgb(15 23 42 / 0.24);
   --cap-tint: 9%;
   --cap-label: #4d5364;
+  --cap-warning: #713900;
   --cap-print: drop-shadow(0 1px 0 rgb(255 255 255 / 0.9));
   --cap-meter-track: rgb(15 23 42 / 0.09);
   --cap-depth: clamp(3px, 0.5vmin, 6px);
@@ -70,6 +71,7 @@
   --cap-drop: rgb(0 0 0 / 0.7);
   --cap-tint: 16%;
   --cap-label: rgb(235 235 245 / 0.72);
+  --cap-warning: #ffd18a;
   --cap-meter-track: rgb(255 255 255 / 0.1);
 }
 
@@ -704,9 +706,38 @@ div.deck-key[data-empty="true"] .deck-key-empty-plus { display: none; }
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.deck-key-reading .deck-live-hint[data-tone="warm"] {
-  color: color-mix(in srgb, var(--tone) 70%, var(--deck-key-foreground));
-  white-space: normal;
+.deck-key-warning {
+  justify-self: center;
+  min-width: 0;
+  max-width: 100%;
+  color: var(--cap-warning);
+  font-size: clamp(9.5px, calc(var(--unit) * 0.085), 13px);
+  font-weight: 700;
+  line-height: 1.05;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
+.deck-key[data-warning="true"] .deck-key-glyph svg { width: calc(var(--unit) * 0.28); }
+
+.deck-key[data-has-cover="true"] .deck-key-warning {
+  padding: 0.14em 0.24em;
+  border-radius: 4px;
+  color: #ffda99;
+  background: rgb(24 17 10 / 0.88);
+  text-shadow: 0 1px 2px black;
+}
+
+@container (max-width: 76px) {
+  .deck-key[data-warning="true"] { justify-content: center; padding: 2px; }
+  .deck-key[data-warning="true"] .deck-key-glyph { display: none; }
+  .deck-key[data-warning="true"] .deck-key-reading {
+    width: 100%;
+    max-height: 100%;
+    grid-template-rows: minmax(0, auto) auto;
+    gap: 1px;
+  }
+  .deck-key[data-warning="true"] .deck-key-name { display: block; white-space: nowrap; text-overflow: ellipsis; }
 }
 
 .deck-sys-grid {

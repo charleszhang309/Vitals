@@ -3,7 +3,8 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { CalendarDetails } from '../src/CalendarWidget.jsx';
 import { setLocale } from '../src/i18n/messages.js';
 
-const source = { id: 'work', name: 'Work', color: '#5856D6', writable: true, status: 'live' };
+const source = { id: 'work', name: 'Work', color: '#5856D6', writable: true, status: 'live', updated_at: '2026-12-03T15:58:00Z' };
+const freshSource = { ...source, updated_at: '2026-12-03T16:01:00Z' };
 const example = { id: 'event-id', source_id: source.id, source_name: source.name, color: source.color,
   title: 'Planning', writable: true, all_day: true, location: '', notes: '', date: '2026-12-03',
   start: '2026-12-03', end: '2026-12-04' };
@@ -39,10 +40,62 @@ it.each(['POST', 'PATCH'])('shows a %s result in the returned date’s week befo
   const week = within(screen.getByRole('group', { name: 'Visible week' }));
   expect(week.getByRole('button', { pressed: true }).getAttribute('aria-label')).toMatch(/December 24/);
   expect(screen.getByText('Planning')).toBeTruthy();
-  view.rerender(<CalendarDetails resource={{ data: { ...data, events: [] }, retry }} />);
+  expect(screen.queryByRole('button', { name: /Edit event|Delete event/ })).toBeNull();
+  view.rerender(<CalendarDetails resource={{ data: { ...data, events: [], sources: [freshSource] }, retry }} />);
   expect(screen.getByText('Planning')).toBeTruthy();
+  expect(screen.queryByRole('button', { name: /Edit event|Delete event/ })).toBeNull();
   fireEvent.click(button('Previous week'));
   expect(week.getByRole('button', { pressed: true }).getAttribute('aria-label')).toMatch(/December 17/);
   fireEvent.click(button('Next week'));
   expect(screen.getByText('Planning')).toBeTruthy();
+  view.rerender(<CalendarDetails resource={{ data: { ...data, date: '2026-12-20', events: [saved], sources: [freshSource] }, retry }} />);
+  expect(button(/Edit event.*Planning/)).toBeTruthy();
+});
+
+it.each(['changed', 'deleted'])('retires an in-range save when a fresh source snapshot shows the event was %s', async (change) => {
+  const saved = { ...example, title: 'Saved locally' };
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json(saved)));
+  const data = { date: '2026-12-03', timezone: 'America/New_York', events: [example], sources: [source] };
+  const retry = vi.fn();
+  const view = render(<CalendarDetails resource={{ data, retry }} />);
+  fireEvent.click(screen.getByRole('button', { name: /Edit event.*Planning/ }));
+  fireEvent.change(screen.getByLabelText('Title'), { target: { value: saved.title } });
+  fireEvent.click(screen.getByRole('button', { name: 'Save event' }));
+  expect(await screen.findByText(saved.title)).toBeTruthy();
+
+  const events = change === 'changed' ? [{ ...example, title: 'Edited on another device' }] : [];
+  const show = (events, sources) => view.rerender(<CalendarDetails resource={{ data: { ...data, events, sources }, retry }} />);
+  show(events, [source, { ...freshSource, id: 'another-calendar' }]);
+  expect(screen.getByText(saved.title)).toBeTruthy();
+  show(events, [{ ...freshSource, status: 'stale' }]);
+  expect(screen.getByText(saved.title)).toBeTruthy();
+  show(events, [freshSource]);
+  expect(screen.queryByText(saved.title)).toBeNull();
+  if (change === 'changed') expect(screen.getByText(events[0].title)).toBeTruthy();
+});
+
+it('retires a delete overlay when a newer source snapshot lists the event again', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => new Response(null, { status: 204 })));
+  const data = { date: '2026-12-03', timezone: 'America/New_York', events: [example], sources: [source] };
+  const retry = vi.fn();
+  const view = render(<CalendarDetails resource={{ data, retry }} />);
+  fireEvent.click(screen.getByRole('button', { name: /Delete event.*Planning/ }));
+  fireEvent.click(screen.getByRole('button', { name: 'Confirm deletion' }));
+  expect(await screen.findByText('No events for this day')).toBeTruthy();
+  const events = [{ ...example, title: 'Restored elsewhere' }];
+  view.rerender(<CalendarDetails resource={{ data: { ...data, events, sources: [freshSource] }, retry }} />);
+  expect(screen.getByText(events[0].title)).toBeTruthy();
+});
+
+it('waits for the calendar timezone before anchoring week navigation', () => {
+  vi.setSystemTime(new Date('2026-12-03T04:00:00Z'));
+  const view = render(<CalendarDetails resource={{ data: null }} />);
+  const next = screen.getByRole('button', { name: 'Next week' });
+  expect(next.disabled).toBe(true);
+  fireEvent.click(next);
+  view.rerender(<CalendarDetails resource={{ data: { date: '2026-12-02', timezone: 'Pacific/Honolulu', events: [], sources: [] } }} />);
+  expect(next.disabled).toBe(false);
+  fireEvent.click(next);
+  const week = within(screen.getByRole('group', { name: 'Visible week' }));
+  expect(week.getByRole('button', { pressed: true }).getAttribute('aria-label')).toMatch(/December 9/);
 });

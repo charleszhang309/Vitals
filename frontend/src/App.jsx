@@ -90,7 +90,7 @@ export default function App() {
   const immersiveView = deckOpen ? 'deck' : clockOpen ? 'clock' : view === 'control' && playerOpen ? 'player' : null;
   const appearance = useAppearance(immersiveView, hostIdentity.data, Boolean(hostIdentity.data || hostIdentity.error));
   const release = appearance.updates?.result;
-  const updateAvailable = appearance.preferences.autoUpdateCheck && release?.channel === appearance.updateChannel && release?.has_update;
+  const updateAvailable = appearance.preferences.autoUpdateCheck && release?.has_update;
   const { widgets, cardOrder, cardWidths, defaultDevice } = appearance.preferences;
   const watchAgents = deckOpen || view === 'control' || monitorOpen || settings ||
     (view === 'today' && defaultDevice !== HUB_DEVICE_ID && (widgets.host !== false || widgets.media !== false));

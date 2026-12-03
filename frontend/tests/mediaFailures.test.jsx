@@ -16,9 +16,9 @@ function Control() {
 
 afterEach(() => vi.useRealTimers());
 
-it('keeps a stale track for 30 seconds from the last good read, then retries and recovers', async () => {
+it.each([null, 'desktop_unavailable', 'media_unavailable'])('keeps a stale track on a %s failure, then retries and recovers', async (reason) => {
   vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
-  const media = vi.fn().mockResolvedValue(null).mockResolvedValueOnce(playing);
+  const media = vi.fn().mockResolvedValue(reason ? { sessions: [], reason } : null).mockResolvedValueOnce(playing);
   vi.stubGlobal('fetch', vi.fn(async (url) => {
     if (url.pathname !== '/api/media/state') return Response.json({});
     const result = await media();

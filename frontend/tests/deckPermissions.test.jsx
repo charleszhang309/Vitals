@@ -45,11 +45,12 @@ function renderDeck(device) {
 const notice = /hasn't granted keyboard control yet/;
 
 it('shows plugin errors as compact warnings on feedback and variable keys', async () => {
+  const cover = `/api/deck/icons/${'a'.repeat(64)}.png`;
   const pluginTiles = [
-    { kind: 'toggle', color: 'slate', title: 'Source state', steps: [], feedback: { plugin_id: 'obs', feedback_id: 'active' } },
-    { kind: 'live', color: 'slate', title: 'Source name', steps: [], feedback: { plugin_id: 'obs', variable_id: 'name' } },
+    { ...tile('Source state', 'desktop', { action: 'lock' }), kind: 'toggle', feedback: { plugin_id: 'obs', feedback_id: 'active' } },
+    { kind: 'live', color: 'slate', title: 'Source name', icon: cover, span: 2, steps: [], feedback: { plugin_id: 'obs', variable_id: 'name' } },
   ];
-  const pluginLayout = { scenes: [{ ...layout.scenes[0], tiles: [...pluginTiles, null, null, null, null] }] };
+  const pluginLayout = { scenes: [{ ...layout.scenes[0], grid: '6x3', tiles: [...pluginTiles, ...Array(16).fill(null)] }] };
   vi.mocked(fetch).mockImplementation(async (url) => {
     const path = new URL(url).pathname;
     if (path === '/api/deck') return Response.json({ revision: 1, device: 'mac', source: 'mac', layout: pluginLayout });
@@ -61,8 +62,11 @@ it('shows plugin errors as compact warnings on feedback and variable keys', asyn
   for (const [title, warning] of [['Source state', 'Plugin unavailable'], ['Source name', 'Plugin error']]) {
     const keycap = (await screen.findByText(title)).closest('.deck-key');
     const label = await within(keycap).findByText(warning);
-    expect(label.classList.contains('deck-live-hint')).toBe(true);
-    expect(label.dataset.tone).toBe('warm');
+    expect(label.classList.contains('deck-key-warning')).toBe(true);
+    expect(keycap.dataset.warning).toBe('true');
+    expect(keycap.title).toContain(warning);
+    expect(keycap.dataset.hasCover).toBe(title === 'Source name' ? 'true' : undefined);
+    expect(keycap.closest('.deck-slot').dataset.span).toBe(title === 'Source name' ? '2' : '1');
     expect(keycap.textContent).not.toMatch(/plugin_(?:error|unavailable)|\[object Object\]/);
   }
 });

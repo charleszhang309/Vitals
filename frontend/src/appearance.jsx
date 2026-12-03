@@ -205,8 +205,7 @@ export function useAppearance(immersiveView, hubIdentity, hubIdentityReady) {
   const theme = preferences.theme === 'system' ? (systemDark ? 'dark' : 'light') : preferences.theme;
   const releaseIdentity = useReleaseIdentity(hubIdentity, hubIdentityReady);
   const updateChannel = preferences.updateChannel ?? releaseIdentity.defaultChannel;
-  const canCheckUpdates = Boolean(preferences.updateChannel || releaseIdentity.ready);
-  const updates = useReleaseUpdates(preferences.autoUpdateCheck, canCheckUpdates ? updateChannel : null);
+  const updates = useReleaseUpdates(preferences.autoUpdateCheck, updateChannel, releaseIdentity);
 
   useLayoutEffect(() => {
     if (preferences.theme !== 'system') return undefined;
@@ -271,6 +270,11 @@ export function useAppearance(immersiveView, hubIdentity, hubIdentityReady) {
     setPreferences((previous) => ({ ...previous, [key]: value }));
   }, []);
 
+  function selectUpdateChannel(value) {
+    update('updateChannel', value);
+    updates.check(value);
+  }
+
   async function changeWallpaper(file) {
     if (changing.current) return;
     revision.current += 1;
@@ -310,7 +314,7 @@ export function useAppearance(immersiveView, hubIdentity, hubIdentityReady) {
   }
 
   return { preferences, theme, wallpaper, busy, appearanceError, update, changeWallpaper, updates, updateChannel,
-    releaseIdentity, moveCard, resetCardLayout };
+    releaseIdentity, selectUpdateChannel, moveCard, resetCardLayout };
 }
 
 export function AppearanceFrame({ appearance, children }) {
@@ -661,7 +665,7 @@ export function AppearanceDialog({ appearance, onClose, ai, telemetry, deviceSet
             : <p className="muted" role="status">{t('正在加载主机配置…')}</p>)}
           {category === 'about' && <AboutSettings updates={appearance.updates} enabled={preferences.autoUpdateCheck}
             releaseIdentity={appearance.releaseIdentity} channel={appearance.updateChannel}
-            onChannel={(value) => update('updateChannel', value)} onToggle={(value) => update('autoUpdateCheck', value)} />}
+            onChannel={appearance.selectUpdateChannel} onToggle={(value) => update('autoUpdateCheck', value)} />}
           {category === 'ai' && <div className="settings-switches">
               <label className="settings-row"><span>{t('启用 AI 助手')}</span>
                 <input className="toggle-switch" type="checkbox" role="switch" checked={ai.settings?.enabled ?? false}

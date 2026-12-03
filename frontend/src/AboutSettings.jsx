@@ -13,15 +13,55 @@ const channels = [
   { value: 'beta', get label() { return t('测试版'); } },
 ];
 const betaVersion = /-beta\.\d+$/;
+const semver = /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([\w.-]+))?(?:\+[\w.-]+)?$/;
+const emptyCheck = { at: 0, result: null };
 
-function readCheck(channel) {
-  try {
-    const saved = JSON.parse(localStorage.getItem(`${CHECK_STORAGE}-${channel}`));
-    if (Number.isFinite(saved?.at)) return saved;
-  } catch {
-    // Browsers can restrict preference storage.
+function compareVersions(left, right) {
+  const a = semver.exec(left ?? '');
+  const b = semver.exec(right ?? '');
+  if (!a || !b) return null;
+  for (let part = 1; part <= 3; part += 1) {
+    if (a[part] !== b[part]) return Number(a[part]) - Number(b[part]);
   }
-  return { at: 0, result: null };
+  if (!a[4] || !b[4]) return Number(!a[4]) - Number(!b[4]);
+  const first = a[4].split('.');
+  const second = b[4].split('.');
+  for (let part = 0; part < Math.min(first.length, second.length); part += 1) {
+    if (first[part] === second[part]) continue;
+    const firstNumeric = /^\d+$/.test(first[part]);
+    const secondNumeric = /^\d+$/.test(second[part]);
+    if (firstNumeric && secondNumeric) return Number(first[part]) - Number(second[part]);
+    if (firstNumeric !== secondNumeric) return firstNumeric ? -1 : 1;
+    return first[part] < second[part] ? -1 : 1;
+  }
+  return first.length - second.length;
+}
+
+function forIdentity(release, channel, version, matchingInstaller) {
+  if (!release) return null;
+  const comparison = compareVersions(release.latest_build ?? release.latest_version, version);
+  return { ...release, channel, current_version: version,
+    has_update: comparison === null ? release.current_version === version && release.has_update === true : comparison > 0,
+    download_url: matchingInstaller ? release.download_url : release.release_url };
+}
+
+function readStoredCheck(key) {
+  try {
+    const saved = JSON.parse(localStorage.getItem(key));
+    return Number.isFinite(saved?.at) ? saved : null;
+  } catch {
+    return null;
+  }
+}
+
+function readCheck(channel, version, platform, legacyMatches, matchingInstaller) {
+  const scoped = readStoredCheck(`${CHECK_STORAGE}-${channel}`);
+  if (scoped?.version === version && scoped.platform === platform) return scoped;
+  // Older results were computed for the Hub, including their installer and throttle.
+  if (!legacyMatches) return emptyCheck;
+  const legacy = channel === 'stable' ? readStoredCheck(CHECK_STORAGE) : null;
+  const saved = [scoped, legacy].find((record) => record && !record.version && (!record.result || record.result.current_version === version));
+  return saved ? { at: saved.at, result: forIdentity(saved.result, channel, version, matchingInstaller) } : emptyCheck;
 }
 
 function writeCheck(channel, value) {
@@ -32,52 +72,58 @@ function writeCheck(channel, value) {
   }
 }
 
-export function useReleaseUpdates(enabled, channel) {
-  const [initial] = useState(() => ({ stable: readCheck('stable'), beta: readCheck('beta') }));
-  const [checks, setChecks] = useState(initial);
-  const records = useRef(initial);
-  const previousChannel = useRef(null);
-  const check = useCallback(async (automatic = false) => {
-    if (!channel || records.current[channel].busy) return;
+export function useReleaseUpdates(enabled, channel, releaseIdentity) {
+  const { currentVersion: version, shown, local, identity, ready } = releaseIdentity;
+  const platform = shown?.platform ?? null;
+  const hubPlatform = identity?.platform;
+  const matchingInstaller = Boolean(platform && platform === hubPlatform);
+  const legacyMatches = !local || (matchingInstaller && identity?.version === version);
+  const [checks, setChecks] = useState({});
+  const records = useRef({});
+  const keyFor = (target) => JSON.stringify([target, version, platform]);
+  const check = useCallback(async (target = channel, automatic = false) => {
+    if (!ready) return;
+    const key = JSON.stringify([target, version, platform]);
+    if (records.current[key]?.busy) return;
     const publish = (record) => {
-      records.current = { ...records.current, [channel]: record };
+      records.current = { ...records.current, [key]: record };
       setChecks(records.current);
     };
-    const stored = readCheck(channel);
-    const current = stored.at > records.current[channel].at ? stored : records.current[channel];
+    const stored = readCheck(target, version, platform, legacyMatches, matchingInstaller);
+    const current = stored.at > (records.current[key]?.at ?? 0) ? stored : records.current[key] ?? emptyCheck;
     const now = Date.now();
     if (automatic && now - current.at < DAY && now >= current.at) {
       if (current === stored) publish(stored);
       return;
     }
-    writeCheck(channel, { at: now, result: current.result });
-    publish({ at: now, result: current.result, busy: true });
+    const pending = { at: now, version, platform, result: current.result };
+    writeCheck(target, pending);
+    publish({ ...pending, busy: true });
     try {
-      const release = await request(`/api/system/update/check?channel=${channel}`);
-      const completed = { at: now, result: release };
-      if (readCheck(channel).at <= now) writeCheck(channel, completed);
+      const release = await request(`/api/system/update/check?channel=${target}`);
+      const completed = { ...pending, result: forIdentity(release, target, version, matchingInstaller) };
+      const latest = readStoredCheck(`${CHECK_STORAGE}-${target}`);
+      if (!latest || (latest.at === now && latest.version === version && latest.platform === platform)) writeCheck(target, completed);
       publish(completed);
     } catch (failure) {
-      publish({ at: now, result: current.result, error: automatic ? '' : failure.message });
+      publish({ ...pending, error: automatic ? '' : failure.message });
     }
-  }, [channel]);
+  }, [channel, ready, version, platform, legacyMatches, matchingInstaller]);
 
   useEffect(() => {
-    const switched = previousChannel.current && channel && previousChannel.current !== channel;
-    previousChannel.current = channel;
-    if (switched) check();
-    if (!enabled || !channel) return undefined;
-    const automatic = () => { if (!document.hidden) check(true); };
-    if (!switched) automatic();
+    if (!enabled || !ready) return undefined;
+    const automatic = () => { if (!document.hidden) check(channel, true); };
+    automatic();
     const timer = window.setInterval(automatic, 60 * 60 * 1000);
     document.addEventListener('visibilitychange', automatic);
     return () => {
       window.clearInterval(timer);
       document.removeEventListener('visibilitychange', automatic);
     };
-  }, [channel, check, enabled]);
+  }, [channel, check, enabled, ready]);
 
-  return { ...checks[channel], check, ready: Boolean(channel) };
+  const record = ready ? checks[keyFor(channel)] ?? readCheck(channel, version, platform, legacyMatches, matchingInstaller) : emptyCheck;
+  return { ...record, check, ready };
 }
 
 /** 3.5.0-beta.1 → "3.5.0 beta 1"; other versions unchanged. */
@@ -106,9 +152,8 @@ export function useReleaseIdentity(identity, hubReady) {
 }
 
 export function AboutSettings({ updates, releaseIdentity, enabled, onToggle, channel, onChannel }) {
-  const { result, busy, error, check, ready } = updates;
+  const { result: release, busy, error, check, ready } = updates;
   const { local, identity, shown, currentVersion } = releaseIdentity;
-  const release = result?.current_version === currentVersion ? result : null;
   const platformNames = { windows: 'Windows', macos: 'macOS', linux: 'Linux' };
   const platform = platformNames[shown?.platform];
   const hubDiffers = local && identity && (identity.version !== local.version || identity.platform !== local.platform);
@@ -134,7 +179,7 @@ export function AboutSettings({ updates, releaseIdentity, enabled, onToggle, cha
       </label>
       <div className="settings-row">
         <span>{t('更新渠道')}</span>
-        <Segmented id="update-channel" label={t('更新渠道')} options={channels} value={channel} onChange={onChannel} />
+        <Segmented id="update-channel" label={t('更新渠道')} options={channels} value={channel} onChange={onChannel} disabled={!ready} />
       </div>
       <p className="muted">{channel === 'beta' ? t('测试版会更早用上新功能，但可能不稳定。') : t('只接收正式发布的稳定版本。')}</p>
       {error && <p className="feedback error" role="alert">{error}</p>}

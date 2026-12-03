@@ -706,7 +706,9 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
                   const rich = Boolean(state.readings) || undefined;
                   const hasLed = tile && (tile.kind === 'toggle' || Boolean(tile.feedback));
                   const blocked = !editing && keysBlocked && usesKeyboard(tile);
-                  const title = blocked ? `${label} · ${t(keyboardMessages[blockReason])}` : label;
+                  const warning = state.warning || undefined;
+                  const message = blocked ? t(keyboardMessages[blockReason]) : warning;
+                  const title = message ? `${label} · ${message}` : label;
                   const content = <>
                     {blocked ? <span className="deck-key-led" data-tone="warm" data-permission="blocked" aria-hidden="true" />
                       : hasLed && <span className="deck-key-led" data-active={Boolean(state.active)} aria-hidden="true" />}
@@ -716,9 +718,9 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
                         <span className="deck-key-name">{label}</span></div>
                     </> : <>
                       <KeyIcon tile={tile} state={state} deviceId={audioTarget} />
-                      {state.warning ? <div className="deck-key-reading">
+                      {warning ? <div className="deck-key-reading">
                         <span className="deck-key-name">{label}</span>
-                        <span className="deck-live-hint" data-tone="warm">{state.warning}</span>
+                        <span className="deck-key-warning">{warning}</span>
                       </div> : (tile || editing) && <span className="deck-key-name">{label}</span>}
                     </>}
                   </>;
@@ -727,9 +729,10 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
                     data-selected={editing && entry === index}>
                     {isButton ? <button type="button" className={classes} title={title}
                       data-deck-color={tile?.color || 'slate'} data-kind={tile?.kind} data-active={Boolean(state.active)} data-selected={editing && entry === index}
-                      data-empty={!tile} data-has-cover={hasCover} data-rich={rich} disabled={!editing && (busy || !canRun)} aria-pressed={tile?.kind === 'toggle' ? Boolean(state.active) : undefined}
+                      data-empty={!tile} data-has-cover={hasCover} data-rich={rich} data-warning={Boolean(warning) || undefined} disabled={!editing && (busy || !canRun)} aria-pressed={tile?.kind === 'toggle' ? Boolean(state.active) : undefined}
                       onClick={() => pressTile(index, tile)}>{content}</button>
-                      : <div className={classes} data-empty={!tile} data-has-cover={hasCover} data-rich={rich} data-kind={tile?.kind} data-deck-color={tile?.color || 'slate'} data-active={Boolean(state.active)}>{content}</div>}
+                      : <div className={classes} title={warning ? title : undefined} data-empty={!tile} data-has-cover={hasCover} data-rich={rich}
+                        data-warning={Boolean(warning) || undefined} data-kind={tile?.kind} data-deck-color={tile?.color || 'slate'} data-active={Boolean(state.active)}>{content}</div>}
                     {editing && tile && <button className="deck-grip" type="button" aria-label={t('移动按键')} aria-pressed={moveFrom === index}
                       onClick={() => {
                         if (!skipDragClick.current) setMoveFrom(moveFrom === index ? null : index);

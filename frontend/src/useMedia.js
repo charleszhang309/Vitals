@@ -17,6 +17,7 @@ export function useMedia(enabled) {
       pending = true;
       try {
         const state = await request('/api/media/state', { signal: controller.signal });
+        if (['desktop_unavailable', 'media_unavailable'].includes(state?.reason)) throw new Error(state.reason);
         if (!controller.signal.aborted) setMedia({ reading: { state, received: performance.now() }, failed: false });
       } catch {
         if (!controller.signal.aborted) {

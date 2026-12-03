@@ -12,7 +12,7 @@ vi.mock('../src/appearance.jsx', () => ({
   useAppearance: () => ({
     preferences: { defaultDevice: 'hub', widgets: {}, cardOrder: [], cardWidths: {}, autoUpdateCheck: release.enabled },
     updateChannel: release.selected,
-    updates: { result: { channel: release.channel, has_update: release.hasUpdate } },
+    updates: { result: release.selected === release.channel ? { has_update: release.hasUpdate } : null },
   }),
 }));
 vi.mock('../src/Clock.jsx', () => ({ HeaderClock: () => null, FocusNotice: () => null, ClockDialog: () => null }));

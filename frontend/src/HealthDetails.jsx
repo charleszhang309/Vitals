@@ -116,23 +116,29 @@ function StepsDetail({ detail, dark }) {
   </>;
 }
 
-function SleepDetail({ detail, dark }) {
-  const { sleep, values, timezone } = detail;
-  const clock = localizedDate({ timeZone: timezone, month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+function SleepDetail({ detail, dark, sleepSummary }) {
+  const { sleep, minutes, status } = sleepSummary;
+  const sameSession = sleep && detail.sleep && detail.sleep.total_minutes === sleep.total_minutes &&
+    ['start', 'end', 'in_bed_start', 'in_bed_end'].every((key) => sleep[key] === detail.sleep[key]) &&
+    Boolean(sleep.end ?? sleep.in_bed_end);
+  const values = sameSession ? detail.values : null;
+  const measured = sameSession ? detail.sleep : null;
+  const clock = localizedDate({ timeZone: detail.timezone, month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
   const at = (value) => value ? clock.format(Date.parse(value)) : '—';
   return <>
-    <DetailValues items={[
-      [t('入睡'), at(sleep?.start)], [t('醒来'), at(sleep?.end)], [t('实际睡眠'), sleepTime(sleep?.total_minutes)],
-      [t('在床时长'), sleepTime(sleep?.in_bed_minutes)], [t('睡眠效率'), measure(sleep?.efficiency_percent, '%', 0)],
-      [t('夜间平均血氧'), measure(values.blood_oxygen_saturation, '%', 1)], [t('夜间平均呼吸频率'), measure(values.respiratory_rate, t('呼吸次数/分'))],
-    ]} />
-    <section className="detail-section">
+    {!status && <DetailValues items={sleep ? [
+      [t('入睡'), at(sleep.start)], [t('醒来'), at(sleep.end)], [t('实际睡眠'), sleepTime(minutes)],
+      [t('在床时长'), sleepTime(sleep.in_bed_minutes)], [t('睡眠效率'), measure(measured?.efficiency_percent, '%', 0)],
+      [t('夜间平均血氧'), measure(values?.blood_oxygen_saturation, '%', 1)], [t('夜间平均呼吸频率'), measure(values?.respiratory_rate, t('呼吸次数/分'))],
+    ] : [[t('实际睡眠'), sleepTime(minutes)]]} />}
+    {!status && <section className="detail-section">
       <h3>{t('睡眠阶段')}{sleep?.adjusted && <span className="muted panel-note">{t('时长已校正')}</span>}</h3>
-      <ul className="detail-list sleep-detail-stages">{stages.map(([key, label]) =>
+      {sleep ? <ul className="detail-list sleep-detail-stages">{stages.map(([key, label]) =>
         <li key={key}><span><i className={`stage-${key}`} />{t(label)}</span>
-          <strong className="numeric">{sleepTime(sleep?.stages[key])}</strong>
-          <span className="muted numeric">{measure(sleep?.stage_percent[key], '%', 0)}</span></li>)}</ul>
-    </section>
+          <strong className="numeric">{sleepTime(sleep.stages?.[key])}</strong>
+          <span className="muted numeric">{measure(measured?.stage_percent?.[key], '%', 0)}</span></li>)}</ul>
+        : <p className="section-empty muted">{t('暂无分期数据')}</p>}
+    </section>}
     <HourlyBars detail={detail} title={t('今日每小时睡眠时长')} metric="sleep_minutes" label={t('睡眠时长')} color={purple} unit={t('分钟')} dark={dark} />
     <WeeklyChart detail={detail} title={t('最近 7 天睡眠时长')} series={[[ 'total_minutes', t('睡眠时长'), purple]]}
       unit={t('小时')} toHours dark={dark} />
@@ -141,7 +147,7 @@ function SleepDetail({ detail, dark }) {
 
 const views = { heart: HeartDetail, activity: ActivityDetail, steps: StepsDetail, sleep: SleepDetail };
 
-function DetailContent({ category, dark }) {
+function DetailContent({ category, dark, sleepSummary }) {
   const [result, setResult] = useState(null);
   const [retry, setRetry] = useState(0);
   useEffect(() => {
@@ -152,16 +158,17 @@ function DetailContent({ category, dark }) {
     return () => controller.abort();
   }, [category, retry]);
   const View = views[category];
-  return result?.data ? <View detail={result.data} dark={dark} />
+  return result?.data ? <View detail={result.data} dark={dark} sleepSummary={sleepSummary} />
     : result?.error ? <p className="feedback error" role="status">{t('详情暂不可用')}<button className="text-link" type="button" onClick={() => {
       setResult(null);
       setRetry((value) => value + 1);
     }}>{t('重试')}</button></p> : <p className="section-empty muted" role="status">{t('正在读取健康详情…')}</p>;
 }
 
-export default function HealthDetails({ category, dark, onClose }) {
+export default function HealthDetails({ category, dark, onClose, sleepSummary }) {
   return <Modal id={`health-${category}`} title={titles[category]} className="detail-dialog" onClose={onClose}>
-    {views[category] ? <DetailContent category={category} dark={dark} /> :
+    {sleepSummary?.status && <p className="section-empty muted" role="status">{sleepSummary.status}</p>}
+    {views[category] ? <DetailContent category={category} dark={dark} sleepSummary={sleepSummary} /> :
       <HealthTrend metric={category} title={category === 'oxygen' ? t('血氧趋势') : t('呼吸频率趋势')} dark={dark} />}
   </Modal>;
 }
