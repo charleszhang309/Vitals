@@ -4,6 +4,7 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -279,7 +280,13 @@ class HealthTests(unittest.IsolatedAsyncioTestCase):
     async def test_dual_ingest_normalizes_units_and_sleep_and_rejects_bad_payload(self):
         with TemporaryDirectory() as folder:
             root = Path(folder)
-            export = root / "exports"
+            export_parent = root
+            if os.name == "posix":
+                real_parent = root / "private" / "var"
+                real_parent.mkdir(parents=True)
+                export_parent = root / "var"
+                export_parent.symlink_to(real_parent, target_is_directory=True)
+            export = export_parent / "exports"
             export.mkdir()
             config = HealthConfig(export_dir=export, ingest_token="test-token", timezone="America/Toronto")
             database = Scratchpad(root / "data")

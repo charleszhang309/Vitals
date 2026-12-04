@@ -123,6 +123,7 @@ class WeatherConfig(ConfigModel):
 
 class HealthConfig(ConfigModel):
     export_dir: Path | None = None
+    export_dir_real: str | None = None
     timezone: str = "UTC"
     ingest_token: SecretStr | None = None
 

@@ -25,6 +25,7 @@ from .config import (CalendarSource, HealthConfig, LhmConfig, OPENAI_HOSTS, Sett
                      WebhookConfig, load_settings_snapshot, update_settings_snapshot)
 from .control import check_fancontrol_file, local_fan_path, regular_fan_file
 from .deck_webhooks import destination_warning
+from .health import resolve_export_dir
 from .weather import location_by_id, search_locations
 
 
@@ -209,11 +210,13 @@ async def json_object(request, *, allow_empty=False, max_bytes=128 * 1024):
     raise HTTPException(422, "配置必须是有效的 JSON 对象")
 
 
-def check_directory(value, field):
+def check_directory(value, field, *, health_export=False):
     if not isinstance(value, str) or len(value) > 1024:
         raise HTTPException(422, f"{field} 须使用本机绝对路径")
     try:
-        regular_fan_file(local_fan_path(value, None), directory=True)
+        if health_export:
+            return resolve_export_dir(value)
+        return regular_fan_file(local_fan_path(value, None), directory=True)
     except ValueError as error:
         raise HTTPException(422, f"{field} {error}") from None
     except OSError:
@@ -297,8 +300,12 @@ def section_patch(document, patch):
             webhook_patch(updates)
         if section == "lhm":
             lhm_patch(updates)
-        if section == "health" and updates.get("export_dir") is not None:
-            check_directory(updates["export_dir"], "health.export_dir")
+        if section == "health" and "export_dir" in updates:
+            path = updates["export_dir"]
+            if path is None:
+                current.pop("export_dir_real", None)
+            else:
+                updates["export_dir_real"] = str(check_directory(path, "health.export_dir", health_export=True))
         if section == "deck":
             deck_patch(current, updates)
         current.update(updates)

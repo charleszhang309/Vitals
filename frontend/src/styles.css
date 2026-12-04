@@ -774,6 +774,8 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .now-glass-volume { flex: 1; }
 .now-glass-control > .now-glass-layer {
   position: absolute; inset: 0; border-radius: inherit; pointer-events: none;
+  /* The control defines the box Glisse observes, independent of its lens canvas. */
+  contain: size;
   --lg-glass: var(--track);
   --lg-blur: 2px;
 }

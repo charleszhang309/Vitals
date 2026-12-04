@@ -82,14 +82,18 @@ def local_fan_path(value, suffix, *, allow_legacy_relative=False):
     return path
 
 
-def regular_fan_file(path, *, directory=False):
+def check_local_windows_drive(path):
+    drive_type = ctypes.windll.kernel32.GetDriveTypeW(ctypes.c_wchar_p(path.anchor))
+    if drive_type not in {2, 3, 5, 6}:  # Removable, fixed, optical, and RAM disks.
+        raise ValueError("须使用本机磁盘路径")
+
+
+def regular_fan_file(path, *, directory=False, check_parents=True):
     if os.name == "nt":
-        drive_type = ctypes.windll.kernel32.GetDriveTypeW(ctypes.c_wchar_p(path.anchor))
-        if drive_type not in {2, 3, 5, 6}:  # Removable, fixed, optical, and RAM disks.
-            raise ValueError("须使用本机磁盘路径")
-    # Do not follow symlinks or junctions to discover whether a target is local.
-    # Both executables and profiles must use absolute paths without redirects.
-    for component in (*reversed(path.parents), path):
+        check_local_windows_drive(path)
+    # Fan executables and profiles must use absolute paths without redirects.
+    components = (*reversed(path.parents), path) if check_parents else (path,)
+    for component in components:
         info = component.lstat()
         if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
             raise ValueError("禁止使用符号链接或重解析点")

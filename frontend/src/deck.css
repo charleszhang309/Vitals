@@ -806,6 +806,7 @@ div.deck-key[data-empty="true"] .deck-key-empty-plus { display: none; }
 .deck-strip-module:has(> .deck-glass-layer) { position: relative; background: transparent; box-shadow: none; }
 .deck-strip-module > .deck-glass-layer {
   position: absolute; inset: 0; border-radius: inherit; pointer-events: none;
+  contain: size;
   --lg-glass: color-mix(in srgb, var(--deck-control) 60%, transparent);
 }
 .deck-strip-module:has(> .deck-glass-layer) > :not(.deck-glass-layer) { position: relative; }

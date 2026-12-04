@@ -221,6 +221,16 @@ class SnapshotPublisher:
         with self.lock:
             return self.generation
 
+    def defer_idle_volume(self, invalidate_volume):
+        with self.lock:
+            if self.live:
+                return False
+            invalidate_volume()
+            self.snapshot.pop("volume", None)
+            self.generation += 1
+            self.changed["volume"] = self.generation
+            return True
+
     def _post(self):
         if self.playback is not None:
             self.snapshot["media"] = self.playback.current()
@@ -261,7 +271,10 @@ class SnapshotPublisher:
             volume_published = "volume" in snapshot and self.changed.get("volume", 0) <= revision
             for field, generation in self.changed.items():
                 if generation > revision and field in snapshot:
-                    snapshot[field] = self.snapshot[field]
+                    if field in self.snapshot:
+                        snapshot[field] = self.snapshot[field]
+                    else:
+                        del snapshot[field]
             if self.caffeinate is not None:
                 snapshot["caffeinate"] = self.caffeinate.active()
             self.snapshot.update(snapshot)
@@ -707,6 +720,18 @@ def refresh_media(publisher, playback, requested, stopped):
             logger.warning("播放状态即时心跳失败：%s", exc)
 
 
+def publish_notified_volume(publisher, sampler):
+    # Drop stale audio from outgoing heartbeats until the next live sample.
+    if publisher.defer_idle_volume(sampler.invalidate_volume):
+        return
+    try:
+        value = sampler.sample_volume(force=True)
+        if value is not None:
+            publisher.control({"volume": value})
+    except FAILURES as exc:
+        logger.warning("Audio notification refresh failed (%s)", type(exc).__name__)
+
+
 def sync_reminders(config, directory, stopped, publisher):
     name = config.reminders_list and config.reminders_list.strip()[:200]
     status = {"list_name": name, "last_success_at": None, "last_error": None, "item_count": None}
@@ -754,21 +779,14 @@ def run_agent(config, directory, stopped):
                         pending.cancel()
                     pending = sender.submit(publisher.control, {"foreground_app": value})
 
-                def publish_volume():
-                    try:
-                        value = sampler.sample_volume(force=True)
-                        if value is not None:
-                            publisher.control({"volume": value})
-                    except FAILURES as exc:
-                        logger.warning("Audio notification refresh failed (%s)", type(exc).__name__)
-
                 def on_wake():
                     inbox.invalidate_clock()
                     refresh_hint.set()
 
                 with (observe_sleep(lambda: inbox.invalidate_clock(sleeping=True), on_wake),
                       observe(inbox, publish) as receive):
-                    controls = (observe_controls(sampler, media_refresh.set, lambda: sender.submit(publish_volume))
+                    controls = (observe_controls(sampler, media_refresh.set,
+                                                 lambda: sender.submit(publish_notified_volume, publisher, sampler))
                                 if receive is not None else nullcontext())
                     with controls:
                         command_worker(client, config, directory, caffeinate, stopped, inbox, quick, publisher,

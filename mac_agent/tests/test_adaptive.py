@@ -15,11 +15,33 @@ def test_idle_sample_reads_counters_without_shell_or_detailed_probes(monkeypatch
     def unexpected(*args, **kwargs):
         raise AssertionError("idle heartbeat ran an expensive probe")
 
-    for name in ("volume", "top_memory_processes", "native", "active_interfaces", "battery_details"):
+    for name in ("default_audio_devices", "audio_tool", "volume", "top_memory_processes", "native",
+                 "apple", "active_interfaces", "battery_details"):
         monkeypatch.setattr(macos, name, unexpected)
     sampler = macos.Sampler.__new__(macos.Sampler)
     sampler.cpu_name, sampler.cpu_cores = "test", {}
-    assert set(sampler.sample_idle()) == {"cpu", "memory"}
+    sampler.playback = Mock()
+    publisher = Mock(live=False, interval=25)
+    stopped = Mock()
+    stopped.is_set.side_effect = [False, True]
+    agent.hardware_heartbeats(publisher, sampler, SimpleNamespace(ident=1), stopped, Mock(), agent.AudioRefresh())
+    assert set(publisher.hardware.call_args.args[0]) == {"cpu", "memory"}
+
+
+def test_audio_notification_defers_identity_reads_until_viewed():
+    sampler = Mock()
+    publisher = agent.SnapshotPublisher(Mock(), SimpleNamespace(device_id="mac", device_name="Mac"), None, Queue())
+    publisher.live = False
+    publisher.control = Mock()
+    agent.publish_notified_volume(publisher, sampler)
+    sampler.invalidate_volume.assert_called_once_with()
+    sampler.sample_volume.assert_not_called()
+    publisher.control.assert_not_called()
+
+    publisher.live = True
+    agent.publish_notified_volume(publisher, sampler)
+    sampler.sample_volume.assert_called_once_with(force=True)
+    publisher.control.assert_called_once_with({"volume": sampler.sample_volume.return_value})
 
 
 def test_view_hint_restores_full_snapshot_before_waiting_for_next_heartbeat():
@@ -36,6 +58,43 @@ def test_view_hint_restores_full_snapshot_before_waiting_for_next_heartbeat():
     sampler.sample_idle.assert_called_once_with()
     sampler.sample.assert_called_once_with(include_volume=True)
     assert publisher.hardware.call_count == 2
+
+
+def test_viewer_after_idle_device_change_publishes_fresh_volume_first(monkeypatch):
+    monkeypatch.setattr(agent.keyboard_policy, "status", dict)
+    monkeypatch.setattr(agent.screenshot, "screen_recording_allowed", lambda: False)
+    stopped, hint = Event(), Event()
+    old = {"device_id": "speakers", "percent": 35}
+    fresh = {"device_id": "headphones", "percent": 70}
+    published = []
+
+    def post(request):
+        published.append(json.loads(request.content))
+        if len(published) == 3:
+            stopped.set()
+        return httpx.Response(200, json={"commands": []}, headers={
+            "X-Vitals-Sample-Detail": "live" if len(published) > 1 else "idle",
+        })
+
+    sampler = macos.Sampler.__new__(macos.Sampler)
+    sampler.audio_lock = Lock()
+    sampler.volume_expires = float("inf")
+    sampler.cached_volume, sampler.volume_refresh_scopes = old, frozenset()
+    sampler.playback = Mock()
+    sampler.playback.sample.return_value = None
+    sampler.sample_hardware = sampler.sample_idle = dict
+    sampler._read_volume = Mock(return_value=(fresh, frozenset()))
+    config = SimpleNamespace(device_id="mac", device_name="Mac")
+    with httpx.Client(base_url="http://fixture", transport=httpx.MockTransport(post)) as client:
+        publisher = agent.SnapshotPublisher(client, config, None, Queue())
+        publisher.control({"volume": old})
+        agent.publish_notified_volume(publisher, sampler)
+        sampler._read_volume.assert_not_called()
+        list(agent.command_events([": viewer"], hint))
+        agent.hardware_heartbeats(publisher, sampler, SimpleNamespace(ident=1), stopped, hint)
+
+    assert [payload["volume"] for payload in published[1:] if "volume" in payload] == [fresh]
+    sampler._read_volume.assert_called_once_with()
 
 
 def test_idle_heartbeat_retries_mic_refresh_after_output_update(monkeypatch):

@@ -1,6 +1,9 @@
 from datetime import datetime, timedelta, timezone
+import ctypes
 import json
 import logging
+import os
+from pathlib import Path, PureWindowsPath
 import re
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -12,7 +15,7 @@ from fastapi.testclient import TestClient
 import pytest
 
 from backend.config import ROOT, Settings, load_settings
-from backend import controls_windows
+from backend import controls_windows, health
 from backend.health import HealthStore
 from backend.life import LifeStore
 from backend.main import HubLogFormatter, create_app, desktop_access_errors
@@ -51,6 +54,7 @@ def test_health_import_setup_keeps_token_private_and_checks_paths(tmp_path):
         "export_dir": None, "ingest_token_action": "clear",
     }}).json()
     assert cleared["health"] == {"timezone": "UTC", "export_dir": None, "has_ingest_token": False}
+    assert load_settings(path).health.export_dir_real is None
     assert not cleared["restart_required"]
     protected = client.get("/api/setup/health/imports", headers={"X-Forwarded-For": "100.64.0.5"})
     assert protected.status_code == 403
@@ -154,6 +158,13 @@ def test_setup_warns_about_a_blocked_webhook_without_exposing_its_url(tmp_path):
     assert updated["allow_local"] and updated["url_configured"] and "destination_warning" not in updated
 
 
+def link_directory(link, target):
+    if sys.platform == "win32":
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], check=True, capture_output=True)
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+
 def test_health_scan_skips_replaced_export_root(tmp_path):
     folder = tmp_path / "exports"
     folder.mkdir()
@@ -166,13 +177,136 @@ def test_health_scan_skips_replaced_export_root(tmp_path):
     replacement = tmp_path / "elsewhere"
     replacement.mkdir()
     (replacement / "unapproved.json").write_text("{", encoding="utf-8")
-    if sys.platform == "win32":
-        subprocess.run(["cmd", "/c", "mklink", "/J", str(folder), str(replacement)], check=True, capture_output=True)
-    else:
-        folder.symlink_to(replacement, target_is_directory=True)
+    link_directory(folder, replacement)
     store.scan()
     items = store.import_status()["items"]
     assert [(row["file"], row["status"], row["reason"]) for row in items] == [("exports", "skipped", "redirected")]
+
+
+def test_health_save_pins_export_path_across_restarts(tmp_path):
+    target = tmp_path / "private" / "var"
+    (target / "exports").mkdir(parents=True)
+    parent = tmp_path / "var"
+    link_directory(parent, target)
+    folder = parent / "exports"
+    config_path = tmp_path / "fixture.json"
+    client = local_client(tmp_path, Settings(), config_path)
+    endpoint = "/api/setup/config"
+    root_link = parent / "linked"
+    link_directory(root_link, target / "exports")
+    assert client.patch(endpoint, json={"health": {"export_dir": str(root_link)}}).status_code == 422
+    assert client.patch(endpoint, json={"health": {"export_dir": str(folder)}}).status_code == 200
+    saved = load_settings(config_path).health
+    assert saved.export_dir == folder and str(saved.export_dir_real) == str(folder.resolve())
+    (folder / "steps.json").write_text(json.dumps({"data": {"metrics": [
+        {"name": "step_count", "data": [{"date": "2026-11-25 08:00:00 -0500", "qty": 550}]}
+    ]}}), encoding="utf-8")
+    scratch = Scratchpad(tmp_path / "store")
+    scratch.initialize()
+    store = HealthStore(scratch.connect, saved)
+    store.initialize()
+    store.scan()
+    assert [(row["file"], row["status"]) for row in store.import_status()["items"]] == [("steps.json", "imported")]
+
+    other = tmp_path / "other"
+    (other / "exports").mkdir(parents=True)
+    (other / "exports" / "elsewhere.json").write_text("{", encoding="utf-8")
+    if sys.platform == "win32":
+        parent.rmdir()
+    else:
+        parent.unlink()
+    link_directory(parent, other)
+    store = HealthStore(scratch.connect, load_settings(config_path).health)
+    store.initialize()
+    store.scan()
+    assert [(row["file"], row["reason"]) for row in store.import_status()["items"]] == [("exports", "redirected")]
+
+
+def test_health_legacy_pin_survives_restart_and_resave(tmp_path):
+    parent = tmp_path / "alias"
+    first, second = tmp_path / "first", tmp_path / "second"
+    for target, steps in ((first, 550), (second, 700)):
+        exports = target / "exports"
+        exports.mkdir(parents=True)
+        (exports / "steps.json").write_text(json.dumps({"data": {"metrics": [
+            {"name": "step_count", "data": [{"date": "2026-11-25 08:00:00 -0500", "qty": steps}]}
+        ]}}), encoding="utf-8")
+    link_directory(parent, first)
+    folder = parent / "exports"
+    config_path = tmp_path / "fixture.json"
+    config_path.write_text(json.dumps({"health": {"export_dir": str(folder)}}), encoding="utf-8")
+    scratch = Scratchpad(tmp_path / "store")
+    scratch.initialize()
+
+    def restart_and_scan():
+        store = HealthStore(scratch.connect, load_settings(config_path).health)
+        store.initialize()
+        store.scan()
+        return [(row["file"], row["status"], row["reason"]) for row in store.import_status()["items"]]
+
+    assert restart_and_scan() == [("steps.json", "imported", None)]
+    if sys.platform == "win32":
+        parent.rmdir()
+    else:
+        parent.unlink()
+    link_directory(parent, second)
+    assert restart_and_scan() == [("exports", "skipped", "redirected")]
+
+    client = local_client(tmp_path, load_settings(config_path), config_path)
+    response = client.patch("/api/setup/config", json={"health": {"export_dir": str(folder)}})
+    assert response.status_code == 200 and response.json()["restart_required"]
+    assert restart_and_scan() == [("steps.json", "imported", None)]
+
+
+def test_health_rejects_case_only_export_redirect_until_resaved(tmp_path, monkeypatch):
+    folder = tmp_path / "alias" / "exports"
+    first = PureWindowsPath(r"C:\Local\Exports")
+    second = PureWindowsPath(r"C:\Local\exports")
+    assert first == second and str(first) != str(second)
+    config_path = tmp_path / "fixture.json"
+    config_path.write_text(json.dumps({"health": {"export_dir": str(folder), "export_dir_real": str(first)}}),
+                           encoding="utf-8")
+    settings = load_settings(config_path)
+    scratch = Scratchpad(tmp_path / "store")
+    scratch.initialize()
+    monkeypatch.setattr(health, "resolve_export_dir", lambda _: second)
+    store = HealthStore(scratch.connect, settings.health)
+    store.initialize()
+    store.scan()
+    assert [(row["status"], row["reason"]) for row in store.import_status()["items"]] == [("skipped", "redirected")]
+
+    monkeypatch.setattr("backend.setup_api.resolve_export_dir", lambda _: second)
+    client = local_client(tmp_path, settings, config_path)
+    response = client.patch("/api/setup/config", json={"health": {"export_dir": str(folder)}})
+    assert response.status_code == 200 and response.json()["restart_required"]
+    assert str(load_settings(config_path).health.export_dir_real) == str(second)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows junction resolution")
+@pytest.mark.parametrize("destination", [
+    r"\\server\share\elsewhere", r"\??\UNC\server\share", r"\\.\C:\elsewhere",
+    r"\\?\GLOBALROOT\Device\HarddiskVolume1", r"\\?\Z:\elsewhere",
+])
+def test_health_checks_windows_redirect_destination_before_traversing(tmp_path, monkeypatch, destination):
+    target = tmp_path / "target"
+    target.mkdir()
+    parent = tmp_path / "alias"
+    link_directory(parent, target)
+    nested = target / "nested"
+    link_directory(nested, tmp_path)
+    lstat, readlink = Path.lstat, os.readlink
+    drive_type = ctypes.windll.kernel32.GetDriveTypeW
+
+    def checked_lstat(path):
+        assert path.name not in {"exports", "elsewhere"}, f"traversed unapproved path {path}"
+        return lstat(path)
+
+    monkeypatch.setattr(Path, "lstat", checked_lstat)
+    monkeypatch.setattr(os, "readlink", lambda path: destination if path == nested else readlink(path))
+    monkeypatch.setattr(ctypes.windll.kernel32, "GetDriveTypeW",
+                        lambda root: 4 if root.value == "Z:\\" else drive_type(root))
+    with pytest.raises(ValueError):
+        health.resolve_export_dir(parent / "nested" / "exports")
 
 
 def test_startup_failure_exits_through_timestamped_logger(tmp_path):

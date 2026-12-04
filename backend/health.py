@@ -8,9 +8,11 @@ from hmac import compare_digest
 import json
 import logging
 from math import isfinite
+import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 from threading import Lock
 from zoneinfo import ZoneInfo
 
@@ -18,7 +20,7 @@ from fastapi import APIRouter, HTTPException, Request
 from starlette.concurrency import run_in_threadpool
 
 from .config import HealthConfig, MIB, ROOT
-from .control import local_fan_path, regular_fan_file
+from .control import check_local_windows_drive, local_fan_path, regular_fan_file
 from . import health_android as android
 from .monitor import utc_now
 
@@ -599,12 +601,63 @@ def last_night_sleep(db, zone, day, midnight, end):
     return sleep_by_day(overnight or candidates, zone, end).get(day)
 
 
+def windows_export_dir(path):
+    current = Path(path.anchor)
+    check_local_windows_drive(current)
+    remaining = deque(path.parts[1:])
+    redirects = 0
+    while remaining:
+        part = remaining.popleft()
+        if part == "..":
+            current = current.parent
+            continue
+        candidate = local_fan_path(current / part, None)
+        info = candidate.lstat()
+        if info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            if not remaining or info.st_reparse_tag not in {stat.IO_REPARSE_TAG_SYMLINK, stat.IO_REPARSE_TAG_MOUNT_POINT}:
+                raise ValueError("禁止使用符号链接或重解析点")
+            redirects += 1
+            if redirects > 40:
+                raise ValueError("目录重定向过多")
+            raw = os.readlink(candidate).replace("/", "\\")
+            # Windows returns junction targets with an NT prefix. Allow its DOS drive form.
+            if raw.startswith(("\\\\?\\", "\\??\\")):
+                raw = raw[4:]
+                if not re.match(r"^[a-zA-Z]:\\", raw):
+                    raise ValueError("须使用本机磁盘路径")
+            target = Path(raw)
+            if raw.startswith("\\\\") or (target.drive and not target.root):
+                raise ValueError("须使用本机磁盘路径")
+            if target.anchor:
+                current = Path(target.anchor if target.drive else current.anchor)
+                check_local_windows_drive(current)
+            remaining.extendleft(reversed(target.parts[1:] if target.anchor else target.parts))
+        elif stat.S_ISDIR(info.st_mode):
+            current = candidate
+        else:
+            raise ValueError("指定的路径须为目录")
+    return current
+
+
+def resolve_export_dir(value):
+    path = local_fan_path(value, None)
+    if os.name == "nt":
+        path = windows_export_dir(path)
+    else:
+        regular_fan_file(path, directory=True, check_parents=False)
+    root = local_fan_path(os.path.realpath(path, strict=True), None)
+    if os.name == "nt":
+        check_local_windows_drive(root)
+    return root
+
+
 class HealthStore:
     def __init__(self, connect, config: HealthConfig):
         self.connect = connect
         self.zone = ZoneInfo(config.timezone)
         self.config = config
         self.export_dir = ROOT / config.export_dir if config.export_dir else None
+        self.export_dir_real = config.export_dir_real
         self._imports = deque(maxlen=20)
         self._last_import = None
         self._import_lock = Lock()
@@ -639,6 +692,42 @@ class HealthStore:
             db.execute("""CREATE TABLE IF NOT EXISTS health_file_imports (
                 path TEXT PRIMARY KEY, modified_ns INTEGER NOT NULL, size INTEGER NOT NULL
             )""")
+            db.execute("""CREATE TABLE IF NOT EXISTS health_export_targets (
+                configured_path TEXT PRIMARY KEY, real_path TEXT NOT NULL
+            )""")
+            if self.export_dir is not None:
+                if self.export_dir_real is not None:
+                    # A settings save supplies an explicit approval for this path.
+                    db.execute("""INSERT INTO health_export_targets VALUES (?, ?)
+                        ON CONFLICT(configured_path) DO UPDATE SET real_path = excluded.real_path
+                    """, (str(self.export_dir), self.export_dir_real))
+                else:
+                    saved = db.execute("SELECT real_path FROM health_export_targets WHERE configured_path = ?",
+                                       (str(self.export_dir),)).fetchone()
+                    if saved is not None:
+                        self.export_dir_real = saved[0]
+        if self.export_dir is not None and self.export_dir_real is None:
+            try:
+                self._approved_export_root()
+            except (OSError, ValueError):
+                pass  # An unavailable export can be pinned when it first validates during a scan.
+
+    def _approved_export_root(self):
+        root = resolve_export_dir(self.export_dir)
+        real_path = str(root)
+        with self._import_lock:
+            if self.export_dir_real is None:
+                configured_path = str(self.export_dir)
+                with self.connect() as db:
+                    db.execute("""INSERT INTO health_export_targets VALUES (?, ?)
+                        ON CONFLICT(configured_path) DO NOTHING
+                    """, (configured_path, real_path))
+                    saved = db.execute("SELECT real_path FROM health_export_targets WHERE configured_path = ?",
+                                       (configured_path,)).fetchone()[0]
+                self.export_dir_real = saved
+            if real_path != self.export_dir_real:
+                raise ValueError("Health export directory was redirected")
+        return root
 
     def ingest(self, document, priority: int, file_signature=None) -> int:
         return self.write_samples(parse_export(document, self.zone), priority, file_signature)
@@ -675,7 +764,7 @@ class HealthStore:
         if self.export_dir is None:
             return
         try:
-            root = regular_fan_file(local_fan_path(self.export_dir, None), directory=True)
+            root = self._approved_export_root()
         except ValueError:
             self._record_import(self.export_dir, None, "skipped", "redirected")
             return

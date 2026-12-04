@@ -130,11 +130,14 @@ def test_audio_cache_and_registration_failure(monkeypatch):
     sampler = macos.Sampler.__new__(macos.Sampler)
     sampler.audio_lock = Lock()
     sampler.audio_inventory = Mock()
-    sampler.output_listener = Mock()
+    sampler.output_listener = Mock(device=1)
     sampler.volume_expires = 0
     clock = Mock(return_value=100)
     monkeypatch.setattr(macos, "monotonic", clock)
-    monkeypatch.setattr(macos, "input_level", lambda: 40)
+    input_level = Mock(return_value=40)
+    monkeypatch.setattr(macos, "input_level", input_level)
+    monkeypatch.setattr(macos, "default_audio_devices", Mock(side_effect=[(1, 2)] * 2 + [(None, None)] * 2))
+    monkeypatch.setattr(macos, "core_audio", Mock(return_value=Mock(input_mute=Mock(return_value=False))))
     monkeypatch.setattr(macos, "read_input_mute", lambda: False)
     monkeypatch.setattr(macos, "audio_tool", lambda: None)
     sampler.audio_inventory.devices.return_value = ((None, []), (None, []))
@@ -143,6 +146,7 @@ def test_audio_cache_and_registration_failure(monkeypatch):
     monkeypatch.setattr(macos, "apple", script)
     assert sampler.sample_volume()["percent"] == 70
     assert sampler.sample_volume()["input_percent"] == 40
+    input_level.assert_called_once_with(2)
     script.assert_not_called()
     clock.return_value += 30
     assert sampler.sample_volume()["percent"] == 35

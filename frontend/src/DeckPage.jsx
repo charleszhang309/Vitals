@@ -73,9 +73,19 @@ function SceneRail({ list, scene, trail, onSelect }) {
     sync(measured.current);
     measured.current = true;
     if (typeof ResizeObserver === 'undefined') return undefined;
-    const observer = new ResizeObserver(() => sync(false));
+    let frame;
+    const observer = new ResizeObserver(() => {
+      if (frame !== undefined) return;
+      frame = requestAnimationFrame(() => {
+        frame = undefined;
+        sync(false);
+      });
+    });
     observer.observe(rail);
-    return () => observer.disconnect();
+    return () => {
+      observer.disconnect();
+      if (frame !== undefined) cancelAnimationFrame(frame);
+    };
   }, [scene?.id, sceneKey, trail.length]);
   return <div className="deck-scene-list" ref={railRef} aria-label={t('场景')}>
     {!trail.length && <span className="deck-scene-highlight" ref={highlightRef} aria-hidden="true" />}

@@ -82,7 +82,7 @@ def test_sampler_uses_ids_from_the_sampled_defaults_and_rejects_aba_controls(mon
     assert macos.AudioInventory().devices("tool", (1, None))[0][0] == "a"
     monkeypatch.setattr(macos, "default_audio_devices", lambda: (1, None))
     monkeypatch.setattr(macos, "read_input_mute", lambda: None)
-    monkeypatch.setattr(macos, "input_level", lambda: None)
+    monkeypatch.setattr(macos, "input_level", lambda device=None: None)
     sampler = macos.Sampler.__new__(macos.Sampler)
     sampler.audio_inventory = macos.AudioInventory()
     listener = Mock(device=2)
