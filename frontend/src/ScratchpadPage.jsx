@@ -18,6 +18,7 @@ const DocumentPreview = lazyWithRetry(() => import('./DocumentPreview.jsx'), 'Do
 const PREVIEW = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/avif', 'image/bmp', 'image/x-icon']);
 const CLIPBOARD_EXTENSIONS = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif' };
 const clipboardImageExtension = /\.(png|jpe?g|gif|webp|hei[cf])$/i;
+const windowsHeifHint = 'Windows 无法读取 HEIC 图片，请复制到 Mac';
 const noDevices = [];
 const clipboardErrors = {
   409: '无法写入目标电脑的剪贴板，请确认设备在线后重试。',
@@ -30,7 +31,14 @@ function clipboardError(detail, status, fallback) {
     : clipboardErrors[status] ? t(clipboardErrors[status]) : fallback;
 }
 
-function canCopyImage({ mime_type, filename }) {
+function isHeifItem({ kind, image_type, mime_type, filename }) {
+  const mime = (image_type ?? mime_type)?.split(';', 1)[0].trim().toLowerCase();
+  if (image_type) return kind === 'file' && /^image\/hei[cf]$/.test(mime);
+  return kind === 'file' && (/^image\/hei[cf](?:-sequence)?$/.test(mime) || /\.hei[cf]$/i.test(filename ?? ''));
+}
+
+function canCopyImage({ image_type, mime_type, filename }) {
+  if (image_type) return true;
   const mime = mime_type?.split(';', 1)[0].trim().toLowerCase();
   if (!mime || mime === 'application/octet-stream' || mime === 'binary/octet-stream') {
     return clipboardImageExtension.test(filename ?? '');
@@ -54,7 +62,8 @@ function mergeItems(previous, incoming) {
     const old = byId.get(item.id);
     return old && old.updated_at === item.updated_at && old.pinned === item.pinned &&
       old.created_at === item.created_at && old.kind === item.kind && old.text === item.text &&
-      old.filename === item.filename && old.size_bytes === item.size_bytes && old.mime_type === item.mime_type
+      old.filename === item.filename && old.size_bytes === item.size_bytes && old.mime_type === item.mime_type &&
+      old.image_type === item.image_type
       ? old : item;
   });
   return previous.length === merged.length && merged.every((item, i) => item === previous[i]) ? previous : merged;
@@ -144,7 +153,7 @@ const ItemCard = memo(function ItemCard({ item, title, openImage, openDocument, 
   const tools = <>
     {text && aiEnabled && <Button className="quiet-button ai-button" title={t('将此卡片文本发送给已配置的 AI')}
       disabled={aiBusy} onClick={analyze} aria-expanded={aiOpen}><Sparkles size={15} />{aiBusy ? t('正在整理…') : t('AI 整理')}</Button>}
-    {clipboard && (text || canCopyImage(item)) && <IconButton label={t('复制到电脑')}
+    {clipboard && (text || isHeifItem(item) || canCopyImage(item)) && <IconButton label={t('复制到电脑')}
       aria-haspopup="dialog" disabled={clipboardBusy} onClick={() => clipboard(item)}><ClipboardPaste size={18} /></IconButton>}
     <IconButton label={item.pinned ? t('取消固定') : t('固定卡片')} aria-pressed={item.pinned} className={item.pinned ? 'pinned-button' : ''}
       disabled={busy} onClick={() => pin(item)}><Pin size={18} /></IconButton>
@@ -203,10 +212,13 @@ export default memo(function ScratchpadPage({ aiEnabled = false, hub, devices = 
   const [clipboardBusy, setClipboardBusy] = useState(false);
   const clipboardRequest = useRef(null);
   const offlineHint = useId();
+  const heifHint = useId();
   const pairedMacs = devices.filter((device) => targetOs(device) === 'macos');
   const hubCanCopy = reports(hub, 'clipboard');
+  const windowsHub = targetOs(hub) === 'windows';
+  const hubHeifDisabled = windowsHub && clipboardItem && isHeifItem(clipboardItem);
   const clipboardTargets = pairedMacs.filter((device) => !device.online || reports(device, 'clipboard'));
-  if (hubCanCopy) clipboardTargets.unshift(hub);
+  if (hubCanCopy || hubHeifDisabled) clipboardTargets.unshift(hub);
   const hasOfflineMac = pairedMacs.some((device) => !device.online);
   const clipboardStatus = devices.find((device) => device.device_id === clipboardPending?.target)
     ?.commands?.find((command) => command.id === clipboardPending?.commandId);
@@ -287,8 +299,10 @@ export default memo(function ScratchpadPage({ aiEnabled = false, hub, devices = 
 
   useEffect(() => {
     const controller = new AbortController();
-    async function refresh(reportError = false) {
-      if (changing.current || document.hidden) return;
+    async function refresh(reportError = false, initial = false) {
+      // Background tabs skip refreshes, but the first load always runs so a tab opened
+      // in the background doesn't sit on "Loading…" until it becomes visible.
+      if (changing.current || (document.hidden && !initial)) return;
       const sequence = ++revision.current;
       try {
         const all = await request(SCRATCHPAD, { signal: controller.signal });
@@ -297,7 +311,7 @@ export default memo(function ScratchpadPage({ aiEnabled = false, hub, devices = 
         if (reportError && !controller.signal.aborted && sequence === revision.current) setNotice({ error: true, text: error.message });
       }
     }
-    refresh(true);
+    refresh(true, true);
     const refreshOnFocus = () => { refresh(); };
     const timer = window.setInterval(refreshOnFocus, 10_000);
     window.addEventListener('focus', refreshOnFocus);
@@ -488,7 +502,8 @@ export default memo(function ScratchpadPage({ aiEnabled = false, hub, devices = 
             <p>{items.length || query.trim() ? t('没有匹配的中转记录') : t('中转站暂无内容')}</p></div>}
           <ul className="scratch-grid" aria-label={t('中转记录')}><AnimatePresence initial={false} mode="popLayout">
             {visibleItems.map((item) => <ItemCard key={item.id} item={item} title={scratchpadTitle(item, textTitle)}
-              clipboard={hubCanCopy || pairedMacs.length ? openClipboardPicker : null} clipboardBusy={clipboardBusy}
+              clipboard={hubCanCopy || pairedMacs.length || (windowsHub && isHeifItem(item)) ? openClipboardPicker : null}
+              clipboardBusy={clipboardBusy}
               openImage={setActiveImage} openDocument={setActiveDocument} remove={remove} pin={pin} busy={busy} aiEnabled={aiEnabled} />)}
           </AnimatePresence></ul>
         </>
@@ -498,12 +513,15 @@ export default memo(function ScratchpadPage({ aiEnabled = false, hub, devices = 
       <AnimatePresence>
         {clipboardItem && <Modal key="clipboard" id="scratch-clipboard" title={t('复制到电脑')} onClose={() => setClipboardItem(null)}>
           {clipboardTargets.length ? <ul className="scratch-clipboard-targets">
-            {clipboardTargets.map((device) => <li key={device.device_id}>
-              <Button disabled={device !== hub && !device.online}
-                aria-describedby={device !== hub && !device.online ? offlineHint : undefined}
-                onClick={() => copyToComputer(device)}>{device.name}</Button>
-            </li>)}
+            {clipboardTargets.map((device) => {
+              const hint = device === hub ? (hubHeifDisabled ? heifHint : undefined) : (!device.online ? offlineHint : undefined);
+              return <li key={device.device_id}>
+                <Button disabled={Boolean(hint)} aria-describedby={hint}
+                  onClick={() => copyToComputer(device)}>{device.name}</Button>
+              </li>;
+            })}
           </ul> : <p className="muted">{t('没有可写入剪贴板的在线电脑。')}</p>}
+          {hubHeifDisabled && <p id={heifHint} className="muted">{t(windowsHeifHint)}</p>}
           {hasOfflineMac && <p id={offlineHint} className="muted">{t('设备离线。唤醒 Mac 后重新打开选择器。')}</p>}
         </Modal>}
         {clearDialog && <SectionBoundary key="clear" overlay onBack={closeClear}>

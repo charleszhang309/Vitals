@@ -200,6 +200,64 @@ def test_restore_checks_observed_values(tmp_path, field, observed, expected_stat
         assert row["detail"] == "readback_mismatch"
 
 
+@pytest.mark.parametrize("paused,resumed,expected", [
+    ("paused", "playing", "restored"), ("paused", "paused", "failed"), ("playing", "playing", None),
+])
+def test_remote_media_receipts_verify_pause_and_resume(tmp_path, paused, resumed, expected):
+    _, _, agents, heartbeat, _, _, activate = remote_setup(tmp_path, [step("media", action="toggle")])
+    enqueue = agents.enqueue
+
+    def deliver(target, cmd, **kwargs):
+        receipt = enqueue(target, cmd, **kwargs)
+        delivered, = agents.heartbeat(target, heartbeat)["commands"]
+        if isinstance(cmd, ReadSceneCommand):
+            observed = "playing"
+        elif cmd.payload.value == "paused":
+            assert cmd.payload.expected.value == "playing"
+            observed = paused
+        else:
+            assert cmd.payload.expected.value == "paused"
+            observed = resumed
+        acknowledge(agents, delivered, ok=True, value={"identity": "music/track", "value": observed})
+        return receipt
+
+    agents.enqueue = deliver
+    entered = activate("work")
+    if expected is None:
+        assert entered["enter_error"] == {"step": 0, "detail": "readback_mismatch"}
+        assert not activate("home")["restore"]
+    else:
+        assert entered["enter_error"] is None
+        row, = activate("home")["restore"]
+        assert row["status"] == expected
+        if expected == "failed":
+            assert row["detail"] == "readback_mismatch"
+
+
+def test_unconfirmed_pause_keeps_undo_and_unconfirmed_restore_fails_with_detail(tmp_path):
+    _, _, agents, heartbeat, _, _, activate = remote_setup(tmp_path, [step("media", action="toggle")])
+    enqueue = agents.enqueue
+    writes = []
+
+    def deliver(target, cmd, **kwargs):
+        receipt = enqueue(target, cmd, **kwargs)
+        delivered, = agents.heartbeat(target, heartbeat)["commands"]
+        if isinstance(cmd, ReadSceneCommand):
+            acknowledge(agents, delivered, ok=True, value={"identity": "music/track", "value": "playing"})
+        else:
+            assert delivered["scene_unconfirmed_receipt"] is True
+            writes.append((cmd.payload.expected.value, cmd.payload.value))
+            acknowledge(agents, delivered, ok=False, code="unconfirmed")
+        return receipt
+
+    agents.enqueue = deliver
+    assert activate("work")["enter_error"]["detail"] == "unconfirmed"
+    restored, = activate("home")["restore"]
+    assert restored["status"] == "failed" and restored["detail"] == "unconfirmed"
+    assert restored["command_id"]
+    assert writes == [("playing", "paused"), ("paused", "playing")]
+
+
 @pytest.mark.parametrize("restored, status", [({"1": 21, "2": 79}, "restored"), ({"1": 23, "2": 77}, "failed")])
 def test_remote_stereo_restore_checks_each_channel(tmp_path, restored, status):
     _, _, agents, heartbeat, _, _, activate = remote_setup(tmp_path, [step("volume", step=10)])

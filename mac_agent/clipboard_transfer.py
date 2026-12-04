@@ -1,19 +1,29 @@
 """Bounded image conversion and one-shot writes to the logged-in Mac pasteboard."""
 
+from functools import cache
 from io import BytesIO
 from struct import unpack
-from threading import Lock
+from threading import RLock
+
+from .heif_canvas import check_canvas, oriented_size
 
 TEXT_BYTES = 1024 * 1024
 IMAGE_BYTES = 20 * 1024 * 1024
 PIXELS = 40_000_000
 # A PNG can be slightly larger than its uncompressed pixels.
 PNG_BYTES = IMAGE_BYTES + 1024 * 1024
-IMAGE_FORMATS = ("PNG", "JPEG", "GIF", "WEBP", "HEIF", "HEIC")
-_pasteboard_lock = Lock()
+IMAGE_FORMATS = ("PNG", "JPEG", "GIF", "WEBP")
+HEIF_MIME_TYPES = {"image/heic", "image/heif", "image/heic-sequence", "image/heif-sequence"}
+HEIF_SIZE_ERROR = "HEIC 图片超过 20 MiB 或 4000 万像素"
+HEIF_FORMAT_ERROR = "无法读取 HEIC 图片或缺少尺寸信息"
+_pasteboard_lock = RLock()
 
 
 class ClipboardTooLarge(ValueError):
+    pass
+
+
+class PasteboardWriteError(RuntimeError):
     pass
 
 
@@ -59,6 +69,155 @@ def _read_header(source, length):
     if len(data) != length:
         raise ValueError("Truncated image")
     return data
+
+
+def _box(source, end):
+    start = source.tell()
+    size, kind = unpack(">I4s", _read_header(source, 8))
+    if size == 1:
+        size, = unpack(">Q", _read_header(source, 8))
+    elif size == 0:
+        size = end - start
+    box_end = start + size
+    if not source.tell() <= box_end <= end:
+        raise ValueError(HEIF_FORMAT_ERROR)
+    return kind, box_end
+
+
+def heif_media_type(source):
+    source.seek(0)
+    try:
+        if source.read(8)[4:] != b"ftyp":
+            return None
+        end = source.seek(0, 2)
+        source.seek(0)
+        _, box_end = _box(source, end)
+        size = box_end - source.tell()
+        if size < 8 or size > 4096 or size % 4:
+            return None
+        header = _read_header(source, size)
+        if header[:4] in {b"avif", b"avis"}:
+            return None
+        brands = {header[:4], *(header[i:i+4] for i in range(8, size, 4))}
+        if brands & {b"heic", b"heix"}:
+            return "image/heic"
+        if brands & {b"mif1", b"msf1"}:
+            return "image/heif"
+    except ValueError:
+        return None
+    finally:
+        source.seek(0)
+
+
+def sniff_image_type(source):
+    source.seek(0)
+    header = source.read(12)
+    source.seek(0)
+    if header.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if header.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if header.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if header.startswith(b"RIFF") and header[8:] == b"WEBP":
+        return "image/webp"
+    return heif_media_type(source)
+
+
+def _heif_dimensions(width, height):
+    if not isinstance(width, int) or not isinstance(height, int) or min(width, height) < 1:
+        raise ValueError(HEIF_FORMAT_ERROR)
+    if width * height > PIXELS:
+        raise ClipboardTooLarge(HEIF_SIZE_ERROR)
+
+
+def _heif_decode_pixels(pixels):
+    if pixels > 2 * PIXELS:
+        raise ClipboardTooLarge(HEIF_SIZE_ERROR)
+
+
+def _read_heif(source):
+    end = source.seek(0, 2)
+    if end > IMAGE_BYTES:
+        raise ClipboardTooLarge(HEIF_SIZE_ERROR)
+    if heif_media_type(source) is None:
+        raise ValueError(HEIF_FORMAT_ERROR)
+
+    contents = _read_header(source, end)
+    try:
+        primary_size, canvases = check_canvas(contents, _heif_dimensions, _heif_decode_pixels)
+    except ClipboardTooLarge:
+        raise
+    except ValueError:
+        raise ValueError(HEIF_FORMAT_ERROR) from None
+    return contents, primary_size, canvases
+
+
+def checked_heif(source):
+    return _read_heif(source)[0]
+
+
+@cache
+def _imageio():
+    # Load ImageIO with the existing PyObjC runtime. Cocoa already loads CoreGraphics.
+    import objc
+
+    api = {}
+    bundle = objc.loadBundle("ImageIO", api, bundle_path="/System/Library/Frameworks/ImageIO.framework")
+    source_ref, image_ref = b"^{CGImageSource=}", b"^{CGImage=}"
+    objc.loadBundleFunctions(bundle, api, [("CGImageSourceGetTypeID", b"Q")], False)
+    objc.loadBundleFunctions(None, api, [("CGImageGetTypeID", b"Q")], False)
+    objc.registerCFSignature("CGImageSourceRef", source_ref, api["CGImageSourceGetTypeID"]())
+    objc.registerCFSignature("CGImageRef", image_ref, api["CGImageGetTypeID"]())
+    retained = {"retval": {"already_cfretained": True}}
+    objc.loadBundleFunctions(bundle, api, [
+        ("CGImageSourceCreateWithData", source_ref + b"@@", "", retained),
+        ("CGImageSourceGetPrimaryImageIndex", b"Q" + source_ref),
+        ("CGImageSourceCopyPropertiesAtIndex", b"@" + source_ref + b"Q@", "", retained),
+        ("CGImageSourceCreateThumbnailAtIndex", image_ref + source_ref + b"Q@", "", retained),
+    ], False)
+    objc.loadBundleVariables(bundle, api, [(name, b"@") for name in (
+        "kCGImagePropertyPixelWidth", "kCGImagePropertyPixelHeight", "kCGImagePropertyOrientation",
+        "kCGImageSourceCreateThumbnailFromImageAlways", "kCGImageSourceCreateThumbnailWithTransform",
+        "kCGImageSourceThumbnailMaxPixelSize",
+    )], False)
+    return api
+
+
+def mac_heif_png(contents, expected_size):
+    import objc
+    from AppKit import NSBitmapImageRep, NSBitmapImageFileTypePNG
+    from Foundation import NSData
+
+    if len(contents) > IMAGE_BYTES:
+        raise ClipboardTooLarge(HEIF_SIZE_ERROR)
+    with objc.autorelease_pool():
+        api = _imageio()
+        data = NSData.dataWithBytes_length_(contents, len(contents))
+        source = api["CGImageSourceCreateWithData"](data, None)
+        if source is None:
+            raise ValueError(HEIF_FORMAT_ERROR)
+        index = api["CGImageSourceGetPrimaryImageIndex"](source)
+        props = api["CGImageSourceCopyPropertiesAtIndex"](source, index, None)
+        if props is None:
+            raise ValueError(HEIF_FORMAT_ERROR)
+        size = (props.get(api["kCGImagePropertyPixelWidth"]), props.get(api["kCGImagePropertyPixelHeight"]))
+        _heif_dimensions(*size)
+        size = oriented_size(size, props.get(api["kCGImagePropertyOrientation"], 1))
+        if size != expected_size:
+            raise ValueError(HEIF_FORMAT_ERROR)
+        image = api["CGImageSourceCreateThumbnailAtIndex"](source, index, {
+            api["kCGImageSourceCreateThumbnailFromImageAlways"]: True,
+            api["kCGImageSourceCreateThumbnailWithTransform"]: True,
+            api["kCGImageSourceThumbnailMaxPixelSize"]: max(size),
+        })
+        if image is None:
+            raise ValueError(HEIF_FORMAT_ERROR)
+        bitmap = NSBitmapImageRep.alloc().initWithCGImage_(image)
+        png = bitmap.representationUsingType_properties_(NSBitmapImageFileTypePNG, {}) if bitmap else None
+        if png is None:
+            raise ValueError(HEIF_FORMAT_ERROR)
+        return png
 
 
 def _check_frame(canvas, width, height, left, top, channels):
@@ -175,11 +334,26 @@ def write_mac(*, text=None, png=None):
             board.clearContents()
             ok = board.setString_forType_(text, NSPasteboardTypeString)
         else:
-            data = NSData.dataWithBytes_length_(png, len(png))
+            data = NSData.dataWithBytes_length_(png, len(png)) if isinstance(png, bytes) else png
             board.clearContents()
             ok = board.setData_forType_(data, NSPasteboardTypePNG)
     if not ok:
         raise RuntimeError("剪贴板写入失败")
+
+
+def write_mac_image(source, *, heif, png_only=False):
+    with _pasteboard_lock:
+        if heif:
+            contents, primary_size, _ = _read_heif(source)
+            png = mac_heif_png(contents, primary_size)
+        else:
+            png, _ = image_data(source, png_only=png_only)
+        try:
+            write_mac(png=png)
+        except Exception:
+            raise PasteboardWriteError("剪贴板写入失败") from None
+        finally:
+            del png
 
 
 def receive(params, client, device, command_id):
@@ -191,11 +365,12 @@ def receive(params, client, device, command_id):
     path = f"/api/agents/{device}/commands/{command_id}/clipboard-image"
     with client.stream("GET", path, follow_redirects=False) as reply:
         reply.raise_for_status()
+        heif = reply.headers.get("Content-Type", "").partition(";")[0].strip().lower() in HEIF_MIME_TYPES
+        limit = IMAGE_BYTES if heif else PNG_BYTES
         data = BytesIO()
         for chunk in reply.iter_bytes(65536):
-            if data.tell() + len(chunk) > PNG_BYTES:
+            if data.tell() + len(chunk) > limit:
                 raise ClipboardTooLarge("剪贴板图片传输超过大小限制")
             data.write(chunk)
     data.seek(0)
-    png, _ = image_data(data, png_only=True)
-    write_mac(png=png)
+    write_mac_image(data, heif=heif, png_only=True)

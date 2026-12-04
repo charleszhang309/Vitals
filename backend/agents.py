@@ -24,7 +24,7 @@ from mac_agent.clipboard_transfer import TEXT_BYTES, checked_text
 from mac_agent.scene_control import audio_level
 from .command_limits import BurstLimit
 from .control_models import DisplayList
-from .inventory_models import AgentPeripheral, live_peripherals
+from .inventory_models import APPS_UPLOAD_VERSION, AgentPeripheral, live_peripherals
 from .streaming import EventStreamResponse
 from mac_agent.deck_url import validate_url
 from .lyrics import metadata_track_id
@@ -342,7 +342,7 @@ class CommandResult(EmptyPayload):
     ok: StrictBool
     message: str = Field(default="", max_length=500)
     value: StrictBool | DisplayList | SceneReading | None = None
-    code: Literal["expired", "stale"] | None = None
+    code: Literal["expired", "stale", "unconfirmed"] | None = None
 
 
 class AliasChange(EmptyPayload):
@@ -415,6 +415,10 @@ class Device:
                 if command.status(now) == "queued" and now - command.queued_at >= minimum_age:
                     command.sent_at = now
                     envelope = {"id": str(identifier), "action": command.action, "payload": command.payload}
+                    if command.action == "apps_sync":
+                        envelope["apps_upload_version"] = APPS_UPLOAD_VERSION
+                    if command.action == "scene_write" and command.payload["field"] == "media":
+                        envelope["scene_unconfirmed_receipt"] = True
                     if scene := command.scene:
                         envelope.update(scene_epoch=scene.epoch, scene_generation=scene.generation,
                                         scene_deadline_ms=command.scene_deadline_ms)
@@ -822,6 +826,8 @@ class AgentRegistry:
             if command is None or command.sent_at is None or command.action == "screenshot":
                 raise HTTPException(404, "找不到该设备的已下发指令")
             if result.code is not None and (command.scene is None or result.ok or result.value is not None):
+                raise HTTPException(422, "设备指令结果无效")
+            if result.code == "unconfirmed" and (command.action != "scene_write" or command.payload["field"] != "media"):
                 raise HTTPException(422, "设备指令结果无效")
             if result.ok and command.action in {"brightness", "brightness_get"}:
                 if not isinstance(result.value, DisplayList):

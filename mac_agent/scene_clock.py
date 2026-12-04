@@ -13,13 +13,18 @@ class SceneCommandRejected(RuntimeError):
 
 JXA_EXPIRY = """
 function expiry(args) {
-    if (!args.length) return () => false;
-    ObjC.bindFunction("mach_continuous_time", ["unsigned long long", []]);
-    const [remainingMs, issuedMs, millisecondsPerTick] = args.map(Number);
-    const now = () => Number($.mach_continuous_time()) * millisecondsPerTick;
-    const started = now();
-    const budget = remainingMs - Math.max(0, started - issuedMs);
-    return () => !(now() - started < budget);
+    let remaining = () => Infinity;
+    if (args.length) {
+        ObjC.bindFunction("mach_continuous_time", ["unsigned long long", []]);
+        const [remainingMs, issuedMs, millisecondsPerTick] = args.map(Number);
+        const now = () => Number($.mach_continuous_time()) * millisecondsPerTick;
+        const started = now();
+        const budget = remainingMs - Math.max(0, started - issuedMs);
+        remaining = () => budget - (now() - started);
+    }
+    const expired = () => !(remaining() > 0);
+    expired.remaining = remaining;
+    return expired;
 }
 """
 

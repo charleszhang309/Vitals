@@ -9,8 +9,8 @@ from io import BytesIO
 from tempfile import TemporaryFile
 from threading import Lock
 from time import monotonic
-from typing import Annotated
-from uuid import UUID
+from typing import Annotated, Literal
+from uuid import UUID, uuid4
 from weakref import finalize
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
@@ -20,7 +20,8 @@ from .inventory_models import (App, AppID, AppLaunchCommand, Apps, AppsSyncComma
                                MAX_APPS, MAX_ICON, Peripheral, Peripherals, live_peripherals)
 
 Target = Annotated[str, Query(pattern=DEVICE_PATTERN)]
-MAX_UPLOAD = MAX_APPS * (4 * ((MAX_ICON + 2) // 3) + 1500)
+MAX_APP_LIST = MAX_APPS * 1500
+MAX_UPLOAD = MAX_APP_LIST + MAX_APPS * (4 * ((MAX_ICON + 2) // 3))
 MAX_CACHE = 12 * 1024 * 1024
 MAX_ICON_FILES = 64 * 1024 * 1024
 SYNC_TIMEOUT = 40
@@ -69,15 +70,25 @@ class UploadedIcons:
         return None
 
 
-def decode_inventory(raw):
+def decode_inventory(raw, include_icons=True):
     from PIL import Image
 
     try:
         upload = AppsUpload.model_validate_json(raw)
+        if upload.icons and not include_icons:
+            raise ValueError
         icons = UploadedIcons(upload.icons) if upload.icons else None
     except (OSError, ValueError, Image.DecompressionBombError):
         raise HTTPException(422, "应用列表或图标格式无效") from None
     return upload.apps, icons
+
+
+@dataclass
+class IconUpload:
+    command: UUID
+    deadline: float
+    ready: asyncio.Event = field(default_factory=asyncio.Event)
+    uploading: bool = False
 
 
 @dataclass
@@ -86,6 +97,9 @@ class Snapshot:
     icons: UploadedIcons | None
     deadline: float
     device: object = None
+    icon_upload: IconUpload | None = None
+    upload_command: UUID | None = None
+    upload_phase: str | None = None
 
 
 @dataclass
@@ -118,6 +132,7 @@ class NativeInventory:
         self.icon_bytes = 0
         self.refreshing = {}
         self.transfers = {}
+        self.large_uploads = 0
         self.devices = Peripherals(devices=[], updated_at=now())
         self.devices_deadline = 0
         self.peripheral_lock = asyncio.Lock()
@@ -150,19 +165,28 @@ class NativeInventory:
             result.append("peripherals")
         return result
 
-    def store(self, target, apps, icons, device):
+    def store(self, target, apps, icons, device, *, command=None, phase=None):
         apps = sorted((App.model_validate(app) for app in apps), key=lambda app: (app.name.casefold(), app.id))
         self.evict(target)
-        snapshot = Snapshot(Apps(apps=apps[:MAX_APPS], refreshed_at=now()), icons or None, monotonic()+600, device)
+        clock = monotonic()
+        pending = IconUpload(command, clock + SYNC_TIMEOUT) if phase == "apps" and apps else None
+        catalog = Apps(apps=apps[:MAX_APPS], refreshed_at=now(), revision=uuid4(),
+                       icon_status="pending" if pending else "ready")
+        snapshot = Snapshot(catalog, icons, clock + 600, device, pending, command, phase)
         self.snapshots[target] = snapshot
         self.snapshots.move_to_end(target)
+        self.trim_snapshots()
+        return snapshot.apps
+
+    def trim_snapshots(self):
         while (len(self.snapshots) > 33 or
                sum(s.icons.size for s in self.snapshots.values() if s.icons) > MAX_ICON_FILES):
             self.evict(next(iter(self.snapshots)))
-        return snapshot.apps
 
     def evict(self, target):
-        self.snapshots.pop(target, None)
+        snapshot = self.snapshots.pop(target, None)
+        if snapshot and snapshot.icon_upload:
+            self.finish_icons(snapshot, "superseded")
         for key in list(self.hot_icons):
             if key[0] == target:
                 self.icon_bytes -= len(self.hot_icons.pop(key) or b"")
@@ -171,6 +195,8 @@ class NativeInventory:
         for target, snapshot in list(self.snapshots.items()):
             if snapshot.deadline <= monotonic():
                 self.evict(target)
+            elif snapshot.icon_upload and snapshot.icon_upload.deadline <= monotonic():
+                self.finish_icons(snapshot, "failed")
 
     async def refresh(self, target):
         if target == "hub":
@@ -178,7 +204,7 @@ class NativeInventory:
             if not native:
                 raise HTTPException(409, "该设备不支持应用列表")
             try:
-                return self.store(target, await asyncio.to_thread(native), {}, None)
+                return self.store(target, await asyncio.to_thread(native), None, None)
             except Exception:
                 raise HTTPException(503, "无法读取应用列表") from None
         # Use the same validated command and queue as any other Agent request.
@@ -196,6 +222,8 @@ class NativeInventory:
                     await asyncio.wait_for(transfer.ready.wait(), timeout=0.5)
                 except TimeoutError:
                     pass
+            if transfer.result is None:
+                raise HTTPException(503, "远程应用列表同步失败")
             return transfer.result
         finally:
             self.transfers.pop(target, None)
@@ -217,12 +245,44 @@ class NativeInventory:
             task.add_done_callback(done)
         return await asyncio.shield(task)
 
-    async def icon(self, target, app_id):
-        catalog = await self.apps(target)
-        if app_id not in {app.id for app in catalog.apps}:
+    def finish_icons(self, snapshot, status):
+        transfer = snapshot.icon_upload
+        if not transfer.ready.is_set():
+            snapshot.apps = snapshot.apps.model_copy(update={"icon_status": status})
+            transfer.ready.set()
+
+    def snapshot_for_icons(self, target):
+        device = self.remote(target, "apps") if target != "hub" else None
+        snapshot = self.snapshots.get(target)
+        if snapshot is None or snapshot.deadline <= monotonic() or snapshot.device is not device:
+            return None
+        return snapshot
+
+    async def icons_ready(self, target, revision):
+        snapshot = self.snapshot_for_icons(target)
+        if snapshot is None or snapshot.apps.revision != revision:
+            return "superseded"
+        transfer = snapshot.icon_upload
+        if transfer is None:
+            return "ready"
+        if not transfer.ready.is_set():
+            try:
+                await asyncio.wait_for(transfer.ready.wait(), max(0, transfer.deadline - monotonic()))
+            except TimeoutError:
+                self.finish_icons(snapshot, "failed")
+        return snapshot.apps.icon_status if self.snapshots.get(target) is snapshot else "superseded"
+
+    async def icon(self, target, app_id, revision=None):
+        if target == "hub" and revision is None:
+            await self.apps(target)
+        snapshot = self.snapshot_for_icons(target)
+        if snapshot is None or (revision is not None and snapshot.apps.revision != revision):
+            raise HTTPException(404, "找不到该应用")
+        if app_id not in {app.id for app in snapshot.apps.apps}:
             raise HTTPException(404, "找不到该应用")
         key = target, app_id
-        snapshot = self.snapshots.get(target)
+        if snapshot.apps.icon_status != "ready":
+            raise HTTPException(404, "该应用没有图标", headers={"Cache-Control": "no-store"})
         if key in self.hot_icons:
             self.hot_icons.move_to_end(key)
             data = self.hot_icons[key]
@@ -231,10 +291,12 @@ class NativeInventory:
                 if target == "hub":
                     data = png_256(await asyncio.to_thread(self.native.app_icon, app_id))
                 else:
-                    data = await asyncio.to_thread(snapshot.icons.get, app_id) if snapshot and snapshot.icons else None
+                    data = await asyncio.to_thread(snapshot.icons.get, app_id) if snapshot.icons else None
             except Exception:
                 data = None
-            if snapshot is not None and self.snapshots.get(target) is snapshot and key not in self.hot_icons:
+            if self.snapshots.get(target) is not snapshot:
+                raise HTTPException(404, "该应用没有图标")
+            if key not in self.hot_icons:
                 self.hot_icons[key] = data
                 self.icon_bytes += len(data or b"")
                 while self.icon_bytes > MAX_CACHE:
@@ -304,6 +366,16 @@ class NativeInventory:
             raise HTTPException(404, "应用同步请求已失效") from None
         return transfer
 
+    def pending_icons(self, target, command):
+        snapshot = self.snapshot_for_icons(target)
+        if (snapshot is None or snapshot.icon_upload is None or snapshot.icon_upload.command != command or
+                snapshot.icon_upload.ready.is_set()):
+            raise HTTPException(404, "应用同步请求已失效")
+        if snapshot.icon_upload.deadline <= monotonic():
+            self.finish_icons(snapshot, "failed")
+            raise HTTPException(404, "应用同步请求已失效")
+        return snapshot, snapshot.icon_upload
+
 
 def inventory_router(inventory, authenticate):
     router = APIRouter(tags=["inventory"])
@@ -313,40 +385,71 @@ def inventory_router(inventory, authenticate):
         return await inventory.apps(target, refresh)
 
     @router.get("/api/apps/icon", response_class=Response)
-    async def icon(id: AppID, target: Target = "hub"):
-        data = await inventory.icon(target, id)
+    async def icon(id: AppID, target: Target = "hub", revision: UUID | None = None):
+        data = await inventory.icon(target, id, revision)
         return Response(data, media_type="image/png", headers={
             "Cache-Control": "private, max-age=86400", "X-Content-Type-Options": "nosniff",
         })
+
+    @router.get("/api/apps/icons-ready")
+    async def icons_ready(response: Response, revision: UUID, target: Target = "hub"):
+        response.headers["Cache-Control"] = "no-store"
+        return {"status": await inventory.icons_ready(target, revision)}
 
     @router.get("/api/peripherals", response_model=Peripherals)
     async def peripherals(target: Target = "hub"):
         return await inventory.peripherals(target)
 
     @router.post("/api/agents/{device_id}/apps/{cmd_id}", status_code=204, dependencies=[Depends(authenticate)])
-    async def upload(device_id: DeviceId, cmd_id: UUID, request: Request):
-        transfer = inventory.pending(device_id, cmd_id)
+    async def upload(device_id: DeviceId, cmd_id: UUID, request: Request,
+                     phase: Literal["combined", "apps", "icons", "failed"] = "combined"):
+        if phase == "failed":
+            snapshot = inventory.snapshots.get(device_id)
+            if snapshot and snapshot.upload_command == cmd_id and snapshot.icon_upload:
+                inventory.finish_icons(snapshot, "failed")
+            else:
+                transfer = inventory.pending(device_id, cmd_id)
+                transfer.ready.set()
+            return Response(status_code=204)
+        if phase == "icons":
+            snapshot, transfer = inventory.pending_icons(device_id, cmd_id)
+        else:
+            previous = inventory.snapshots.get(device_id)
+            if previous and previous.upload_command == cmd_id and previous.upload_phase == phase:
+                return Response(status_code=204)  # A retry can follow a lost upload response.
+            transfer = inventory.pending(device_id, cmd_id)
         if transfer.uploading:
             raise HTTPException(409, "设备正在上传应用列表")
-        if sum(item.uploading for item in inventory.transfers.values()) >= 2:
+        large = phase != "apps"
+        if large and inventory.large_uploads >= 2:
             raise HTTPException(429, "应用列表同步繁忙，请稍后重试")
+        inventory.large_uploads += large
         transfer.uploading = True
         try:
             raw = bytearray()
             async with asyncio.timeout(SYNC_TIMEOUT):
                 async for chunk in request.stream():
-                    if len(chunk) + len(raw) > MAX_UPLOAD:
+                    if len(chunk) + len(raw) > (MAX_UPLOAD if large else MAX_APP_LIST):
                         raise HTTPException(413, "应用列表超过大小限制")
                     raw.extend(chunk)
-                apps, icons = await asyncio.to_thread(decode_inventory, raw)
-            inventory.pending(device_id, cmd_id)
-            device = inventory.remote(device_id, "apps")
-            transfer.result = inventory.store(device_id, apps, icons, device)
-            transfer.ready.set()
+                apps, icons = await asyncio.to_thread(decode_inventory, raw, large)
+            if phase == "icons":
+                inventory.pending_icons(device_id, cmd_id)
+                if {app.id for app in apps} != {app.id for app in snapshot.apps.apps}:
+                    raise HTTPException(422, "应用列表或图标格式无效")
+                snapshot.icons = icons
+                inventory.finish_icons(snapshot, "ready")
+                inventory.trim_snapshots()
+            else:
+                inventory.pending(device_id, cmd_id)
+                device = inventory.remote(device_id, "apps")
+                transfer.result = inventory.store(device_id, apps, icons, device, command=cmd_id, phase=phase)
+                transfer.ready.set()
         except TimeoutError:
             raise HTTPException(408, "应用列表上传超时") from None
         finally:
             transfer.uploading = False
+            inventory.large_uploads -= large
         return Response(status_code=204)
 
     return router

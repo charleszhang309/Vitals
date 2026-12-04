@@ -13,6 +13,7 @@ from .agents import DEVICE_PATTERN, DeviceId, ScratchpadClipboardCommand
 from .scratchpad import ItemID
 
 INTERACTIVE_REQUIRED = "主机未在活动的 Windows 交互式控制台会话中运行，无法写入剪贴板"
+WINDOWS_HEIF = "Windows 无法读取 HEIC 图片，请复制到 Mac"
 
 
 class Destination(BaseModel):
@@ -20,11 +21,27 @@ class Destination(BaseModel):
     target: Annotated[str, StringConstraints(pattern=DEVICE_PATTERN)]
 
 
-def read_image(store, item_id, dib=False):
-    _, source = store.open_file(item_id)
+def read_image(store, item_id, platform=None):
+    row, source = store.open_file(item_id)
     with source:
         try:
-            return transfer.image_data(source, dib=dib)
+            media_type = transfer.heif_media_type(source)
+            if platform == "windows":
+                mime = (row["mime_type"] or "").partition(";")[0].strip().lower()
+                if media_type or mime in transfer.HEIF_MIME_TYPES or row["filename"].lower().endswith((".heic", ".heif")):
+                    raise HTTPException(415, WINDOWS_HEIF)
+                if not deck_windows.interactive_clipboard_available():
+                    raise HTTPException(409, INTERACTIVE_REQUIRED)
+            if media_type:
+                if platform != "macos":
+                    return transfer.checked_heif(source), None, media_type
+            if platform == "macos":
+                transfer.write_mac_image(source, heif=bool(media_type))
+                return None, None, "image/png"
+            png, dib = transfer.image_data(source, dib=platform == "windows")
+            return png, dib, "image/png"
+        except transfer.PasteboardWriteError as error:
+            raise HTTPException(409, str(error)) from None
         except transfer.ClipboardTooLarge as error:
             raise HTTPException(413, str(error)) from None
         except ValueError as error:
@@ -32,13 +49,13 @@ def read_image(store, item_id, dib=False):
 
 
 def prepare(store, item_id, target, platform):
-    if target == "hub" and platform == "windows" and not deck_windows.interactive_clipboard_available():
-        raise HTTPException(409, INTERACTIVE_REQUIRED)
     with store.connect() as db:
         row = db.execute("SELECT kind, text FROM scratchpad WHERE id=?", (item_id,)).fetchone()
     if row is None:
         raise HTTPException(404, "中转站记录不存在")
     if row["kind"] == "text":
+        if target == "hub" and platform == "windows" and not deck_windows.interactive_clipboard_available():
+            raise HTTPException(409, INTERACTIVE_REQUIRED)
         try:
             text = transfer.checked_text(row["text"])
         except transfer.ClipboardTooLarge as error:
@@ -48,8 +65,10 @@ def prepare(store, item_id, target, platform):
         payload = {"kind": "text", "text": text}
         args = {"text": text}
     else:
-        png, dib = read_image(store, item_id, target == "hub" and platform == "windows")
+        png, dib, _ = read_image(store, item_id, platform if target == "hub" else None)
         payload = {"kind": "image", "item_id": item_id}
+        if target == "hub" and platform == "macos":
+            return payload  # Conversion and delivery already ran under the same pasteboard lock.
         args = {"png": png}
         if dib is not None:
             args["dib"] = dib
@@ -93,7 +112,7 @@ def clipboard_router(store, agents, authenticate, platform):
         payload = agents.require_delivery(device_id, cmd_id, "clipboard_set")
         if payload.get("kind") != "image":
             raise HTTPException(404, "设备请求已失效")
-        png, _ = read_image(store, payload["item_id"])
-        return Response(png, media_type="image/png", headers={"Cache-Control": "private, no-store"})
+        contents, _, media_type = read_image(store, payload["item_id"])
+        return Response(contents, media_type=media_type, headers={"Cache-Control": "private, no-store"})
 
     return router

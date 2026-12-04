@@ -344,26 +344,109 @@ def process_screenshot(client, device_id, command_id, payload):
 
 
 class AppSyncWorker:
-    def __init__(self, executor, inbox):
-        self.executor, self.inbox = executor, inbox
-        self.pending = None
+    def __init__(self, inventory, icons):
+        self.inventory = inventory
+        self.icons = icons
+        self.lock = Lock()
+        self.active = set()
+        self.icon_job = None  # Replaced only by the catalog executor.
 
-    def submit(self, params, client, config, command_id):
-        if self.pending is not None:
-            raise RuntimeError("应用列表同步繁忙，请稍后重试")
-        job = self.executor.submit(native_bridge.dispatch, "apps_sync", params, client, config, command_id)
-        self.pending = (command_id, job)
-        job.add_done_callback(lambda _: self.inbox.put_nowait([]))
+    def submit(self, client, config, command):
+        command_id = command["id"]
+        deadline = monotonic() + native_bridge.APP_SYNC_SECONDS
+        with self.lock:
+            if command_id in self.active:
+                return
+            self.active.add(command_id)
+        try:
+            self.inventory.submit(self.collect, client, config.device_id, command, deadline)
+        except BaseException:
+            with self.lock:
+                self.active.discard(command_id)
+            raise
+
+    def finish(self, client, base, command_id, route, split, *, ok, report=True):
+        try:
+            if not ok and split:
+                native_bridge.upload_inventory(client, route, "failed", None, monotonic() + 3)
+        except Exception as error:
+            logger.debug("App inventory failure notification failed: %s", type(error).__name__)
+        finally:
+            try:
+                if report:
+                    self.report(client, base, command_id, ok)
+            finally:
+                with self.lock:
+                    self.active.discard(command_id)
+
+    @staticmethod
+    def report(client, base, command_id, ok):
+        try:
+            reply = client.post(f"{base}/commands/{command_id}/result", json={"ok": ok}, timeout=3)
+            if reply.status_code not in (404, 409):
+                reply.raise_for_status()
+        except Exception as error:
+            logger.debug("App inventory receipt failed: %s", type(error).__name__)
+
+    def collect(self, client, device_id, command, deadline):
+        command_id = command["id"]
+        base = f"/api/agents/{device_id}"
+        route = f"{base}/apps/{command_id}"
+        split = command.get("apps_upload_version") == native_bridge.APPS_UPLOAD_VERSION
+        delegated = ok = False
+        try:
+            if monotonic() >= deadline:
+                return
+            apps, icon = native_bridge.collect_apps(command.get("payload", {}))
+            if split:
+                ok = native_bridge.upload_inventory(client, route, "apps", {"apps": apps, "icons": {}}, deadline)
+                if not ok:
+                    return
+            if self.icon_job is not None:
+                previous_id, previous, cancelled = self.icon_job
+                self.icon_job = None
+                cancelled.set()
+                if previous.cancel():
+                    with self.lock:
+                        self.active.discard(previous_id)
+            if split and not apps:
+                return
+            cancelled = Event()
+            job = self.icons.submit(self.upload_icons, client, base, command_id, route, split, apps, icon, deadline, cancelled)
+            self.icon_job = command_id, job, cancelled
+            delegated = True
+            if split:
+                self.report(client, base, command_id, True)
+        except Exception as error:
+            ok = False
+            logger.debug("App catalog collection failed: %s", type(error).__name__)
+        finally:
+            if not delegated:
+                self.finish(client, base, command_id, route, split, ok=ok)
+
+    def upload_icons(self, client, base, command_id, route, split, apps, icon, deadline, cancelled):
+        ok = False
+        try:
+            icons = native_bridge.collect_app_icons(icon, apps, min(monotonic() + 20, deadline - 4), cancelled=cancelled)
+            if cancelled.is_set():
+                return
+            ok = native_bridge.upload_inventory(
+                client, route, "icons" if split else "combined", {"apps": apps, "icons": icons}, deadline,
+                cancelled=cancelled,
+            )
+        except Exception as error:
+            logger.debug("App icon upload failed: %s", type(error).__name__)
+        finally:
+            superseded = cancelled.is_set()
+            self.finish(client, base, command_id, route, split, ok=ok or superseded, report=not split and not superseded)
 
 
 def process_commands(client, config, commands, directory, caffeinate, quick, publisher, media_refresh,
                      invalidate_volume=None, scene_inbox=None, app_sync=None):
     path = directory / "command-receipts.json"
-    pending = app_sync.pending if app_sync is not None else None
-    pending_id = pending[0] if pending is not None else None
     now = time()
     stored = load_state(path, {})
-    receipts = {key: value for key, value in stored.items() if key == pending_id or now - value["time"] < RECEIPT_TTL}
+    receipts = {key: value for key, value in stored.items() if now - value["time"] < RECEIPT_TTL}
     if len(stored) != len(receipts):
         save_state(path, receipts)
     def send_clipboard():
@@ -372,28 +455,24 @@ def process_commands(client, config, commands, directory, caffeinate, quick, pub
 
     def report(command_id, receipt):
         route = f"/api/agents/{config.device_id}/commands/{command_id}/result"
+        result = receipt["result"]
+        if result.get("code") == "unconfirmed" and receipt.get("scene_unconfirmed_receipt") is not True:
+            # A receipt saved by an earlier agent may also lack the command's marker.
+            result = {"ok": False, "message": "播放器未确认场景动作"}
         try:
-            response = client.post(route, json=receipt["result"])
-            if response.status_code not in (404, 409):
-                response.raise_for_status()
+            client.post(route, json=result).raise_for_status()
         except httpx.HTTPError as exc:
-            logger.warning("指令 %s 回报失败，将重试：%s", command_id, exc)
-        else:
-            receipt["reported"] = True
-            save_state(path, receipts)
-
-    retried = [(key, value) for key, value in receipts.items() if not value["reported"] and key != pending_id]
-    if pending is not None and pending[1].done():
-        command_id, job = pending
-        receipt = receipts[command_id]
-        try:
-            job.result()
-            receipt["result"] = {"ok": True, "message": "已完成"}
-        except FAILURES as exc:
-            receipt["result"] = {"ok": False, "message": str(exc)[:500]}
+            status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else 0
+            if 400 <= status < 500 and status not in (408, 429):
+                logger.warning("指令 %s 回报被拒绝，已丢弃（HTTP %s）", command_id, status)
+            else:
+                logger.warning("指令 %s 回报失败，将重试：%s", command_id, exc)
+                return
+        # Preserve the command ID to prevent replay even if delivery was rejected.
+        receipt["reported"] = True
         save_state(path, receipts)
-        app_sync.pending = None
-        report(command_id, receipt)
+
+    retried = [(key, value) for key, value in receipts.items() if not value["reported"]]
     for command in commands:
         if not isinstance(command, dict):
             continue
@@ -411,6 +490,9 @@ def process_commands(client, config, commands, directory, caffeinate, quick, pub
 
         if command.get("action") == "screenshot":
             process_screenshot(client, config.device_id, command_id, command.get("payload", {}))
+            continue
+        if action == "apps_sync" and app_sync is not None:
+            app_sync.submit(client, config, command)
             continue
         if action == "scene_read":
             # Read-only, so no replay journal or on-disk copy of the snapshot.
@@ -449,10 +531,7 @@ def process_commands(client, config, commands, directory, caffeinate, quick, pub
                         raise RuntimeError("剪贴板写入失败") from None
                 elif action == "scene_write":
                     update = scene_control.write(params, check_fresh=check_fresh)
-                elif action == "apps_sync" and app_sync is not None:
-                    app_sync.submit(params, client, config, command_id)
-                    continue
-                elif action in {"apps_sync", "app_launch", "brightness_get", "brightness", "appearance", "dnd", "open_folder"}:
+                elif action in {"app_launch", "brightness_get", "brightness", "appearance", "dnd", "open_folder"}:
                     update = native_bridge.dispatch(action, params, client, config, command_id, **freshness)
                 elif action == "deck_keyboard":
                     update = execute_command(action, params, keyboard_identity=(
@@ -483,9 +562,13 @@ def process_commands(client, config, commands, directory, caffeinate, quick, pub
                 receipt["result"]["value"] = update["value"]
         except SceneCommandRejected as exc:
             receipt["result"] = {"ok": False, "code": exc.code}
+            if exc.code == "unconfirmed" and command.get("scene_unconfirmed_receipt") is True:
+                receipt["scene_unconfirmed_receipt"] = True
         except FAILURES as exc:
             receipt["result"] = {"ok": False, "message": "剪贴板写入失败" if action == "clipboard_set" else str(exc)[:500]}
         save_state(path, receipts)
+        if action == "scene_write" and receipt["result"].get("code") == "unconfirmed" and media_refresh is not None:
+            media_refresh.set()
         if action == "scene_write" and receipt["result"]["ok"] and update:
             try:
                 field = params["field"]
@@ -516,8 +599,9 @@ def process_commands(client, config, commands, directory, caffeinate, quick, pub
 
 def command_worker(client, config, directory, caffeinate, stopped, inbox, quick, publisher, media_refresh, receive=None,
                    invalidate_volume=None):
-    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="vitals-app-sync") as executor:
-        app_sync = AppSyncWorker(executor, inbox)
+    with (ThreadPoolExecutor(max_workers=1, thread_name_prefix="vitals-app-icons") as icons,
+          ThreadPoolExecutor(max_workers=1, thread_name_prefix="vitals-app-catalog") as inventory):
+        app_sync = AppSyncWorker(inventory, icons)
         while not stopped.is_set():
             try:
                 commands = (receive or inbox.get)(timeout=HEARTBEAT_SECONDS)

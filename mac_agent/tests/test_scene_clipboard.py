@@ -2,6 +2,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from io import BytesIO
 import json
+from pathlib import Path
 import shutil
 import subprocess
 import sys
@@ -63,6 +64,231 @@ def test_agent_limits_untrusted_download(monkeypatch):
         with pytest.raises(transfer.ClipboardTooLarge):
             transfer.receive({"kind": "image", "item_id": 2}, client, "mac", "id")
     writer.assert_not_called()
+
+
+@pytest.fixture(params=[
+    pytest.param(("iphone_style_grid.heic", (128, 64), (32, 32), (96, 32)), id="landscape"),
+    pytest.param(("iphone_style_grid_rotated.heic", (64, 128), (32, 32), (32, 96)), id="portrait"),
+])
+def iphone_style_heic(request):
+    # x265-encoded red and blue tiles in a 2x1 primary grid, with a separate HEVC thumbnail.
+    # The portrait fixture adds a clockwise irot to the same encoded grid.
+    filename, expected, red_at, blue_at = request.param
+    contents = (Path(__file__).parent / "fixtures" / filename).read_bytes()
+    return contents, expected, red_at, blue_at
+
+
+def test_heif_tiled_photo_with_encoded_thumbnail_has_one_canvas(iphone_style_heic):
+    contents, expected, _, _ = iphone_style_heic
+    assert transfer._read_heif(BytesIO(contents)) == (contents, expected, [expected])
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="ImageIO requires macOS")
+def test_imageio_decodes_the_encoded_primary_grid(iphone_style_heic):
+    pytest.importorskip("AppKit")
+    fixture, expected, red_at, blue_at = iphone_style_heic
+    contents, size, _ = transfer._read_heif(BytesIO(fixture))
+    assert size == expected
+    png = transfer.mac_heif_png(contents, size)
+    with Image.open(BytesIO(bytes(png))) as image:
+        assert image.size == expected
+        red = image.getpixel(red_at)
+        blue = image.getpixel(blue_at)
+        assert red[0] > red[2] and blue[2] > blue[0]
+
+
+@pytest.mark.parametrize("index, rotation, orientation, alternate", [
+    pytest.param(0, 0, None, (3024, 4032), id="imageio-exposes-fewer-items"),
+    pytest.param(1, 2, 3, (3024, 4032), id="imageio-exposes-more-items"),
+    pytest.param(1, 1, 5, (4032, 3024), id="left-mirrored"),
+    pytest.param(1, 3, 6, (4032, 3024), id="right"),
+    pytest.param(1, 3, 7, (4032, 3024), id="right-mirrored"),
+    pytest.param(1, 1, 8, (4032, 3024), id="left"),
+])
+def test_agent_converts_checked_heif_with_oriented_imageio_before_pasteboard(monkeypatch, index, rotation,
+                                                                          orientation, alternate):
+    from struct import pack
+
+    def box(kind, payload):
+        return pack(">I4s", len(payload) + 8, kind) + payload
+
+    ispe = box(b"ispe", pack(">III", 0, 4032, 3024))
+    ispe += box(b"ispe", pack(">III", 0, *alternate))
+    ispe += box(b"irot", bytes([rotation]))
+    primary_properties = b"\x01\x83"
+    if orientation in (5, 7):
+        ispe += box(b"imir", b"\x00")
+        primary_properties += b"\x84"
+    pitm = box(b"pitm", pack(">IH", 0, 2))
+    info = box(b"iinf", pack(">IH", 0, 2) + b"".join(
+        box(b"infe", pack(">IHH4sB", 2 << 24, item, 0, b"hvc1", 0)) for item in (1, 2)
+    ))
+    ipma = box(b"ipma", pack(">IIHBBHB", 0, 2, 1, 1, 2, 2, len(primary_properties)) + primary_properties)
+    heif = box(b"ftyp", b"heic" + bytes(4)) + box(b"meta", bytes(4) + pitm + info + box(b"iprp", box(b"ipco", ispe) + ipma))
+    raw_primary = {"width": 4032, "height": 3024}
+    if orientation is not None:
+        raw_primary["orientation"] = orientation
+    alternate_props = {"width": alternate[0], "height": alternate[1]}
+    sizes = [alternate_props, raw_primary, None] if index else [raw_primary]
+    create = Mock(return_value="source")
+    primary = Mock(return_value=index)
+    props = Mock(side_effect=lambda _source, at, _options: sizes[at] if 0 <= at < len(sizes) else None)
+    thumbnail = Mock(return_value="oriented")
+    bitmap = Mock()
+    png = object()
+    bitmap.representationUsingType_properties_.return_value = png
+    rep = Mock()
+    rep.alloc.return_value.initWithCGImage_.return_value = bitmap
+    board = Mock()
+    monkeypatch.setitem(sys.modules, "AppKit", SimpleNamespace(NSBitmapImageRep=rep, NSBitmapImageFileTypePNG=4,
+                        NSPasteboard=Mock(generalPasteboard=lambda: board), NSPasteboardTypePNG="png",
+                        NSPasteboardTypeString="string"))
+    native_data = SimpleNamespace(dataWithBytes_length_=Mock(side_effect=lambda b, n: b))
+    monkeypatch.setitem(sys.modules, "Foundation", SimpleNamespace(NSData=native_data))
+    monkeypatch.setitem(sys.modules, "objc", SimpleNamespace(autorelease_pool=nullcontext))
+    monkeypatch.setattr(transfer, "_imageio", lambda: {
+        "CGImageSourceCreateWithData": create, "CGImageSourceCopyPropertiesAtIndex": props,
+        "CGImageSourceGetPrimaryImageIndex": primary, "CGImageSourceGetCount": lambda _source: len(sizes),
+        "CGImageSourceCreateThumbnailAtIndex": thumbnail,
+        "kCGImagePropertyPixelWidth": "width", "kCGImagePropertyPixelHeight": "height",
+        "kCGImagePropertyOrientation": "orientation",
+        "kCGImageSourceCreateThumbnailFromImageAlways": "always",
+        "kCGImageSourceCreateThumbnailWithTransform": "transform",
+        "kCGImageSourceThumbnailMaxPixelSize": "max",
+    })
+    reply = lambda _: httpx.Response(200, content=heif, headers={"Content-Type": "image/heic"})
+    with httpx.Client(base_url="http://hub", transport=httpx.MockTransport(reply)) as client:
+        payload = {"kind": "image", "item_id": 2}
+        transfer.receive(payload, client, "mac", "id")
+        create.assert_called_once_with(heif, None)
+        primary.assert_called_once_with("source")
+        props.assert_called_once_with("source", index, None)
+        thumbnail.assert_called_once_with("source", index, {"always": True, "transform": True, "max": 4032})
+        rep.alloc.return_value.initWithCGImage_.assert_called_once_with("oriented")
+        board.setData_forType_.assert_called_once_with(png, "png")
+        native_data.dataWithBytes_length_.assert_called_once_with(heif, len(heif))
+        primary.return_value = 0 if index else len(sizes)
+        with pytest.raises(ValueError, match=transfer.HEIF_FORMAT_ERROR):
+            transfer.receive(payload, client, "mac", "id")
+        primary.return_value = index
+        sizes[index] = alternate_props
+        with pytest.raises(ValueError, match=transfer.HEIF_FORMAT_ERROR):
+            transfer.receive(payload, client, "mac", "id")
+        sizes[index] = {**raw_primary, "height": 3023}
+        with pytest.raises(ValueError, match=transfer.HEIF_FORMAT_ERROR):
+            transfer.receive(payload, client, "mac", "id")
+        sizes[index] = {"width": 10000, "height": 10000}
+        with pytest.raises(transfer.ClipboardTooLarge):
+            transfer.receive(payload, client, "mac", "id")
+        assert thumbnail.call_count == board.setData_forType_.call_count == 1
+
+
+def test_mac_image_conversions_wait_for_previous_pasteboard_delivery(monkeypatch):
+    delivering, release, second_started, second_conversion = (Event() for _ in range(4))
+
+    def convert(source, **_):
+        if source.getvalue() == b"second":
+            second_conversion.set()
+        return source.getvalue(), None
+
+    def write(*, png):
+        if png == b"first":
+            delivering.set()
+            assert release.wait(2)
+
+    def second():
+        second_started.set()
+        transfer.write_mac_image(BytesIO(b"second"), heif=False)
+
+    monkeypatch.setattr(transfer, "image_data", convert)
+    monkeypatch.setattr(transfer, "write_mac", write)
+    with ThreadPoolExecutor(max_workers=2) as tasks:
+        first = tasks.submit(transfer.write_mac_image, BytesIO(b"first"), heif=False)
+        try:
+            assert delivering.wait(1)
+            later = tasks.submit(second)
+            assert second_started.wait(1)
+            assert not second_conversion.wait(0.05)
+        finally:
+            release.set()
+        first.result(1)
+        later.result(1)
+        assert second_conversion.is_set()
+
+
+@pytest.mark.parametrize("advertisement", [{}, {"scene_unconfirmed_receipt": False}, {"scene_unconfirmed_receipt": True}])
+def test_unconfirmed_receipt_requires_hub_support(tmp_path, monkeypatch, advertisement):
+    write = Mock(side_effect=scene_clock.SceneCommandRejected("unconfirmed"))
+    monkeypatch.setattr(scene_control, "write", write)
+    command = {"id": "write", "action": "scene_write", "payload": {"field": "media"}, **advertisement}
+    media_refresh = Event()
+    receipts = []
+
+    def hub(request):
+        receipt = json.loads(request.content)
+        receipts.append(receipt)
+        if not advertisement.get("scene_unconfirmed_receipt") and "code" in receipt:
+            return httpx.Response(422)
+        return httpx.Response(204)
+
+    with httpx.Client(base_url="http://hub", transport=httpx.MockTransport(hub)) as client:
+        agent.process_commands(client, SimpleNamespace(device_id="mac"), [command], tmp_path, None, None, None,
+                               media_refresh, scene_inbox=Mock())
+    if advertisement.get("scene_unconfirmed_receipt"):
+        assert receipts == [{"ok": False, "code": "unconfirmed"}]
+    else:
+        receipt, = receipts
+        assert set(receipt) == {"ok", "message"} and receipt["ok"] is False and receipt["message"]
+    assert media_refresh.is_set()
+
+
+@pytest.mark.parametrize("status,retry", [(400, False), (404, False), (409, False), (422, False),
+                                         (408, True), (429, True), (503, True)])
+def test_command_receipts_only_retry_transient_failures(tmp_path, monkeypatch, caplog, status, retry):
+    clock = [1000]
+    monkeypatch.setattr(agent, "time", lambda: clock[0])
+    write = Mock(return_value=None)
+    monkeypatch.setattr(agent, "execute_command", write)
+    command = {"id": "first", "action": "volume_set"}
+    followup = {"id": "next", "action": "volume_set"}
+    posted = []
+
+    def hub(request):
+        identifier = request.url.path.split("/")[-2]
+        posted.append(identifier)
+        return httpx.Response(status if identifier == "first" else 204)
+
+    with httpx.Client(base_url="http://hub", transport=httpx.MockTransport(hub)) as client:
+        def process(commands):
+            agent.process_commands(client, SimpleNamespace(device_id="mac"), commands, tmp_path, None, None, None, None)
+
+        process([command])
+        clock[0] += agent.HEARTBEAT_SECONDS
+        process([command, followup])
+        clock[0] = 1000 + agent.RECEIPT_TTL - 1
+        process([])
+        clock[0] += 2
+        process([])
+
+    assert posted == (["first", "next", "first", "first"] if retry else ["first", "next"])
+    assert write.call_count == 2
+    if not retry:
+        assert str(status) in caplog.text
+
+
+def test_saved_unconfirmed_receipt_without_advertisement_uses_legacy_schema(tmp_path):
+    agent.save_state(tmp_path / "command-receipts.json", {
+        "saved": {"time": agent.time(), "reported": False, "result": {"ok": False, "code": "unconfirmed"}},
+    })
+
+    def hub(request):
+        receipt = json.loads(request.content)
+        assert set(receipt) == {"ok", "message"} and receipt["ok"] is False and receipt["message"]
+        return httpx.Response(204)
+
+    with httpx.Client(base_url="http://hub", transport=httpx.MockTransport(hub)) as client:
+        agent.process_commands(client, SimpleNamespace(device_id="mac"), [], tmp_path, None, None, None, None)
+    assert agent.load_state(tmp_path / "command-receipts.json", {})["saved"]["reported"] is True
 
 
 def test_agent_scene_current_device_compare_and_command_result(tmp_path, monkeypatch):
@@ -137,6 +363,7 @@ Date.now = () => wall;
 const ObjC = {import() {}, bindFunction() {}};
 const $ = {
     mach_continuous_time() { return String(now); },
+    NSProcessInfo: {processInfo: {get systemUptime() { return now / 1000; }}},
     NSRunningApplication: {runningApplicationsWithBundleIdentifier() { return {count: 1}; }}
 };
 let state = process.argv[1];
@@ -160,14 +387,80 @@ console.log(JSON.stringify([run([...args, '100', '100', '1']), state]));
 now = 400;
 reads = 0;
 console.log(JSON.stringify([run([...args, '200', '100', '1']), state, reads]));
-console.log(JSON.stringify([run([...args, '300', '400', '1']) ?? action, state]));
+console.log(JSON.stringify([run([...args, '450', '400', '1']) ?? action, state]));
 """
     result = subprocess.run([shutil.which("node"), "-e", fixture + scene_control.playback.MEDIA_SCRIPT + verify,
                              expected, wanted], capture_output=True, text=True, timeout=5)
     assert result.returncode == 0, result.stderr
-    assert [json.loads(line) for line in result.stdout.splitlines()] == [
+    assert [json.loads(line) for line in result.stdout.splitlines() if line != scene_control.playback.SCENE_MEDIA_DISPATCHED] == [
         ["expired", expected], ["expired", expected, 0], [wanted, wanted],
     ]
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node is needed to exercise the JXA script on this host")
+@pytest.mark.parametrize("before,wanted,mode,observation", [
+    ("paused", "playing", "delayed", "playing"),
+    ("playing", "paused", "delayed", "paused"),
+    ("paused", "playing", "changed-track", "skipped"),
+    ("paused", "playing", "expired", "unconfirmed"),
+    ("paused", "playing", "transient-read", "playing"),
+    ("playing", "paused", "failed-reads", "unconfirmed"),
+    ("paused", "playing", "read-past-expiry", "unconfirmed"),
+    ("paused", "playing", "pre-expired", "expired"),
+    ("paused", "playing", "unchanged", "unconfirmed"),
+])
+def test_scene_polls_for_same_track_playback_readback(before, wanted, mode, observation):
+    fixture = """
+const [before, wanted, mode] = process.argv.slice(1);
+let now = 0, setterCalls = 0, reads = 0;
+const console = {log: (message) => process.stderr.write(message + '\\n')};
+const ObjC = {import() {}, bindFunction() {}};
+const $ = {
+    mach_continuous_time: () => now,
+    NSThread: {sleepForTimeInterval: seconds => { now += seconds * 1000; }},
+    NSProcessInfo: {processInfo: {get systemUptime() { return now / 1000; }}},
+    NSRunningApplication: {runningApplicationsWithBundleIdentifier: id => ({count: id === 'com.apple.Music' ? 1 : 0})}
+};
+const app = {
+    running: () => true,
+    currentTrack: {persistentID: () => mode === 'changed-track' && setterCalls ? 'other' : 'track'},
+    playerState() {
+        if (!setterCalls) return before;
+        reads++;
+        if (mode === 'failed-reads' || (mode === 'transient-read' && reads === 1)) throw Error("Transient read");
+        if (mode === 'read-past-expiry') now += 800;
+        return mode !== 'unchanged' && now >= 800 ? wanted : before;
+    },
+    play() { setterCalls++; },
+    pause() { setterCalls++; }
+};
+const Application = () => app;
+"""
+    verify = """
+const budget = mode === 'pre-expired' ? '0' : ['expired', 'read-past-expiry'].includes(mode) ? '250' : '2500';
+const result = run(['scene', 'music', before, 'track', wanted, budget, '0', '1']);
+process.stdout.write(JSON.stringify([result, now, reads, setterCalls]));
+"""
+    result = subprocess.run([shutil.which("node"), "-e", fixture + scene_control.playback.MEDIA_SCRIPT + verify,
+                             before, wanted, mode], capture_output=True, text=True, timeout=5)
+    assert result.returncode == 0, result.stderr
+    observed, elapsed, reads, setters = json.loads(result.stdout)
+    assert observed == observation
+    assert setters == (0 if mode == "pre-expired" else 1)
+    if mode == "delayed":
+        assert reads > 1 and 800 <= elapsed < 2000
+    if mode == "unchanged":
+        assert elapsed == 2000
+
+
+def test_media_read_timeout_after_dispatch_is_unconfirmed(monkeypatch):
+    def invoke(*args, **kwargs):
+        raise subprocess.TimeoutExpired("osascript", 5, stderr=scene_control.playback.SCENE_MEDIA_DISPATCHED.encode())
+
+    monkeypatch.setattr(scene_control.playback, "javascript", invoke)
+    with pytest.raises(scene_clock.SceneCommandRejected, match="unconfirmed"):
+        scene_control.write({"field": "media", "expected": {"value": "playing", "identity": "music/track"},
+                             "value": "paused"})
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="Requires the macOS JXA bridge")

@@ -207,12 +207,25 @@ def render_app_icon(app: InstalledApp) -> bytes | None:
     return None
 
 
-def list_apps() -> list[dict]:
+def _collect_apps():
     global _apps_by_id
-    apps = scan_apps()
+    apps = {app.id: app for app in scan_apps()}
     with _apps_lock:
-        _apps_by_id = {app.id: app for app in apps}
-    return [app.public() for app in apps]
+        _apps_by_id = apps
+    return apps
+
+
+def list_apps() -> list[dict]:
+    return [app.public() for app in _collect_apps().values()]
+
+
+def app_catalog():
+    apps = _collect_apps()
+
+    def icon(app_id):
+        return render_app_icon(apps[app_id])
+
+    return [app.public() for app in apps.values()], icon
 
 
 def icon_for_app_id(app_id: str) -> bytes | None:

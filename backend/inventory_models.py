@@ -2,6 +2,7 @@
 
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, Literal
+from uuid import UUID
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictBool, StringConstraints, model_validator
 
@@ -11,6 +12,7 @@ Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max
 Percent = Annotated[int, Field(strict=True, ge=0, le=100)]
 MAX_ICON = 64 * 1024
 MAX_APPS = 500
+APPS_UPLOAD_VERSION = 1
 
 
 class InventoryModel(BaseModel):
@@ -41,6 +43,8 @@ class App(InventoryModel):
 class Apps(InventoryModel):
     apps: list[App] = Field(max_length=MAX_APPS)
     refreshed_at: AwareDatetime
+    revision: UUID
+    icon_status: Literal["pending", "ready", "failed", "superseded"] = "ready"
 
 
 class AppsUpload(InventoryModel):

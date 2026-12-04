@@ -12,6 +12,7 @@ import { useMedia } from './useMedia.js';
 import { getLocale, t } from './i18n/messages.js';
 import { freshTile, SceneEditor, TileEditor } from './DeckEditor.jsx';
 import { KeyIcon, labelFor, LiveReadout, tileState } from './deckTiles.jsx';
+import { APP_ICON_RE, useApps } from './deckApps.jsx';
 import DeckProfiles from './DeckProfiles.jsx';
 import { deckActionTile, deckSlots, fitsDeckGrid, grids } from './deckLayout.js';
 import { deckTarget, HUB_DEVICE_ID, keyboardBlockReason, reports, targetState, usesKeyboard } from './controlDevice.js';
@@ -38,7 +39,8 @@ const restoreLabels = {
   percent: '音量', muted: '静音', input_percent: '麦克风音量', input_muted: '麦克风静音',
   power: '电源模式', media: '媒体控制',
 };
-const enterDetails = { timeout: '执行超时', unknown: '未收到设备确认', stale: '场景已更改', expired: '动作已过期' };
+const enterDetails = { timeout: '执行超时', unknown: '未收到设备确认', stale: '场景已更改', expired: '动作已过期',
+  unconfirmed: '已发送播放控制，但播放器未确认' };
 
 function selectedScene(layout, id) {
   return layout?.scenes.find((item) => item.id === id) ?? layout?.scenes.find((item) => !item.folder);
@@ -141,6 +143,7 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, h
   const { activeScene, activate, reconnect } = useDeckScene(audioTarget, layoutReady ? savedRevision : undefined,
     canRun && !editing && savedRevision != null && savedRevision >= announcedRevision, completeScene, reportError, resetScene);
   const scene = selectedScene(layout, sceneId ?? activeScene);
+  const appIcons = useApps(audioTarget, canRun && Boolean(scene?.tiles.some((tile) => APP_ICON_RE.test(tile?.icon ?? ''))));
   const list = layout?.scenes.filter((item) => draft || !item.folder) ?? [];
   const initialParent = !sceneId && !draft && scene?.folder
     ? list.find((item) => item.tiles.some((tile) => tile?.page === scene.id)) ?? list[0] : null;
@@ -662,9 +665,10 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, h
     if (result.enter_error) reportError(t('进入场景时，第 {p1} 步失败：{p2}', {
       p1: result.enter_error.step + 1, p2: t(enterDetails[result.enter_error.detail] ?? result.enter_error.detail),
     }));
-    const failed = result.restore?.filter((entry) => entry.status === 'failed').map(({ field, app }) => {
+    const failed = result.restore?.filter((entry) => entry.status === 'failed').map(({ field, app, detail }) => {
       const label = t(restoreLabels[field] ?? '设置');
-      return app ? t('{p1} · {p2}', { p1: app, p2: label }) : label;
+      const setting = app ? t('{p1} · {p2}', { p1: app, p2: label }) : label;
+      return enterDetails[detail] ? t('{p1} · {p2}', { p1: setting, p2: t(enterDetails[detail]) }) : setting;
     });
     if (failed?.length) {
       setRestoreNotice(t('未能恢复：{p1}', { p1: new Intl.ListFormat(getLocale()).format([...new Set(failed)]) }));
@@ -784,11 +788,11 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, h
                     {blocked ? <span className="deck-key-led" data-tone="warm" data-permission="blocked" aria-hidden="true" />
                       : hasLed && <span className="deck-key-led" data-active={Boolean(state.active)} aria-hidden="true" />}
                     {state.readings ? <LiveReadout tile={tile} title={label} readings={state.readings} /> : state.value ? <>
-                      <div className="deck-key-metric-top"><KeyIcon tile={tile} state={state} deviceId={audioTarget} /></div>
+                      <div className="deck-key-metric-top"><KeyIcon tile={tile} state={state} deviceId={audioTarget} appIcons={appIcons} /></div>
                       <div className="deck-key-reading"><strong className="deck-key-value numeric">{state.value}</strong>
                         <span className="deck-key-name">{label}</span></div>
                     </> : <>
-                      <KeyIcon tile={tile} state={state} deviceId={audioTarget} />
+                      <KeyIcon tile={tile} state={state} deviceId={audioTarget} appIcons={appIcons} />
                       {warning ? <div className="deck-key-reading">
                         <span className="deck-key-name">{label}</span>
                         <span className="deck-key-warning">{warning}</span>

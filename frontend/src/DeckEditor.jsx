@@ -6,7 +6,7 @@ import { getLocale, t } from './i18n/messages.js';
 import { CUSTOM_ICON_RE, DECK_ICON_KEYS, DECK_ICONS } from './deckIcons.js';
 import { fitsDeckGrid, grids } from './deckLayout.js';
 import { liveLabels, presetLabels } from './deckTiles.jsx';
-import { AppPicker, AppPickerList, appIconUrl, useApps, usePeripherals, useTargetList } from './deckApps.jsx';
+import { AppPickerList, appIconUrl, useApps, usePeripherals, useTargetList } from './deckApps.jsx';
 import { appKey, templates } from './deckTemplates.js';
 import { supports } from './controlDevice.js';
 
@@ -80,12 +80,15 @@ function options(catalog, key, values, audio, lists) {
 function AppField({ field, value, target, onApp }) {
   const [open, setOpen] = useState(false);
   const chosen = value && target ? value : null;
+  const inventory = useApps(target?.device_id, Boolean(target && (chosen || open)));
   return <div className="deck-field"><span>{name(field.name)}</span>
     <button type="button" className="deck-app-field" onClick={() => setOpen(true)} disabled={!target}>
-      {chosen ? <img src={appIconUrl(target.device_id, chosen)} alt="" decoding="async" /> : <LayoutGrid size={18} aria-hidden="true" />}
+      {chosen && inventory.iconStatus === 'ready'
+        ? <img src={appIconUrl(target.device_id, chosen, inventory.revision)} alt="" decoding="async" />
+        : <LayoutGrid size={18} aria-hidden="true" />}
       <span>{chosen ? onApp.label ?? t('已选择应用') : t('选择应用…')}</span>
     </button>
-    {open && <AppPicker target={target.device_id} targetName={target.name} onClose={() => setOpen(false)}
+    {open && <AppPickerList target={target.device_id} targetName={target.name} inventory={inventory} onClose={() => setOpen(false)}
       onPick={(app) => { setOpen(false); onApp(app); }} />}
   </div>;
 }

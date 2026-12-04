@@ -21,9 +21,10 @@ from .scene_clock import JXA_EXPIRY
 
 logger = logging.getLogger(__name__)
 MEDIA_ACTIONS = {"media_play_pause": "playpause", "media_next": "nextTrack", "media_previous": "previousTrack"}
+SCENE_MEDIA_DISPATCHED = "vitals-scene-media-dispatched"
 MAX_SOURCE_BYTES = 10 * 1024 * 1024
 SPOTIFY_ARTWORK_HOSTS = {"i.scdn.co", "mosaic.scdn.co", "image-cdn-ak.spotifycdn.com", "image-cdn-fa.spotifycdn.com"}
-MEDIA_SCRIPT = JXA_EXPIRY + """
+MEDIA_SCRIPT = JXA_EXPIRY + f'const sceneMediaDispatched = "{SCENE_MEDIA_DISPATCHED}";\n' + """
 function read(getter, fallback) {
     try { return getter() ?? fallback; } catch (_) { return fallback; }
 }
@@ -65,16 +66,34 @@ function run(args) {
             case "scene": {
                 const [expected, identity, action] = args.slice(2, 5);
                 const {app, source} = target;
+                const trackId = () => source === "music" ? app.currentTrack.persistentID() : app.currentTrack.id();
                 const active = players.find(p => p.status === "playing") || players.find(p => p.status === "paused");
                 if (active !== target) return "skipped";
-                if (identity && read(() => source === "music" ? app.currentTrack.persistentID() : app.currentTrack.id(), "") !== identity)
-                    return "skipped";
+                if (identity && read(trackId, "") !== identity) return "skipped";
                 if (app.playerState() !== expected) return "skipped";
                 if (expired()) return "expired";
                 if (action === "playing") app.play();
                 else if (action === "paused") app.pause();
                 else throw new Error("Unknown scene media action");
-                return app.playerState();
+                console.log(sceneMediaDispatched);
+                const uptime = () => Number($.NSProcessInfo.processInfo.systemUptime) * 1000;
+                const until = uptime() + 2000;
+                while (!expired() && uptime() < until) {
+                    try {
+                        const observed = app.playerState();
+                        if (expired() || uptime() >= until) break;
+                        const currentId = identity ? trackId() : "";
+                        if (expired() || uptime() >= until) break;
+                        if (currentId && currentId !== identity) return "skipped";
+                        if (currentId === identity && observed === action) return observed;
+                    } catch (error) {
+                        if (reason(error, "script_error") === "permission_denied") break;
+                    }
+                    const left = until - uptime();
+                    const sleepMs = Math.min(100, left, expired.remaining());
+                    if (sleepMs > 0) $.NSThread.sleepForTimeInterval(sleepMs / 1000);
+                }
+                return "unconfirmed";
             }
             case "play": target.app.play(); break;
             case "pause": target.app.pause(); break;

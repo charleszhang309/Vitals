@@ -1,9 +1,10 @@
-import { act, fireEvent, render, screen, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import DeckPage from '../src/DeckPage.jsx';
 import { PeripheralList } from '../src/Peripherals.jsx';
 import { setLocale } from '../src/i18n/messages.js';
 import { SceneEditor } from '../src/DeckEditor.jsx';
+import { AppPickerList, useApps } from '../src/deckApps.jsx';
 import { useState } from 'react';
 
 const peek = vi.hoisted(() => vi.fn(async () => true));
@@ -79,6 +80,152 @@ beforeEach(() => {
 });
 
 afterEach(() => vi.useRealTimers());
+
+it('loads icons once the current catalog revision is ready, including after a rescan', async () => {
+  const apps = [
+    { id: 'abcdefgh', name: 'Studio', running: false },
+    { id: 'ijklmnop', name: 'Music', running: false },
+  ];
+  const checks = new Map();
+  fetch.mockImplementation((url, { signal }) => {
+    if (url.pathname === '/api/apps') {
+      const revision = url.searchParams.has('refresh') ? 'next' : 'initial';
+      return Response.json({ apps, revision, icon_status: 'pending' });
+    }
+    expect(url.pathname).toBe('/api/apps/icons-ready');
+    const revision = url.searchParams.get('revision');
+    expect(checks.has(revision)).toBe(false);
+    return new Promise((resolve) => checks.set(revision, { signal, resolve }));
+  });
+  function Picker() {
+    const inventory = useApps('mac');
+    return <AppPickerList target="mac" targetName="Mac" inventory={inventory} onPick={() => {}} onClose={() => {}} />;
+  }
+  render(<Picker />);
+  await screen.findByRole('button', { name: 'Studio' });
+  expect(screen.queryAllByRole('img', { hidden: true })).toHaveLength(0);
+  await waitFor(() => expect(checks.has('initial')).toBe(true));
+  fireEvent.click(screen.getByRole('button', { name: 'Rescan apps' }));
+  await waitFor(() => expect(checks.has('next')).toBe(true));
+  expect(checks.get('initial').signal.aborted).toBe(true);
+  await act(async () => checks.get('initial').resolve(Response.json({ status: 'ready' })));
+  expect(document.querySelectorAll('.app-picker-icon img')).toHaveLength(0);
+  await act(async () => checks.get('next').resolve(Response.json({ status: 'ready' })));
+  const icons = [...document.querySelectorAll('.app-picker-icon img')];
+  expect(icons).toHaveLength(2);
+  expect(icons.map((img) => new URL(img.src).searchParams.get('revision'))).toEqual(['next', 'next']);
+});
+
+it('recovers lazy icons with one catalog reload per superseded revision', async () => {
+  const apps = [
+    { id: 'abcdefgh', name: 'Studio' },
+    { id: 'ijklmnop', name: 'Music' },
+    { id: 'qrstuvwx', name: 'Notes' },
+  ];
+  let revision = 'initial';
+  const catalogs = [];
+  const checks = [];
+  fetch.mockImplementation(async (url) => {
+    if (url.pathname === '/api/apps/icons-ready') {
+      const checked = url.searchParams.get('revision');
+      checks.push(checked);
+      return Response.json({ status: checked === revision ? 'ready' : 'superseded' });
+    }
+    expect(url.pathname).toBe('/api/apps');
+    expect(url.searchParams.has('refresh')).toBe(false);
+    catalogs.push(revision);
+    return Response.json({ apps, revision, icon_status: 'ready' });
+  });
+  function Picker() {
+    const inventory = useApps('mac');
+    return <AppPickerList target="mac" targetName="Mac" inventory={inventory} onPick={() => {}} onClose={() => {}} />;
+  }
+  const icons = () => [...document.querySelectorAll('.app-picker-icon img')];
+  render(<Picker />);
+  await waitFor(() => expect(icons()).toHaveLength(3));
+  await act(async () => fireEvent.error(icons()[0]));
+  expect(catalogs).toEqual(['initial']);
+  await waitFor(() => expect(icons()).toHaveLength(2));
+  const oldIcons = icons();
+  revision = 'new'; // Another picker refreshed before the browser loaded these images.
+  await act(async () => oldIcons.forEach((image) => fireEvent.error(image)));
+  expect(icons().map((image) => new URL(image.src).searchParams.get('revision'))).toEqual(['new', 'new', 'new']);
+  expect(catalogs).toEqual(['initial', 'new']);
+  expect(checks).toEqual(['initial', 'initial']);
+
+  revision = 'later';
+  await act(async () => icons().forEach((image) => fireEvent.error(image)));
+  expect(icons().map((image) => new URL(image.src).searchParams.get('revision'))).toEqual(['later', 'later', 'later']);
+  expect(catalogs).toEqual(['initial', 'new', 'later']);
+  expect(checks).toEqual(['initial', 'initial', 'new']);
+});
+
+it('checks once more when icons fail while an older readiness response is in flight', async () => {
+  const apps = [
+    { id: 'abcdefgh', name: 'Studio' },
+    { id: 'ijklmnop', name: 'Music' },
+    { id: 'qrstuvwx', name: 'Notes' },
+  ];
+  const catalogs = [];
+  const checks = [];
+  let revision = 'initial';
+  let deliverReady;
+  fetch.mockImplementation((url) => {
+    if (url.pathname === '/api/apps') {
+      catalogs.push(revision);
+      return Response.json({ apps, revision, icon_status: 'ready' });
+    }
+    expect(url.pathname).toBe('/api/apps/icons-ready');
+    const checked = url.searchParams.get('revision');
+    checks.push(checked);
+    const response = Response.json({ status: checked === revision ? 'ready' : 'superseded' });
+    if (checks.length === 1) return new Promise((resolve) => { deliverReady = () => resolve(response); });
+    return response;
+  });
+  function Picker() {
+    const inventory = useApps('mac');
+    return <AppPickerList target="mac" targetName="Mac" inventory={inventory} onPick={() => {}} onClose={() => {}} />;
+  }
+  const icons = () => [...document.querySelectorAll('.app-picker-icon img')];
+  render(<Picker />);
+  await waitFor(() => expect(icons()).toHaveLength(3));
+  fireEvent.error(icons()[0]);
+  revision = 'new';
+  icons().forEach((icon) => fireEvent.error(icon));
+  expect(checks).toEqual(['initial']);
+  await act(async () => deliverReady());
+  expect(checks).toEqual(['initial', 'initial']);
+  expect(catalogs).toEqual(['initial', 'new']);
+  expect(icons().map((icon) => new URL(icon.src).searchParams.get('revision'))).toEqual(['new', 'new', 'new']);
+});
+
+it('preserves a catalog on a failed icon reload and shows the error when returning without a catalog', async () => {
+  let macReads = 0;
+  fetch.mockImplementation((url) => {
+    if (url.pathname === '/api/apps/icons-ready') return Response.json({ status: 'superseded' });
+    expect(url.pathname).toBe('/api/apps');
+    if (url.searchParams.get('target') === 'hub') {
+      return Response.json({ apps: [{ id: 'ijklmnop', name: 'Notes' }], revision: 'hub' });
+    }
+    if (++macReads === 1) return Response.json({ apps: [{ id: 'abcdefgh', name: 'Studio' }], revision: 'initial' });
+    return Response.json({ detail: 'Catalog request failed' }, { status: 503 });
+  });
+  function Picker({ target }) {
+    const inventory = useApps(target);
+    return <AppPickerList target={target} targetName={target} inventory={inventory} onPick={() => {}} onClose={() => {}} />;
+  }
+  const { rerender } = render(<Picker target="mac" />);
+  await screen.findByRole('button', { name: 'Studio' });
+  await act(async () => fireEvent.error(document.querySelector('.app-picker-icon img')));
+  expect(macReads).toBe(2);
+  expect(screen.getByRole('button', { name: 'Studio' })).toBeTruthy();
+  expect(screen.queryByRole('alert')).toBeNull();
+  rerender(<Picker target="hub" />);
+  await screen.findByRole('button', { name: 'Notes' });
+  await act(async () => rerender(<Picker target="mac" />));
+  expect(macReads).toBe(3);
+  expect(screen.getByRole('alert').textContent).toBe('Catalog request failed');
+});
 
 function renderDeck(props) {
   return render(<DeckPage hub={hub} devices={[]} defaultDevice="hub" focus={{}} refreshDevices={() => {}} close={() => {}} {...props} />);

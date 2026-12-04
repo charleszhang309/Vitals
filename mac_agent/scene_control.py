@@ -1,5 +1,7 @@
 """Live observations and conditional writes for Deck scene transitions."""
 
+from subprocess import TimeoutExpired
+
 from . import macos, playback
 from .core_audio import PARTIAL_AUDIO_WRITE
 from .scene_clock import SceneCommandRejected, script_budget
@@ -37,10 +39,18 @@ def write(params, *, check_fresh=None):
         if value not in ("playing", "paused"):
             raise ValueError("无效的播放状态")
         player, track = expected["identity"].split("/", 1)
-        observed = playback.javascript(playback.MEDIA_SCRIPT, "scene", player, expected["value"], track, value,
-                                       *script_budget(check_fresh)).strip()
-        if observed == "expired":
-            raise SceneCommandRejected("expired")
+        try:
+            observed = playback.javascript(playback.MEDIA_SCRIPT, "scene", player, expected["value"], track, value,
+                                           *script_budget(check_fresh), timeout=5).strip()
+        except (TimeoutExpired, playback.NativeCommandError) as error:
+            stderr = error.stderr or ""
+            if isinstance(stderr, bytes):
+                stderr = stderr.decode("utf-8", errors="replace")
+            if playback.SCENE_MEDIA_DISPATCHED in stderr:
+                raise SceneCommandRejected("unconfirmed") from None
+            raise
+        if observed in ("expired", "unconfirmed"):
+            raise SceneCommandRejected(observed)
         if observed == "skipped":
             return False
         if observed not in ("playing", "paused"):

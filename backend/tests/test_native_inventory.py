@@ -125,7 +125,9 @@ def test_remote_sync_authenticated_delivered_claim_bounded_and_cached(monkeypatc
             data = {"apps": [APP], "icons": {APP["id"]: b64encode(png()).decode()}}
             assert (await client.post(url, json=data)).status_code == 401
             assert (await client.post(url, headers=AUTH, json=data)).status_code == 404
-            assert registry.heartbeat("mac", snapshot())["commands"] == [{"id": str(cmd), "action": "apps_sync", "payload": {}}]
+            assert registry.heartbeat("mac", snapshot())["commands"] == [
+                {"id": str(cmd), "action": "apps_sync", "payload": {}, "apps_upload_version": 1},
+            ]
             assert (await client.post(f"/api/agents/mac/apps/{uuid4()}", headers=AUTH, json=data)).status_code == 404
             for bad in ({"apps": [APP]*501}, {"apps": [APP,APP]}, {"apps": [APP], "icons": {"aaaaaaaa": ""}},
                         {"apps": [APP], "icons": {APP["id"]: "!!"}},
@@ -138,7 +140,7 @@ def test_remote_sync_authenticated_delivered_claim_bounded_and_cached(monkeypatc
             assert (await client.post(url, headers=AUTH, json=data)).status_code == 204
             value = (await pending).json()
             assert value["apps"] == [APP] and (await client.get("/api/apps?target=mac")).json() == value
-            assert (await client.post(url, headers=AUTH, json=data)).status_code == 404
+            assert (await client.post(url, headers=AUTH, json=data)).status_code == 204
             assert (await client.get("/api/apps/icon?target=mac&id=a2345678")).content == png()
             assert (await client.get("/api/peripherals?target=mac")).json()["devices"][0]["battery"] == 60
             assert (await inventory.launch("mac", APP["id"]))["status"] == "queued"

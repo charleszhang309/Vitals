@@ -95,10 +95,35 @@ it('reports a queued Mac copy and updates only on the matching command receipt',
 });
 
 it.each([
+  [{ ...hub, platform: 'windows' }, 'photo.HEIC', 'application/octet-stream', undefined, true],
+  [{ ...hub, platform: 'windows', capabilities: [] }, 'photo.bin', 'image/heif-sequence', undefined, true],
+  [{ ...hub, platform: 'windows' }, 'photo.bin', 'application/octet-stream', 'image/heic', true],
+  [{ ...hub, platform: 'macos', name: 'Mac hub' }, 'photo.heif', 'image/heif', undefined, false],
+])('routes HEIC clipboard items by host platform and file type', async (center, filename, mime_type, image_type, disabled) => {
+  const fetchScratchpad = fetch.getMockImplementation();
+  fetch.mockImplementation((url, options) => url.pathname === '/api/scratchpad'
+    ? Response.json([{ ...base, id: 7, kind: 'file', filename, mime_type, image_type, size_bytes: 500 }])
+    : fetchScratchpad(url, options));
+  render(scratchpad([mac], center));
+  const card = (await screen.findByRole('heading', { name: filename })).closest('li');
+  fireEvent.click(within(card).getByRole('button', { name: 'Copy to computer' }));
+  const choices = within(await screen.findByRole('dialog', { name: 'Copy to computer' }));
+  expect(choices.getByRole('button', { name: center.name }).disabled).toBe(disabled);
+  if (disabled) {
+    expect(choices.getByRole('button', { name: center.name, description: 'Windows can’t read HEIC images. Copy to a Mac.' })).toBeTruthy();
+  }
+  const destination = disabled ? 'Studio' : center.name;
+  fireEvent.click(choices.getByRole('button', { name: destination }));
+  await screen.findByText(disabled ? 'Sent to Studio' : 'Copied to Mac hub');
+  expect(send).toHaveBeenCalledWith(disabled ? 'mac' : 'hub', '/api/scratchpad/7/clipboard');
+});
+
+it.each([
   [409, '剪贴板被其他程序占用', 'Another app is using the clipboard.'],
   [409, '该设备不支持中转站剪贴板写入', 'This device does not support clipboard copies from Scratchpad.', 'Studio'],
   [413, 'payload too large', 'This item is too large to copy to a computer.'],
   [415, 'unsupported', 'This image format can’t be copied to a computer.'],
+  [415, 'Windows 无法读取 HEIC 图片，请复制到 Mac', 'Windows can’t read HEIC images. Copy to a Mac.'],
 ])('shows localized feedback for a clipboard error %i', async (status, detail, expected, destination = 'Windows hub') => {
   send.mockReturnValue(Response.json({ detail }, { status }));
   render(scratchpad([mac]));
@@ -198,4 +223,14 @@ it('updates the weather preview and open detail title when the UI language chang
   expect(await screen.findByRole('dialog', { name: 'Weather · Toronto' })).toBeTruthy();
   fireEvent.click(screen.getByRole('button', { name: '中文', hidden: true }));
   expect(screen.getByRole('dialog', { name: '天气 · 多伦多' })).toBeTruthy();
+});
+
+it('loads Scratchpad once even when the tab opens in the background', async () => {
+  Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
+  try {
+    await act(async () => render(scratchpad()));
+    await vi.waitFor(() => expect(screen.queryByText('Loading scratchpad…') ?? screen.queryByText('正在读取中转站…')).toBeNull());
+  } finally {
+    delete document.hidden;
+  }
 });

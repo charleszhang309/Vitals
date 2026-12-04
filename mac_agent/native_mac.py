@@ -8,6 +8,7 @@ from . import mac_desktop, mac_display, mac_peripherals, native_inventory
 PROBE_ERRORS = (OSError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError)
 launch_app = native_inventory.launch_app
 list_apps = native_inventory.list_apps
+app_catalog = native_inventory.app_catalog
 app_icon = native_inventory.icon_for_app_id
 
 

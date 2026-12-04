@@ -24,6 +24,7 @@ from starlette.formparsers import MultiPartException, MultiPartParser
 from starlette.requests import ClientDisconnect
 from starlette.responses import StreamingResponse
 
+from mac_agent.clipboard_transfer import sniff_image_type
 from .monitor import AlertEvent, utc_now
 
 
@@ -34,7 +35,7 @@ STORED_FILE = re.compile(r"([0-9a-f]{32})(\.(?:part|deleting))?")
 STORAGE_KEY = re.compile(r"[0-9a-f]{32}")
 MEDIA_TYPE = re.compile(r"[a-z0-9!#$&^_.+-]+/[a-z0-9!#$&^_.+-]+")
 PREVIEW_TYPES = {"image/png", "image/jpeg", "image/gif", "image/webp", "image/avif", "image/bmp", "image/x-icon"}
-PUBLIC_FIELDS = "id, kind, text, filename, size_bytes, mime_type, created_at, pinned"
+PUBLIC_FIELDS = "id, kind, text, filename, size_bytes, mime_type, image_type, created_at, pinned"
 ItemID = Annotated[int, PathParam(ge=1, le=2**63 - 1)]
 
 
@@ -86,6 +87,8 @@ class RetentionRequest(BaseModel):
 def public_item(row: sqlite3.Row) -> dict:
     item = dict(row)
     item["pinned"] = bool(item["pinned"])
+    item["image_type"] = item["image_type"] or None
+    item.pop("storage_key", None)
     return item
 
 
@@ -137,13 +140,17 @@ class Scratchpad:
                     filename TEXT,
                     size_bytes INTEGER,
                     mime_type TEXT,
+                    image_type TEXT,
                     storage_key TEXT UNIQUE,
                     created_at TEXT NOT NULL,
                     pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1))
                 )
             """)
-            if "pinned" not in {row["name"] for row in db.execute("PRAGMA table_info(scratchpad)")}:
+            scratchpad_columns = {row["name"] for row in db.execute("PRAGMA table_info(scratchpad)")}
+            if "pinned" not in scratchpad_columns:
                 db.execute("ALTER TABLE scratchpad ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1))")
+            if "image_type" not in scratchpad_columns:
+                db.execute("ALTER TABLE scratchpad ADD COLUMN image_type TEXT")
             db.execute("CREATE INDEX IF NOT EXISTS scratchpad_order ON scratchpad(pinned DESC, created_at DESC, id DESC)")
             db.execute("""CREATE TABLE IF NOT EXISTS ai_messages (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -213,8 +220,30 @@ class Scratchpad:
 
     def list_items(self) -> list[dict]:
         with self.connect() as db:
-            rows = db.execute(f"SELECT {PUBLIC_FIELDS} FROM scratchpad ORDER BY pinned DESC, created_at DESC, id DESC")
-            return [public_item(row) for row in rows]
+            rows = db.execute(
+                f"SELECT {PUBLIC_FIELDS}, storage_key FROM scratchpad ORDER BY pinned DESC, created_at DESC, id DESC"
+            ).fetchall()
+        items = []
+        detected = []
+        for row in rows:
+            item = public_item(row)
+            if row["kind"] == "file" and row["image_type"] is None:
+                try:
+                    with self.attachment_path(row["storage_key"]).open("rb") as source:
+                        item["image_type"] = sniff_image_type(source)
+                except (OSError, HTTPException):
+                    pass
+                else:
+                    # An empty string records a completed sniff for a non-image.
+                    detected.append((item["image_type"] or "", row["id"], row["storage_key"]))
+            items.append(item)
+        if detected:
+            with self.connect() as db:
+                db.executemany(
+                    "UPDATE scratchpad SET image_type = ? WHERE id = ? AND storage_key = ? AND image_type IS NULL",
+                    detected,
+                )
+        return items
 
     def set_pin(self, item_id: int, pinned: bool | None) -> dict:
         with self.connect() as db:
@@ -249,13 +278,14 @@ class Scratchpad:
         final = self.attachment_path(key)
         moved = False
         try:
+            image_type = sniff_image_type(source) or ""
             with temporary.open("xb") as target:
                 shutil.copyfileobj(source, target, CHUNK)
             with self.files_lock, self.connect() as db:
                 cursor = db.execute("""
-                    INSERT INTO scratchpad (kind, filename, size_bytes, mime_type, storage_key, created_at)
-                    VALUES ('file', ?, ?, ?, ?, ?)
-                """, (filename, size, mime_type, key, utc_now()))
+                    INSERT INTO scratchpad (kind, filename, size_bytes, mime_type, image_type, storage_key, created_at)
+                    VALUES ('file', ?, ?, ?, ?, ?, ?)
+                """, (filename, size, mime_type, image_type, key, utc_now()))
                 temporary.rename(final)
                 moved = True
                 item = public_item(db.execute(f"SELECT {PUBLIC_FIELDS} FROM scratchpad WHERE id = ?", (cursor.lastrowid,)).fetchone())

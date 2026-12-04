@@ -12,6 +12,7 @@ from . import controls_windows
 from .agents import ReadSceneCommand, SceneDispatch, WriteSceneCommand
 from .media import SceneAudioChange, SceneMediaChange
 from mac_agent import scene_control
+from mac_agent.scene_clock import SceneCommandRejected
 
 
 logger = logging.getLogger(__name__)
@@ -147,16 +148,35 @@ class SceneControls:
         if name == "power":
             return await asyncio.to_thread(self.actions.power.scene_power, before, wanted)
         payload = {"field": name, "value": wanted, "expected": {"identity": setting.identity, "value": before}}
+        def record_dispatch():
+            if active is not None and name == "media":
+                # Undo still requires a live match for this track and the requested paused state.
+                active.record(setting, before, wanted)
+
         if self.target != "hub":
             def late(result):
-                if result.ok and result.value is not False and self.still_active(active):
+                if not self.still_active(active):
+                    return
+                if result.code == "unconfirmed":
+                    record_dispatch()
+                elif result.ok and result.value is not False:
                     active.record(setting, before, result.value.value)
 
-            result = await self.remote(WriteSceneCommand(payload=payload), on_late=late if active else None)
+            try:
+                result = await self.remote(WriteSceneCommand(payload=payload), on_late=late if active else None)
+            except SceneCommandError as error:
+                if error.detail == "unconfirmed":
+                    record_dispatch()
+                raise
             observed = result.value.value if result.value is not False else None
             partial = result.message == scene_control.PARTIAL_AUDIO_WRITE
         elif self.actions.platform == "macos":
-            reading = await asyncio.to_thread(scene_control.write, payload)
+            try:
+                reading = await asyncio.to_thread(scene_control.write, payload)
+            except SceneCommandRejected as error:
+                if error.code == "unconfirmed":
+                    record_dispatch()
+                raise SceneCommandError(error.code) from None
             observed = reading["value"] if reading is not False else None
             partial = bool(reading and reading.get("partial"))
         elif name == "media":
@@ -210,6 +230,8 @@ class SceneControls:
                 raise HTTPException(409, "执行期间设备状态已变化")
             if snapshot:
                 active.record(setting, before, applied)
+            if name == "media" and applied != wanted:
+                raise SceneCommandError("readback_mismatch")
             # Older Agents can return the channel readback without flagging a failed setter.
             if isinstance(before, dict) and (
                 not isinstance(applied, dict) or applied.keys() != before.keys()

@@ -3,7 +3,13 @@
 import base64
 import re
 from threading import Lock
-from time import monotonic
+from time import monotonic, sleep
+
+import httpx
+
+
+APPS_UPLOAD_VERSION = 1
+APP_SYNC_SECONDS = 34
 
 
 def adapter():
@@ -50,31 +56,61 @@ class NativeSnapshot:
             return fallback
 
 
+def collect_apps(params):
+    if params != {}:
+        raise ValueError("应用同步参数无效")
+    apps, icon = adapter().app_catalog()
+    return sorted(apps, key=lambda app: app["name"].casefold())[:500], icon
+
+
+def collect_app_icons(icon_for, apps, deadline, *, cancelled=None):
+    icons = {}
+    for app in apps:
+        if (cancelled is not None and cancelled.is_set()) or monotonic() >= deadline:
+            break
+        try:
+            icon = icon_for(app["id"])
+        except (OSError, ValueError, RuntimeError):
+            continue
+        if icon and len(icon) <= 64 * 1024:
+            icons[app["id"]] = base64.b64encode(icon).decode("ascii")
+    return icons
+
+
+def upload_inventory(client, route, phase, payload, deadline, *, cancelled=None):
+    delay = 0.25
+    while (remaining := deadline - monotonic()) > 0:
+        if cancelled is not None and cancelled.is_set():
+            return False
+        try:
+            options = {"params": {"phase": phase}} if phase != "combined" else {}
+            if payload is not None:
+                options["json"] = payload
+            reply = client.post(route, **options, timeout=min(8, remaining))
+        except httpx.TransportError:
+            pass
+        else:
+            if reply.status_code == 404:
+                return False
+            if reply.status_code not in (408, 409, 425, 429) and not 500 <= reply.status_code < 600:
+                reply.raise_for_status()
+                return True
+        pause = min(delay, max(0, deadline - monotonic()))
+        if cancelled is None:
+            sleep(pause)
+        elif cancelled.wait(pause):
+            return False
+        delay = min(delay * 2, 2)
+    if cancelled is not None and cancelled.is_set():
+        return False
+    raise TimeoutError("应用列表上传超时")
+
+
 def dispatch(action, params, client, config, command_id, *, check_fresh=None):
     try:
         native = adapter()
     except ImportError:
         raise RuntimeError("此设备不支持该操作") from None
-    if action == "apps_sync":
-        if params != {}:
-            raise ValueError("应用同步参数无效")
-        apps = sorted(native.list_apps(), key=lambda app: app["name"].casefold())[:500]
-        icons = {}
-        # An Agent request expires on the Hub. Return the list even if a slow
-        # icon extractor cannot finish every optional thumbnail in this cycle.
-        deadline = monotonic() + 20
-        for app in apps:
-            if monotonic() >= deadline:
-                break
-            try:
-                icon = native.app_icon(app["id"])
-            except (OSError, ValueError, RuntimeError):
-                continue
-            if icon and len(icon) <= 64 * 1024:
-                icons[app["id"]] = base64.b64encode(icon).decode("ascii")
-        client.post(f"/api/agents/{config.device_id}/apps/{command_id}",
-                    json={"apps": apps, "icons": icons}, timeout=30).raise_for_status()
-        return None
     if action == "app_launch":
         if (not isinstance(params, dict) or set(params) != {"app_id"} or not isinstance(params["app_id"], str)
                 or not re.fullmatch(r"[a-z0-9]{8,64}", params["app_id"])):

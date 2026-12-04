@@ -111,11 +111,11 @@ function autoIcon(tile, state) {
   }
 }
 
-export function KeyIcon({ tile, state, deviceId }) {
+export function KeyIcon({ tile, state, deviceId, appIcons }) {
   if (!tile) return <span className="deck-key-empty-plus"><Plus strokeWidth={1.8} /></span>;
-  if (APP_ICON_RE.test(tile.icon ?? '') && deviceId) {
+  if (APP_ICON_RE.test(tile.icon ?? '') && deviceId && (!appIcons || appIcons.iconStatus === 'ready')) {
     return <span className="deck-key-glyph deck-key-app" aria-hidden="true">
-      <img src={appIconUrl(deviceId, tile.icon.slice(4))} alt="" decoding="async" draggable={false} /></span>;
+      <img src={appIconUrl(deviceId, tile.icon.slice(4), appIcons?.revision)} alt="" decoding="async" draggable={false} /></span>;
   }
   if (CUSTOM_ICON_RE.test(tile.icon)) {
     return <img className="deck-key-cover" src={httpUrl(tile.icon).href} alt="" decoding="async" draggable={false} />;

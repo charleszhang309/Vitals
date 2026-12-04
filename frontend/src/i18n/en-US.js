@@ -10,6 +10,7 @@ export default {
   "未能确认 {p1} 的剪贴板写入结果。": "Couldn’t confirm the clipboard write on {p1}.",
   "没有可写入剪贴板的在线电脑。": "No online computers can receive clipboard content.",
   "设备离线。唤醒 Mac 后重新打开选择器。": "Offline. Wake this Mac and reopen the picker.",
+  "Windows 无法读取 HEIC 图片，请复制到 Mac": "Windows can’t read HEIC images. Copy to a Mac.",
   "无法写入目标电脑的剪贴板，请确认设备在线后重试。": "Couldn’t write to the computer’s clipboard. Check that it’s online and try again.",
   "这项内容太大，无法复制到电脑。": "This item is too large to copy to a computer.",
   "这种图片格式无法复制到电脑。": "This image format can’t be copied to a computer.",

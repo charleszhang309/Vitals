@@ -9,6 +9,7 @@ export default {
   '未收到设备确认': 'The device did not confirm the action.',
   '场景已更改': 'The scene changed.',
   '动作已过期': 'The action expired.',
+  '已发送播放控制，但播放器未确认': 'The playback change was sent, but the player did not confirm it.',
   '麦克风音量': 'Microphone volume',
   '本设备显示': 'Display on this device',
   '闲置后进入常亮页': 'Enter ambient mode after inactivity',
