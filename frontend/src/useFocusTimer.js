@@ -55,6 +55,7 @@ export function useFocusTimer(enabled = true) {
       writing.current = true;
       try {
         const stats = await postJson('/api/focus', { session_id: id, duration_minutes: minutes,
+          ...(timer.label && { label: timer.label }),
           completed_at: new Date(completed).toISOString(),
           ...(Number.isFinite(started) && { started_at: new Date(started).toISOString() }) });
         if (active) {
@@ -89,7 +90,7 @@ export function useFocusTimer(enabled = true) {
       setTimer({ ...timer, deadline: current + timer.remaining, id: timer.id ?? randomId(), started: timer.started ?? current });
     }
   }
-  function control(action, minutes = timer.minutes) {
+  function control(action, minutes = timer.minutes, label) {
     if (!validFocusMinutes(minutes)) return;
     const current = Date.now();
     setNow(current);
@@ -103,9 +104,9 @@ export function useFocusTimer(enabled = true) {
       }
       if (action === 'pause') return previous;
       const next = previous.id && previous.minutes === minutes ? previous : initial(minutes);
-      return { ...next, id: next.id ?? id, deadline: current + next.remaining, started: next.started ?? current };
+      return { ...next, ...(label && { label }), id: next.id ?? id, deadline: current + next.remaining, started: next.started ?? current };
     });
   }
-  return { minutes: timer.minutes, running: Boolean(deadline) && !finishing, finishing, remaining,
+  return { label: timer.label, minutes: timer.minutes, running: Boolean(deadline) && !finishing, finishing, remaining,
     paused: !deadline && timer.id !== null, notice, record, reset, toggle, control };
 }

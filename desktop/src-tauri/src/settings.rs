@@ -132,6 +132,14 @@ pub struct SettingsStore {
 }
 
 impl SettingsStore {
+    pub fn remote_for(&self, page: &Url) -> Option<Remote> {
+        let settings = self.settings.lock().unwrap();
+        let settings = settings.as_ref()?;
+        let remote = settings.remote.as_ref()?;
+        (settings.role == Selection::Remote && remote.address().origin() == page.origin())
+            .then(|| remote.clone())
+    }
+
     pub fn load(home: &Path) -> (Self, Role) {
         let path = home.join(SETTINGS_FILE);
         let settings = match File::open(&path) {

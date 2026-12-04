@@ -1,7 +1,8 @@
 """Online backup export and verified, restart-time restore."""
 
-from contextlib import contextmanager
-from datetime import date
+from contextlib import closing, contextmanager
+from datetime import date, datetime, timezone
+import json
 from hashlib import sha256
 import os
 from pathlib import Path
@@ -12,7 +13,7 @@ import stat
 from tempfile import TemporaryDirectory, TemporaryFile
 from threading import Lock
 from time import monotonic, sleep, time
-from uuid import uuid4
+from uuid import UUID, uuid4
 from zipfile import BadZipFile, ZIP_DEFLATED, ZIP_STORED, ZipFile
 from zlib import error as CompressionError
 
@@ -27,6 +28,7 @@ from .backup_database import copy_portable_database, retain_local_plugin_setting
 from .config import GIB, MIB
 from .deck_icons import ICON_FILENAME, MAX_ICON_BYTES, read_image
 from .scratchpad import check_local_path
+from .updates import APP_VERSION, semver_key
 
 ARCHIVE_LIMIT = 4 * GIB
 MEMBER_LIMIT = 2 * GIB
@@ -118,6 +120,7 @@ class Backups:
         self.pending = self.work / "pending"
         self.wallpaper_lock = wallpaper_lock
         self.restore_lock = Lock()
+        self.preview = None  # (token, monotonic deadline), protected by restore_lock
 
     @contextmanager
     def session(self):
@@ -139,7 +142,14 @@ class Backups:
                     fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError as exc:
                 raise RuntimeError("此数据目录已被另一个 Vitals 实例使用") from exc
-            yield
+            # The session lock establishes sole ownership after a restart.
+            self._sweep_previews()
+            try:
+                yield
+            finally:
+                with self.restore_lock:
+                    self.preview = None
+                    self._sweep_previews()
 
     @contextmanager
     def restore_on_startup(self):
@@ -186,6 +196,7 @@ class Backups:
         if not self.restore_lock.acquire(blocking=False):
             return
         try:
+            self._sweep_previews()
             if self.pending.exists():
                 return
             with self.store.connect() as db:
@@ -235,6 +246,8 @@ class Backups:
             with self.store.files_lock:
                 uploads = copy_portable_database(self.store.database, root, exporting=True)
                 with ZipFile(archive, "w", ZIP_DEFLATED, compresslevel=1) as output:
+                    output.comment = json.dumps({"created_at": datetime.now(timezone.utc).isoformat(),
+                                                 "version": APP_VERSION}).encode()
                     total = 0
 
                     def add(path, name, limit, expected=None):
@@ -278,19 +291,73 @@ class Backups:
             directory.cleanup()
             raise
 
-    def stage(self, stream):
+    def _sweep_previews(self):
+        if self.preview and monotonic() >= self.preview[1]:
+            self.preview = None
+        active = f"preview-{self.preview[0].hex}" if self.preview else None
+        clean = True
+        try:
+            for path in self.work.glob("preview-*"):
+                if path.name == active or not re.fullmatch(r"preview-[0-9a-f]{32}", path.name):
+                    continue
+                try:
+                    check_local_path(path, directory=True)
+                    shutil.rmtree(path)
+                except FileNotFoundError:
+                    continue
+                except (OSError, ValueError):
+                    # The token is already invalid. Retry locked trees on the next sweep.
+                    clean = False
+        except OSError:
+            clean = False
+        return clean
+
+    def finish_preview(self, token, *, restore=False, expiry=False):
+        with self.restore_lock:
+            if not self.preview or token != self.preview[0]:
+                self._sweep_previews()
+                if expiry:
+                    return
+                raise HTTPException(404, "备份预览已失效")
+            _, deadline = self.preview
+            if restore and monotonic() < deadline:
+                if self.pending.exists():
+                    raise HTTPException(409, "已有待恢复的备份，请先重启 Vitals")
+                try:
+                    (self.work / f"preview-{token.hex}").rename(self.pending)
+                except OSError as error:
+                    raise HTTPException(409, "备份暂存目录正在使用，请稍后重试") from error
+                self.preview = None
+                return
+            self.preview = None
+            self._sweep_previews()
+            if restore:
+                raise HTTPException(410, "备份预览已失效")
+
+    def stage(self, stream, *, inspect=False):
         from PIL import Image
 
         self.work.mkdir(mode=0o700, parents=True, exist_ok=True)
         with self.restore_lock, TemporaryDirectory(prefix="restore-", dir=self.work) as directory:
             if self.pending.exists():
                 raise HTTPException(409, "已有待恢复的备份，请先重启 Vitals")
+            self.preview = None
+            if not self._sweep_previews():
+                raise HTTPException(409, "备份暂存目录正在使用，请稍后重试")
             staged = Path(directory) / "data"
             staged.mkdir(mode=0o700)
             (staged / "uploads").mkdir()
             (staged / "deck_icons").mkdir()
             with ZipFile(ArchiveReader(stream)) as archive:
+                total_bytes = sum(entry.file_size for entry in archive.infolist())
+                if total_bytes > ARCHIVE_LIMIT:
+                    raise HTTPException(413, "解压大小超过备份上限")
+                # Sanitizing builds a second database while the extracted archive is still present.
+                database_bytes = sum(entry.file_size for entry in archive.infolist() if entry.filename == "app.db")
+                if total_bytes + database_bytes > shutil.disk_usage(self.work).free:
+                    raise HTTPException(507, "备份暂存空间不足")
                 extract_backup(archive, staged)
+                manifest = archive.comment
             sanitize_restored_database(staged, self.work)
             for icon in (staged / "deck_icons").iterdir():
                 checked_icon(icon)
@@ -300,7 +367,51 @@ class Backups:
                         raise ValueError("备份壁纸无效")
                     image.load()
             (staged / PORTABLE_MARKER).touch()
+            if inspect:
+                contents = inspect_contents(staged, manifest, total_bytes)
+                token = uuid4()
+                staged.rename(self.work / f"preview-{token.hex}")
+                self.preview = (token, monotonic() + 900)
+                return {"stage_id": str(token), **contents}
             staged.rename(self.pending)
+
+
+def inspect_contents(staged, manifest, total_bytes):
+    created = version = None
+    newer = False
+    try:
+        meta = json.loads(manifest) if manifest else {}
+        if isinstance(meta, dict):
+            if isinstance(meta.get("created_at"), str):
+                created = datetime.fromisoformat(meta["created_at"]).isoformat()
+            if meta.get("version"):
+                newer = semver_key(meta["version"]) > semver_key(APP_VERSION)
+                version = meta["version"]
+    except (ValueError, TypeError, RecursionError):
+        pass
+    queries = {
+        "expenses": "count(*) FROM expenses", "tasks": "count(*) FROM todos WHERE deleted=0",
+        "habits": "count(*) FROM habits", "scratchpad": "count(*) FROM scratchpad",
+        "file_bytes": "coalesce(sum(size_bytes),0) FROM scratchpad WHERE kind='file'",
+        "layouts": "count(*) FROM deck_profiles", "health_days": "count(DISTINCT substr(at,1,10)) FROM health_samples",
+        "alerts": "count(*) FROM alert_history",
+        "settings": "(EXISTS(SELECT 1 FROM scratchpad_settings WHERE retention_days IS NOT NULL) OR "
+                    "EXISTS(SELECT 1 FROM expense_settings) OR EXISTS(SELECT 1 FROM rate_pins))",
+    }
+    # Portable archives exclude local plugin code and credentials.
+    counts = {"plugins": 0}
+    deadline = monotonic() + 5
+    with closing(sqlite3.connect((staged / "app.db").resolve().as_uri() + "?mode=ro", uri=True, timeout=0.1)) as db:
+        db.set_progress_handler(lambda: int(monotonic() >= deadline), 1000)
+        for name, query in queries.items():
+            if monotonic() >= deadline:
+                break
+            try:
+                counts[name] = db.execute("SELECT " + query).fetchone()[0]
+            except sqlite3.Error:
+                continue
+    return {"created_at": created, "version": version, "newer": newer, "total_bytes": total_bytes,
+            "counts": counts, "partial": not queries.keys() <= counts.keys()}
 
 
 def extract_backup(archive, target):
@@ -359,10 +470,21 @@ def backup_router(backups):
         except (OSError, ValueError, sqlite3.Error) as exc:
             raise HTTPException(409, "当前数据无法生成一致的备份") from exc
 
+    @router.delete("/backup/inspect/{token}", status_code=204)
+    def cancel_preview(token: UUID):
+        backups.finish_preview(token)
+
+    @router.post("/backup/restore/{token}", status_code=202)
+    def restore_preview(token: UUID):
+        backups.finish_preview(token, restore=True)
+        return {"restart_required": True, "message": "备份已校验，重启 Vitals 后恢复生效。"}
+
+    @router.post("/backup/inspect")
     @router.post("/backup/restore", status_code=202)
     async def restore(request: Request):
         from PIL import Image
 
+        inspect = request.url.path.endswith("/inspect")
         kind = request.headers.get("content-type", "").partition(";")[0].strip().lower()
         if kind not in {"application/zip", "application/octet-stream", "multipart/form-data"}:
             raise HTTPException(415, "请上传 ZIP 备份")
@@ -388,19 +510,19 @@ def backup_router(backups):
                         raise ValueError("请在 file 字段上传 .zip 备份")
                     if upload.size is None or upload.size > ARCHIVE_LIMIT:
                         raise BodyTooLarge("备份包超过大小上限")
-                    await run_in_threadpool(backups.stage, upload.file)
+                    result = await run_in_threadpool(backups.stage, upload.file, inspect=inspect)
                 finally:
                     await form.close()
             else:
                 with TemporaryFile() as stream:
                     async for chunk in body():
                         await run_in_threadpool(stream.write, chunk)
-                    await run_in_threadpool(backups.stage, stream)
+                    result = await run_in_threadpool(backups.stage, stream, inspect=inspect)
         except BodyTooLarge as exc:
             raise HTTPException(413, str(exc)) from exc
         except (BadZipFile, CompressionError, EOFError, MultiPartException, OSError, RuntimeError, SyntaxError,
                 ValueError, sqlite3.Error, Image.DecompressionBombError) as exc:
             raise HTTPException(422, "无效的 Vitals ZIP 备份，或无法写入恢复暂存目录") from exc
-        return {"restart_required": True, "message": "备份已校验，重启 Vitals 后恢复生效。"}
+        return result if inspect else {"restart_required": True, "message": "备份已校验，重启 Vitals 后恢复生效。"}
 
     return router

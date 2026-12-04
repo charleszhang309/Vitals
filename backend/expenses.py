@@ -10,7 +10,7 @@ import re
 from typing import Annotated, Literal
 from zoneinfo import ZoneInfo
 
-from fastapi import APIRouter, Header, HTTPException, Request, Response
+from fastapi import APIRouter, Header, HTTPException, Query, Request, Response
 from pydantic import AwareDatetime, BaseModel, BeforeValidator, ConfigDict, Field, StringConstraints
 from starlette.concurrency import run_in_threadpool
 
@@ -31,6 +31,17 @@ ZERO_DECIMALS = {"BIF", "CLP", "DJF", "GNF", "ISK", "JPY", "KMF", "KRW", "PYG", 
 THREE_DECIMALS = {"BHD", "IQD", "JOD", "KWD", "LYD", "OMR", "TND"}
 FOUR_DECIMALS = {"CLF", "UYW"}
 RECEIPT_COLUMNS = "id, amount_minor, currency, merchant, category, card, note, source, occurred_at"
+# An anchor on the 29th–31st renews on the last available day of a shorter month.
+FORECAST_RENEWALS = """
+    WITH RECURSIVE days(due) AS (
+        SELECT :today UNION ALL SELECT date(due, '+1 day') FROM days WHERE due < :last_day
+    )
+    SELECT due, s.id, s.name, s.currency, s.amount_minor FROM days CROSS JOIN subscriptions s
+    WHERE s.active=1 AND s.billing_anchor <= due
+      AND substr(s.billing_anchor,9,2) BETWEEN substr(due,9,2) AND
+          CASE WHEN substr(date(due,'+1 day'),9,2)='01' THEN '31' ELSE substr(due,9,2) END
+      AND (s.cycle='month' OR substr(s.billing_anchor,6,2)=substr(due,6,2))
+"""
 NAME = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
 SHORT_TEXT = Annotated[str, StringConstraints(strip_whitespace=True, max_length=200)]
 NOTE = Annotated[str, StringConstraints(strip_whitespace=True, max_length=2000)]
@@ -210,6 +221,8 @@ class ExpenseStore:
                     due_date TEXT NOT NULL,
                     PRIMARY KEY(subscription_id, due_date)
                 );
+                CREATE INDEX IF NOT EXISTS forecast_billing_day ON subscriptions
+                    (substr(billing_anchor,9,2),billing_anchor) WHERE active=1;
             """)
 
     def local_date(self, now=None):
@@ -379,6 +392,93 @@ class ExpenseStore:
         upcoming = [item for item in self.subscriptions(today) if item["active"] and item["next_billing_date"]]
         return receipts, totals, upcoming, self.budget()
 
+    def forecast(self, today=None, *, after_date=None, after_id=0, limit=30):
+        today = today or self.local_date()
+        end = today + timedelta(days=30)
+        month_end = today.replace(day=monthrange(today.year, today.month)[1])
+        with self.connect() as db:
+            db.execute("BEGIN")
+            base = self._base_currency(db)
+            budget = self._budget(db, base)["amount"]
+            rates = self.rates.cache.copy()
+            checked = set()
+            snapshots = db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='rate_snapshots'").fetchone()
+            unit = Decimal(1).scaleb(-precision(base))
+
+            def estimate(minor, currency, *, rounded=True):
+                amount = amount_from_minor(minor, currency)
+                if currency == base:
+                    return amount, None
+                key = (base, currency)
+                if snapshots and key not in checked and not rates.get(key, {}).get("rate"):
+                    checked.add(key)
+                    row = db.execute("""SELECT rate,hour FROM rate_snapshots WHERE base=? AND target=?
+                        ORDER BY hour DESC LIMIT 1""", key).fetchone()
+                    if row:
+                        rates[key] = {"rate": row["rate"], "date": datetime.fromtimestamp(
+                            row["hour"], timezone.utc).date().isoformat()}
+                quote = rates.get(key, {})
+                if not quote.get("rate"):
+                    return None, None
+                value = amount / Decimal(str(quote["rate"]))
+                return value.quantize(unit, rounding=ROUND_HALF_UP) if rounded else value, quote.get("date")
+
+            # Sum individually rounded estimates exactly, with constant aggregate state.
+            class ForecastSum:
+                def __init__(self):
+                    self.total = Decimal(0)
+
+                def step(self, minor, currency):
+                    if self.total is not None:
+                        value, _ = estimate(minor, currency)
+                        self.total = self.total + value if value is not None else None
+
+                def finalize(self):
+                    return format(self.total, "f") if self.total is not None else None
+
+            db.create_aggregate("forecast_sum", 2, ForecastSum)
+            params = {"today": today.isoformat(), "end": end.isoformat(), "month_end": month_end.isoformat(),
+                      "has_budget": budget is not None, "after_date": after_date.isoformat() if after_date else "",
+                      "after_id": after_id, "page_size": limit + 1}
+            last_day = end - timedelta(days=1)
+            params["last_day"] = (max(last_day, month_end) if budget is not None else last_day).isoformat()
+            count, total, month_count, monthly = db.execute(f"""
+                SELECT count(*) FILTER (WHERE due < :end),
+                       forecast_sum(amount_minor,currency) FILTER (WHERE due < :end),
+                       count(*) FILTER (WHERE :has_budget AND due <= :month_end),
+                       forecast_sum(amount_minor,currency) FILTER (WHERE :has_budget AND due <= :month_end)
+                FROM ({FORECAST_RENEWALS})""", params).fetchone()
+            remaining = None
+            if budget is not None and (not month_count or monthly is not None):
+                remaining = Decimal(budget) - Decimal(monthly or 0)
+                start_month = datetime.combine(today.replace(day=1), time.min, self.zone)
+                next_month = datetime.combine(month_end + timedelta(days=1), time.min, self.zone)
+                spent = db.execute("""SELECT currency,SUM(amount_minor) FROM expenses
+                    WHERE occurred_at >= ? AND occurred_at < ? GROUP BY currency""", (stamp(start_month), stamp(next_month)))
+                recorded = Decimal(0)
+                for currency, minor in spent:
+                    value, _ = estimate(minor, currency, rounded=False)
+                    if value is None:
+                        remaining = None
+                        break
+                    recorded += value
+                else:
+                    remaining -= recorded.quantize(unit, rounding=ROUND_HALF_UP)
+
+            page = db.execute(f"""SELECT * FROM ({FORECAST_RENEWALS}) WHERE due < :end
+                AND (due,id) > (:after_date,:after_id) ORDER BY due,id LIMIT :page_size""", params).fetchall()
+            items = []
+            for bill in page[:limit]:
+                minor, currency = bill["amount_minor"], bill["currency"]
+                value, rate_date = estimate(minor, currency)
+                items.append({"id": bill["id"], "date": bill["due"], "name": bill["name"],
+                              "currency": currency, "amount": amount_text(minor, currency),
+                              "estimate": format(value, "f") if value is not None else None, "rate_date": rate_date})
+        cursor = {"after_date": items[-1]["date"], "after_id": items[-1]["id"]} if len(page) > limit else None
+        return {"base_currency": base, "items": items, "next_cursor": cursor,
+                "total": total if count else "0", "has_budget": budget is not None,
+                "month_end_remaining": format(remaining, "f") if remaining is not None else None}
+
     async def summary(self, client):
         today = self.local_date()
         receipts, totals, upcoming, settings = await run_in_threadpool(self.snapshot, today)
@@ -454,6 +554,12 @@ def expenses_router(store: ExpenseStore):
     def list_receipts(response: Response):
         response.headers["Cache-Control"] = "no-store"
         return store.list_receipts()
+
+    @router.get("/expenses/forecast")
+    def forecast(response: Response, after_date: date | None = None, after_id: Annotated[int, Query(ge=0)] = 0,
+                 limit: Annotated[int, Query(ge=1, le=100)] = 30):
+        response.headers["Cache-Control"] = "no-store"
+        return store.forecast(after_date=after_date, after_id=after_id, limit=limit)
 
     @router.get("/expenses/summary")
     async def summary(request: Request, response: Response):

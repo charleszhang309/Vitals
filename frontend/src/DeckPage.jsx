@@ -4,6 +4,7 @@ import {
   Grip, Layers, Maximize2, Minimize2, Pause, Pencil, Plug, X,
 } from 'lucide-react';
 import { AnimatePresence } from 'framer-motion';
+import { DeckPreview } from './DeckPreview.jsx';
 import { CUSTOM_ICON_RE } from './deckIcons.js';
 import { Button, IconButton, Modal } from './ui.jsx';
 import { httpUrl, request, sendJson } from './api.js';
@@ -121,6 +122,9 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, h
   const [folderTrail, setTrail] = useState([]);
   const [moveFrom, setMoveFrom] = useState(null);
   const [busy, setBusy] = useState(false);
+  const [preview, setPreview] = useState(null);
+  const hold = useRef(null);
+  const suppressTap = useRef(null);
   const [confirm, setConfirm] = useState(null);
   const [pluginsOpen, setPluginsOpen] = useState(false);
   const [managementKey, setManagementKey] = useState('');
@@ -186,8 +190,9 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, h
   const { data: ai } = useResource('/api/ai/usage', 60_000, Boolean(scene?.tiles.some((tile) => tile?.live === 'ai')));
   const system = targetState(target);
   const activeSceneId = scene?.id;
+  const previewTile = targetReady && deckActionTile(preview, audioTarget, Math.max(savedRevision ?? -1, announcedRevision), scene);
   const feedbackKey = scene?.tiles.flatMap((tile, index) => tile?.feedback ? [index] : []).join(',');
-  const ambient = useDeckAmbient(ambientMinutes, Boolean(scene) && !editing && !profilesOpen && !pluginsOpen && !confirm && !busy, region);
+  const ambient = useDeckAmbient(ambientMinutes, Boolean(scene) && !editing && !profilesOpen && !pluginsOpen && !preview && !confirm && !busy, region);
   const hubBatteries = localTarget && reports(target, 'peripherals');
   const pollsPeripherals = hubBatteries && scene?.tiles.some((tile) => tile?.live === 'peripherals');
   const { data: hubPeripherals } = useResource('/api/peripherals?target=hub', pollsPeripherals ? 60_000 : null,
@@ -195,7 +200,10 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, h
   const peripherals = localTarget ? sample?.peripherals ?? hubPeripherals?.devices : target.snapshot?.peripherals;
   const { data: ambientRules } = useResource('/api/alerts/settings', null, ambient);
   const hubAlerts = useAmbientAlerts(sample, history, ambientRules);
-  const confirmedTile = canRun && !editing && deckActionTile(confirm?.action, audioTarget, Math.max(savedRevision ?? -1, announcedRevision), scene);
+  const savedTile = (action) => deckActionTile(action, audioTarget, Math.max(savedRevision ?? -1, announcedRevision),
+    saved?.layout.scenes.find((s) => s.id === scene?.id));
+  const matchesSaved = (action) => Boolean(savedTile(action)) && JSON.stringify(savedTile(action).steps) === JSON.stringify(scene?.tiles[action.slot]?.steps);
+  const confirmedTile = canRun && (!editing || (confirm?.fromPreview && matchesSaved(confirm.action))) && deckActionTile(confirm?.action, audioTarget, Math.max(savedRevision ?? -1, announcedRevision), scene);
   const navigate = useCallback((id) => {
     setScene(id);
     setTrail([]);
@@ -206,6 +214,10 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, h
     setChip('');
     navigate(null);
   }
+
+  useEffect(() => {
+    if (preview && !previewTile) setPreview(null);
+  }, [preview, previewTile]);
 
   useEffect(() => {
     if (confirm && !confirmedTile) {
@@ -566,8 +578,44 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, h
     setEditor(structuredClone(saved.layout));
   }
 
-  function pressTile(index, tile) {
-    if (draft) {
+  function clearHold() {
+    clearTimeout(hold.current?.timer);
+    hold.current = null;
+  }
+  useEffect(() => clearHold, [audioTarget, scene?.id, savedRevision]);
+  function showPreview(index) {
+    clearHold();
+    setPreview({ target: audioTarget, revision: savedRevision, scene: scene.id, slot: index });
+  }
+  function previewGesture(index, tile) {
+    if (editing || !tile?.steps.length) return {};
+    function showTouchPreview(gesture) {
+      suppressTap.current = gesture;
+      swipe.current = null;
+      showPreview(index);
+    }
+    return {
+      onContextMenu(event) {
+        event.preventDefault();
+        if (hold.current?.button === event.currentTarget) showTouchPreview(hold.current);
+        else showPreview(index);
+      },
+      onPointerDown(event) {
+        clearHold();
+        if (event.pointerType !== 'touch' || !event.isPrimary) return;
+        const gesture = { button: event.currentTarget, id: event.pointerId, x: event.clientX, y: event.clientY };
+        gesture.timer = setTimeout(() => showTouchPreview(gesture), 450);
+        hold.current = gesture;
+      },
+      onPointerMove(event) {
+        if (hold.current && Math.hypot(event.clientX - hold.current.x, event.clientY - hold.current.y) > 8) clearHold();
+      },
+      onPointerLeave: clearHold, onPointerCancel: clearHold, onPointerUp: clearHold,
+    };
+  }
+
+  function pressTile(index, tile, fromPreview = false) {
+    if (draft && !fromPreview) {
       if (moveFrom !== null) {
         moveTile(moveFrom, index);
         setMoveFrom(null);
@@ -588,21 +636,21 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, h
     }
     const action = { target: audioTarget, revision: savedRevision, scene: scene.id, slot: index };
     if (tile.steps.some((step) => step.action.id === 'desktop' && step.action.params.action === 'lock')) {
-      setConfirm({ action, name: target.name });
+      setConfirm({ action, name: target.name, fromPreview });
       return;
     }
     if (tile.steps.some((step) => step.action.id === 'clipboard')) {
       // Read during the tap so iOS keeps the user-gesture permission.
       const pending = navigator.clipboard?.readText?.().catch(() => null) ?? Promise.resolve(null);
-      run({ ...action, clipboard: pending });
+      run({ ...action, clipboard: pending }, fromPreview);
       return;
     }
-    if (tile.steps.length) run(action);
+    if (tile.steps.length) run(action, fromPreview);
   }
 
-  async function run(action) {
+  async function run(action, fromPreview = false) {
     const tile = deckActionTile(action, currentTarget.current, Math.max(revision.current, announcedRevision), scene);
-    if (!tile || draftRef.current) {
+    if (!tile || (draftRef.current && !(fromPreview && matchesSaved(action)))) {
       setMessage({ text: t(canceledAction), error: true });
       return;
     }
@@ -778,7 +826,7 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, h
         <div className="deck-layout" data-editing={editing} data-has-editor={editing && entry !== null}>
           <div className="deck-stage">
             <div className="deck-board">
-              <div className="deck-grid" onPointerDown={startSwipe} onPointerUp={endSwipe}
+              <div className="deck-grid" onPointerDownCapture={() => { suppressTap.current = null; }} onPointerDown={startSwipe} onPointerUp={endSwipe}
                 onPointerCancel={() => { swipe.current = null; }} onClickCapture={(event) => {
                   if (event.detail && performance.now() < skipSwipeClick.current) {
                     event.preventDefault();
@@ -819,7 +867,13 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, h
                     {isButton ? <button type="button" className={classes} title={title}
                       data-deck-color={tile?.color || 'slate'} data-kind={tile?.kind} data-active={Boolean(state.active)} data-selected={editing && entry === index}
                       data-empty={!tile} data-has-cover={hasCover} data-rich={rich} data-warning={Boolean(warning) || undefined} disabled={!editing && (busy || !canRun)} aria-pressed={tile?.kind === 'toggle' ? Boolean(state.active) : undefined}
-                      onClick={() => pressTile(index, tile)}>{content}</button>
+                      {...previewGesture(index, tile)} onClick={(event) => {
+                        const held = suppressTap.current;
+                        suppressTap.current = null;
+                        if (event.detail && held?.button === event.currentTarget &&
+                            (event.nativeEvent.pointerId == null || held.id === event.nativeEvent.pointerId)) return;
+                        pressTile(index, tile);
+                      }}>{content}</button>
                       : <div className={classes} title={warning ? title : undefined} data-empty={!tile} data-has-cover={hasCover} data-rich={rich}
                         data-warning={Boolean(warning) || undefined} data-kind={tile?.kind} data-deck-color={tile?.color || 'slate'} data-active={Boolean(state.active)}>{content}</div>}
                     {editing && tile && <button className="deck-grip" type="button" aria-label={t('移动按键')} aria-pressed={moveFrom === index}
@@ -855,7 +909,7 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, h
             <TileEditor key={`${scene.id}:${entry}`} tile={scene.tiles[entry]} scene={scene} scenes={draft.scenes}
               set={(tile) => editTile(scene.id, entry, tile)} ensureFolder={addFolder} catalog={catalog} audio={audio}
               canExpand={entry % columns < columns - 1 && !scene.tiles[entry + 1]} platform={target.platform ?? target.os} target={target}
-              onClose={() => setEntry(null)} onRemove={() => { updateScene(changeTile(entry, null)); setEntry(null); }} />
+              onPreview={() => showPreview(entry)} onClose={() => setEntry(null)} onRemove={() => { updateScene(changeTile(entry, null)); setEntry(null); }} />
           </>}
         </div>
       </> : sceneFailed ? <div className="deck-loading">
@@ -875,6 +929,10 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, h
         <ScreenshotControl key={audioTarget} deviceId={localTarget ? null : audioTarget} deviceName={target.name} controlRef={screenshot} disabled={!canRun} />
       </div>
       <AnimatePresence>
+        {previewTile && <DeckPreview
+          selection={preview} draftTile={matchesSaved(preview) ? null : previewTile}
+          canRun={canRun && !busy} onClose={() => setPreview(null)}
+          onRun={() => { setPreview(null); pressTile(preview.slot, savedTile(preview), true); }} />}
         {profilesOpen && <DeckProfiles key="profiles" close={() => setProfilesOpen(false)} device={target}
           ambientMinutes={ambientMinutes} onAmbientMinutes={onAmbientMinutes}
           autoSwitch={layout?.auto_switch !== false} onAutoSwitch={(auto_switch) => {
@@ -890,7 +948,7 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, h
           <p>{t('要锁定 {p1} 吗？', { p1: confirm.name })}</p>
           <div className="deck-editor-actions">
             <Button onClick={() => setConfirm(null)}>{t('取消')}</Button>
-            <Button onClick={() => { setConfirm(null); run(confirm.action); }}>{t('确认锁屏')}</Button>
+            <Button onClick={() => { setConfirm(null); run(confirm.action, confirm.fromPreview); }}>{t('确认锁屏')}</Button>
           </div>
         </Modal>}
       </AnimatePresence>

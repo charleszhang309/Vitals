@@ -1,7 +1,7 @@
 import { t } from './i18n/messages.js';
 import { memo, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
-import { Archive, ClipboardPaste, Copy, Download, Eye, File, FileText, Image, Paperclip, Pin, RotateCw, Sparkles, Trash2 } from 'lucide-react';
+import { Archive, ClipboardPaste, Copy, Download, Eye, File, FileText, Image, Paperclip, Pin, RotateCw, Send, Sparkles, Trash2 } from 'lucide-react';
 import { httpUrl, postJson, request, sendJson } from './api.js';
 import { bytes, time } from './format.js';
 import { useI18n } from './i18n/index.jsx';
@@ -63,13 +63,14 @@ function mergeItems(previous, incoming) {
     return old && old.updated_at === item.updated_at && old.pinned === item.pinned &&
       old.created_at === item.created_at && old.kind === item.kind && old.text === item.text &&
       old.filename === item.filename && old.size_bytes === item.size_bytes && old.mime_type === item.mime_type &&
-      old.image_type === item.image_type
+      old.image_type === item.image_type && JSON.stringify(old.incoming) === JSON.stringify(item.incoming) &&
+      JSON.stringify(old.sent) === JSON.stringify(item.sent)
       ? old : item;
   });
   return previous.length === merged.length && merged.every((item, i) => item === previous[i]) ? previous : merged;
 }
 
-function TextCard({ text, tools }) {
+function TextCard({ text, tools, onOpen, incoming }) {
   const [expanded, setExpanded] = useState(false);
   const [selecting, setSelecting] = useState(false);
   const [copyStatus, setCopyStatus] = useState('');
@@ -92,6 +93,7 @@ function TextCard({ text, tools }) {
   }, [expanded, selecting]);
 
   async function copy() {
+    onOpen();
     if (navigator.clipboard?.writeText) {
       try {
         await navigator.clipboard.writeText(text);
@@ -111,7 +113,7 @@ function TextCard({ text, tools }) {
       <div className="scratch-card-content">
         {expanded ? <textarea className="text-expand" rows={rows} readOnly ref={field}
           aria-label={t('中转站文本内容')} value={text} /> : <p className="text-excerpt">{preview}</p>}
-        {truncated && <Button className="quiet-button" onClick={() => setExpanded(!expanded)} aria-expanded={expanded}>{expanded ? t('收起') : t('展开')}</Button>}
+        {(expanded || truncated || incoming) && <Button className="quiet-button" onClick={() => { if (!expanded) onOpen(); setExpanded(!expanded); }} aria-expanded={expanded}>{expanded ? t('收起') : t('展开')}</Button>}
         {copyStatus && <p className="feedback" role="status">{copyStatus}</p>}
       </div>
       <div className="card-tools">
@@ -122,7 +124,7 @@ function TextCard({ text, tools }) {
   );
 }
 
-const ItemCard = memo(function ItemCard({ item, title, openImage, openDocument, remove, pin, busy, aiEnabled, clipboard, clipboardBusy, ref }) {
+const ItemCard = memo(function ItemCard({ item, title, openImage, openDocument, remove, pin, busy, aiEnabled, clipboard, clipboardBusy, delivery, ref }) {
   const { t } = useI18n();
   const text = item.kind === 'text';
   const document = !text && Boolean(documentType(item.filename));
@@ -150,7 +152,10 @@ const ItemCard = memo(function ItemCard({ item, title, openImage, openDocument, 
     }
   }
 
+  const incoming = delivery.self ? item.incoming ?? [] : [];
+  const opened = () => { if (incoming.length) delivery.open(item.id, incoming); };
   const tools = <>
+    <IconButton label={t('发送到设备…')} onClick={() => delivery.choose(item)}><Send size={17} /></IconButton>
     {text && aiEnabled && <Button className="quiet-button ai-button" title={t('将此卡片文本发送给已配置的 AI')}
       disabled={aiBusy} onClick={analyze} aria-expanded={aiOpen}><Sparkles size={15} />{aiBusy ? t('正在整理…') : t('AI 整理')}</Button>}
     {clipboard && (text || isHeifItem(item) || canCopyImage(item)) && <IconButton label={t('复制到电脑')}
@@ -158,13 +163,13 @@ const ItemCard = memo(function ItemCard({ item, title, openImage, openDocument, 
     <IconButton label={item.pinned ? t('取消固定') : t('固定卡片')} aria-pressed={item.pinned} className={item.pinned ? 'pinned-button' : ''}
       disabled={busy} onClick={() => pin(item)}><Pin size={18} /></IconButton>
     {document && item.size_bytes <= PREVIEW_LIMIT && <IconButton label={t('预览 {p1}', { p1: item.filename })} aria-haspopup="dialog"
-      onClick={() => openDocument(item)}><Eye size={18} /></IconButton>}
-    {!text && <IconButton label={t('下载 {p1}', { p1: item.filename })} href={fileUrl(item.id, true)} download><Download size={18} /></IconButton>}
+      onClick={() => { opened(); openDocument(item); }}><Eye size={18} /></IconButton>}
+    {!text && <IconButton label={t('下载 {p1}', { p1: item.filename })} onClick={opened} href={fileUrl(item.id, true)} download><Download size={18} /></IconButton>}
     <IconButton label={text ? t('删除文本') : t('删除 {p1}', { p1: item.filename })} className="delete-button" disabled={busy} onClick={() => remove(item.id)}><Trash2 size={18} /></IconButton>
   </>;
 
   return (
-    <motion.li ref={ref} className="surface scratch-card"
+    <motion.li ref={ref} className="surface scratch-card" data-incoming={Boolean(incoming.length) || undefined}
       initial={{ opacity: 0, scale: 0.92 }}
       animate={{ opacity: 1, scale: 1 }}
       exit={{ opacity: 0, scale: 0.88, transition: { duration: 0.16, ease: [0.32, 0, 0.67, 0] } }}
@@ -174,10 +179,15 @@ const ItemCard = memo(function ItemCard({ item, title, openImage, openDocument, 
         <div className="scratch-card-title"><h2 title={title}>{title}</h2><time dateTime={item.created_at} className="muted numeric">{time(item.created_at, true)}</time></div>
         {item.pinned && <span className="pin-mark"><Pin size={14} aria-hidden="true" />{t('已固定')}</span>}
       </div>
-      {text ? <TextCard text={item.text ?? ''} tools={tools} /> : <>
+      {incoming.map((row) => <strong className="scratch-origin" key={row.id}>{t('来自 {device}', { device: delivery.name(row.sender) })}</strong>)}
+      {delivery.self && item.sent?.map((row) => <div className="settings-row" key={row.id}><span>{delivery.name(row.target)} · {
+        row.expired ? t('已过期') : row.opened_at ? t('已打开 {time}', { time: time(row.opened_at, true) }) :
+          row.delivered_at ? t('已送达') : t('已发送')}</span>
+        {!row.expired && !row.opened_at && <Button onClick={() => delivery.cancel(row.id)}>{t('取消投递')}</Button>}</div>)}
+      {text ? <TextCard text={item.text ?? ''} tools={tools} incoming={incoming.length > 0} onOpen={opened} /> : <>
         <div className="scratch-card-content">{picture ? (
           <>
-            <motion.button type="button" className="thumbnail" aria-label={t('预览 {p1}', { p1: item.filename })} onClick={() => openImage(item)} whileTap={{ scale: 0.97 }}>
+            <motion.button type="button" className="thumbnail" aria-label={t('预览 {p1}', { p1: item.filename })} onClick={() => { opened(); openImage(item); }} whileTap={{ scale: 0.97 }}>
               <img src={fileUrl(item.id)} alt={item.filename} loading="lazy" />
             </motion.button>
             <p className="file-meta muted">{bytes(item.size_bytes)} · {item.mime_type}</p>
@@ -198,7 +208,7 @@ const ItemCard = memo(function ItemCard({ item, title, openImage, openDocument, 
   );
 });
 
-export default memo(function ScratchpadPage({ aiEnabled = false, hub, devices = noDevices, refreshClipboardDevices, onClipboardPendingChange }) {
+export default memo(function ScratchpadPage({ aiEnabled = false, directHost = false, hub, devices = noDevices, refreshClipboardDevices, onClipboardPendingChange }) {
   const { t } = useI18n();
   const [items, setItems] = useState(null);
   const [query, setQuery] = useState('');
@@ -227,6 +237,76 @@ export default memo(function ScratchpadPage({ aiEnabled = false, hub, devices = 
   const [busy, setBusy] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [reload, setReload] = useState(0);
+  const [nativeId, setNativeId] = useState(null);
+  const [identifiedId, setIdentifiedId] = useState(null);
+  const [sendItem, setSendItem] = useState(null);
+  const [recipient, setRecipient] = useState(null);
+  const [deliveryBusy, setDeliveryBusy] = useState(false);
+  const [deliveryError, setDeliveryError] = useState('');
+  const openedReceipts = useRef(new Set());
+  useEffect(() => {
+    const invoke = window.__TAURI__?.core?.invoke;
+    if (!invoke) return;
+    let active = true;
+    invoke('get_desktop_mode').then((mode) => {
+      if (active && mode?.mode === 'remote') setNativeId(mode.device_id);
+    }).catch(() => {});
+    return () => { active = false; };
+  }, []);
+  // directHost already includes the hub's direct-loopback check from /api/system/info.
+  const claimed = nativeId ?? (directHost ? 'hub' : null);
+  const self = claimed === 'hub' && directHost ? 'hub' : identifiedId === claimed ? identifiedId : null;
+  const deliveryHeaders = useMemo(() => claimed ? { 'X-Vitals-Device-Id': claimed } : undefined, [claimed]);
+  const rejectSession = useCallback(() => {
+    if (!nativeId) return;
+    setIdentifiedId(null);
+    window.dispatchEvent(new Event('vitals-receipt-rejected'));
+  }, [nativeId]);
+  const targets = useMemo(() => [hub, ...devices].filter(Boolean), [hub, devices]);
+  // Telemetry snapshots change much more often than device names.
+  const labels = JSON.stringify(targets.map(({ device_id, name }) => [device_id, name]));
+  const names = useMemo(() => new Map(JSON.parse(labels)), [labels]);
+  const deliveryName = useCallback((id) => id ? names.get(id) ?? id : t('网页客户端'), [names, t]);
+  const delivery = useMemo(() => ({
+    self, name: deliveryName,
+    choose(item) { setSendItem(item); setRecipient(null); setDeliveryError(''); },
+    async open(itemId, rows) {
+      const ids = rows.map((r) => r.id).filter((id) => !openedReceipts.current.has(id));
+      if (!ids.length) return;
+      ids.forEach((id) => openedReceipts.current.add(id));
+      try {
+        await request(`${SCRATCHPAD}/${itemId}/deliveries/open`, { method: 'POST', headers: { ...deliveryHeaders, 'Content-Type': 'application/json' }, body: JSON.stringify({ ids }) });
+        setReload((n) => n + 1);
+      } catch (error) {
+        ids.forEach((id) => openedReceipts.current.delete(id));
+        if (error.status === 403 && nativeId) rejectSession();
+        else setNotice({ error: true, text: error.message });
+      }
+    },
+    async cancel(id) {
+      try {
+        await request(`${SCRATCHPAD}/deliveries/${id}`, { method: 'DELETE', headers: deliveryHeaders });
+        setReload((n) => n + 1);
+      } catch (error) {
+        if (error.status === 403 && nativeId) rejectSession();
+        else setNotice({ error: true, text: error.message });
+      }
+    },
+  }), [self, deliveryName, deliveryHeaders, nativeId, rejectSession]);
+  async function deliver() {
+    if (!recipient || deliveryBusy) return;
+    setDeliveryBusy(true);
+    try {
+      await request(`${SCRATCHPAD}/${sendItem.id}/deliveries`, { method: 'POST',
+        headers: { ...(self && deliveryHeaders), 'Content-Type': 'application/json' }, body: JSON.stringify({ target: recipient }) });
+      setReload((n) => n + 1);
+      setSendItem(null);
+    } catch (error) {
+      if (error.status === 403 && nativeId) rejectSession();
+      setDeliveryError(error.message);
+    }
+    finally { setDeliveryBusy(false); }
+  }
   const [commands, setCommands] = useState([]);
   const confirmations = useAiConfirmations();
   const input = useRef(null);
@@ -305,7 +385,14 @@ export default memo(function ScratchpadPage({ aiEnabled = false, hub, devices = 
       if (changing.current || (document.hidden && !initial)) return;
       const sequence = ++revision.current;
       try {
-        const all = await request(SCRATCHPAD, { signal: controller.signal });
+        const all = await request(SCRATCHPAD, { signal: controller.signal, headers: deliveryHeaders }, (response) => {
+          const id = response.headers.get('X-Vitals-Device-Id');
+          if (!controller.signal.aborted && sequence === revision.current) {
+            if (nativeId && id !== nativeId) rejectSession();
+            else setIdentifiedId(id);
+          }
+          return response.json();
+        });
         if (!controller.signal.aborted && sequence === revision.current) setItems((previous) => mergeItems(previous, all));
       } catch (error) {
         if (reportError && !controller.signal.aborted && sequence === revision.current) setNotice({ error: true, text: error.message });
@@ -314,15 +401,17 @@ export default memo(function ScratchpadPage({ aiEnabled = false, hub, devices = 
     refresh(true, true);
     const refreshOnFocus = () => { refresh(); };
     const timer = window.setInterval(refreshOnFocus, 10_000);
+    window.addEventListener('vitals-scratchpad-change', refreshOnFocus);
     window.addEventListener('focus', refreshOnFocus);
     document.addEventListener('visibilitychange', refreshOnFocus);
     return () => {
       controller.abort();
       window.clearInterval(timer);
+      window.removeEventListener('vitals-scratchpad-change', refreshOnFocus);
       window.removeEventListener('focus', refreshOnFocus);
       document.removeEventListener('visibilitychange', refreshOnFocus);
     };
-  }, [reload]);
+  }, [reload, deliveryHeaders, nativeId, rejectSession]);
 
   useEffect(() => {
     if (!notice?.transient) return undefined;
@@ -501,7 +590,7 @@ export default memo(function ScratchpadPage({ aiEnabled = false, hub, devices = 
           {visibleItems.length === 0 && <div className="surface empty-scratch" role="status"><Archive size={28} aria-hidden="true" />
             <p>{items.length || query.trim() ? t('没有匹配的中转记录') : t('中转站暂无内容')}</p></div>}
           <ul className="scratch-grid" aria-label={t('中转记录')}><AnimatePresence initial={false} mode="popLayout">
-            {visibleItems.map((item) => <ItemCard key={item.id} item={item} title={scratchpadTitle(item, textTitle)}
+            {visibleItems.map((item) => <ItemCard key={item.id} item={item} delivery={delivery} title={scratchpadTitle(item, textTitle)}
               clipboard={hubCanCopy || pairedMacs.length || (windowsHub && isHeifItem(item)) ? openClipboardPicker : null}
               clipboardBusy={clipboardBusy}
               openImage={setActiveImage} openDocument={setActiveDocument} remove={remove} pin={pin} busy={busy} aiEnabled={aiEnabled} />)}
@@ -511,6 +600,16 @@ export default memo(function ScratchpadPage({ aiEnabled = false, hub, devices = 
       {clipboardToast && <div className={`surface feedback scratch-clipboard-toast${clipboardToast.error ? ' error' : ''}`}
         role={clipboardToast.error ? 'alert' : 'status'}>{clipboardToast.text}</div>}
       <AnimatePresence>
+        {sendItem && <Modal id="scratch-deliver" title={t('发送到设备…')} onClose={() => !deliveryBusy && setSendItem(null)}>
+          <p>{scratchpadTitle(sendItem, textTitle)}</p>
+          {recipient ? <p>{t('确认发送到 {device}？', { device: deliveryName(recipient) })}</p>
+            : <div className="widget-detail-stack">{targets.filter((d) => d.device_id !== self).map((d) =>
+              <Button key={d.device_id} onClick={() => setRecipient(d.device_id)}>{d.name}</Button>)}
+              {!targets.some((d) => d.device_id !== self) && <p className="section-empty">{t('没有其他已知设备')}</p>}</div>}
+          {deliveryError && <p className="feedback error" role="alert">{deliveryError}</p>}
+          <div className="quick-confirm-actions"><Button disabled={deliveryBusy} onClick={() => setSendItem(null)}>{t('取消')}</Button>
+            {recipient && <Button disabled={deliveryBusy} onClick={deliver}>{t('发送')}</Button>}</div>
+        </Modal>}
         {clipboardItem && <Modal key="clipboard" id="scratch-clipboard" title={t('复制到电脑')} onClose={() => setClipboardItem(null)}>
           {clipboardTargets.length ? <ul className="scratch-clipboard-targets">
             {clipboardTargets.map((device) => {

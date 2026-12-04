@@ -25,6 +25,7 @@ from starlette.requests import ClientDisconnect
 from starlette.responses import StreamingResponse
 
 from mac_agent.clipboard_transfer import sniff_image_type
+from . import scratchpad_receipts
 from .monitor import AlertEvent, utc_now
 
 
@@ -131,7 +132,14 @@ class Scratchpad:
                     created_at TEXT NOT NULL
                 )
             """)
+            scratchpad_receipts.initialize(db)
+            alert_columns = {row[1] for row in db.execute("PRAGMA table_info(alert_history)")}
+            for column in ("threshold", "sample_interval"):
+                if column not in alert_columns:
+                    db.execute(f"ALTER TABLE alert_history ADD COLUMN {column} REAL")
             db.execute("CREATE INDEX IF NOT EXISTS alert_history_created_at ON alert_history(created_at)")
+            db.execute("""CREATE INDEX IF NOT EXISTS alert_context_series ON alert_history
+                          (device_id,kind,target,created_at,id,sample_interval)""")
             db.execute("""
                 CREATE TABLE IF NOT EXISTS scratchpad (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -183,8 +191,10 @@ class Scratchpad:
             """)
             db.execute("INSERT OR IGNORE INTO scratchpad_settings(id) VALUES (1)")
             db.execute("""CREATE TABLE IF NOT EXISTS agent_profiles (
-                device_id TEXT PRIMARY KEY, alias TEXT, snapshot TEXT, last_seen TEXT
+                device_id TEXT PRIMARY KEY, alias TEXT, snapshot TEXT, last_seen TEXT, receipt_session_hash TEXT
             )""")
+            if "receipt_session_hash" not in {row["name"] for row in db.execute("PRAGMA table_info(agent_profiles)")}:
+                db.execute("ALTER TABLE agent_profiles ADD COLUMN receipt_session_hash TEXT")
             keys = {row[0] for row in db.execute("SELECT storage_key FROM scratchpad WHERE kind = 'file'")}
         # 恢复上次中断的删除，清理操作中断留下的临时文件。
         for path in self.uploads.iterdir():
@@ -331,10 +341,10 @@ class Scratchpad:
 
     def record_alerts(self, alerts: list[AlertEvent], device_id: str):
         with self.connect() as db:
-            db.executemany("""INSERT INTO alert_history (kind, title, message, target, device_id, created_at)
-                VALUES (?, ?, ?, ?, ?, ?)""",
+            db.executemany("""INSERT INTO alert_history (kind, title, message, target, device_id, created_at, threshold, sample_interval)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
                            [(event["type"], event["title"], event["message"], event.target,
-                             device_id, event["timestamp"]) for event in alerts])
+                             device_id, event["timestamp"], event.threshold, event.interval) for event in alerts])
 
     def alert_history(self, days: int, limit: int):
         cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="milliseconds")
@@ -423,6 +433,7 @@ class Scratchpad:
                 raise HTTPException(409, "文件正在使用或无法移动，请稍后重试") from error
         elif row["kind"] != "text" or row["storage_key"] is not None:
             raise HTTPException(409, "中转站记录无效")
+        db.execute("DELETE FROM scratchpad_deliveries WHERE item_id=?", (row["id"],))
         db.execute("DELETE FROM scratchpad WHERE id = ?", (row["id"],))
 
 
@@ -503,12 +514,75 @@ class FileStream(StreamingResponse):
                 await self._close_stream()
 
 
-def scratchpad_router(store: Scratchpad, limit: int) -> APIRouter:
+class OpenReceipts(BaseModel):
+    ids: list[Annotated[int, Field(gt=0, le=2**63 - 1)]] = Field(min_length=1, max_length=256)
+
+
+class DeliveryTarget(BaseModel):
+    target: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+class ReceiptLogin(DeliveryTarget):
+    code: str = Field(pattern=r"^[0-9a-f]{16}$")
+
+
+RECEIPT_COOKIE = "vitals_scratchpad_session"
+
+
+def scratchpad_router(store: Scratchpad, limit: int, *, agents=None, identify=lambda request: None,
+                      on_change=lambda: None) -> APIRouter:
     router = APIRouter(prefix="/api/scratchpad", tags=["scratchpad"])
 
     @router.get("")
-    def list_items():
-        return store.list_items()
+    async def list_items(request: Request, response: Response):
+        response.headers["Cache-Control"] = "no-store"
+        device = identify(request)
+        items = await run_in_threadpool(store.list_items)
+        if device:
+            response.headers["X-Vitals-Device-Id"] = device
+            if await run_in_threadpool(scratchpad_receipts.attach, store, items, device):
+                on_change()
+        return items
+
+    def actor(request):
+        device = identify(request)
+        if not device:
+            raise HTTPException(403, "无法确认本机设备身份")
+        return device
+
+    @router.post("/device-session", status_code=204)
+    def device_session(payload: ReceiptLogin, request: Request):
+        if agents is None:
+            raise HTTPException(403, "无法确认本机设备身份")
+        session = agents.redeem_receipt_code(payload.target, payload.code)
+        response = Response(status_code=204, headers={"Cache-Control": "no-store"})
+        response.set_cookie(RECEIPT_COOKIE, session, path="/api/scratchpad", httponly=True, samesite="strict",
+                            secure=request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https",
+                            max_age=365 * 86400)
+        return response
+
+    @router.post("/{id}/deliveries", status_code=201)
+    async def send_delivery(id: ItemID, payload: DeliveryTarget, request: Request):
+        # An empty sender is outside the device ID alphabet and has no outbox.
+        sender = actor(request) if request.headers.get("X-Vitals-Device-Id") else ""
+        if payload.target != "hub" and (agents is None or not any(
+                row["device_id"] == payload.target for row in agents.list())):
+            raise HTTPException(404, "找不到该设备")
+        result = await run_in_threadpool(scratchpad_receipts.send, store, id, sender, payload.target)
+        on_change()
+        return result if sender else {}
+
+    @router.post("/{id}/deliveries/open", status_code=204)
+    async def open_delivery(id: ItemID, payload: OpenReceipts, request: Request):
+        if await run_in_threadpool(scratchpad_receipts.open_item, store, id, actor(request), payload.ids):
+            on_change()
+        return Response(status_code=204)
+
+    @router.delete("/deliveries/{id}", status_code=204)
+    async def cancel_delivery(id: ItemID, request: Request):
+        await run_in_threadpool(scratchpad_receipts.cancel, store, id, actor(request))
+        on_change()
+        return Response(status_code=204)
 
     router.add_api_route("/clear/preview", store.clear_preview, methods=["GET"])
     router.add_api_route("/clear", store.clear, methods=["POST"])
@@ -575,8 +649,9 @@ def scratchpad_router(store: Scratchpad, limit: int) -> APIRouter:
         return FileStream(store, id, download, preview)
 
     @router.delete("/{id}", status_code=204)
-    def delete_item(id: ItemID):
-        store.delete(id)
+    async def delete_item(id: ItemID):
+        await run_in_threadpool(store.delete, id)
+        on_change()
         return Response(status_code=204)
 
     return router

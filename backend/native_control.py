@@ -105,9 +105,19 @@ async def execute(engine, action, args, target, *, scene=None):
     folders = None
     if action == "open_folder" and args.folder.startswith("custom:"):
         settings = await asyncio.to_thread(engine.settings_now)
-        folders = {entry.id: str(entry.path) for entry in settings.deck.folders}
-        if args.folder.removeprefix("custom:") not in folders:
+        entry = engine.configured_entry(action, args, settings)
+        if entry is None:
             raise HTTPException(409, "找不到该文件夹")
+        folders = {entry.id: str(entry.path)}
+    if remote is None and action == "open_folder":
+        key = (args.folder, entry.path if folders else None)
+        try:
+            result = await _native_call(_local, platform, action, args, folders, capability=cap)
+        except HTTPException:
+            engine.folder_results.appendleft((key, "unavailable"))
+            raise
+        engine.folder_results.appendleft((key, "available"))
+        return result
     if remote is None:
         result = await _native_call(_local, platform, action, args, folders, capability=cap)
     else:

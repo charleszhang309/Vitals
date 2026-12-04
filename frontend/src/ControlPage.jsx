@@ -1,5 +1,5 @@
 import { t } from './i18n/messages.js';
-import { memo, Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { AnimatePresence, motion, useIsPresent, useReducedMotion } from 'framer-motion';
 import { Maximize2, MessageSquareQuote, Mic, MicOff, Music2, Volume2, VolumeX } from 'lucide-react';
 import { postJson, request } from './api.js';
@@ -15,6 +15,8 @@ import { SectionBoundary } from './ErrorBoundary.jsx';
 import { lazyWithRetry } from './lazyWithRetry.js';
 import { useI18n } from './i18n/index.jsx';
 import { useRefractiveGlass } from './glassEffect.jsx';
+import { usePlayerMotion } from './playerMotion.js';
+import { useDeckFaders } from './DeckTouchStrip.jsx';
 
 export const playbackLabels = { get playing() { return t('播放中'); }, get paused() { return t('已暂停'); }, get stopped() { return t('已停止'); }, get offline() { return t('设备离线'); }, get unavailable() { return t('设备状态暂不可用'); } };
 const volumePath = '/api/media/volume';
@@ -106,7 +108,7 @@ function PlayerCard({ media, onOpen, onAction }) {
     }
   }
 
-  return <section className="surface panel detail-tile player-card" aria-labelledby="player-heading">
+  return <section className="surface panel detail-tile player-card" data-player-card="control" aria-labelledby="player-heading">
     <div className="panel-header"><h2 id="player-heading">{t('正在播放')}</h2></div>
     <div className="player-track"><MediaCover track={track} />
       <div className="player-details">
@@ -351,29 +353,6 @@ function usePhoneLandscape() {
   return matches;
 }
 
-function NowPlayingGrabBar({ onClose }) {
-  const touch = useRef(null);
-  return <button type="button" className="button icon-button modal-close now-grab" aria-label={t('关闭播放器')}
-    onPointerDown={(event) => {
-      touch.current = null;
-      if (event.pointerType !== 'touch' || !event.isPrimary) return;
-      touch.current = { id: event.pointerId, x: event.clientX, y: event.clientY };
-      event.currentTarget.setPointerCapture?.(event.pointerId);
-    }}
-    onPointerCancel={() => { touch.current = null; }}
-    onPointerUp={(event) => {
-      const start = touch.current;
-      if (!start || event.pointerId !== start.id) return;
-      const distance = event.clientY - start.y;
-      if (distance < 44 || distance <= Math.abs(event.clientX - start.x)) return;
-      start.dismissed = true;
-      onClose();
-    }}
-    onClick={(event) => {
-      if (!event.detail || !touch.current?.dismissed) onClose();
-    }} />;
-}
-
 function PhonePlayerLayer({ className, children }) {
   const present = useIsPresent();
   const reduced = useReducedMotion();
@@ -384,15 +363,19 @@ function PhonePlayerLayer({ className, children }) {
   </motion.div>;
 }
 
-export function NowPlaying({ media, sound, lyricsPreferred, onLyrics, onClose, onAction, commandStatus, commandError }) {
+export function NowPlaying({ media, sound, lyricsPreferred, onLyrics, onClose, onAction, commandStatus, commandError,
+  origin, opener, open = true, onExited }) {
   const { track, sessions } = media;
   const phoneLandscape = usePhoneLandscape();
-  const foundLyrics = useTrackLyrics(track);
+  const { grab, moving, entered } = usePlayerMotion({ origin, opener, open, onClose, onExited });
+  // Lyrics can switch a phone cover from full width to 48px. Let the artwork
+  // hand off at its measured destination before loading a different layout.
+  const foundLyrics = useTrackLyrics(origin === 'control' && !entered ? null : track);
   const lyrics = Number.isFinite(track?.position_seconds) ? foundLyrics : { plain: foundLyrics?.plain };
   const hasLyrics = Boolean(lyrics?.amll_lines?.length || lyrics?.lines?.some((line) => line.text) || lyrics?.plain?.trim());
   const showLyrics = lyricsPreferred && hasLyrics;
   const present = useIsPresent();
-  const Glass = useRefractiveGlass(present && !(phoneLandscape && showLyrics));
+  const Glass = useRefractiveGlass(present && !moving && open && !(phoneLandscape && showLyrics));
   const [interacting, setInteracting] = useState(false);
   const glassIdleTimer = useRef(null);
   const glisseBackdrop = Glass ? '' : undefined;
@@ -478,9 +461,15 @@ export function NowPlaying({ media, sound, lyricsPreferred, onLyrics, onClose, o
   const playbackError = feedback || sound.feedback || commandError;
   return <Modal id="now-playing" title={t('正在播放')} onClose={onClose}
     className={`now-playing-dialog${phoneLandscape ? ' now-phone-landscape' : ''}`}
-    headerActions={phoneLandscape ? <NowPlayingGrabBar onClose={onClose} /> : sessionSelector}>
-    {track?.artwork_version && <div className="now-ambient" aria-hidden="true" data-glisse-backdrop={glisseBackdrop}
-      style={{ backgroundImage: `url("${artworkUrl(track)}")` }} />}
+    headerActions={<>{!phoneLandscape && sessionSelector}<button ref={grab} type="button"
+      className="button icon-button modal-close now-grab" aria-label={t('关闭播放器')} onClick={onClose} /></>}>
+    <div className="now-backdrop-home" aria-hidden="true" />
+    <div className="now-backdrop" aria-hidden="true">
+      {track?.artwork_version && <div className="now-ambient-art" style={{ backgroundImage: `url("${artworkUrl(track)}")` }}>
+        <div className="now-sharp-art" />
+        <div className="now-ambient" data-glisse-backdrop={glisseBackdrop} style={{ backgroundImage: 'inherit' }} />
+      </div>}
+    </div>
     {phoneLandscape ? <div className="now-stage now-phone-stage">
       <button type="button" className="now-phone-cover" aria-label={lyricsLabel} title={lyricsHint || lyricsLabel} {...phoneLyricsControl}>
         <MediaCover track={track} glisseBackdrop={glisseBackdrop} />
@@ -526,23 +515,120 @@ export function NowPlaying({ media, sound, lyricsPreferred, onLyrics, onClose, o
   </Modal>;
 }
 
-function PlaybackControls({ media, sound, open, onOpenChange, onAction, commandStatus, commandError }) {
-  const [lyricsPreferred, setLyricsPreferred] = useState(true);
-  const closePlayer = () => onOpenChange(false);
+// The card owns the live command/volume controller. The App-level dialog subscribes
+// independently so it can finish closing even if navigation removes the card.
+function playbackSource() {
+  let playback;
+  const listeners = new Set();
+  return {
+    read: () => playback,
+    subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
+    publish(next) { playback = next; listeners.forEach(listener => listener()); },
+  };
+}
+
+function PlaybackControls({ open, onOpenPlayer, ...playback }) {
+  const { media, sound, onAction, commandError, commandStatus } = playback;
+  const [source] = useState(playbackSource);
+  useLayoutEffect(() => { source.publish(playback); });
   return <>
     <div className="media-control-grid">
-      <PlayerCard media={media} onOpen={() => onOpenChange(true)} onAction={onAction} />
+      <PlayerCard media={media} onOpen={event => onOpenPlayer(event.currentTarget, source)} onAction={onAction} />
       <VolumeCard sound={sound} />
     </div>
-    <AnimatePresence>
-      {open && <SectionBoundary key="now-playing" overlay onBack={closePlayer}>
-        <NowPlaying media={media} sound={sound} lyricsPreferred={lyricsPreferred} onLyrics={setLyricsPreferred}
-          onClose={closePlayer} onAction={onAction} commandStatus={commandStatus} commandError={commandError} />
-      </SectionBoundary>}
-    </AnimatePresence>
     {!open && (commandError ? <p className="feedback error" role="alert">{commandError}</p>
       : commandStatus && <p className="feedback muted" role="status">{commandStatus}</p>)}
   </>;
+}
+
+function ControlPlayer({ source, ...props }) {
+  const playback = useSyncExternalStore(source.subscribe, source.read);
+  return <NowPlaying {...playback} {...props} />;
+}
+
+function TodayHostPlayer({ platform, ...props }) {
+  const sound = useSystemVolume(platform);
+  return <NowPlaying {...props} sound={sound} />;
+}
+
+function TodayAgentPlayer({ device, deviceId, reload, ...props }) {
+  const [feedback, setFeedback] = useState('');
+  const [lastCommand, setLastCommand] = useState(null);
+  const [toggle, setToggle] = useState(null);
+  const [lastToggleId, setLastToggleId] = useState(null);
+  const snapshot = device?.snapshot;
+  const available = Boolean(device?.online && !device.statusUnknown);
+  const faders = useDeckFaders(available ? deviceId : null, snapshot?.volume, undefined, reload, setFeedback);
+  const sound = { ...faders.values, available: available && Boolean(faders.values), feedback,
+    canAdjust: Number.isFinite(faders.values?.percent), canMute: typeof faders.values?.muted === 'boolean',
+    queue: (change, immediate) => Object.entries(change).forEach(([key, value]) => faders.change(key, value, immediate)),
+    flush: faders.flush };
+  const received = useMemo(() => {
+    const age = Math.max(0, Date.now() - Date.parse(device?.last_seen)) || 0;
+    const mediaDelay = Math.max(0, Date.parse(snapshot?.timestamp) - Date.parse(snapshot?.media?.updated_at)) || 0;
+    return performance.now() - Math.min(15000, age + mediaDelay);
+  }, [device?.last_seen, snapshot?.timestamp, snapshot?.media?.updated_at]);
+  const commands = device?.commands;
+  const receiptFor = id => commands?.find(command => command.id === id);
+  const receipt = receiptFor(lastCommand?.id) ?? lastCommand;
+  const toggleReceipt = receiptFor(lastToggleId);
+  const failed = command => command?.status === 'failed' || command?.status === 'expired';
+  const pending = command => command?.status === 'queued' || command?.status === 'delivered';
+  const media = snapshot?.media;
+  // A heartbeat after command success can still contain cached media.
+  const awaitingToggle = toggle && available && !failed(toggleReceipt)
+    && (!media || (media.track_id === toggle.trackId && media.status !== toggle.status));
+  useEffect(() => {
+    if (!toggle) return;
+    if (!awaitingToggle) {
+      setToggle(null);
+      return;
+    }
+    const timer = window.setTimeout(() => setToggle(null), 8000);
+    return () => window.clearTimeout(timer);
+  }, [toggle, awaitingToggle]);
+  const toggleBlocked = awaitingToggle || commands?.some(command => command.id !== lastToggleId
+    && command.action === 'media_play_pause' && (pending(command) || (command.status === 'succeeded'
+      && command.completed_at && Date.parse(device.last_seen) <= Date.parse(command.completed_at))));
+  const predicted = awaitingToggle && toggle.trackId === media?.track_id ? toggle : null;
+  const track = media && { ...media, agent_id: deviceId, session_id: deviceId,
+    status: available ? predicted?.status ?? media.status : device?.statusUnknown ? 'unavailable' : 'offline',
+    position_seconds: predicted?.position ?? media.position_seconds,
+    actions: { previous: available, toggle: available && !toggleBlocked, next: available } };
+  async function onAction(operation) {
+    const action = { previous: 'media_previous', next: 'media_next', toggle: 'media_play_pause' }[operation];
+    if (!track?.actions[operation] || !action) return;
+    const toggling = operation === 'toggle';
+    if (toggling) {
+      setLastToggleId(null);
+      const now = performance.now();
+      const playing = track.status === 'playing';
+      const elapsed = playing ? Math.max(0, (now - received) / 1000) : 0;
+      setToggle({ trackId: track.track_id, status: playing ? 'paused' : 'playing', received: now,
+        position: Number.isFinite(track.position_seconds) ? Math.min(track.duration_seconds ?? Infinity, track.position_seconds + elapsed) : null });
+    }
+    setLastCommand(null);
+    try {
+      const queued = await postJson(`/api/agents/${encodeURIComponent(deviceId)}/command`, { action, payload: {} });
+      setLastCommand({ ...queued, action });
+      if (toggling) setLastToggleId(queued.id);
+    } catch (error) {
+      if (toggling) setToggle(null);
+      throw error;
+    }
+  }
+  const failure = toggle && failed(toggleReceipt) ? toggleReceipt : failed(receipt) ? receipt : null;
+  const commandError = failure && [t(failure.status === 'expired' ? '等待超时' : '执行失败'),
+    failure.status === 'failed' && t(failure.message)].filter(Boolean).join(' · ');
+  return <NowPlaying {...props} media={{ track, sessions: [], received: predicted?.received ?? received, reload }}
+    sound={sound} onAction={onAction} commandError={commandError} />;
+}
+
+export function PlayerOverlay({ player, device, media, platform, reload, ...props }) {
+  const shared = { ...props, origin: player.origin, opener: player.opener };
+  if (player.playback) return <ControlPlayer {...shared} source={player.playback} />;
+  if (player.deviceId) return <TodayAgentPlayer {...shared} device={device} deviceId={player.deviceId} reload={reload} />;
+  return <TodayHostPlayer {...shared} media={media} platform={platform} />;
 }
 
 function HostControl({ sample, platform, power, onMonitor, media, ...player }) {
@@ -571,7 +657,7 @@ function ControlPage({ hub, devices, device, loadingDevices, offlineNotice, onDe
       t('暂时无法确认 {p1} 的状态，设备操作已暂停。', { p1: device.name })}</p>}
     {device?.snapshot && <RemoteControl key={device.device_id} device={device} onMonitor={props.onMonitor}
       onCommand={onAgentCommand} onActivity={onAgentActivity}>
-      {(playback) => <PlaybackControls {...playback} open={props.open} onOpenChange={props.onOpenChange} />}
+      {(playback) => <PlaybackControls {...playback} open={props.open} onOpenPlayer={props.onOpenPlayer} />}
     </RemoteControl>}
     {!device && <HostControl platform={hub.platform} {...props} />}
     {!device && reports(hub, 'app_audio') && <AppMixer target="hub" panel />}

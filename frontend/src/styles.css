@@ -136,7 +136,7 @@
 
 html { min-width: 280px; scrollbar-gutter: stable; }
 /* The immersive surface covers the viewport, including the normal page's scrollbar space. */
-html:has(.deck-view, .clock-dialog[open], .now-playing-dialog[open]) {
+html:has(.deck-view, .clock-dialog[open]) {
   scrollbar-gutter: auto;
   overflow: hidden;
 }
@@ -557,8 +557,9 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 
 .host-strip { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 14px 25px; width: 100%; text-align: left; padding: 13px 17px; }
 .host-strip:hover { border-color: color-mix(in srgb, var(--blue) 30%, var(--border)); }
-.host-strip.music-strip { margin-top: 10px; grid-template-columns: auto minmax(0, 1fr) auto; gap: 10px; padding: 9px 16px; }
-.music-strip .host-link { grid-column: auto; grid-row: auto; }
+.host-strip.music-strip { position: relative; margin-top: 10px; grid-template-columns: auto minmax(0, 1fr) auto; gap: 10px; padding: 9px 16px; }
+.music-strip-open { position: absolute; inset: 0; border-radius: inherit; }
+.music-strip .host-link { position: relative; grid-column: auto; grid-row: auto; min-height: 36px; padding-inline: 5px; }
 .music-strip-text { min-width: 0; display: grid; gap: 2px; }
 .music-strip-text > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .music-strip-text strong { font-size: 14px; }
@@ -626,10 +627,8 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
   --immersive-background: var(--player-chrome);
   color-scheme: dark;
 }
-:root[data-immersive-open] body,
-:root[data-immersive-open] .app-frame,
-:root[data-immersive-open] .app-header { background: var(--immersive-background); }
-:root[data-immersive-open] .wallpaper { visibility: hidden; }
+:root[data-immersive-open]:not([data-immersive-open="player"]) :is(body, .app-frame, .app-header) { background: var(--immersive-background); }
+:root[data-immersive-open]:not([data-immersive-open="player"]) .wallpaper { visibility: hidden; }
 
 :is(.now-playing-dialog, .clock-dialog) {
   position: fixed; inset: 0; width: 100vw; height: 100dvh; margin: 0;
@@ -652,8 +651,34 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .now-playing-dialog .modal-body.surface {
   position: relative; isolation: isolate; display: grid; grid-template-rows: auto minmax(0, 1fr) auto;
   min-height: 0; overflow: hidden; gap: 12px;
+}
+/* The shared Modal owns the top layer and focus for the entire handoff.
+   Keep the viewport fixed while its inner surface and artwork move independently. */
+.modal.now-playing-dialog { transform: none !important; opacity: 1 !important; }
+.modal.now-playing-dialog, .modal.now-playing-dialog::backdrop,
+:root .now-playing-dialog .modal-body.surface,
+:root .app-frame.has-wallpaper .now-playing-dialog .modal-body.surface { background: transparent; }
+.now-backdrop {
+  position: absolute; z-index: -1; inset: 0; overflow: hidden; pointer-events: none;
   background: linear-gradient(152deg, #242a3b 0%, #171c28 47%, #0d0f18 100%);
 }
+.now-ambient-art { position: absolute; isolation: isolate; inset: 0; background-size: 0 0; background-repeat: no-repeat; }
+.now-sharp-art { position: absolute; inset: 0; z-index: -2; background-image: inherit; background-size: cover; background-position: center; opacity: 0; }
+.now-playing-dialog .now-flying-cover {
+  position: absolute; z-index: 2; pointer-events: none; transform-origin: top left;
+  box-shadow: inset 0 1px var(--glass-edge), 0 19px 42px -15px rgb(0 0 0 / .54);
+}
+.now-flying-cover > .media-cover { width: 100%; height: 100%; border-radius: 0; }
+.now-playing-dialog[data-player-phase] .modal-body { touch-action: none; }
+.now-playing-dialog[data-player-phase] .now-stage { pointer-events: none; }
+.now-playing-dialog[data-player-phase] .now-glass-layer { visibility: hidden; }
+.now-backdrop-home { position: absolute; z-index: -2; inset: 0; opacity: 0; pointer-events: none; }
+.now-playing-dialog .modal-header .now-grab {
+  position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+  width: 96px; min-height: 36px; touch-action: none; user-select: none;
+}
+.now-grab::before { content: ""; width: 38px; height: 4px; border-radius: 999px; background: currentColor; transform: scaleX(var(--grab-stretch, 1)); }
+.now-phone-landscape .modal-header { touch-action: none; }
 .clock-dialog {
   color: var(--text);
   --clock-digits: var(--text);
@@ -734,13 +759,13 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
   position: absolute; z-index: -1; inset: -70px; pointer-events: none; background-size: cover;
   background-position: center; filter: blur(60px) saturate(160%); opacity: .78;
 }
-.now-playing-dialog .modal-body::after {
-  position: absolute; z-index: -1; inset: 0; content: ""; pointer-events: none;
+.now-backdrop::after {
+  position: absolute; inset: 0; content: ""; pointer-events: none;
   background:
     linear-gradient(var(--player-chrome), transparent) top / 100% env(safe-area-inset-top, 0px) no-repeat,
     linear-gradient(150deg, rgb(9 11 18 / .54), rgb(9 11 18 / .76));
 }
-.now-playing-dialog .modal-header { margin: 0; min-width: 0; }
+.now-playing-dialog .modal-header { position: relative; margin: 0; min-width: 0; }
 .now-playing-dialog .modal-header h2 { color: var(--muted); font-size: 14px; letter-spacing: .015em; }
 .now-playing-dialog .icon-button:not(.modal-close) { border-radius: 50%; border: 0; background: rgb(255 255 255 / .12); color: rgb(255 255 255 / .88); box-shadow: none; transition: background-color .16s ease, color .16s ease, opacity .16s ease; }
 .now-playing-dialog .icon-button:not(.modal-close):not(:disabled):hover { background-color: rgb(255 255 255 / .22); color: #fff; }
@@ -750,6 +775,15 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
   text-overflow: ellipsis;
 }
 .now-session option { background: #252936; }
+@media (max-width: 600px) and (orientation: portrait) {
+  .now-playing-dialog .modal-header:has(.now-session) {
+    display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 0 6px;
+  }
+  .now-playing-dialog .modal-header:has(.now-session) .modal-controls { display: contents; }
+  .now-playing-dialog .modal-header:has(.now-session) .now-grab {
+    position: static; transform: none; grid-column: 1 / -1; grid-row: 1; justify-self: center;
+  }
+}
 .now-stage {
   display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 0fr); min-height: 0;
   overflow: auto; overscroll-behavior: contain; transition: grid-template-columns .34s var(--ease-in-out);
@@ -890,6 +924,9 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
       var(--now-phone-bottom) max(18px, env(safe-area-inset-left, 0px));
   }
   .now-phone-landscape .modal-header { justify-content: center; }
+  .now-phone-landscape .modal-header::before {
+    content: ""; position: absolute; inset: calc(-1 * var(--now-phone-top)) calc(50% - 50vw) 0;
+  }
   .now-phone-landscape .modal-header h2 {
     position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap;
   }
@@ -898,7 +935,6 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
   .now-phone-landscape .modal-header .now-grab {
     width: 96px; min-height: var(--now-phone-grab-height); touch-action: none; -webkit-user-select: none; user-select: none;
   }
-  .now-grab::before { content: ""; width: 38px; height: 4px; border-radius: 999px; background: currentColor; }
   .now-phone-cover:focus-visible, .now-grab:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
 
   .now-stage.now-phone-stage {

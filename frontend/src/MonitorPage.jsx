@@ -160,7 +160,7 @@ export default function MonitorPage({ telemetry, dark, power, onClose, hub, devi
       {device?.snapshot && <RemoteHardware device={device} />}
       {device && !device.snapshot && <p className="feedback" role="status">{t('设备状态暂不可用')}</p>}
       {!device && <HostMonitor telemetry={telemetry} platform={hub.platform} dark={dark} power={power} />}
-      <div className="monitor-grid monitor-alert-grid"><AlertHistory refreshSignal={refreshSignal} /></div>
+      <div className="monitor-grid monitor-alert-grid"><AlertHistory history={telemetry.history} refreshSignal={refreshSignal} /></div>
     </div>
   </Modal>;
 }

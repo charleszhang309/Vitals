@@ -9,6 +9,7 @@ from io import BytesIO
 import json
 import logging
 import re
+from secrets import token_hex, token_urlsafe
 from threading import Lock
 from time import monotonic, time
 from typing import Annotated, Literal
@@ -201,6 +202,7 @@ class Heartbeat(BaseModel):
     network_info: NetworkInfo | None = Field(default=None, exclude=True)
     top_processes: list[Process] = Field(default_factory=list, max_length=64)
     volume: Volume | None = None
+    volume_checked_at: AwareDatetime | None = None
     media: Media | None = None
     caffeinate: StrictBool | None = None
     capabilities: list[Label] = Field(default_factory=list, max_length=32)
@@ -402,6 +404,9 @@ class Device:
     last_seen: datetime
     heartbeat_at: float
     foreground_app: dict | None = None
+    receipt_code: tuple[str, float] | None = None
+    receipt_code_rate: BurstLimit = field(default_factory=lambda: BurstLimit(3, window_seconds=60))
+    receipt_session_hash: str | None = None
     commands: dict[UUID, AgentCommand] = field(default_factory=dict)
     late_scene_commands: dict[UUID, AgentCommand] = field(default_factory=dict)
     artwork: tuple[str, bytes] | None = None
@@ -451,7 +456,8 @@ class AgentRegistry:
 
     def restore_profiles(self):
         with self.connect() as db:
-            rows = db.execute("SELECT device_id, alias, snapshot, last_seen FROM agent_profiles ORDER BY last_seen DESC").fetchall()
+            rows = db.execute("SELECT device_id, alias, snapshot, last_seen, receipt_session_hash "
+                              "FROM agent_profiles ORDER BY last_seen DESC").fetchall()
         with self.lock:
             self._aliases = {row["device_id"]: row["alias"] for row in rows if row["alias"]}
             for row in rows:
@@ -465,7 +471,7 @@ class AgentRegistry:
                         continue
                 except (ValidationError, ValueError, TypeError):
                     continue
-                self.devices[device_id] = Device(snapshot, seen, float("-inf"))
+                self.devices[device_id] = Device(snapshot, seen, float("-inf"), receipt_session_hash=row["receipt_session_hash"])
                 if len(self.devices) >= MAX_DEVICES:
                     break
 
@@ -530,6 +536,47 @@ class AgentRegistry:
                 del self.devices[device_id]
                 wake, device.stream_wake = device.stream_wake, None
                 return wake
+
+    def issue_receipt_code(self, device_id):
+        if device_id == HUB_DEVICE_ID:
+            raise HTTPException(422, "设备 ID hub 保留给本机")
+        with self.profile_lock, self.lock:
+            device = self.devices.get(device_id)
+            if not device:
+                raise HTTPException(404, "找不到该设备")
+            now = monotonic()
+            device.receipt_code_rate.take(now)
+            code = token_hex(8)
+            device.receipt_code = (code, now + 300)
+            return code
+
+    def redeem_receipt_code(self, device_id, code):
+        with self.profile_lock:
+            with self.lock:
+                device = self.devices.get(device_id)
+                grant = device.receipt_code if device else None
+                if not grant or monotonic() >= grant[1] or not compare_digest(grant[0].encode(), code.encode()):
+                    raise HTTPException(403, "设备验证码无效或已过期")
+                snapshot, seen = device.snapshot, device.last_seen
+            session = token_urlsafe(32)
+            digest = sha256(session.encode()).hexdigest()
+            with self.connect() as db:
+                self.save_profile(db, device_id, snapshot, seen)
+                db.execute("UPDATE agent_profiles SET receipt_session_hash=? WHERE device_id=?", (digest, device_id))
+            with self.lock:
+                device.receipt_code = None
+                device.receipt_session_hash = digest
+            return session
+
+    def receipt_identity(self, device_id, session):
+        if not session:
+            return None
+        with self.lock:
+            device = self.devices.get(device_id)
+            if device and device.receipt_session_hash and compare_digest(
+                    device.receipt_session_hash, sha256(session.encode()).hexdigest()):
+                return device_id
+        return None
 
     def heartbeat(self, device_id, snapshot, *, cadence_headers=None):
         if device_id == HUB_DEVICE_ID:
@@ -916,6 +963,12 @@ def agents_router(registry, authenticate, on_peripherals=None, on_foreground=Non
             on_foreground(device_id, None)
         if wake is not None:
             wake.set()
+
+    # Beta 5 uses the shared heartbeat bearer. Beta 6 plans per-device bearers.
+    @router.post("/{device_id}/receipt-code", dependencies=[Depends(authenticate)])
+    def receipt_code(device_id: DeviceId, response: Response):
+        response.headers["Cache-Control"] = "no-store"
+        return {"code": registry.issue_receipt_code(device_id)}
 
     @router.post("/{device_id}/heartbeat", dependencies=[Depends(authenticate)])
     async def heartbeat(device_id: DeviceId, payload: Heartbeat, request: Request, response: Response):

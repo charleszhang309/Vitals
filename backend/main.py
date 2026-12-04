@@ -55,7 +55,7 @@ from .monitor import Monitor, host_identity
 from .notification_test import NotificationTest
 from .rates import RatePins, Rates, rates_router
 from .rate_history import RateHistory
-from .scratchpad import Scratchpad, scratchpad_router
+from .scratchpad import RECEIPT_COOKIE, Scratchpad, scratchpad_router
 from .scratchpad_clipboard import clipboard_router
 from .setup_api import (TAILSCALE_ERRORS, direct_setup_request, has_proxy_headers, loopback_host, setup_router,
                         tailscale_candidates, tailscale_json)
@@ -225,7 +225,7 @@ class PrivateNetwork:
         root_path = scope.get("root_path", "").rstrip("/")
         if root_path and path.startswith(f"{root_path}/"):
             path = path.removeprefix(root_path)
-        if (path == "/api/setup" or path.startswith("/api/setup/")
+        if (path.startswith("/api/system/backup/") or path == "/api/setup" or path.startswith("/api/setup/")
                 or path in {"/api/control/power/slots", "/api/control/power/modes", "/api/control/webhook/test"}):
             if scope_type == "http" and direct_setup_request(scope, headers, http_origin):
                 await self.app(scope, receive, send)
@@ -322,7 +322,7 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
     inventory = NativeInventory(identity["platform"], agents, vendor_hid=settings.peripherals_vendor_hid,
                                 include_phones=settings.peripherals_include_phones, on_peripherals=on_peripherals)
     features = HostFeatures(identity, inventory)
-    deck_actions = DeckActions(settings, config_path, identity["platform"], agents, power, media, plugins, inventory)
+    deck_actions = DeckActions(settings, config_path, identity["platform"], agents, power, media, plugins, inventory, features)
     plugin_manager = DeckPluginManager(plugins, data_dir, ROOT / "plugins", store.connect)
 
     def initialize_data():
@@ -412,9 +412,35 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
     app.include_router(control_router(power))
     app.include_router(launchers_router(config_path, settings.launchers, identity["platform"]))
     app.include_router(screenshot_router(agents, agent_auth, identity["platform"]))
-    app.include_router(scratchpad_router(store, settings.upload_limit_mib * MIB))
+    app.state.scratchpad_revision = 0
+
+    def scratchpad_changed():
+        app.state.scratchpad_revision += 1
+        monitor = getattr(app.state, "monitor", None)
+        for mailbox in (monitor.subscribers if monitor else ()):
+            if mailbox.empty():
+                mailbox.put_nowait(None)
+
+    def scratchpad_device(request):
+        claimed = request.headers.get("X-Vitals-Device-Id")
+        if claimed == "hub":
+            return "hub" if direct_setup_request(request.scope, request.headers, http_origin) else None
+        return agents.receipt_identity(claimed, request.cookies.get(RECEIPT_COOKIE))
+
+    app.include_router(scratchpad_router(store, settings.upload_limit_mib * MIB, agents=agents,
+                                         identify=scratchpad_device, on_change=scratchpad_changed))
     app.include_router(clipboard_router(store, agents, agent_auth, identity["platform"]))
-    app.include_router(alerts_router(store, settings, config_path))
+
+    def latest_alert_sample(device):
+        if device == "hub":
+            monitor = getattr(app.state, "monitor", None)
+            return {**((monitor.latest if monitor else None) or {}), "peripherals": [
+                p.model_dump(mode="json") for p in inventory.devices.devices]}
+        with agents.lock:
+            agent = agents.devices.get(device)
+            return agent.snapshot if agent else {}
+
+    app.include_router(alerts_router(store, settings, config_path, latest_alert_sample))
     app.include_router(wallpaper_router(data_dir, wallpaper_lock))
     app.include_router(backup_router(backups))
 
@@ -478,9 +504,14 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
         queue = monitor.subscribe()
 
         async def send_snapshots():
+            revision = app.state.scratchpad_revision
             while True:
                 snapshot = await queue.get()
-                await asyncio.wait_for(websocket.send_json(snapshot), timeout=5)
+                if revision != app.state.scratchpad_revision:
+                    revision = app.state.scratchpad_revision
+                    await asyncio.wait_for(websocket.send_json({"type": "scratchpad_changed"}), timeout=5)
+                if snapshot is not None:
+                    await asyncio.wait_for(websocket.send_json(snapshot), timeout=5)
 
         async def receive_client_states():
             while True:

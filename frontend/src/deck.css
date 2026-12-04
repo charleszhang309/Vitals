@@ -352,6 +352,13 @@
   touch-action: pan-y pinch-zoom;
 }
 
+.deck-fader[data-updating] .deck-fader-controls { opacity: .5; }
+.deck-audio-updating { display: inline-flex; align-items: center; gap: var(--space-xs); }
+@media (prefers-reduced-motion: no-preference) {
+  .deck-audio-updating svg { animation: deck-audio-spin .9s linear infinite; }
+}
+@keyframes deck-audio-spin { to { transform: rotate(360deg); } }
+
 .deck-slot {
   position: relative;
   aspect-ratio: 1;

@@ -1,3 +1,7 @@
+.bills-forecast .widget-list-row { border: 1px dashed var(--field-border); flex-wrap: wrap; overflow-wrap: anywhere; }
+.bills-forecast .bills-projection-tag { display: inline-block; border-radius: var(--radius-pill); background: var(--track); padding: 1px var(--space-sm); }
+.bills-forecast li strong, .bills-forecast li small { display: block; }
+.bills-forecast li small { color: var(--muted); }
 .bills-compact, .bills-monthly, .bills-preview-lists, .bills-preview-group {
   display: grid;
   min-width: 0;

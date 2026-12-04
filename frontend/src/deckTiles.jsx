@@ -20,7 +20,7 @@ const peripheralIcons = { mouse: 'mouse', keyboard: 'keyboard', headset: 'headph
 const LEGACY_GLYPHS = new Set(['🔈', '🔇', '🔊', '⏱', '⏱️', '⏹', '📷', '🌡', '🌡️', '✦', '✨', '▦', '📁', '▣', '◉',
   '←', '→', '⏮', '⏯', '⏭', '−', '+', '-']);
 
-function pluginLabel(names, fallback) {
+export function pluginLabel(names, fallback) {
   return names?.[getLocale()] ?? names?.[getLocale().slice(0, 2)] ?? names?.['en-US'] ?? names?.en ?? t(fallback);
 }
 

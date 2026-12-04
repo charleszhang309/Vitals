@@ -94,6 +94,13 @@
 .alert-history-copy p {
   margin: 2px 0 0;
 }
+.alert-context { margin: var(--space-lg) 0; }
+.alert-context svg { display: block; width: 100%; }
+.alert-history-row > button { grid-column: 2 / -1; justify-self: start; }
+@media (min-width: 768px) {
+  .alert-history-row { grid-template-columns: auto minmax(0, 1fr) auto auto; }
+  .alert-history-row > button { grid-column: auto; }
+}
 .alert-history-row > time {
   font-size: var(--text-caption);
   white-space: nowrap;

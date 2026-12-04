@@ -1,3 +1,4 @@
+import { logWindowError } from './windowErrors.js';
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import App from './App.jsx';
@@ -15,7 +16,7 @@ window.addEventListener('vite:preloadError', (event) => {
   if (OPTIONAL_CHUNKS.test(String(event.payload?.message ?? event.payload ?? ''))) return;
   reloadOnce();
 });
-window.addEventListener('error', (event) => console.error('[Vitals] Window error', event.error ?? event.message));
+window.addEventListener('error', logWindowError);
 window.addEventListener('unhandledrejection', (event) => console.error('[Vitals] Unhandled rejection', event.reason));
 
 createRoot(document.getElementById('root')).render(

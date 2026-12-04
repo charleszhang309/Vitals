@@ -10,6 +10,7 @@ from starlette.concurrency import run_in_threadpool
 
 from .config import AlertConfig, ConfigModel, Settings, TaskConfig, load_settings_snapshot, save_alert_settings, update_settings_snapshot
 from .scratchpad import Scratchpad
+from .alert_context import alert_context
 
 
 class AlertSettingsPatch(AlertConfig):
@@ -38,7 +39,7 @@ class TaskSettingsView(TaskConfig):
     revision: str | None = None
 
 
-def alerts_router(store: Scratchpad, settings: Settings, config_path: Path | None) -> APIRouter:
+def alerts_router(store: Scratchpad, settings: Settings, config_path: Path | None, latest=None) -> APIRouter:
     router = APIRouter(prefix="/api/alerts", tags=["alerts"])
     write_lock = asyncio.Lock()
 
@@ -105,6 +106,11 @@ def alerts_router(store: Scratchpad, settings: Settings, config_path: Path | Non
                 limit: Annotated[int, Query(ge=1, le=500)] = 200):
         response.headers["Cache-Control"] = "no-store"
         return {"items": store.alert_history(days, limit)}
+
+    @router.get("/{alert_id}/context")
+    def context(alert_id: int, response: Response):
+        response.headers["Cache-Control"] = "no-store"
+        return alert_context(store, alert_id, settings, latest)
 
     @router.delete("", status_code=204)
     def clear():

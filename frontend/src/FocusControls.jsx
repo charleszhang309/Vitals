@@ -36,6 +36,7 @@ function FocusHistory({ resource }) {
       const path = `/api/focus/${item.id}`;
       const start = item.started_at ?? Date.parse(item.completed_at) - item.duration_minutes * 60_000;
       return <li key={item.id} className="widget-list-row widget-detail-stack">
+        {item.label && <strong>{item.label}</strong>}
         <div className="settings-row numeric"><time dateTime={typeof start === 'string' ? start : undefined}>{time(start)}</time>
           <span>{t('{p1} 分钟', { p1: item.duration_minutes })}</span></div>
         {edit?.id === item.id ? <form className="widget-inline-form life-inline-edit" onSubmit={(event) => {
@@ -61,10 +62,26 @@ function FocusHistory({ resource }) {
   </section>;
 }
 
-export function FocusDetails({ focus, resource }) {
+export function calendarGap(calendar, now = Date.now()) {
+  if (!calendar?.timezone || !calendar.events?.length) return null;
+  const day = new Intl.DateTimeFormat('en-CA', { timeZone: calendar.timezone });
+  const today = day.format(now);
+  const upcoming = calendar.events.filter((event) => !event.all_day && Date.parse(event.start) > now
+    && day.format(Date.parse(event.start)) === today);
+  const next = upcoming.reduce((first, event) => !first || Date.parse(event.start) < Date.parse(first.start) ? event : first, null);
+  if (!next) return null;
+  if (!calendar.sources?.some((source) => source.id === next.source_id)
+    || !calendar.sources.every((source) => Date.parse(source.updated_at) >= now - 30 * 60000)) return null;
+  const gap = (Date.parse(next.start) - now) / 60000;
+  if (gap < 10) return null;
+  return { minutes: Math.min(120, Math.floor((gap - 5) / 5) * 5), title: Array.from(next.title || '').slice(0, 500).join('') };
+}
+
+export function FocusDetails({ calendar, focus, resource }) {
   const [custom, setCustom] = useState(() => !presets.includes(focus.minutes));
   const [draft, setDraft] = useState(() => String(focus.minutes));
   const locked = focus.running || focus.paused || focus.finishing;
+  const suggestion = !locked && calendarGap(calendar);
   const valid = validFocusMinutes(Number(draft)) && /^\d+$/.test(draft);
   return <div className="widget-detail-stack focus-detail">
     <Segmented id="focus-presets" label={t('专注时长')} options={focusChoices} value={custom ? 'custom' : focus.minutes}
@@ -73,6 +90,14 @@ export function FocusDetails({ focus, resource }) {
         if (choice === 'custom') setDraft(String(focus.minutes));
         else focus.reset(choice);
       }} disabled={locked} />
+    {suggestion && <Button className="quiet-button" onClick={() => {
+      const gap = calendarGap(calendar);
+      if (!gap) return;
+      setCustom(!presets.includes(gap.minutes));
+      setDraft(String(gap.minutes));
+      focus.control('start', gap.minutes, t('{title} 之前', { title: gap.title }));
+    }}>{t('到下个日程前专注 · {N} 分钟', { N: suggestion.minutes })}</Button>}
+    {focus.label && <p className="muted">{focus.label}</p>}
     {custom && <div className="widget-form"><label>{t('自定义时长（分钟）')}<input type="number" className="numeric" min="1" max="180" step="1" inputMode="numeric" value={draft} disabled={locked}
         aria-invalid={!valid} aria-describedby={!valid ? 'focus-duration-error' : undefined}
         onChange={(event) => {

@@ -46,7 +46,7 @@ def known_folder(folder):
         ct.windll.ole32.CoTaskMemFree(buf)
 
 
-def open_folder(folder, folders):
+def resolve_folder(folder, folders):
     try:
         if folder.startswith("custom:"):
             path = (folders or {}).get(folder.removeprefix("custom:"))
@@ -57,6 +57,14 @@ def open_folder(folder, folders):
             directory = known_folder(folder)
         if not directory.is_absolute() or not directory.is_dir():
             raise NotADirectoryError
+        return directory
+    except OSError:
+        raise HTTPException(404, "文件夹不可用") from None
+
+
+def open_folder(folder, folders):
+    directory = resolve_folder(folder, folders)
+    try:
         os.startfile(str(directory))
     except OSError:
         raise HTTPException(404, "文件夹不可用") from None

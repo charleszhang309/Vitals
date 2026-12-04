@@ -1,6 +1,6 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { AnimatePresence } from 'framer-motion';
-import { AudioLines, Mic, MicOff, Pause, Play, SkipForward, Sun, Volume2, VolumeX } from 'lucide-react';
+import { AudioLines, LoaderCircle, Mic, MicOff, Pause, Play, SkipForward, Sun, Volume2, VolumeX } from 'lucide-react';
 import { MediaCover } from './ControlPage.jsx';
 import { postJson, request } from './api.js';
 import { t } from './i18n/messages.js';
@@ -89,7 +89,7 @@ export function useDeckFaders(target, snapshot, setHostAudio, refreshDevices, re
   return { values, change, flush };
 }
 
-function Fader({ audio, input = false, disabled, onMixer, Glass }) {
+function Fader({ audio, input = false, updating, disabled, onMixer, Glass }) {
   const volumeField = input ? 'input_percent' : 'percent';
   const muteField = input ? 'input_muted' : 'muted';
   const percent = audio.values?.[volumeField];
@@ -100,10 +100,11 @@ function Fader({ audio, input = false, disabled, onMixer, Glass }) {
   const label = t(input ? '麦克风' : '扬声器');
   const muteLabel = input ? t(muted ? '开启麦克风' : '关闭麦克风') : t(muted ? '取消静音' : '静音');
   const Icon = input ? (muted ? MicOff : Mic) : (muted ? VolumeX : Volume2);
-  return <div className="deck-strip-module deck-fader" role="group" aria-label={label}>
+  return <div className="deck-strip-module deck-fader" data-updating={updating || undefined} role="group" aria-busy={updating} aria-label={label}>
     {Glass && <Glass className="deck-glass-layer" aria-hidden="true" />}
     <span className="deck-strip-label">{label}
-      {onMixer && <button type="button" className="deck-strip-link" onClick={onMixer}>
+      {updating && <small className="deck-audio-updating"><LoaderCircle size={12} /> {t('更新中')}</small>}
+      {onMixer && <button disabled={updating} type="button" className="deck-strip-link" onClick={onMixer}>
         <AudioLines size={13} aria-hidden="true" />{t('应用混音')}</button>}</span>
     <div className="deck-fader-controls">
       <IconButton label={muteLabel} aria-pressed={canMute ? muted : undefined} disabled={disabled || !canMute}
@@ -148,6 +149,18 @@ function BrightnessFader({ target, disabled, reportError }) {
 }
 
 export default function DeckTouchStrip({ deviceId, target, track, faders, onMediaChange, reportError, disabled, visible = true }) {
+  const stamp = target?.snapshot?.volume_checked_at ?? target?.last_seen;
+  const [subscribed] = useState(Date.now);
+  const [initialStamp] = useState(stamp);
+  const [timedOut, setTimedOut] = useState(false);
+  const [staleOnOpen] = useState(() => target?.os === 'macos' &&
+    (subscribed - Date.parse(stamp) > 25000 || (!target.snapshot?.volume && Boolean(stamp))));
+  const updating = staleOnOpen && !timedOut && !(stamp !== initialStamp && target.snapshot?.volume);
+  useEffect(() => {
+    if (!updating) return;
+    const timer = setTimeout(() => setTimedOut(true), Math.max(0, subscribed + 3000 - Date.now()));
+    return () => clearTimeout(timer);
+  }, [updating, subscribed]);
   const mixerId = useId();
   const Glass = useRefractiveGlass(visible);
   const [mixerOpen, setMixerOpen] = useState(false);
@@ -181,8 +194,8 @@ export default function DeckTouchStrip({ deviceId, target, track, faders, onMedi
   }
 
   return <div className="deck-touch-strip" role="group" aria-label={t('触控条')} data-modules={brightness ? 4 : 3}>
-    <Fader audio={faders} disabled={disabled} onMixer={mixer ? () => setMixerOpen(true) : null} Glass={Glass} />
-    <Fader audio={faders} input disabled={disabled} Glass={Glass} />
+    <Fader audio={faders} updating={updating} disabled={disabled || updating} onMixer={mixer ? () => setMixerOpen(true) : null} Glass={Glass} />
+    <Fader audio={faders} input updating={updating} disabled={disabled || updating} Glass={Glass} />
     {brightness && <BrightnessFader target={deviceId} disabled={disabled} reportError={reportError} />}
     <div className="deck-strip-module deck-strip-media">
       {Glass && <Glass className="deck-glass-layer" aria-hidden="true" />}

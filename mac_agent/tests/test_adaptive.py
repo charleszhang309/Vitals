@@ -57,6 +57,7 @@ def test_view_hint_restores_full_snapshot_before_waiting_for_next_heartbeat():
     agent.hardware_heartbeats(publisher, sampler, listener, stop, hint)
     sampler.sample_idle.assert_called_once_with()
     sampler.sample.assert_called_once_with(include_volume=True)
+    sampler.invalidate_volume.assert_called_once_with()
     assert publisher.hardware.call_count == 2
 
 
@@ -93,6 +94,7 @@ def test_viewer_after_idle_device_change_publishes_fresh_volume_first(monkeypatc
         list(agent.command_events([": viewer"], hint))
         agent.hardware_heartbeats(publisher, sampler, SimpleNamespace(ident=1), stopped, hint)
 
+    assert published[-1]["volume_checked_at"]
     assert [payload["volume"] for payload in published[1:] if "volume" in payload] == [fresh]
     sampler._read_volume.assert_called_once_with()
 

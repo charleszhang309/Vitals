@@ -21,6 +21,7 @@ from .scratchpad import Scratchpad, STORAGE_KEY
 # Adding a column to an application table must never implicitly make it portable.
 PORTABLE_COLUMNS = {
     "scratchpad": "id kind text filename size_bytes mime_type storage_key created_at pinned",
+    "alert_history": "id kind title message target device_id created_at threshold sample_interval",
     "scratchpad_settings": "id retention_days",
     "ai_messages": "id role content created_at",
     "ai_briefings": "date content created_at bark_attempted_at health_fingerprint",
@@ -31,7 +32,7 @@ PORTABLE_COLUMNS = {
     "habits": "id title",
     "habit_logs": "habit_id day",
     "countdowns": "id title target_date note created_at",
-    "focus_sessions": "id duration_minutes completed_at day started_at",
+    "focus_sessions": "id duration_minutes completed_at day started_at label",
     "health_samples": "metric at payload priority updated_at",
     "health_file_imports": "path modified_ns size",
     "health_sync": "id received_at",

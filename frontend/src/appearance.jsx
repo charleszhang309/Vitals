@@ -1,3 +1,4 @@
+import { bytes } from './format.js';
 import { getLocale, t } from './i18n/messages.js';
 import { Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { AnimatePresence } from 'framer-motion';
@@ -526,18 +527,55 @@ function DeviceSettings({ hub, hubVersion, devices, aliases, defaultDevice, erro
   </section>;
 }
 
-function BackupSettings() {
+export function BackupContents({ preview }) {
+  const labels = { expenses: '账单', tasks: '任务', habits: '习惯', scratchpad: '中转站', file_bytes: '附件大小',
+    layouts: 'Deck 布局', health_days: '健康记录天数', alerts: '告警', settings: '包含设置', plugins: '插件' };
+  return <>
+    <dl>{[[t('创建时间'), preview.created_at ? new Date(preview.created_at).toLocaleString(getLocale()) : '—'],
+      [t('应用版本'), preview.version ?? '—'], [t('总大小'), bytes(preview.total_bytes)],
+      ...Object.entries(labels).map(([key, label]) => {
+        const value = preview.counts[key];
+        return [t(label), value == null ? '—' : key === 'settings' ? t(value ? '是' : '否') : key === 'file_bytes' ? bytes(value) : value];
+      })].map(([label, value]) => <div className="settings-row" key={label}><dt>{label}</dt><dd className="numeric">{value}</dd></div>)}</dl>
+    {preview.newer && <p role="alert">{t('此备份来自更新版本的 Vitals')}</p>}
+    {preview.partial && <p role="status">{t('部分内容无法统计')}</p>}
+  </>;
+}
+
+function BackupSettings({ directHost }) {
   const input = useRef(null);
   const [file, setFile] = useState(null);
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState(null);
+  const [preview, setPreview] = useState(null);
+  async function inspect(selected) {
+    setFile(selected);
+    setPreview(null);
+    setBusy(true);
+    const body = new FormData();
+    body.append('file', selected);
+    try { setPreview(await request('/api/system/backup/inspect', { method: 'POST', body })); }
+    catch (failure) { setFeedback({ text: failure.message, error: true }); }
+    finally { setBusy(false); }
+  }
+  async function cancel() {
+    if (busy) return;
+    setBusy(true);
+    try {
+      if (preview) await request(`/api/system/backup/inspect/${preview.stage_id}`, { method: 'DELETE' });
+      setFile(null);
+      setPreview(null);
+      setFeedback(null);
+    } catch (failure) {
+      setFile(null);
+      setFeedback({ text: failure.message, error: true });
+    } finally { setBusy(false); }
+  }
   async function restore() {
     setBusy(true);
     setFeedback(null);
     try {
-      const body = new FormData();
-      body.append('file', file);
-      const result = await request('/api/system/backup/restore', { method: 'POST', body });
+      const result = await request(`/api/system/backup/restore/${preview.stage_id}`, { method: 'POST' });
       setFile(null);
       setFeedback({ text: result.message });
     } catch (failure) {
@@ -550,27 +588,29 @@ function BackupSettings() {
     <h3>{t('数据备份与迁移')}</h3>
     <div className="settings-backup-actions">
       <a className="button" href={httpUrl('/api/system/backup').href} download><Download size={16} />{t('导出数据备份 (.zip)')}</a>
-      <Button disabled={busy} onClick={() => input.current?.click()}><Upload size={16} />{t('导入备份恢复')}</Button>
+      {directHost && <Button disabled={busy} onClick={() => input.current?.click()}><Upload size={16} />{t('导入备份恢复')}</Button>}
     </div>
     <input type="file" ref={input} accept=".zip,application/zip" hidden onChange={(event) => {
       const selected = event.target.files[0];
       event.target.value = '';
       if (!selected) return;
       setFeedback(null);
-      if (selected.name.toLowerCase().endsWith('.zip')) setFile(selected);
+      if (selected.name.toLowerCase().endsWith('.zip')) void inspect(selected);
       else setFeedback({ text: t('请选择 ZIP 备份文件。'), error: true });
     }} />
     {!file && feedback && <p className={feedback.error ? 'feedback error' : 'feedback'}
       role={feedback.error ? 'alert' : 'status'}>{t(feedback.text)}</p>}
     <AnimatePresence>
-      {file && <Modal id="restore-backup" title={t('确认恢复备份')} className="detail-dialog shutdown-dialog"
-        onClose={() => !busy && setFile(null)}>
+      {file && <Modal id="restore-backup" title={t('备份内容')} className="detail-dialog shutdown-dialog"
+        onClose={cancel}>
         <p className="backup-file-name">{file.name}</p>
+        {!preview && busy && <p role="status">{t('正在校验…')}</p>}
+        {preview && <BackupContents preview={preview} />}
         <p>{t('重启后将用备份替换本机数据、中转站附件、壁纸和 Deck 图标。插件使用本机配置和凭据。')}</p>
         {feedback && <p className="feedback error" role="alert">{feedback.text}</p>}
         <div className="quick-confirm-actions">
-          <Button disabled={busy} onClick={() => { setFile(null); setFeedback(null); }}>{t('取消')}</Button>
-          <Button className="primary-button" disabled={busy} onClick={restore}>{busy ? t('正在校验…') : t('确认恢复')}</Button>
+          <Button disabled={busy} onClick={cancel}>{t('取消')}</Button>
+          <Button className="primary-button" disabled={busy || !preview} onClick={restore}>{t('恢复')}</Button>
         </div>
       </Modal>}
     </AnimatePresence>
@@ -732,7 +772,7 @@ export function AppearanceDialog({ appearance, onClose, ai, telemetry, deviceSet
               <PeripheralSettings config={hostConfig} saveConfig={saveConfig} reload={host.reload} />}
             <SamplingModeSettings />
             <DeviceSettings {...deviceSettings} />
-            <BackupSettings />
+            <BackupSettings directHost={directHost} />
           </div>}
           {category === 'host' && (hostConfig
             ? <SectionBoundary onBack={() => setCategory('appearance')}>

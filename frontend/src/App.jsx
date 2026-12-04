@@ -4,7 +4,7 @@ import { AnimatePresence, MotionConfig, motion, useReducedMotion } from 'framer-
 import { Activity, Grid2X2, RefreshCw, Settings, Sparkles } from 'lucide-react';
 import { AppearanceDialog, AppearanceFrame, useAppearance } from './appearance.jsx';
 import { ClockDialog, FocusNotice, HeaderClock } from './Clock.jsx';
-import ControlPage from './ControlPage.jsx';
+import ControlPage, { PlayerOverlay } from './ControlPage.jsx';
 import { usePowerControls } from './HostControls.jsx';
 import MonitorPage from './MonitorPage.jsx';
 import ScratchpadPage from './ScratchpadPage.jsx';
@@ -74,7 +74,10 @@ function rememberSetupWizard() {
 export default function App() {
   useI18n();
   const [view, setView] = useState('today');
-  const [playerOpen, setPlayerOpen] = useState(false);
+  const [player, setPlayer] = useState({ open: false, origin: null });
+  const [playerLyrics, setPlayerLyrics] = useState(true);
+  const closePlayer = useCallback(() => setPlayer(state => state.open ? { ...state, open: false } : state), []);
+  const finishPlayer = useCallback(() => setPlayer({ open: false, origin: null }), []);
   const [clockOpen, setClockOpen] = useState(false);
   const [deckOpen, setDeckOpen] = useState(false);
   const [monitorOpen, setMonitorOpen] = useState(false);
@@ -90,7 +93,7 @@ export default function App() {
   const [deckDevice, setDeckDevice] = useState(null);
   const hostIdentity = useOverviewResource('/api/system/version', 300_000, true, 30_000);
   const hostUpdated = useHostUpdate(hostIdentity.data);
-  const immersiveView = deckOpen ? 'deck' : clockOpen ? 'clock' : view === 'control' && playerOpen ? 'player' : null;
+  const immersiveView = deckOpen ? 'deck' : clockOpen ? 'clock' : player.origin ? 'player' : null;
   const appearance = useAppearance(immersiveView, hostIdentity.data, Boolean(hostIdentity.data || hostIdentity.error));
   const release = appearance.updates?.result;
   const updateAvailable = appearance.preferences.autoUpdateCheck && release?.has_update;
@@ -187,9 +190,9 @@ export default function App() {
     if (offline) {
       setOfflineNotice(t('{p1} 已离线，已切回本机。', { p1: aliases[id] ?? offline.name }));
       setSelectedDevice(HUB_DEVICE_ID);
-      setPlayerOpen(false);
+      closePlayer();
     }
-  }, [view, agentData, agentsError, selectedDevice, defaultDevice, aliases]);
+  }, [view, agentData, agentsError, selectedDevice, defaultDevice, aliases, closePlayer]);
 
   async function renameDevice(id, alias) {
     aliasResource.replace(await sendJson('PATCH', '/api/agents/aliases', { device_id: id, alias }));
@@ -205,9 +208,9 @@ export default function App() {
 
   const chooseDevice = useCallback((next) => {
     setSelectedDevice(next);
-    setPlayerOpen(false);
+    closePlayer();
     setOfflineNotice('');
-  }, []);
+  }, [closePlayer]);
   const navigate = useCallback((next, selection = null) => {
     if (next !== view) chooseDevice(selection);
     setView(next);
@@ -227,6 +230,19 @@ export default function App() {
   }, [navigate, primaryId, showMonitor]);
   const { select } = media;
   const sessionId = media.current?.session_id;
+  const openPlayer = useCallback((origin, opener, deviceId, playback) => {
+    // Safari doesn't focus buttons on tap. Let the modal stack capture the actual opener.
+    opener.focus({ preventScroll: true });
+    setPlayer({ open: true, origin, opener, playback, deviceId });
+  }, []);
+  const openTodayPlayer = useCallback(opener => {
+    if (!primaryId) select(sessionId ?? null);
+    openPlayer('today', opener, primaryId);
+  }, [primaryId, select, sessionId, openPlayer]);
+  const controlId = device?.device_id;
+  const openControlPlayer = useCallback((opener, playback) =>
+    openPlayer('control', opener, controlId, playback), [controlId, openPlayer]);
+  const playerDevice = player.deviceId && devices.find(item => item.device_id === player.deviceId);
   const openPrimaryControl = useCallback(() => {
     if (!primaryId) select(sessionId ?? null);
     navigate('control', primaryId ?? HUB_DEVICE_ID);
@@ -284,19 +300,27 @@ export default function App() {
                 media={media} dark={dark} widgets={widgets} calendar={calendar}
                 cardOrder={cardOrder} cardWidths={cardWidths}
                 hub={hub} primaryDevice={primaryDevice} waitingForPrimary={waitingForPrimary}
-                openMonitor={openPrimaryMonitor} openControl={openPrimaryControl}
+                openMonitor={openPrimaryMonitor} openControl={openPrimaryControl} openPlayer={openTodayPlayer}
                 briefingEnabled={Boolean(ai.settings?.enabled && ai.settings.configured && ai.settings.include_vitals_context)} />}
-              {view === 'control' && <ControlPage media={media} open={playerOpen} onOpenChange={setPlayerOpen} hub={hub}
+              {view === 'control' && <ControlPage media={media} open={Boolean(player.origin)}
+                onOpenPlayer={openControlPlayer} hub={hub}
                 sample={device ? undefined : telemetry.sample} power={power} onMonitor={showMonitor}
                 devices={onlineDevices} device={device} offlineNotice={offlineNotice} onDevice={chooseDevice}
                 loadingDevices={!agents.data && !agents.error} onAgentCommand={agents.retry} onAgentActivity={setAgentActive} />}
-              {view === 'scratchpad' && <ScratchpadPage hub={hub} devices={devices}
+              {view === 'scratchpad' && <ScratchpadPage hub={hub} devices={devices} directHost={directHost}
                 refreshClipboardDevices={refreshClipboardDevices} onClipboardPendingChange={setClipboardPending}
                 aiEnabled={Boolean(ai.settings?.enabled && ai.settings.configured)} />}
             </SectionBoundary>
           </motion.section>
         </main>
         </>}
+        {player.origin && <SectionBoundary overlay onBack={finishPlayer}>
+          <PlayerOverlay player={player} open={player.open && view === player.origin && !deckOpen
+            && (!player.deviceId || Boolean(playerDevice?.snapshot)) && player.deviceId === (view === 'today' ? primaryId : controlId)}
+            media={media} platform={platform} device={playerDevice}
+            reload={agents.retry} onClose={closePlayer} onExited={finishPlayer}
+            lyricsPreferred={playerLyrics} onLyrics={setPlayerLyrics} />
+        </SectionBoundary>}
         {deckOpen && <SectionBoundary fullViewport onBack={closeDeck}>
           <Suspense fallback={<p className="main-content" role="status">{t('正在加载 Deck…')}</p>}>
             <DeckPage close={closeDeck} hub={hub} devices={devices} onTarget={setDeckDevice}
@@ -333,7 +357,7 @@ export default function App() {
               onClose={() => setMonitorOpen(false)} devices={onlineDevices} device={device} onDevice={chooseDevice} />
           </SectionBoundary>}
           {clockOpen && <SectionBoundary key="clock" overlay onBack={() => setClockOpen(false)}>
-            <ClockDialog style={appearance.preferences.clockStyle} focus={focusTimer} onClose={() => setClockOpen(false)} />
+            <ClockDialog calendar={calendarData} style={appearance.preferences.clockStyle} focus={focusTimer} onClose={() => setClockOpen(false)} />
           </SectionBoundary>}
         </AnimatePresence>
         <FocusNotice notice={focusTimer.notice} clockOpen={clockOpen} />

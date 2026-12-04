@@ -90,16 +90,20 @@ function HostSummary({ telemetry, hub, device, waiting, onOpen }) {
   );
 }
 
-function MediaSummary({ track, deviceName, onOpen }) {
-  return <motion.button className="surface host-strip music-strip" type="button"
-    onClick={onOpen} whileTap={{ scale: 0.97 }}>
+function MediaSummary({ track, deviceName, onOpen, openControl }) {
+  return <div className="surface host-strip music-strip" data-player-card="today">
     <MediaCover track={track} compact />
     <span className="music-strip-text">
       <strong>{track.title || t('未命名媒体')}</strong>
       <small className="muted">{[track.artist, track.player, playbackLabels[track.status], deviceName].filter(Boolean).join(' · ')}</small>
     </span>
-    <span className="host-link">{t('控制')}<ArrowUpRight size={17} aria-hidden="true" /></span>
-  </motion.button>;
+    <button className="music-strip-open" type="button" aria-haspopup="dialog"
+      aria-label={t('展开播放器：{p1}', { p1: track.title || t('未命名媒体') })}
+      onClick={(event) => onOpen(event.currentTarget)} />
+    <button className="host-link text-link" type="button" onClick={openControl}>
+      {t('控制')}<ArrowUpRight size={15} aria-hidden="true" />
+    </button>
+  </div>;
 }
 
 function condition(code) {
@@ -474,7 +478,7 @@ function Health({ resource, weekly, dark }) {
   );
 }
 
-function TodayPage({ telemetry, media, hub, primaryDevice, waitingForPrimary, dark, openMonitor, openControl, calendar,
+function TodayPage({ telemetry, media, hub, primaryDevice, waitingForPrimary, dark, openMonitor, openControl, openPlayer, calendar,
   briefingEnabled, widgets, cardOrder, cardWidths }) {
   const { locale } = useI18n();
   const [open, setOpen] = useState(null);
@@ -525,7 +529,7 @@ function TodayPage({ telemetry, media, hub, primaryDevice, waitingForPrimary, da
     <div className="page-heading"><h1>{t('今日概览')}</h1></div>
     {visible('host') && <HostSummary telemetry={telemetry} hub={hub} device={primaryDevice} waiting={waitingForPrimary} onOpen={openMonitor} />}
     {visible('media') && (track?.status === 'playing' || track?.status === 'paused') &&
-      <MediaSummary track={track} deviceName={primaryDevice?.name ?? hub.name} onOpen={openControl} />}
+      <MediaSummary track={track} deviceName={primaryDevice?.name ?? hub.name} onOpen={openPlayer} openControl={openControl} />}
     {visible('briefing') && briefingEnabled && <DailyBriefing />}
     {shown.length > 0 && <div className="overview-grid">
       {shown.map(({ id, title, Icon, tone }) => (

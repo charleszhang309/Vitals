@@ -277,6 +277,8 @@ class SnapshotPublisher:
                         del snapshot[field]
             if self.caffeinate is not None:
                 snapshot["caffeinate"] = self.caffeinate.active()
+            if volume_published:
+                self.snapshot["volume_checked_at"] = datetime.now(timezone.utc).isoformat()
             self.snapshot.update(snapshot)
             needs_artwork = self._post()
             version = (self.snapshot.get("media") or {}).get("artwork_version")
@@ -703,6 +705,7 @@ def hardware_heartbeats(publisher, sampler, listener, stopped, refresh_hint, aud
             if refresh_request is not None:
                 audio_refresh.finish_attempt(refresh_request, refreshed)
         if not live and publisher.live:
+            sampler.invalidate_volume()
             continue
         next_sample = started + publisher.interval
         wait = refresh_hint if publisher.interval > HEARTBEAT_SECONDS else stopped

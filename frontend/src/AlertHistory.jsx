@@ -3,6 +3,7 @@ import { BatteryLow, HardDrive, Thermometer } from 'lucide-react';
 import { request } from './api.js';
 import { localizedDate, t } from './i18n/messages.js';
 import { Button, Modal } from './ui.jsx';
+import AlertContext from './AlertContext.jsx';
 import { groupAlertHistory } from './alertHelpers.js';
 import './alerts.css';
 
@@ -16,16 +17,18 @@ const kinds = {
   peripheral_battery: [BatteryLow, 'amber'],
 };
 
-function AlertRow({ item }) {
+function AlertRow({ item, onContext }) {
   const [Icon, tone] = kinds[item.kind];
   return <li className="alert-history-row">
     <span className="alert-history-icon" data-tone={tone}><Icon size={16} aria-hidden="true" /></span>
     <div className="alert-history-copy"><strong>{t(item.title)}</strong><p className="muted">{t(item.message)}</p></div>
     <time className="numeric muted" dateTime={item.created_at}>{clockTime.format(new Date(item.created_at))}</time>
+    <Button className="quiet-button" onClick={() => onContext(item)}>{t('查看前后')}</Button>
   </li>;
 }
 
-export default function AlertHistory({ refreshSignal }) {
+export default function AlertHistory({ refreshSignal, history = [] }) {
+  const [context, setContext] = useState(null);
   const [items, setItems] = useState(null);
   const [loadError, setLoadError] = useState('');
   const [clearError, setClearError] = useState('');
@@ -100,8 +103,9 @@ export default function AlertHistory({ refreshSignal }) {
     </p>}
     {groups.map(({ day, date, relative, items: rows }) => <div className="alert-history-day" key={day}>
       <h3 className="muted">{relative === 'today' ? t('今天') : relative === 'yesterday' ? t('昨天') : calendarDate.format(date)}</h3>
-      <ul>{rows.map((item) => <AlertRow key={item.id} item={item} />)}</ul>
+      <ul>{rows.map((item) => <AlertRow key={item.id} item={item} onContext={setContext} />)}</ul>
     </div>)}
+    {context && <AlertContext item={context} history={history} onClose={() => setContext(null)} />}
     {confirm && <Modal id="confirm-clear-alerts" title={t('清空告警历史')}
       onClose={() => { if (!writing.current) setConfirm(false); }}>
       <p>{t('清空告警历史？此操作无法撤销。')}</p>

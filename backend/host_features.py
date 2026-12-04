@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+from datetime import datetime, timezone
 from time import monotonic
 
 from mac_agent import keyboard_policy, screenshot
@@ -35,6 +36,7 @@ class HostFeatures:
         self.identity = identity
         self.inventory = inventory
         self.labels = []
+        self.checked_at = None
         self.valid_until = 0
         self.lock = asyncio.Lock()
 
@@ -53,6 +55,7 @@ class HostFeatures:
                     else:
                         supported.update(result)
                 self.labels = sorted(supported)
+                self.checked_at = datetime.now(timezone.utc).isoformat()
                 self.valid_until = monotonic() + 600
             return self.labels
 

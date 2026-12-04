@@ -9,6 +9,8 @@ from typing import Annotated, Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints, ValidationInfo, field_validator, model_validator
 
 from .agents import DEVICE_PATTERN, SceneDispatch
@@ -29,6 +31,37 @@ AutoApp = Annotated[str, StringConstraints(min_length=1, max_length=128, pattern
 REVISION_CONFLICT = "Deck 已在另一台设备修改，请重新载入后再保存"
 MAX_PROFILES = 32
 MAX_LAYOUT_BYTES = 256 * 1024
+
+
+class PreviewRoute(APIRoute):
+    """Limit draft bytes before FastAPI reads JSON and keep validation errors private."""
+
+    def get_route_handler(self):
+        handle = super().get_route_handler()
+
+        async def preview_request(request: Request):
+            if request.method == "POST":
+                length = request.headers.get("content-length", "").lstrip("0")
+                if length.isascii() and length.isdecimal() and (len(length) > 10 or int(length) > MAX_LAYOUT_BYTES):
+                    raise HTTPException(413, "Deck 布局超过大小限制")
+                receive = request.receive
+                consumed = 0
+
+                async def bounded_receive():
+                    nonlocal consumed
+                    message = await receive()
+                    consumed += len(message.get("body", b""))
+                    if consumed > MAX_LAYOUT_BYTES:
+                        raise HTTPException(413, "Deck 布局超过大小限制")
+                    return message
+
+                request = Request(request.scope, receive=bounded_receive)
+            try:
+                return await handle(request)
+            except RequestValidationError:
+                raise HTTPException(422, "Deck 按键配置无效") from None
+
+        return preview_request
 
 
 class Model(BaseModel):
@@ -574,6 +607,25 @@ def deck_router(store: DeckStore, actions: DeckActions):
         response.status_code = 202
         return {**base, "generation": payload.expected_generation, "status": "pending", "command_id": transition.command_id}
 
+    def selected_tile(target, revision, scene, slot):
+        return current(revision, target).tile(scene, slot)
+
+    previews = APIRouter(route_class=PreviewRoute)
+
+    @previews.get("/preview")
+    async def preview(response: Response, target: DeviceKey, revision: Annotated[int, Field(ge=0)],
+                      scene: Key, slot: Annotated[int, Field(ge=0, lt=18)]):
+        tile = await asyncio.to_thread(selected_tile, target, revision, scene, slot)
+        response.headers["Cache-Control"] = "no-store"
+        return await actions.preview(tile.steps, target)
+
+    @previews.post("/preview")
+    async def preview_draft(tile: Tile, response: Response, target: DeviceKey):
+        response.headers["Cache-Control"] = "no-store"
+        return await actions.preview(tile.steps, target)
+
+    router.include_router(previews)
+
     @router.post("/run")
     async def run(payload: Run, request: Request):
         actions.target(payload.target)
@@ -588,8 +640,7 @@ def deck_router(store: DeckStore, actions: DeckActions):
         admit(client_key_, continuation=(*key, payload.step) if continuation else None)
         executing.add(payload.target)
         try:
-            loaded = await asyncio.to_thread(current, payload.revision, payload.target)
-            tile = loaded.tile(payload.scene, payload.slot)
+            tile = await asyncio.to_thread(selected_tile, payload.target, payload.revision, payload.scene, payload.slot)
             steps = tile.steps
             if not steps or (payload.step is not None and payload.step >= len(steps)):
                 raise HTTPException(422, "找不到该 Deck 动作")

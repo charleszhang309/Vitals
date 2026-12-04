@@ -7,6 +7,7 @@ mod downloads;
 #[cfg(target_os = "macos")]
 mod keyboard;
 mod language;
+mod receipt_pairing;
 #[cfg(any(test, target_os = "macos"))]
 mod mac_controls;
 mod service;
@@ -435,6 +436,27 @@ fn get_desktop_mode(
 ) -> Result<DesktopModeView, &'static str> {
     require_dashboard(&window, &active, &scope)?;
     Ok(store.mode_view())
+}
+
+#[tauri::command]
+async fn request_receipt_code(
+    window: WebviewWindow,
+    active: tauri::State<'_, DashboardOrigin>,
+    scope: CommandScope<String>,
+    store: tauri::State<'_, SettingsStore>,
+    pairing: tauri::State<'_, Arc<Mutex<receipt_pairing::Pairing>>>,
+) -> Result<receipt_pairing::Grant, ()> {
+    let attempt =
+        receipt_pairing::Attempt::try_begin(&pairing, std::time::Instant::now()).ok_or(())?;
+    let page = window.url().map_err(|_| ())?;
+    if !permits_dashboard_page(window.label(), &page, &active, scope.allows())
+        || store.remote_for(&page).as_ref() != Some(&attempt.remote)
+    {
+        return Err(());
+    }
+    tauri::async_runtime::spawn_blocking(move || attempt.issue())
+        .await
+        .map_err(|_| ())?
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1085,6 +1107,18 @@ fn build_main_window(app: &AppHandle, url: WebviewUrl) -> tauri::Result<WebviewW
         .inner_size(1280.0, 820.0)
         .min_inner_size(900.0, 640.0)
         .visible(false)
+        .on_page_load(|window, load| {
+            let pairing = window.state::<Arc<Mutex<receipt_pairing::Pairing>>>();
+            if matches!(load.event(), tauri::webview::PageLoadEvent::Started) {
+                pairing.lock().unwrap().new_load();
+            } else if pairing.lock().unwrap().has_agent_for(load.url())
+                && matches!(load.url().path(), "/" | "/index.html")
+            {
+                let origin = serde_json::json!(load.url().origin().ascii_serialization());
+                let script = include_str!("receipt_pairing.js");
+                let _ = window.eval(format!("if (location.origin === {origin}) {{ {script} }}"));
+            }
+        })
         .on_navigation(move |url| {
             is_bundled_page(url, "/index.html") || is_allowed_origin(&navigation_origin, url)
         })
@@ -1154,6 +1188,7 @@ fn build_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let home = desktop_home(app.path().app_local_data_dir()?)?;
     let (store, role) = SettingsStore::load(&home);
     app.manage(store);
+    app.manage(Arc::new(Mutex::new(receipt_pairing::Pairing::default())));
     app.manage(LanguageStore::load(&home));
     #[cfg(target_os = "macos")]
     app.manage(dock::DockPreference::load(&home));
@@ -1275,7 +1310,9 @@ fn build_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     std::thread::spawn(move || {
         let navigation = app.state::<Mutex<DashboardNavigation>>();
         let hub_session = app.state::<Mutex<HubSession>>();
+        let pairing = app.state::<Arc<Mutex<receipt_pairing::Pairing>>>();
         Supervisor::new(hub, role, home).run(receive, |role, state, hub_url| {
+            pairing.lock().unwrap().service_changed(role, state);
             *hub_session.lock().unwrap() = HubSession::from_status(role, state);
             let menu_app = app.clone();
             let menu_role = role.clone();
@@ -1327,6 +1364,7 @@ fn main() {
             #[cfg(target_os = "macos")]
             open_keyboard_settings,
             get_desktop_mode,
+            request_receipt_code,
             set_desktop_mode,
             restart_desktop_hub,
             get_launch_at_login,

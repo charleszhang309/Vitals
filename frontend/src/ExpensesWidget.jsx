@@ -18,7 +18,7 @@ const currencyCode = /^[A-Z]{3}$/;
 
 function displayAmount(amount) {
   if (amount == null) return '—';
-  const digits = amount.split('.')[1]?.length ?? 0;
+  const digits = String(amount).split('.')[1]?.length ?? 0;
   return localizedNumber({ minimumFractionDigits: digits, maximumFractionDigits: digits }).format(amount);
 }
 
@@ -311,14 +311,50 @@ function BillingList({ resource, summary, subscription }) {
   </div>;
 }
 
+export function BillForecast({ forecast, onPrevious, onNext }) {
+  const { data, error } = forecast;
+  return <section className="widget-detail-stack bills-forecast">
+    <h3>{t('未来 30 天')}</h3>
+    {error ? <p className="feedback error" role="alert">{error} <Button onClick={forecast.retry}>{t('重试')}</Button></p>
+      : !data ? <p className="muted">{t('正在读取…')}</p> : <>
+        {data.items.length ? <ul className="widget-detail-stack">{data.items.map((bill) =>
+          <li className="widget-list-row settings-row" key={bill.id + bill.date}>
+            <div><small className="muted"><span className="bills-projection-tag">{t('预计')}</span> · {dueDate.format(new Date(bill.date))}</small><strong>{bill.name}</strong></div>
+            <div className="numeric">{displayAmount(bill.amount)} {bill.currency}
+              {bill.currency !== data.base_currency && <small>{bill.estimate == null ? t('缺少缓存汇率')
+                : t('约 {amount} {currency}（汇率日期 {date}）', { amount: displayAmount(bill.estimate), currency: data.base_currency, date: bill.rate_date ?? '—' })}</small>}
+            </div>
+          </li>)}</ul> : <p className="section-empty">{t('未来 30 天没有预计续费')}</p>}
+        <div className="settings-row"><span>{t('预计合计')}</span><strong>{displayAmount(data.total)} {data.base_currency}</strong></div>
+        {data.has_budget && <div className="settings-row"><span>{t('预计月底预算剩余')}</span><strong>{displayAmount(data.month_end_remaining)} {data.base_currency}</strong></div>}
+      </>}
+    {(onPrevious || (!error && data?.next_cursor)) && <div className="widget-actions">
+      <Button disabled={!onPrevious} onClick={onPrevious}>{t('上一页')}</Button>
+      <Button disabled={!!error || !data?.next_cursor} onClick={() => onNext(data.next_cursor)}>{t('下一页')}</Button>
+    </div>}
+  </section>;
+}
+
 export function ExpensesDetails({ resource }) {
   const [tab, setTab] = useState('receipts');
   const isSubscriptions = tab === 'subscriptions';
   const receipts = useResource('/api/expenses', 30_000, !isSubscriptions);
   const subscriptions = useResource('/api/subscriptions', 30_000, isSubscriptions);
   const { data, error, retry } = resource;
-  function refreshCurrency() {
+  const [forecastPages, setForecastPages] = useState([]);
+  const cursor = forecastPages.at(-1);
+  const forecast = useResource('/api/expenses/forecast' + (cursor ? '?' + new URLSearchParams(cursor) : ''), null);
+  function changeForecastPage(pages) {
+    forecast.setData(null);
+    setForecastPages(pages);
+  }
+  function refreshBills() {
     retry();
+    if (cursor) changeForecastPage([]);
+    else forecast.retry();
+  }
+  function refreshCurrency() {
+    refreshBills();
     receipts.retry();
     subscriptions.retry();
   }
@@ -329,12 +365,15 @@ export function ExpensesDetails({ resource }) {
       {data.missing_rates.length > 0 && <p className="bills-missing">{t('未计入 {p1}', { p1: new Intl.ListFormat(getLocale(), { type: 'unit', style: 'short' })
         .format(data.missing_rates.map((code) => `${displayAmount(data.totals_by_currency[code])} ${code}`)) })}
       </p>}
-      <BudgetEditor key={`budget-${data.base_currency}`} amount={data.monthly_budget?.amount} currency={data.base_currency} refresh={retry} />
+      <BudgetEditor key={`budget-${data.base_currency}`} amount={data.monthly_budget?.amount} currency={data.base_currency} refresh={refreshBills} />
     </section>}
     {error && <p className="feedback error" role="alert">{t('本月汇总暂不可用')}<button className="text-link" type="button" onClick={retry}>{t('重试')}</button></p>}
+    <BillForecast forecast={forecast}
+      onPrevious={cursor ? () => changeForecastPage(forecastPages.slice(0, -1)) : undefined}
+      onNext={(next) => changeForecastPage([...forecastPages, next])} />
     <Segmented id="bills-tab" label={t('账单与订阅')} options={tabs} value={tab} onChange={setTab} tabs />
     <div role="tabpanel" id={`panel-${tab}`} aria-labelledby={`tab-${tab}`}>
-      <BillingList key={tab} resource={isSubscriptions ? subscriptions : receipts} summary={resource} subscription={isSubscriptions} />
+      <BillingList key={tab} resource={isSubscriptions ? subscriptions : receipts} summary={{ retry: refreshBills }} subscription={isSubscriptions} />
     </div>
   </div>;
 }

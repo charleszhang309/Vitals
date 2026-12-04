@@ -99,6 +99,10 @@ export function useTelemetry(enabled = true, { activeTelemetry = false } = {}) {
         } catch {
           return;
         }
+        if (sample?.type === 'scratchpad_changed') {
+          window.dispatchEvent(new Event('vitals-scratchpad-change'));
+          return;
+        }
         const epoch = Date.parse(sample?.timestamp);
         if (!Number.isFinite(epoch) || !sample.cpu || !sample.memory || !Array.isArray(sample.gpus)) return;
         attempts = 0;

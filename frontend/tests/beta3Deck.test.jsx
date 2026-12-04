@@ -65,6 +65,8 @@ beforeEach(() => {
       const device = url.searchParams.get('device') ?? 'hub';
       return Response.json({ device, source: layoutRevision === 1 ? 'hub' : device, revision: layoutRevision, layout: { scenes: layout } });
     }
+    if (path === '/api/deck/preview') return Response.json({ device: 'Hub', checked_at: null,
+      steps: [{ action: 'screenshot', name: 'Screen Peek', status: 'available', delay_ms: 0 }] });
     if (path === '/api/deck/catalog') return Response.json({ actions: [], launchers: [], plugins: [] });
     if (path === '/api/deck/scene/active') {
       return Response.json({ revision: layoutRevision, target: url.searchParams.get('target'), ...active });
@@ -234,6 +236,83 @@ function renderDeck(props) {
 }
 
 const actions = (suffix) => calls.filter(({ path }) => path === `/api/deck/${suffix}`).map(({ body }) => body);
+
+it.each(['context', 'touch'])('opens the macro preview on %s without executing the release click', async (gesture) => {
+  renderDeck();
+  const key = await screen.findByRole('button', { name: 'Peek then mute' });
+  if (gesture === 'context') fireEvent.contextMenu(key);
+  else {
+    vi.useFakeTimers();
+    const down = Object.assign(new Event('pointerdown', { bubbles: true }), { pointerType: 'touch', isPrimary: true, pointerId: 1 });
+    fireEvent(key, down);
+    await act(async () => vi.advanceTimersByTimeAsync(449));
+    expect(actions('preview')).toHaveLength(0);
+    await act(async () => vi.advanceTimersByTimeAsync(1));
+    fireEvent.pointerUp(key);
+    fireEvent.click(key, { detail: 1 });
+    vi.useRealTimers();
+  }
+  const dialog = within(await screen.findByRole('dialog', { name: 'Preview' }));
+  expect(actions('run')).toHaveLength(0);
+  fireEvent.click(await dialog.findByRole('button', { name: 'Run' }));
+  await waitFor(() => expect(actions('run')).toHaveLength(2));
+});
+
+it.each(['context menu', 'long press'])('accepts the first folder click after closing a %s preview', async (gesture) => {
+  renderDeck();
+  const key = await screen.findByRole('button', { name: 'Peek then mute' });
+  if (gesture === 'context menu') fireEvent.contextMenu(key, { button: 2 });
+  else {
+    vi.useFakeTimers();
+    fireEvent(key, Object.assign(new Event('pointerdown', { bubbles: true }), { pointerType: 'touch', isPrimary: true, pointerId: 2 }));
+    await act(async () => vi.advanceTimersByTimeAsync(450));
+    // Some touch browsers omit the compatibility click after a long press.
+    fireEvent.pointerUp(key);
+    vi.useRealTimers();
+  }
+  const dialog = within(await screen.findByRole('dialog', { name: 'Preview' }));
+  fireEvent.click(dialog.getByText('Close'));
+  const folder = screen.getByRole('button', { name: 'Open folder' });
+  fireEvent.pointerDown(folder);
+  fireEvent.pointerUp(folder);
+  fireEvent.click(folder, { detail: 1 });
+  await waitFor(() => expect(actions('scene/activate').at(-1)?.scene).toBe('folder'));
+  expect(actions('run')).toHaveLength(0);
+});
+
+it('allows ambient mode again after a revision invalidates the preview', async () => {
+  vi.useFakeTimers();
+  await act(async () => renderDeck({ ambientMinutes: 2 }));
+  await act(async () => fireEvent.contextMenu(screen.getByRole('button', { name: 'Peek then mute' })));
+  expect(screen.getByRole('dialog', { name: 'Preview' })).toBeTruthy();
+  layoutRevision++;
+  await act(async () => stream.onmessage({ data: String(layoutRevision) }));
+  await act(async () => vi.advanceTimersByTimeAsync(120_000));
+  expect(screen.queryByRole('dialog', { name: 'Preview' })).toBeNull();
+  expect(screen.getByRole('region', { name: 'Ambient mode' })).toBeTruthy();
+});
+
+it.each(['scene', 'target'])('forgets the old preview when its %s goes away and returns', async (change) => {
+  const studio = { device_id: 'studio', os: 'macos', name: 'Studio', online: true };
+  const props = { hub, devices: [studio], defaultDevice: 'studio', focus: {}, close: () => {} };
+  const view = renderDeck(props);
+  const foreground = (app) => stream.listeners.foreground({ data: JSON.stringify({ device: 'studio', foreground_app: { app } }) });
+  fireEvent.contextMenu(await screen.findByRole('button', { name: 'Peek then mute' }));
+  await screen.findByRole('dialog', { name: 'Preview' });
+  if (change === 'scene') {
+    await act(async () => foreground('shell.exe'));
+    await act(async () => foreground('code.exe'));
+    await screen.findByRole('button', { name: 'Work', pressed: true });
+  } else {
+    await act(async () => view.rerender(<DeckPage {...props} devices={[{ ...studio, online: false }]} />));
+  }
+  await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Preview' })).toBeNull());
+  if (change === 'scene') await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Home' })));
+  else await act(async () => view.rerender(<DeckPage {...props} />));
+  await screen.findByRole('button', { name: 'Peek then mute' });
+  expect(screen.queryByRole('dialog', { name: 'Preview' })).toBeNull();
+  expect(actions('preview')).toHaveLength(1);
+});
 
 it('opens with the hub-confirmed scene without running its enter actions', async () => {
   active = { scene: 'work', generation: 'already-active', pending: null };

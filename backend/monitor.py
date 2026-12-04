@@ -51,6 +51,8 @@ class AlertEvent(dict):
     def __init__(self, kind: str, title: str, message: str, timestamp: str, target: str):
         super().__init__(type=kind, title=title, message=message, timestamp=timestamp)
         self.target = target
+        self.threshold = None
+        self.interval = None
 
 
 def utc_now() -> str:
@@ -559,6 +561,10 @@ class Rules:
             if self.alerts.enabled.disk_space and disk["free_bytes"] < self.alerts.disk_free_gib * GIB
         }
         self.add_alert(events, "disk_space", "磁盘空间告警", low_disks, timestamp, now)
+        for event in events:
+            if isinstance(event, AlertEvent):
+                event.threshold = getattr(self.alerts, {"disk_space": "disk_free_gib"}.get(event["type"], event["type"] + "_c"))
+                event.interval = expected_interval
         sample["task"] = self.job
         sample["last_alerts"] = list(self.last_alerts.values())
         return events
@@ -596,7 +602,9 @@ class Rules:
             elif (self.alerts.enabled.peripheral_battery and battery is not None and battery <= threshold
                   and key not in self.battery_latched and self.claim_alert((kind, *key), now)):
                 self.battery_latched.add(key)
-                events.append(AlertEvent(kind, "外设低电量告警", f"{row.name} 电量 {battery}%", timestamp, row.id))
+                event = AlertEvent(kind, "外设低电量告警", f"{row.name} 电量 {battery}%", timestamp, row.id)
+                event.threshold = threshold
+                events.append(event)
         return events
 
 

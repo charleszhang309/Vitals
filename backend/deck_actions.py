@@ -1,9 +1,11 @@
 """Typed built-in Deck operations and ordered macro execution."""
 
 import asyncio
+from collections import deque
 import json
 import os
 import subprocess
+from urllib.parse import urlsplit
 import webbrowser
 from uuid import UUID
 from typing import Literal
@@ -17,7 +19,7 @@ from mac_agent import macos
 
 from .agents import (AudioDeviceCommand, ButtonCommand, ClipboardSetCommand, DeckKeyboardCommand,
                      KeepAwake, KeepAwakeCommand, MuteCommand, OpenUrl, OpenUrlCommand, VolumeCommand)
-from .config import load_settings
+from .config import load_settings_snapshot
 from . import deck_webhooks
 from . import control_models as controls
 from .inventory_models import AppID
@@ -171,6 +173,12 @@ def on_enter_allowed(action_id, args):
         action_id == "preset" and args.get("preset") in SCREENSHOT_PRESETS)
 
 
+def preview_hostname(url):
+    if "\\" in url:
+        raise HTTPException(422, "Deck 网址无效")
+    return urlsplit(url).hostname
+
+
 def parameters(action_id, args):
     model = PluginAction if action_id == "plugin" else BUILTINS.get(action_id, (None, None, None))[1]
     if not model:
@@ -199,10 +207,12 @@ async def execute_macro(steps, invoke, sleep=asyncio.sleep):
 
 
 class DeckActions:
-    def __init__(self, settings, config_path, platform, agents, power, media, plugins, inventory=None):
+    def __init__(self, settings, config_path, platform, agents, power, media, plugins, inventory=None, host_features=None):
         self.settings, self.config_path, self.platform = settings, config_path, platform
         self.agents, self.power, self.media, self.plugins = agents, power, media, plugins
+        self.host_features = host_features
         self.inventory = inventory
+        self.folder_results = deque(maxlen=128)
         self.plugin_lock = asyncio.Lock()
         self.windows_awake = deck_windows.WindowsKeepAwake() if platform == "windows" else None
 
@@ -210,16 +220,124 @@ class DeckActions:
         if self.windows_awake is not None:
             await asyncio.to_thread(self.windows_awake.close)
 
+    def device_record(self, device_id):
+        return next((item for item in self.agents.list() if item["device_id"] == device_id), None)
+
     def target(self, device_id):
         if device_id == "hub":
             return self.platform, None
-        device = next((item for item in self.agents.list() if item["device_id"] == device_id), None)
+        device = self.device_record(device_id)
         if device is None or not device["online"]:
             raise HTTPException(409, "设备已休眠或离线")
         return device["os"], device["snapshot"]
 
     def settings_now(self):
-        return load_settings(self.config_path) if self.config_path else self.settings
+        if self.config_path is None:
+            return self.settings
+        saved, _, _ = load_settings_snapshot(self.config_path, fallback_port=self.settings.port)
+        return saved
+
+    def configured_entry(self, action, args, settings):
+        if action == "launcher":
+            return next((e for e in settings.launchers if e.id == args.id), None)
+        if action == "webhook":
+            return next((e for e in settings.deck.webhooks if e.id == args.id and e.url), None)
+        if action == "open_folder" and args.folder.startswith("custom:"):
+            return next((e for e in settings.deck.folders if e.id == args.folder[7:]), None)
+        return None
+
+    def resolve_action(self, action, settings):
+        try:
+            args = parameters(action.id, action.params)
+        except ValueError as error:
+            detail = "Deck 网址无效" if action.id == "open_url" else str(error)
+            raise HTTPException(422, detail) from None
+        entry = self.configured_entry(action.id, args, settings) if settings else None
+        return args, entry
+
+    async def preview(self, steps, target):
+        from .native_control import CAPABILITIES
+        features = self.host_features
+        device = self.device_record(target) or {}
+        local = target == "hub"
+        snapshot = device.get("snapshot", {})
+        platform = self.platform if local else device.get("os")
+        caps = (features.labels if features and features.valid_until else None) if local else snapshot.get("capabilities")
+        name = (self.agents.aliases().get("hub") or (features.identity["name"] if features else "hub")) if local else device.get("name", target)
+        checked = (features.checked_at if local and features else device.get("last_seen"))
+        settings = None
+        rows = []
+        for step in steps:
+            action = step.action.id
+            if settings is None and (action in {"webhook", "launcher"} or
+                                     action == "open_folder" and step.action.params["folder"].startswith("custom:")):
+                settings = await asyncio.to_thread(self.settings_now)
+            args, entry = self.resolve_action(step.action, settings)
+            label = BUILTINS[action][0] if action in BUILTINS else "插件"
+            detail = None
+            status = "available"
+            cap = CAPABILITIES.get(action) or {"app": "app_launch"}.get(action)
+            if not local:
+                cap = cap or {"clipboard": "clipboard_set", "screenshot": "screenshot", "open_url": "open_url",
+                              "keep_awake": "keep_awake", "text": "deck_keyboard", "hotkey": "deck_keyboard",
+                              "preset": "deck_keyboard"}.get(action)
+            if action in {"webhook", "launcher"}:
+                if entry is None:
+                    status = "unconfigured"
+                elif action == "webhook" or entry.kind == "url":
+                    detail = preview_hostname(str(entry.url if action == "webhook" else entry.target))
+                else:
+                    detail = entry.name
+                    if not local:
+                        status = "unavailable"
+            elif action == "open_url":
+                detail = preview_hostname(args.url)
+            elif action == "open_folder":
+                if args.folder.startswith("custom:"):
+                    if not entry:
+                        status = "unconfigured"
+                    detail = entry.name if entry else None
+                else:
+                    detail = {"desktop": "桌面", "downloads": "下载", "documents": "文稿", "pictures": "图片",
+                              "music": "音乐", "videos": "视频", "home": "个人文件夹"}.get(args.folder)
+                if local and platform in {"windows", "macos"} and status == "available":
+                    # Even a known folder or a drive letter can point to a network share.
+                    key = (args.folder, entry.path if entry else None)
+                    status = next((result for folder, result in self.folder_results if folder == key), "unknown")
+            elif action == "app":
+                cached = self.inventory.snapshots.get(target) if self.inventory else None
+                app = next((a for a in cached.apps.apps if a.id == args.app_id), None) if cached else None
+                detail = app.name if app else args.app_id
+                if cached and not app:
+                    status = "unconfigured"
+            elif action in {"app_volume", "app_mute"}:
+                detail = args.app
+            elif action == "preset":
+                detail = DESKTOP_PRESET_NAMES.get(args.preset)
+                if platform not in PRESETS[args.preset]:
+                    status = "unavailable"
+            elif action == "plugin":
+                plugin = next((p for p in self.plugins.catalog() if p["id"] == args.plugin_id), None)
+                declared = next((a for a in plugin["actions"] if a["id"] == args.action_id), None) if plugin else None
+                detail = declared["name"] if declared else None
+                if not declared or not plugin["enabled"]:
+                    status = "unconfigured"
+            elif action == "audio_device" and not local:
+                key = "input_devices" if args.direction == "input" else "devices"
+                audio = snapshot.get("volume") or {}
+                output = next((d for d in audio.get(key, []) if d["id"] == args.device_id), None)
+                detail = output.get("name") if output else None
+                if not output:
+                    status = "unavailable"
+            if action in {"text", "hotkey", "preset"} and platform == "macos":
+                permissions = snapshot.get("permissions") or {}
+                if permissions.get("keyboard_control_enabled") is False or permissions.get("post_event") is False:
+                    status = "unavailable"
+            if (not local and not device.get("online") or cap and caps is not None and cap not in caps
+                    or action == "power" and (not local or platform != "windows")):
+                status = "unavailable"
+            rows.append({"action": action, "name": label, "detail": detail, "status": status, "delay_ms": step.delay_ms})
+        return {"device": name, "target": target, "checked_at": checked, "steps": rows}
 
     async def catalog(self):
         settings = await asyncio.to_thread(self.settings_now)
@@ -310,11 +428,8 @@ class DeckActions:
 
     async def invoke(self, action, target, client, clipboard=None, *, on_enter=False, scene=None):
         action_id = action.id
-        try:
-            args = parameters(action_id, action.params)
-        except ValueError as error:
-            detail = "Deck 网址无效" if action_id == "open_url" else str(error)
-            raise HTTPException(422, detail) from None
+        settings = await asyncio.to_thread(self.settings_now) if action_id in {"webhook", "launcher"} else None
+        args, entry = self.resolve_action(action, settings)
         platform, remote = self.target(target)
         is_remote = remote is not None
 
@@ -382,8 +497,6 @@ class DeckActions:
             else:
                 raise HTTPException(409, "此设备不支持剪贴板写入")
         elif action_id == "webhook":
-            settings = await asyncio.to_thread(self.settings_now)
-            entry = next((item for item in settings.deck.webhooks if item.id == args.id and item.url), None)
             if not entry:
                 raise HTTPException(404, "未配置该 Deck Webhook")
             kwargs = {"json": json.loads(args.body)} if entry.method == "POST" and args.body else {}
@@ -443,8 +556,6 @@ class DeckActions:
                 raise HTTPException(409, "电源模式仅支持 Windows 主机")
             await asyncio.to_thread(self.power.set_power, args.mode)
         elif action_id == "launcher":
-            settings = await asyncio.to_thread(self.settings_now)
-            entry = next((item for item in settings.launchers if item.id == args.id), None)
             if entry is None:
                 raise HTTPException(404, "找不到该启动项")
             if entry.kind == "url":

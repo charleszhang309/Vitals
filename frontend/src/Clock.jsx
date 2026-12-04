@@ -117,7 +117,7 @@ export function FocusNotice({ notice, clockOpen }) {
   return notice && visible && !clockOpen ? <p className="surface focus-toast" role="status">{notice}</p> : null;
 }
 
-export function ClockDialog({ style, focus, onClose }) {
+export function ClockDialog({ calendar, style, focus, onClose }) {
   const [panel, setPanel] = useState(false);
   const [showFocus, setShowFocus] = useState(true);
   const totals = useResource('/api/focus', 20_000, panel);
@@ -135,11 +135,12 @@ export function ClockDialog({ style, focus, onClose }) {
   return <Modal id="standby-clock" title={t('全屏时钟')} className="clock-dialog" onClose={onClose} headerActions={actions}>
     {showing ? <div className="clock-reading clock-focus-reading">
       <div className="clock-digits numeric" role="timer" aria-label={t('专注剩余时间')}>{focusClock(focus.remaining)}</div>
-      <p className="clock-date">{focus.finishing ? t('正在记录专注') : focus.paused ? t('专注已暂停') : t('专注中')}</p>
+      <p className="clock-date">{focus.finishing ? t('正在记录专注') : focus.paused ? t('专注已暂停') : t('专注中')}
+        {focus.label && <> · {focus.label}</>}</p>
     </div> : <ClockReading style={style} />}
     {focus.notice && <p className="clock-notice" role="status">{focus.notice}</p>}
     {panel && <section className="clock-focus-panel" id="clock-focus-panel" aria-label={t('专注计时设置')}>
-      <FocusDetails resource={totals} focus={{ ...focus, toggle: () => {
+      <FocusDetails calendar={calendar} resource={totals} focus={{ ...focus, toggle: () => {
         if (!focus.running) { setShowFocus(true); setPanel(false); }
         focus.toggle();
       } }} />

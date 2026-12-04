@@ -33,6 +33,7 @@ class FocusEdit(BaseModel):
 
 
 class FocusInput(FocusEdit):
+    label: str | None = Field(default=None, max_length=520)
     session_id: UUID
     completed_at: datetime | None = None
     started_at: datetime | None = None
@@ -67,6 +68,8 @@ class LifeStore:
                 );
                 CREATE INDEX IF NOT EXISTS focus_day ON focus_sessions(day);
             """)
+            if "label" not in {row[1] for row in db.execute("PRAGMA table_info(focus_sessions)")}:
+                db.execute("ALTER TABLE focus_sessions ADD COLUMN label TEXT")
             if "started_at" not in {row[1] for row in db.execute("PRAGMA table_info(focus_sessions)")}:
                 db.execute("ALTER TABLE focus_sessions ADD COLUMN started_at TEXT")
             migrate_reminders(db, self.day())
@@ -147,7 +150,7 @@ class LifeStore:
     def focus(self):
         today = self.day()
         with self.connect() as db:
-            rows = db.execute("""SELECT id,duration_minutes,completed_at,
+            rows = db.execute("""SELECT id,duration_minutes,completed_at,label,
                 COALESCE(started_at, strftime('%Y-%m-%dT%H:%M:%fZ', completed_at, '-' || duration_minutes || ' minutes')) AS started_at
                 FROM focus_sessions WHERE day=? ORDER BY completed_at DESC""", (today,))
             items = [dict(row) for row in rows]
@@ -164,9 +167,9 @@ class LifeStore:
             raise HTTPException(422, "专注开始时间必须包含时区，且不能晚于完成时间")
         started = started or completed - timedelta(minutes=payload.duration_minutes)
         with self.connect() as db:
-            db.execute("INSERT OR IGNORE INTO focus_sessions(id,duration_minutes,completed_at,day,started_at) VALUES (?,?,?,?,?)",
+            db.execute("INSERT OR IGNORE INTO focus_sessions(id,duration_minutes,completed_at,day,started_at,label) VALUES (?,?,?,?,?,?)",
                        (str(payload.session_id), payload.duration_minutes, completed.isoformat(), self.day(completed),
-                        started.astimezone(timezone.utc).isoformat()))
+                        started.astimezone(timezone.utc).isoformat(), payload.label))
 
     def change_focus(self, session_id, minutes=None):
         with self.connect() as db:

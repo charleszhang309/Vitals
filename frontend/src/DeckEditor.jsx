@@ -300,7 +300,7 @@ function FeedbackFields({ tile, catalog, set, audio, target, canExpand }) {
   </>;
 }
 
-export function TileEditor({ tile, set, onClose, onRemove, scenes, scene, ensureFolder, catalog, audio, canExpand, platform, target }) {
+export function TileEditor({ tile, set, onClose, onPreview, onRemove, scenes, scene, ensureFolder, catalog, audio, canExpand, platform, target }) {
   const [pickerOpen, setPickerOpen] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState('');
@@ -401,6 +401,7 @@ export function TileEditor({ tile, set, onClose, onRemove, scenes, scene, ensure
           ...tile, title: tile.title || app.name, icon: CUSTOM_ICON_RE.test(tile.icon ?? '') ? tile.icon : `app:${app.id}`,
           steps: tile.steps.map((item, i) => i === index ? { ...item, action: { id: 'app', params: { app_id: app.id } } } : item),
         }), { label: tile.title || null })}>
+      {tile.steps.length > 0 && <Button onClick={onPreview}>{t('预览')}</Button>}
       <Button onClick={onRemove}><Trash2 size={15} />{t('删除按键')}</Button>
     </StepEditor>
   </aside>;
