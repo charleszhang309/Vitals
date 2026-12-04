@@ -114,8 +114,7 @@ class NativeInventory:
     def __init__(self, platform, agents, vendor_hid=True, include_phones=False, *, on_peripherals=None):
         self.on_peripherals = on_peripherals
         self.agents = agents
-        self.vendor_hid = vendor_hid
-        self.include_phones = include_phones
+        self.set_peripheral_options(vendor_hid, include_phones)
         self.platform = platform
         self.native = None
         if platform == "windows":
@@ -136,6 +135,9 @@ class NativeInventory:
         self.devices = Peripherals(devices=[], updated_at=now())
         self.devices_deadline = 0
         self.peripheral_lock = asyncio.Lock()
+
+    def set_peripheral_options(self, vendor_hid, include_phones):
+        self.peripheral_options = (vendor_hid, include_phones)
 
     def remote(self, target, capability):
         with self.agents.lock:
@@ -334,7 +336,7 @@ class NativeInventory:
         async with self.peripheral_lock:
             if monotonic() >= self.devices_deadline:
                 try:
-                    args = (self.vendor_hid, self.include_phones) if self.platform == "windows" else ()
+                    args = self.peripheral_options if self.platform == "windows" else ()
                     values = await asyncio.to_thread(self.native.peripherals, *args)
                     self.devices = Peripherals(devices=values[:16], updated_at=now())
                 except Exception:

@@ -1,7 +1,7 @@
 """合并 Apple 与 Android 健康数据，生成本地时区的健康概览。"""
 
 from bisect import bisect_right
-from collections import defaultdict
+from collections import defaultdict, deque
 import csv
 from datetime import datetime, time, timedelta, timezone
 from hmac import compare_digest
@@ -10,6 +10,8 @@ import logging
 from math import isfinite
 from pathlib import Path
 import re
+import sqlite3
+from threading import Lock
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, HTTPException, Request
@@ -602,6 +604,23 @@ class HealthStore:
         self.zone = ZoneInfo(config.timezone)
         self.config = config
         self.export_dir = ROOT / config.export_dir if config.export_dir else None
+        self._imports = deque(maxlen=20)
+        self._last_import = None
+        self._import_lock = Lock()
+
+    def import_status(self):
+        with self._import_lock:
+            return {"items": [row for _, row in self._imports], "last_success_at": self._last_import}
+
+    def _record_import(self, path, signature, status, reason=None):
+        key = (path, signature, status, reason)
+        with self._import_lock:
+            if any(previous == key for previous, _ in self._imports):
+                return
+            at = utc_now()
+            self._imports.appendleft((key, {"file": path.name, "at": at, "status": status, "reason": reason}))
+            if status == "imported":
+                self._last_import = at
 
     def initialize(self):
         with self.connect() as db:
@@ -665,6 +684,7 @@ class HealthStore:
                     group = apple if path.name.casefold().startswith("healthautoexport-") else android_files
                     group.append((stat.st_mtime_ns, stat.st_size, path))
             except OSError:
+                self._record_import(path, None, "failed", "unreadable")
                 continue
         ordered = sorted(apple)[-2:] + sorted(android_files)
         remaining = 24
@@ -673,6 +693,7 @@ class HealthStore:
                 break
             signature = (modified, size)
             if size > MAX_EXPORT:
+                self._record_import(path, signature, "skipped", "too_large")
                 continue
             try:
                 path_key = str(path.resolve())
@@ -684,6 +705,7 @@ class HealthStore:
                     content = file.read(MAX_EXPORT + 1)
                 current = path.stat()
                 if len(content) > MAX_EXPORT or (current.st_mtime_ns, current.st_size) != signature:
+                    self._record_import(path, signature, "skipped", "too_large" if len(content) > MAX_EXPORT else "changed")
                     continue
                 hint = android.filename_metric(path.stem) or android.filename_metric(path.parent.name)
                 if path.suffix.lower() == ".csv":
@@ -691,9 +713,14 @@ class HealthStore:
                 else:
                     samples = parse_export(json.loads(content), self.zone, hint)
                 self.write_samples(samples, priority=1, file_signature=(path_key, *signature))
+                self._record_import(path, signature, "imported" if samples else "skipped", None if samples else "empty")
                 remaining -= 1
             except (OSError, ValueError, RecursionError, csv.Error) as error:
+                self._record_import(path, signature, "failed", "unreadable" if isinstance(error, OSError) else "invalid")
                 logger.info("健康导出文件暂未导入（%s）", type(error).__name__)
+            except sqlite3.Error:
+                self._record_import(path, signature, "failed", "database")
+                raise
 
     def summary(self, now: datetime | None = None) -> dict:
         current = datetime.now(timezone.utc)

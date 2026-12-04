@@ -179,6 +179,13 @@ class ForegroundApp(BaseModel):
     name: Label
 
 
+class RemindersStatus(BaseModel):
+    list_name: Label | None = None
+    last_success_at: AwareDatetime | None = None
+    last_error: Literal["apple", "hub", "sync"] | None = None
+    item_count: int | None = Field(default=None, ge=0, strict=True)
+
+
 class Heartbeat(BaseModel):
     foreground_app: ForegroundApp | None = Field(default=None, exclude=True)
     permissions: MacPermissions | None = None
@@ -200,6 +207,7 @@ class Heartbeat(BaseModel):
     peripherals: list[AgentPeripheral] = Field(default_factory=list, max_length=16)
     appearance: Literal["light", "dark"] | None = None
     dnd: StrictBool | None = None
+    reminders: RemindersStatus | None = None
 
 
 class EmptyPayload(BaseModel):
@@ -577,6 +585,14 @@ class AgentRegistry:
         if media and media["artwork_version"] and not device.artwork:
             return {**snapshot, "media": {**media, "artwork_version": None}}
         return snapshot
+
+    def reminders_status(self):
+        with self.lock:
+            now = monotonic()
+            sources = (device for device in self.devices.values()
+                       if device.snapshot["os"] == "macos" and device.snapshot.get("reminders") is not None)
+            source = max(sources, key=lambda device: (device.online(now), device.last_seen), default=None)
+            return source.snapshot["reminders"] if source else None
 
     def current_media(self, device_id):
         with self.lock:

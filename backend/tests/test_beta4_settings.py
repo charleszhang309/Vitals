@@ -1,0 +1,150 @@
+from datetime import datetime, timedelta, timezone
+import json
+import logging
+import re
+from uuid import uuid4
+from zoneinfo import ZoneInfo
+
+from fastapi.testclient import TestClient
+
+from backend.config import Settings
+from backend.health import HealthStore
+from backend.life import LifeStore
+from backend.main import HubLogFormatter, create_app, desktop_access_errors
+from backend.native_inventory import NativeInventory
+from backend.scratchpad import Scratchpad
+
+
+def local_client(tmp_path, settings, config_path):
+    app = create_app(settings, tmp_path / "store", static_dir=tmp_path / "static", config_path=config_path)
+    return TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 1234))
+
+
+def test_health_import_setup_keeps_token_private_and_checks_paths(tmp_path):
+    path = tmp_path / "fixture.json"
+    folder = tmp_path / "exports"
+    folder.mkdir()
+    client = local_client(tmp_path, Settings(), path)
+    endpoint = "/api/setup/config"
+    base = client.get(endpoint).json()
+    for invalid in ("relative", str(folder / ".."), "//server/share", "\\\\?\\C:\\exports", str(folder / "missing")):
+        assert client.patch(endpoint, json={"health": {"export_dir": invalid}}).status_code == 422
+    response = client.patch(endpoint, json={"revision": base["revision"], "health": {
+        "export_dir": str(folder), "ingest_token_action": "generate",
+    }})
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    saved = response.json()
+    token = saved["ingest_token"]
+    assert len(token) >= 40 and saved["restart_required"]
+    assert saved["health"]["has_ingest_token"]
+    reread = client.get(endpoint)
+    assert token not in reread.text and "ingest_token" not in reread.json()
+    stale = client.patch(endpoint, json={"revision": base["revision"], "health": {"ingest_token_action": "clear"}})
+    assert stale.status_code == 409 and stale.json()["code"] == "config_changed"
+    cleared = client.patch(endpoint, json={"revision": saved["revision"], "health": {
+        "export_dir": None, "ingest_token_action": "clear",
+    }}).json()
+    assert cleared["health"] == {"timezone": "UTC", "export_dir": None, "has_ingest_token": False}
+    assert not cleared["restart_required"]
+    protected = client.get("/api/setup/health/imports", headers={"X-Forwarded-For": "100.64.0.5"})
+    assert protected.status_code == 403
+
+
+def test_import_results_are_bounded_safe_and_keep_last_success(tmp_path, monkeypatch):
+    folder = tmp_path / "exports"
+    folder.mkdir()
+    (folder / "steps.json").write_text(json.dumps({"data": {"metrics": [
+        {"name": "step_count", "data": [{"date": "2026-11-25 08:00:00 -0500", "qty": 100}]}
+    ]}}), encoding="utf-8")
+    settings = Settings(health={"export_dir": folder})
+    client = local_client(tmp_path, settings, tmp_path / "fixture.json")
+    scratch = Scratchpad(tmp_path / "store")
+    scratch.initialize()
+    store = HealthStore(scratch.connect, settings.health)
+    store.initialize()
+    store.scan()
+    for index in range(21):
+        (folder / f"broken-{index}.json").write_text("{", encoding="utf-8")
+    store.scan()
+    status = store.import_status()
+    assert len(status["items"]) == 20 and status["last_success_at"]
+    assert all(row["status"] == "failed" and row["reason"] == "invalid" for row in status["items"])
+    assert all("/" not in row["file"] and "\\" not in row["file"] for row in status["items"])
+    monkeypatch.setattr(HealthStore, "import_status", lambda _: status)
+    result = client.get("/api/setup/health/imports")
+    assert result.headers["cache-control"] == "no-store" and result.json() == status
+
+
+def test_deck_lists_and_windows_peripheral_options_apply_live(tmp_path, monkeypatch):
+    path = tmp_path / "fixture.json"
+    client = local_client(tmp_path, Settings(), path)
+    client.app.state.host_platform = "windows"
+    seen = []
+    monkeypatch.setattr(NativeInventory, "set_peripheral_options", lambda _, *options: seen.append(options))
+    endpoint = "/api/setup/config"
+    base = client.get(endpoint).json()
+    folder = {"id": "projects", "name": "Projects", "path": str(tmp_path)}
+    webhook = {"id": "build", "name": "Build", "method": "POST", "url": "https://example.test/fixture-secret"}
+    result = client.patch(endpoint, json={"revision": base["revision"], "deck": {"folders": [folder], "webhooks": [webhook]},
+                                         "peripherals_vendor_hid": False, "peripherals_include_phones": True})
+    assert result.status_code == 200 and not result.json()["restart_required"]
+    assert seen == [(False, True)]
+    assert "fixture-secret" not in result.text
+    assert result.json()["deck"]["webhooks"] == [{"id": "build", "name": "Build", "method": "POST", "url_configured": True}]
+    assert client.get("/api/deck/catalog").json()["folders"] == [{"id": "projects", "name": "Projects"}]
+    del webhook["url"]
+    webhook["method"] = "GET"
+    keep = client.patch(endpoint, json={"deck": {"webhooks": [webhook]}}).json()
+    assert keep["deck"]["webhooks"][0]["url_configured"]
+    stale = client.patch(endpoint, json={"revision": base["revision"], "deck": {"webhooks": []}})
+    assert stale.status_code == 409
+    webhook["url"] = None
+    assert not client.patch(endpoint, json={"deck": {"webhooks": [webhook]}}).json()["deck"]["webhooks"][0]["url_configured"]
+    assert client.get("/api/deck/catalog").json()["webhooks"] == []
+    client.app.state.host_platform = "macos"
+    assert client.patch(endpoint, json={"peripherals_include_phones": False}).status_code == 422
+
+
+def test_todos_receives_reminders_status_and_focus_preserves_start(tmp_path):
+    settings = Settings(agents={"token": "fixture-token"})
+    client = local_client(tmp_path, settings, None)
+    scratch = Scratchpad(tmp_path / "store")
+    scratch.initialize()
+    LifeStore(scratch.connect, ZoneInfo("UTC")).initialize()
+    assert "reminders" not in client.get("/api/todos").json()
+    now = datetime.now(timezone.utc)
+    status = {"list_name": "Work", "last_success_at": now.isoformat(), "last_error": "apple", "item_count": 3}
+    response = client.post("/api/agents/mac/heartbeat", headers={"Authorization": "Bearer fixture-token"}, json={
+        "os": "macos", "name": "Mac", "timestamp": now.isoformat(), "reminders": {**status, "title": "private"},
+    })
+    assert response.status_code == 200
+    reported = client.get("/api/todos").json()["reminders"]
+    assert {key: reported[key] for key in ("list_name", "last_error", "item_count")} == {
+        "list_name": "Work", "last_error": "apple", "item_count": 3,
+    }
+    assert datetime.fromisoformat(reported["last_success_at"]) == now and "title" not in reported
+    assert "reminders" not in client.get("/api/habits").json()
+
+    session = str(uuid4())
+    started = (now - timedelta(minutes=35)).isoformat()
+    payload = {"session_id": session, "duration_minutes": 25, "completed_at": now.isoformat(), "started_at": started}
+    assert client.post("/api/focus", json=payload).json()["items"][0]["started_at"] == started
+    assert client.patch(f"/api/focus/{session}", json={"duration_minutes": 20}).status_code == 204
+    focus = client.get("/api/focus").json()
+    assert focus["total_minutes"] == 20 and focus["items"][0]["started_at"] == started
+    assert client.delete(f"/api/focus/{session}").status_code == 204
+
+
+def test_hub_logs_prefix_every_line_and_keep_access_filter():
+    logger = logging.LogRecord("backend.fixture", logging.INFO, "", 1, "one\ntwo", (), None)
+    formatted = HubLogFormatter().format(logger).splitlines()
+    assert len(formatted) == 2
+    assert all(re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}[+-]\d\d:\d\d INFO backend\.fixture: (one|two)", line)
+               for line in formatted)
+    args = ("peer", "GET", "/a?private=1", "1.1", 404)
+    access = logging.LogRecord("uvicorn.access", logging.INFO, "", 1, "%s %s %s %s %s", args, None)
+    assert desktop_access_errors(access)
+    assert "private" not in HubLogFormatter().format(access)
+    access.args = (*args[:-1], 200)
+    assert not desktop_access_errors(access)

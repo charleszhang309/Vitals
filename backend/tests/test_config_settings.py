@@ -433,7 +433,7 @@ update_settings_file(path, lambda document, _: document.update(upload_limit_mib=
     {"webhook": {"bark_url_template": "ftp://example.test/key/{title}/{body}"}},
     {"webhook": {"bark_url_template": "https://example.test/key/{title}/{body}/{other}"}},
     {"webhook": {"device_key": "test", "bark_url_template": None}},
-    {"deck": {}}, {"power_modes": {}},
+    {"deck": {"folders": {}}}, {"power_modes": {}},
 ])
 def test_setup_does_not_write_any_fields_when_validation_fails(hub, invalid):
     client, path, running = hub()

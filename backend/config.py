@@ -263,12 +263,12 @@ class Launcher(ConfigModel):
 class DeckWebhook(ConfigModel):
     id: str = Field(pattern=LAUNCHER_ID_PATTERN)
     name: str = Field(min_length=1, max_length=64)
-    url: HttpUrl
+    url: HttpUrl | None = None
     method: Literal["GET", "POST"] = "POST"
 
     @model_validator(mode="after")
     def validate_url(self):
-        if self.url.username or self.url.password or self.url.fragment:
+        if self.url and (self.url.username or self.url.password or self.url.fragment):
             raise ValueError("Deck webhook URL 不可包含用户凭据或片段")
         return self
 

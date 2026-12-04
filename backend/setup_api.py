@@ -23,7 +23,7 @@ from starlette.responses import JSONResponse
 
 from .config import (CalendarSource, HealthConfig, LhmConfig, OPENAI_HOSTS, Settings,
                      WebhookConfig, load_settings_snapshot, update_settings_snapshot)
-from .control import check_fancontrol_file
+from .control import check_fancontrol_file, local_fan_path, regular_fan_file
 from .weather import location_by_id, search_locations
 
 
@@ -50,7 +50,8 @@ SERVE_PORT_CONFLICT = "请先关闭 Tailscale Serve，修改端口并重启 Vita
 SERVE_HOST_CONFLICT = "请先关闭 Tailscale Serve，再切换到仅本机模式并重启 Vitals。"
 SECTION_FIELDS = {
     "weather": {"city_name", "city_name_en", "latitude", "longitude"},
-    "health": {"timezone"},
+    "health": {"timezone", "export_dir"},
+    "deck": {"folders", "webhooks"},
     "ai": {"model", "base_url", "api_key"},
     "ai_usage": set(AI_USAGE_KEYS),
     "webhook": {"kind", "device_key", "daily_briefing_time", "bark_url_template", "json_url", "timeout_seconds"},
@@ -149,7 +150,14 @@ def config_view(settings: Settings, running: Settings, monitor=None, *, invalid_
         "power_modes": {name: mode.model_dump(mode="json") for name, mode in settings.power_modes.items()},
         "launchers": [launcher.model_dump() for launcher in settings.launchers],
         "weather": settings.weather.model_dump(),
-        "health": {"timezone": settings.health.timezone},
+        "health": {"timezone": settings.health.timezone,
+                   "export_dir": str(settings.health.export_dir) if settings.health.export_dir is not None else None,
+                   "has_ingest_token": bool(settings.health.ingest_token)},
+        "deck": {"folders": [folder.model_dump() for folder in settings.deck.folders],
+                 "webhooks": [entry.model_dump(exclude={"url"}) | {"url_configured": bool(entry.url)}
+                              for entry in settings.deck.webhooks]},
+        "peripherals_vendor_hid": settings.peripherals_vendor_hid,
+        "peripherals_include_phones": settings.peripherals_include_phones,
         "ai": {"model": settings.ai.model, "base_url": str(settings.ai.base_url),
                "has_api_key": bool(settings.ai.api_key)},
         "ai_usage": {f"has_{name}": bool(getattr(settings.ai_usage, name)) for name in AI_USAGE_KEYS},
@@ -171,13 +179,13 @@ def config_view(settings: Settings, running: Settings, monitor=None, *, invalid_
     }
 
 
-async def json_object(request, *, allow_empty=False):
+async def json_object(request, *, allow_empty=False, max_bytes=128 * 1024):
     is_json = request.headers.get("content-type", "").split(";", 1)[0].strip().lower() == "application/json"
     if not is_json and not allow_empty:
         raise HTTPException(415, "请使用 application/json")
     data = bytearray()
     async for chunk in request.stream():
-        if len(data) + len(chunk) > 128 * 1024:
+        if len(data) + len(chunk) > max_bytes:
             raise HTTPException(413, "配置请求过大")
         data.extend(chunk)
     if not data and allow_empty:
@@ -191,6 +199,36 @@ async def json_object(request, *, allow_empty=False):
     except (ValueError, RecursionError):
         pass
     raise HTTPException(422, "配置必须是有效的 JSON 对象")
+
+
+def check_directory(value, field):
+    if not isinstance(value, str) or len(value) > 1024:
+        raise HTTPException(422, f"{field} 须使用本机绝对路径")
+    try:
+        regular_fan_file(local_fan_path(value, None), directory=True)
+    except ValueError as error:
+        raise HTTPException(422, f"{field} {error}") from None
+    except OSError:
+        raise HTTPException(422, f"{field} 指定的目录不存在或无法访问") from None
+
+
+def deck_patch(current, updates):
+    for key, limit in (("folders", 64), ("webhooks", 32)):
+        if key not in updates:
+            continue
+        rows = updates[key]
+        if not isinstance(rows, list) or len(rows) > limit or not all(isinstance(row, dict) for row in rows):
+            raise HTTPException(422, "Deck 配置无效，请检查必填项和格式")
+        if key == "folders":
+            previous = {row["id"]: row["path"] for row in current.get(key, [])}
+            for row in rows:
+                row_id, path = row.get("id"), row.get("path")
+                if not isinstance(row_id, str) or path is None or path != previous.get(row_id):
+                    check_directory(path, "deck.folders")
+        else:
+            previous = {row["id"]: row.get("url") for row in current.get(key, [])}
+            updates[key] = [{"url": previous.get(row["id"]) if isinstance(row.get("id"), str) else None, **row}
+                            for row in rows]
 
 
 def section_patch(document, patch):
@@ -208,9 +246,9 @@ def section_patch(document, patch):
                 raise HTTPException(422, "host 须为 0.0.0.0、127.0.0.1、:: 或 ::1")
             document[section] = values
             continue
-        if section == "fancontrol_mode_sensor":
+        if section in {"fancontrol_mode_sensor", "peripherals_vendor_hid", "peripherals_include_phones"}:
             if type(values) is not bool:
-                raise HTTPException(422, "fancontrol_mode_sensor 须为布尔值")
+                raise HTTPException(422, f"{section} 须为布尔值")
             document[section] = values
             continue
         if section == "fancontrol_exe":
@@ -248,6 +286,10 @@ def section_patch(document, patch):
             webhook_patch(updates)
         if section == "lhm":
             lhm_patch(updates)
+        if section == "health" and updates.get("export_dir") is not None:
+            check_directory(updates["export_dir"], "health.export_dir")
+        if section == "deck":
+            deck_patch(current, updates)
         current.update(updates)
 
 
@@ -331,7 +373,7 @@ def write_config(path, update, *, fallback_port=None, revision=None):
     except ValidationError as error:
         # Avoid returning the submitted values or user-defined dictionary keys.
         section = error.errors(include_input=False)[0]["loc"]
-        label = {"weather": "天气", "health": "时区", "ai": "AI", "webhook": "通知", "calendar": "日历",
+        label = {"weather": "天气", "health": "时区", "ai": "AI", "webhook": "通知", "calendar": "日历", "deck": "Deck ",
                  "launchers": "快捷启动"}.get(
             section[0] if section else None, "主机")
         raise HTTPException(422, f"{label}配置无效，请检查必填项和格式") from None
@@ -476,7 +518,7 @@ def save_agent_token(path, *, overwrite):
     return write_config(path, update)[0]
 
 
-def setup_router(path: Path, running: Settings, power):
+def setup_router(path: Path, running: Settings, power, *, health=None, inventory=None):
     router = APIRouter(prefix="/api/setup", include_in_schema=False)
     config_lock = asyncio.Lock()
     serve_lock = asyncio.Lock()
@@ -487,8 +529,10 @@ def setup_router(path: Path, running: Settings, power):
         except (ValueError, OSError):
             raise HTTPException(409, "无法读取主机配置文件") from None
 
-    def view(settings, request, revision, *, invalid_port=False):
+    def view(settings, request, revision, *, invalid_port=False, ingest_token=None):
         config = config_view(settings, running, getattr(request.app.state, "monitor", None), invalid_port=invalid_port)
+        if ingest_token is not None:
+            config["ingest_token"] = ingest_token
         return JSONResponse({**config, "revision": revision}, headers=PRIVATE)
 
     @router.get("/status")
@@ -523,6 +567,11 @@ def setup_router(path: Path, running: Settings, power):
         settings, invalid_port, revision = read_config()
         return view(settings, request, revision, invalid_port=invalid_port)
 
+    @router.get("/health/imports")
+    def health_imports():
+        status = health.import_status() if health is not None else {"items": [], "last_success_at": None}
+        return JSONResponse(status, headers=PRIVATE)
+
     @router.get("/geocode")
     async def geocode(request: Request, q: str = Query(max_length=100),
                       language: Literal["zh", "en"] = "zh") -> list[CityMatch]:
@@ -533,13 +582,23 @@ def setup_router(path: Path, running: Settings, power):
 
     @router.patch("/config")
     async def patch_config(request: Request):
-        values = await json_object(request)
+        values = await json_object(request, max_bytes=384 * 1024)
         revision = values.pop("revision", None)
         if revision is not None and not isinstance(revision, str):
             raise HTTPException(422, "revision 须为字符串")
+        health_updates = values.get("health")
+        token_action = health_updates.pop("ingest_token_action", None) if isinstance(health_updates, dict) else None
+        if token_action not in (None, "generate", "clear"):
+            raise HTTPException(422, "请检查此字段的格式。")
+        ingest_token = secrets.token_urlsafe(32) if token_action == "generate" else None
+        peripheral_keys = {"peripherals_vendor_hid", "peripherals_include_phones"} & values.keys()
+        if peripheral_keys and request.app.state.host_platform != "windows":
+            raise HTTPException(422, "外设设置仅支持 Windows 主机")
 
         def update(document, _):
             section_patch(document, values)
+            if token_action is not None:
+                document["health"]["ingest_token"] = ingest_token
             if "base_url" in values.get("ai", {}):
                 url = Settings.model_validate(document).ai.base_url
                 if url.scheme != "https" or url.host not in OPENAI_HOSTS or url.port not in (None, 443) or (url.path or "").rstrip("/") != "/v1":
@@ -562,7 +621,9 @@ def setup_router(path: Path, running: Settings, power):
                         monitor.set_lhm(saved.lhm)
                     else:
                         running.lhm = saved.lhm
-                return view(saved, request, saved_revision)
+                if peripheral_keys and inventory is not None:
+                    inventory.set_peripheral_options(saved.peripherals_vendor_hid, saved.peripherals_include_phones)
+                return view(saved, request, saved_revision, ingest_token=ingest_token)
 
         listener = {key: values[key] for key in ("port", "host") if key in values}
         section_patch({}, listener)

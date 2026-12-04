@@ -238,7 +238,8 @@ class DeckActions:
         return {
             "actions": actions,
             "plugins": plugins,
-            "webhooks": [{ "id": entry.id, "name": entry.name, "method": entry.method } for entry in settings.deck.webhooks],
+            "webhooks": [{"id": entry.id, "name": entry.name, "method": entry.method}
+                         for entry in settings.deck.webhooks if entry.url],
             "launchers": [{**entry.model_dump(exclude={"target"}), "on_enter_allowed": entry.kind == "app"}
                           for entry in settings.launchers],
             "folders": [{"id": folder.id, "name": folder.name} for folder in settings.deck.folders],
@@ -381,7 +382,7 @@ class DeckActions:
                 raise HTTPException(409, "此设备不支持剪贴板写入")
         elif action_id == "webhook":
             settings = await asyncio.to_thread(self.settings_now)
-            entry = next((item for item in settings.deck.webhooks if item.id == args.id), None)
+            entry = next((item for item in settings.deck.webhooks if item.id == args.id and item.url), None)
             if not entry:
                 raise HTTPException(404, "未配置该 Deck Webhook")
             kwargs = {"json": json.loads(args.body)} if entry.method == "POST" and args.body else {}

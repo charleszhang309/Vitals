@@ -3,6 +3,8 @@
 import argparse
 import asyncio
 from contextlib import ExitStack, asynccontextmanager, contextmanager, nullcontext, suppress
+from copy import deepcopy
+from datetime import datetime
 import ipaddress
 import logging
 import os
@@ -406,7 +408,7 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
                             status_code=409, headers={"Cache-Control": "no-store"})
 
     if config_path is not None:
-        app.include_router(setup_router(config_path, settings, power))
+        app.include_router(setup_router(config_path, settings, power, health=health, inventory=inventory))
     app.include_router(control_router(power))
     app.include_router(launchers_router(config_path, settings.launchers, identity["platform"]))
     app.include_router(screenshot_router(agents, agent_auth, identity["platform"]))
@@ -432,7 +434,7 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
     app.include_router(weather_router(weather))
     app.include_router(calendar_router(calendar))
     app.include_router(agents_router(agents, agent_auth, on_peripherals, deck.set_foreground))
-    app.include_router(life_router(life, agent_auth))
+    app.include_router(life_router(life, agent_auth, agents))
     app.include_router(rates_router(rates, rate_pins, rate_history, config_path))
     app.include_router(expenses_router(expenses))
     app.include_router(ai_router(ai_state, store, power, briefing, ai_tools))
@@ -559,6 +561,13 @@ def desktop_access_errors(record: logging.LogRecord) -> bool:
     return True
 
 
+class HubLogFormatter(logging.Formatter):
+    def format(self, record):
+        at = datetime.fromtimestamp(record.created).astimezone().isoformat(timespec="milliseconds")
+        prefix = f"{at} {record.levelname} {record.name}: "
+        return "\n".join(prefix + line for line in super().format(record).split("\n"))
+
+
 def main():
     parser = argparse.ArgumentParser(description="Start the Vitals hub")
     parser.add_argument("--config", type=Path, default=ROOT / "config.json")
@@ -567,10 +576,12 @@ def main():
     parser.add_argument("--port", type=int)
     parser.add_argument("--desktop-stdio", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    handler = logging.StreamHandler()
+    handler.setFormatter(HubLogFormatter())
+    logging.basicConfig(level=logging.INFO, handlers=[handler])
     settings = load_settings(args.config, port_override=args.port)
     if args.host is not None:
         settings = Settings.model_validate({**settings.model_dump(), "host": args.host})
-    logging.basicConfig(level=logging.INFO)
     logging.getLogger("httpx").setLevel(logging.WARNING)
     with ExitStack() as resources:
         try:
@@ -580,10 +591,13 @@ def main():
             raise SystemExit(1) from None
         app = create_app(settings, data_dir=args.data_dir.resolve(), config_path=args.config.resolve(),
                          interactive_media=args.desktop_stdio)
+        log_config = deepcopy(uvicorn.config.LOGGING_CONFIG)
+        log_config["formatters"] = {name: {"()": HubLogFormatter} for name in log_config["formatters"]}
         config = uvicorn.Config(
             app, host=settings.host, port=settings.port,
             workers=1, proxy_headers=False, ws_max_size=16 * 1024, ws_ping_interval=20, ws_ping_timeout=20,
             timeout_graceful_shutdown=5 if args.desktop_stdio else None,
+            log_config=log_config,
         )
         if args.desktop_stdio:
             logging.getLogger("uvicorn.access").addFilter(desktop_access_errors)

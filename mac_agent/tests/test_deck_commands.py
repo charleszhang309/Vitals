@@ -186,15 +186,20 @@ def test_agent_revalidates_deck_commands(action, payload, monkeypatch):
 def test_caffeinate_timer_expiry_and_cleanup(monkeypatch):
     children = [Mock(poll=Mock(return_value=None)) for _ in range(3)]
     popen = Mock(side_effect=children)
+    timer = Mock(side_effect=lambda *_: Mock())
     monkeypatch.setattr(macos.subprocess, "Popen", popen)
+    monkeypatch.setattr(macos, "Timer", timer)
     with closing(macos.Caffeinate()) as awake:
         assert awake.set("off") is False
         assert awake.set("on", 2) is True
-        assert popen.call_args.args == (["/usr/bin/caffeinate", "-di", "-t", "120"],)
-        children[0].poll.return_value = 0
+        assert popen.call_args.args == (["/usr/bin/caffeinate", "-di", "-w", str(macos.os.getpid())],)
+        seconds, expire = timer.call_args.args
+        assert seconds == 120
+        expire()
+        children[0].terminate.assert_called_once()
         assert awake.active() is False
         assert macos.execute_command("keep_awake", {}, caffeinate=awake) == {"caffeinate": True}
-        assert popen.call_args.args == (["/usr/bin/caffeinate", "-di"],)
+        assert popen.call_args.args[0][1:3] == ["-di", "-w"]
         assert awake.set("toggle") is False
         children[1].terminate.assert_called_once()
         assert awake.set("on", 720) is True
@@ -203,21 +208,36 @@ def test_caffeinate_timer_expiry_and_cleanup(monkeypatch):
     assert awake.active() is False
 
 
-def test_caffeinate_on_keeps_the_running_process(monkeypatch):
+def test_caffeinate_replaces_deadlines_without_interrupting_protection(monkeypatch):
     child = Mock(poll=Mock(return_value=None))
     popen = Mock(return_value=child)
     monkeypatch.setattr(macos.subprocess, "Popen", popen)
+    timers = [Mock(), Mock()]
+    timer = Mock(side_effect=timers)
+    monkeypatch.setattr(macos, "Timer", timer)
     awake = macos.Caffeinate()
-    awake.toggle()
+    awake.set("on", 2)
+    old_expiry = timer.call_args.args[1]
     guard = Mock(side_effect=SceneCommandRejected("expired"))
 
     assert awake.set("on", 2, check_fresh=guard) is True
+    with pytest.raises(SceneCommandRejected):
+        awake.set("on", 4, check_fresh=guard)
+    guard.assert_called_once()
+    assert awake.set("on", 4) is True
+    assert timer.call_args.args[0] == 240
+    timers[0].cancel.assert_called_once()
+    old_expiry()
     assert awake.active()
     popen.assert_called_once()
-    guard.assert_not_called()
     child.terminate.assert_not_called()
     child.wait.assert_not_called()
     child.kill.assert_not_called()
+    assert awake.set("on", 0) is True
+    timers[1].cancel.assert_called_once()
+    timer.call_args.args[1]()
+    child.terminate.assert_not_called()
+    awake.close()
 
 
 @pytest.mark.parametrize("action", ["off", "toggle"])
@@ -259,7 +279,8 @@ def test_caffeinate_checks_freshness_immediately_before_spawning(monkeypatch, ex
     else:
         assert awake.set("on", 2, check_fresh=operations.guard) is True
         assert [entry[0] for entry in operations.mock_calls] == ["child.poll", "guard", "spawn"]
-        assert operations.spawn.call_args.args == (["/usr/bin/caffeinate", "-di", "-t", "120"],)
+        assert operations.spawn.call_args.args == (["/usr/bin/caffeinate", "-di", "-w", str(macos.os.getpid())],)
+        awake.close()
 
 
 def test_agent_advertises_capabilities_and_reports_actual_state_once(tmp_path, monkeypatch):

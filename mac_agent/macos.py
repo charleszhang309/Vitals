@@ -10,7 +10,7 @@ import plistlib
 import re
 import socket
 import subprocess
-from threading import Lock
+from threading import Lock, Timer
 from time import monotonic
 
 import psutil
@@ -98,9 +98,9 @@ def audio_devices(tool, direction):
     return devices
 
 
-def audio_device_snapshot(tool, direction):
+def audio_device_snapshot(tool, direction, device):
     devices = (read_optional(f"audio {direction} devices", lambda: audio_devices(tool, direction)) or {}) if tool else {}
-    selected = read_optional(f"current audio {direction}", lambda: current_audio_device(tool, direction)) if devices else None
+    selected = next((uid for uid, (_, number) in devices.items() if number == str(device)), None)
     return selected, [{"id": uid, "name": value[0]} for uid, value in list(devices.items())[:64]]
 
 
@@ -118,36 +118,59 @@ class AudioInventory:
         self.key = self.rows = None
         self.expires = 0
 
-    def devices(self, tool):
-        defaults = default_audio_devices()
+    def devices(self, tool, defaults=None):
+        if defaults is None and tool:
+            defaults = default_audio_devices()
+        defaults = defaults or (None, None)
         key = (tool, defaults)
         now = monotonic()
         if self.rows is None or key != self.key or now >= self.expires:
-            self.rows = tuple(audio_device_snapshot(tool, direction) for direction in ("output", "input"))
-            self.expires = now + (30 if defaults is not None else 3)
+            self.rows = tuple(audio_device_snapshot(tool, direction, device)
+                              for direction, device in zip(("output", "input"), defaults))
+            self.expires = now + (30 if None not in defaults else 3)
             self.key = key
         return self.rows
 
 
-def input_level():
+def input_level(device=None):
     audio = core_audio()
-    device = audio.read(1, "dIn ", "glob", C.c_uint32())
+    if device is None:
+        device = audio.read(1, "dIn ", "glob", C.c_uint32())
     reading = next(audio_properties(audio, device, "inpt", VOLUME_SELECTORS, C.c_float), None)
     if reading is not None:
         levels = reading[1]
         return round(100 * sum(levels.values()) / len(levels))
 
 
-def volume(inventory=None, settings=None) -> dict | None:
+def output_settings(device):
+    audio = core_audio()
+    level = next(audio_properties(audio, device, "outp", VOLUME_SELECTORS, C.c_float), None)
+    mute = next(audio_properties(audio, device, "outp", ("mute",), C.c_uint32), None)
+    return {"percent": round(100 * sum(level[1].values()) / len(level[1])) if level else None,
+            "muted": all(mute[1].values()) if mute else None}
+
+
+def volume(inventory=None, settings=None, defaults=None) -> dict | None:
+    output_device, input_device = defaults or (None, None)
+    raw_settings = None
     if settings is None:
-        raw_settings = read_optional("volume settings", lambda: apple("get volume settings")) or ""
-        settings = parse_volume(raw_settings)
-        input_percent = parse_input_volume(raw_settings)
+        if output_device:
+            settings = read_optional("output volume", lambda: output_settings(output_device))
+        elif output_device is None and input_device is None:
+            raw_settings = read_optional("volume settings", lambda: apple("get volume settings")) or ""
+            settings = parse_volume(raw_settings)
+        if settings is None:
+            settings = {"percent": None, "muted": None}
+    if input_device:
+        input_percent = read_optional("input volume", lambda: input_level(input_device))
+        input_muted = read_optional("input mute", lambda: core_audio().input_mute(device=input_device))
+    elif input_device is None and output_device is None:
+        input_percent = parse_input_volume(raw_settings) if raw_settings is not None else read_optional("input volume", input_level)
+        input_muted = read_input_mute()
     else:
-        input_percent = read_optional("input volume", input_level)
-    input_muted = read_input_mute()
+        input_percent = input_muted = None
     tool = audio_tool()
-    (selected, devices), (input_selected, inputs) = (inventory or AudioInventory()).devices(tool)
+    (selected, devices), (input_selected, inputs) = (inventory or AudioInventory()).devices(tool, defaults)
     if not devices and None in settings.values() and not inputs and input_percent is None and input_muted is None:
         return None
     return {**settings, "device_id": selected, "devices": devices, "input_device_id": input_selected,
@@ -175,6 +198,8 @@ def set_audio_device(params, direction, *, check_fresh=None):
 class Caffeinate:
     def __init__(self):
         self.process = None
+        self.timer = None
+        self.minutes = 0
         self.lock = Lock()
 
     def active(self):
@@ -193,12 +218,32 @@ class Caffeinate:
                 self.process.kill()
                 self.process.wait()
         self.process = None
+        if self.timer is not None:
+            self.timer.cancel()
+            self.timer = None
+        self.minutes = 0
 
     def _start(self, *flags):
         self.process = subprocess.Popen(
             ["/usr/bin/caffeinate", *flags],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
+
+    def _set_deadline(self, minutes):
+        if self.timer is not None:
+            self.timer.cancel()
+        self.minutes = minutes
+        self.timer = None
+        if minutes:
+            def expire():
+                with self.lock:
+                    if self.timer is timer:
+                        self._stop()
+
+            timer = Timer(minutes * 60, expire)
+            timer.daemon = True
+            self.timer = timer
+            timer.start()
 
     def set(self, action="toggle", minutes=0, *, check_fresh=None):
         if action not in ("toggle", "on", "off") or type(minutes) is not int or not 0 <= minutes <= 720:
@@ -207,16 +252,21 @@ class Caffeinate:
             active = self.process is not None and self.process.poll() is None
             if active:
                 if action == "on":
+                    if minutes != self.minutes:
+                        if check_fresh is not None:
+                            check_fresh()
+                        self._set_deadline(minutes)
                     return True
                 self._stop(check_fresh=check_fresh)
                 return False
             self.process = None
+            self._set_deadline(0)
             if action == "off":
                 return False
-            duration = ["-t", str(minutes * 60)] if minutes else []
             if check_fresh is not None:
                 check_fresh()
-            self._start("-di", *duration)
+            self._start("-di", "-w", str(os.getpid()))
+            self._set_deadline(minutes)
             return True
 
     def toggle(self):
@@ -224,6 +274,7 @@ class Caffeinate:
             if self.process is not None and self.process.poll() is None:
                 self._stop()
             else:
+                self._set_deadline(0)
                 self._start("-dimsu", "-w", str(os.getpid()))
 
     def close(self):
@@ -509,13 +560,16 @@ class Sampler:
             settings = None
             if self.output_listener:
                 settings = read_optional("output listener", self.output_listener.snapshot)
-            snapshot = volume(self.audio_inventory, settings)
+            sampled_output = self.output_listener.device if settings is not None else None
+            snapshot = volume(self.audio_inventory, settings, before)
             after = default_audio_devices() or (None, None)
-            if before == after:
+            unstable_scopes = {scope for scope, previous, current in zip(("output", "input"), before, after)
+                               if previous != current}
+            if isinstance(sampled_output, int) and sampled_output != before[0]:
+                unstable_scopes.add("output")
+            if not unstable_scopes:
                 break
         scopes = ("output", "input")
-        unstable_scopes = frozenset(scope for scope, previous, current in zip(scopes, before, after)
-                                    if previous != current)
         # Device IDs and controls come from separate reads. Clear each invalid scope together.
         for scope, prefix, device in zip(scopes, ("", "input_"), after):
             if device == 0 or scope in unstable_scopes:
@@ -524,7 +578,7 @@ class Sampler:
                 snapshot.update(dict.fromkeys(prefix + field for field in ("device_id", "percent", "muted")))
         self.cached_volume = snapshot
         self.volume_expires = monotonic() + (30 if settings is not None and not unstable_scopes else 0)
-        return snapshot, unstable_scopes
+        return snapshot, frozenset(unstable_scopes)
 
     def sample_volume_reading(self, *, force=False) -> tuple[dict | None, frozenset[str]]:
         """Return the volume and the scopes whose defaults kept changing during the reads."""

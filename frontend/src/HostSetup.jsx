@@ -252,7 +252,7 @@ function LauncherSetup({ entries, save }) {
   </form>;
 }
 
-export default function HostSetup({ config, onConfig, onOpenWizard, save }) {
+export default function HostSetup({ config, onConfig, onOpenWizard, save, children }) {
   return <div className="settings-fields host-setup">
     {onOpenWizard && <div className="host-setup-actions"><Button onClick={onOpenWizard} aria-haspopup="dialog">
       <Sparkles size={16} aria-hidden="true" />{t('打开设置向导')}</Button></div>}
@@ -278,5 +278,6 @@ export default function HostSetup({ config, onConfig, onOpenWizard, save }) {
     <LauncherSetup entries={config.launchers ?? []} save={save} />
     <AgentSetup config={config.agents} onChange={(restart_required) =>
       onConfig((previous) => ({ ...previous, restart_required: previous.restart_required || restart_required, agents: { has_token: true } }))} />
+    {children}
   </div>;
 }

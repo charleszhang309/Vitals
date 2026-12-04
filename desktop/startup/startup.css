@@ -55,3 +55,8 @@ h2 { margin: 0 0 .35rem; font-size: 1.2rem; }
 .keyboard-regrant[hidden] { display: none; }
 .keyboard-regrant strong { display: block; margin-bottom: .4rem; }
 .keyboard-regrant ol { margin: 0; padding-left: 1.2rem; line-height: 1.55; }
+.mac-folder { display: grid; gap: .45rem; margin-bottom: .75rem; padding: .75rem; border: 1px solid GrayText; border-radius: 8px; }
+.mac-folder label { display: grid; gap: .2rem; }
+.mac-folder select { width: 100%; font: inherit; }
+.mac-folder button { justify-self: start; }
+#mac-agent-feedback:empty, #mac-controls-feedback:empty { display: none; }

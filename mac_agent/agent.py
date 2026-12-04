@@ -168,15 +168,18 @@ class AudioRefresh:
 
     MAX_ATTEMPTS = 3
 
-    def __init__(self):
+    def __init__(self, wake=None):
         self._lock = Lock()
         self._pending = None
         self._attempts = 0
+        self._wake = wake
 
     def request(self):
         with self._lock:
             self._pending = object()
             self._attempts = 0
+        if self._wake is not None:
+            self._wake.set()
 
     def pending(self):
         with self._lock:
@@ -205,6 +208,7 @@ class SnapshotPublisher:
         self.caffeinate = caffeinate
         self.inbox = inbox
         self.snapshot = {}
+        self.reminders = None
         self.playback = playback
         self.lock = Lock()
         self.generation = 0
@@ -226,6 +230,7 @@ class SnapshotPublisher:
             "name": self.device_name, "os": "macos",
             "timestamp": datetime.now(timezone.utc).isoformat(), **self.snapshot,
             "agent_version": self.agent_version,
+            "reminders": self.reminders,
             "permissions": {**keyboard_policy.status(), "screen_recording": screenshot.screen_recording_allowed()},
             "capabilities": ["screenshot", "deck_keyboard", "open_url", "keep_awake", "clipboard_set", "clipboard",
                              "scene_control_v2", "scene_commands_v1", *native["capabilities"]],
@@ -702,20 +707,28 @@ def refresh_media(publisher, playback, requested, stopped):
             logger.warning("播放状态即时心跳失败：%s", exc)
 
 
-def sync_reminders(config, directory, stopped):
+def sync_reminders(config, directory, stopped, publisher):
+    name = config.reminders_list and config.reminders_list.strip()[:200]
+    status = {"list_name": name, "last_success_at": None, "last_error": None, "item_count": None}
+    publisher.reminders = status.copy()
     with config.client() as client:
         while not stopped.is_set():
             try:
-                sync_once(client, config, directory)
+                status["item_count"] = sync_once(client, config, directory)
             except FAILURES as exc:
-                logger.warning("提醒事项失败：%s", exc)
+                status["last_error"] = ("hub" if isinstance(exc, httpx.HTTPError) else
+                                        "apple" if isinstance(exc, (subprocess.SubprocessError, ScriptError)) else "sync")
+                logger.warning("提醒事项失败：%s", type(exc).__name__)
+            else:
+                status.update(last_success_at=datetime.now(timezone.utc).isoformat(), last_error=None)
+            publisher.reminders = status.copy()
             stopped.wait(REMINDERS_SECONDS)
 
 
 def run_agent(config, directory, stopped):
     sampler = Sampler()
-    inbox, media_refresh, audio_refresh = SceneInbox(), Event(), AudioRefresh()
     refresh_hint = Event()
+    inbox, media_refresh, audio_refresh = SceneInbox(), Event(), AudioRefresh(refresh_hint)
     listener = Thread(target=listen_commands, args=(config, stopped, inbox, refresh_hint), name="vitals-command-stream", daemon=True)
     # AppleScript must run on the main thread. Warm the scripting engine so
     # the first wall-clock delay is paid at startup instead of on a command.
@@ -730,7 +743,7 @@ def run_agent(config, directory, stopped):
         workers.submit(publisher.native.collect, stopped, lambda: publisher.live)
         workers.submit(hardware_heartbeats, publisher, sampler, listener, stopped, refresh_hint, audio_refresh)
         workers.submit(refresh_media, publisher, sampler.playback, media_refresh, stopped)
-        workers.submit(sync_reminders, config, directory, stopped)
+        workers.submit(sync_reminders, config, directory, stopped, publisher)
         try:
             with ThreadPoolExecutor(max_workers=1) as sender:
                 pending = None
@@ -773,7 +786,8 @@ def desktop_config(source):
     data = json.loads(line)
     if not isinstance(data, dict):
         raise ValueError("配置必须是 JSON 对象")
-    data["device_name"] = socket.gethostname().strip().removesuffix(".local")[:200] or "Mac"
+    if not data.get("device_name"):
+        data["device_name"] = socket.gethostname().strip().removesuffix(".local")[:200] or "Mac"
     return Config.from_data(data)
 
 

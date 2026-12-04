@@ -90,14 +90,21 @@ class CoreAudio:
             return {"percent": round(level * 100), "muted": bool(is_muted)}
 
     def default_devices(self):
-        return tuple(self.read(1, selector, "glob", C.c_uint32()) for selector in ("dOut", "dIn "))
+        devices = []
+        for selector in ("dOut", "dIn "):
+            try:
+                devices.append(self.read(1, selector, "glob", C.c_uint32()))
+            except AudioPropertyError:
+                devices.append(None)
+        return tuple(devices)
 
-    def input_mute(self, *, muted=None):
+    def input_mute(self, *, muted=None, device=None):
         with _write_lock:
-            return self._input_mute(muted)
+            return self._input_mute(muted, device)
 
-    def _input_mute(self, muted):
-        device = self.read(1, "dIn ", "glob", C.c_uint32())
+    def _input_mute(self, muted, device=None):
+        if device is None:
+            device = self.read(1, "dIn ", "glob", C.c_uint32())
         address = PropertyAddress(fourcc("mute"), fourcc("inpt"), 0)
         settable = C.c_ubyte()
         if self.is_settable(device, C.byref(address), C.byref(settable)) != 0 or not settable.value:

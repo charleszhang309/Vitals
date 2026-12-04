@@ -7,6 +7,9 @@ export default {
   "配置请求过大": "The configuration request is too large.",
   "配置必须是有效的 JSON 对象": "The configuration must be a valid JSON object.",
   "包含不支持的配置项": "The configuration contains unsupported options.",
+  "Deck 配置无效，请检查必填项和格式": "Check the required fields and formats in the Deck settings.",
+  "外设设置仅支持 Windows 主机": "Peripheral settings are available on Windows hubs.",
+  "专注开始时间必须包含时区，且不能晚于完成时间": "The focus start time needs a time zone and must be at or before completion.",
   "OpenAI API Key 无效": "The OpenAI API key is invalid.",
   "AI 用量密钥格式无效": "The AI usage key format is invalid.",
   "Bark Device Key 无效": "The Bark device key is invalid.",
@@ -580,6 +583,9 @@ const messagePatterns = [
   [/^\S+ 禁止使用符号链接或重解析点$/, 'Choose a path without symbolic links or reparse points.'],
   [/^\S+ 指定的路径须为普通文件$/, 'Choose a regular file.'],
   [/^\S+ 指定的文件不存在或无法访问$/, 'The file doesn’t exist or can’t be accessed.'],
+  [/^\S+ 指定的路径须为目录$/, 'Choose a folder.'],
+  [/^\S+ 指定的目录不存在或无法访问$/, 'The folder doesn’t exist or can’t be accessed.'],
+  [/^peripherals_(?:vendor_hid|include_phones) 须为布尔值$/, 'Use a boolean value for this peripheral setting.'],
 ];
 
 const diskSpace = /^(.+) 剩余 (\d+\.\d{2}) GiB$/;

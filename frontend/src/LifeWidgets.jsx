@@ -1,6 +1,6 @@
 import { getLocale, localizedDate, localizedNumber, t } from './i18n/messages.js';
 import { Suspense, useState } from 'react';
-import { ArrowDown, ArrowLeftRight, ArrowUp, Check, Circle, Pin, Plus, X } from 'lucide-react';
+import { ArrowDown, ArrowLeftRight, ArrowUp, Check, Circle, Pencil, Pin, Plus, X } from 'lucide-react';
 import { postJson, request, sendJson } from './api.js';
 import { Button, IconButton, ProgressBar, Segmented } from './ui.jsx';
 import useResource from './useOverviewResource.js';
@@ -16,6 +16,25 @@ function countdownTime(days) {
 
 function ReminderSource({ item }) {
   return item.external_source === 'apple_reminders' && <small className="reminder-source">{t('提醒事项')}</small>;
+}
+
+const reminderErrors = { apple: '无法读取 Apple 提醒事项', hub: '无法连接主机以同步提醒事项', sync: '提醒事项同步失败' };
+
+function RemindersStatus({ status }) {
+  if (!status) return null;
+  const list = status.list_name ?? t('系统默认列表');
+  const elapsed = Math.max(0, (Date.now() - Date.parse(status.last_success_at)) / 1000);
+  const [unit, size] = elapsed >= 86400 ? ['day', 86400] : elapsed >= 3600 ? ['hour', 3600]
+    : elapsed >= 60 ? ['minute', 60] : ['second', 1];
+  const relative = new Intl.RelativeTimeFormat(getLocale(), { numeric: 'auto' }).format(-Math.floor((elapsed || 0) / size), unit);
+  return <div className="reminders-sync">
+    <small className="reminder-source">{t('提醒事项')}</small>
+    <small className="widget-muted" title={status.item_count == null ? undefined : t('{p1} 条提醒事项', { p1: status.item_count })}>
+      {status.last_error ? t('Apple 提醒事项 · {p1} · {p2} · 在 Mac 上查看', { p1: list, p2: t(reminderErrors[status.last_error]) })
+        : status.last_success_at ? t('Apple 提醒事项 · {p1} · {p2}同步', { p1: list, p2: relative })
+          : t('Apple 提醒事项 · {p1} · 等待首次同步', { p1: list })}
+    </small>
+  </div>;
 }
 
 export function TasksPreview({ todos, habits, wide }) {
@@ -34,12 +53,13 @@ export function TasksPreview({ todos, habits, wide }) {
       <li className="reminder-preview" key={`${item.kind}-${item.id}`}><span className="widget-truncate">{item.title}</span>
         <ReminderSource item={item} /></li>)}</ul>
     {items.length === done && <p className="widget-muted">{items.length ? t('今日事项已完成') : t('今日暂无事项')}</p>}
+    <RemindersStatus status={todos.data.reminders} />
   </>;
 
   const recent = Array.from({ length: Math.max(todoItems.length, habitItems.length) }, (_, index) =>
     [todoItems[index], habitItems[index]]).flat().filter(Boolean)
     .sort((left, right) => Number(left.done) - Number(right.done)).slice(0, 4);
-  return <div className="preview-split tasks-preview-split">
+  return <><div className="preview-split tasks-preview-split">
     <div className="preview-primary">{progress}</div>
     {recent.length ? <ul className="preview-secondary preview-rows tasks-preview-rows" aria-label={t('今日待办和习惯')}>
       {recent.map((item) => {
@@ -52,7 +72,7 @@ export function TasksPreview({ todos, habits, wide }) {
         </li>;
       })}
     </ul> : <p className="preview-secondary widget-muted">{t('今日暂无事项')}</p>}
-  </div>;
+  </div><RemindersStatus status={todos.data.reminders} /></>;
 }
 
 function TaskList({ title, resource, kind }) {
@@ -60,6 +80,7 @@ function TaskList({ title, resource, kind }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [confirm, setConfirm] = useState(null);
+  const [rename, setRename] = useState(null);
   const { data, retry } = resource;
   const items = data?.items ?? [];
   const path = `/api/${kind}`;
@@ -69,12 +90,20 @@ function TaskList({ title, resource, kind }) {
       await action();
       if (wasAdd) setDraft('');
       setConfirm(null);
+      setRename(null);
       retry();
     } catch (failure) { setError(failure.message); }
     finally { setBusy(false); }
   }
+  function edit(item) {
+    if (busy) return;
+    setConfirm(null);
+    setError('');
+    setRename({ id: item.id, title: item.title });
+  }
   return <section className="widget-detail-stack">
     <h3>{title}</h3>
+    <RemindersStatus status={data?.reminders} />
     <form className="widget-inline-form" onSubmit={(event) => {
       event.preventDefault();
       if (draft.trim()) change(() => postJson(path, { title: draft }), true);
@@ -85,13 +114,29 @@ function TaskList({ title, resource, kind }) {
     {(error || resource.error) && <p className="feedback error" role="alert">{error || resource.error}</p>}
     {items.length ? <ul className="widget-detail-stack">
       {items.map((item) => <li key={item.id} className="widget-list-row task-line">
-        <label className="widget-checkbox"><input type="checkbox" checked={item.done} disabled={busy}
+        {rename?.id === item.id ? <form className="widget-inline-form life-inline-edit" onSubmit={(event) => {
+          event.preventDefault();
+          const title = rename.title.trim();
+          if (busy || !title) return;
+          if (title === item.title) setRename(null);
+          else change(() => sendJson('PATCH', `${path}/${item.id}`, { title }));
+        }}><input autoFocus maxLength={200} value={rename.title} disabled={busy} aria-label={t('重命名')}
+          onFocus={(event) => event.target.select()} onChange={(event) => setRename({ ...rename, title: event.target.value })}
+          onKeyDown={(event) => { if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); setRename(null); } }} />
+          <Button type="submit" disabled={busy || !rename.title.trim()}>{t('保存')}</Button>
+          <Button disabled={busy} onClick={() => setRename(null)}>{t('取消')}</Button>
+        </form> : <>
+        <div className="widget-checkbox"><input type="checkbox" checked={item.done} disabled={busy} aria-label={item.title}
           onChange={(event) => { const done = event.target.checked; change(() => sendJson('PUT', `${path}/${item.id}/check`, { done })); }} />
-          <span>{item.title}<ReminderSource item={item} /></span></label>
+          <span onDoubleClick={() => edit(item)}>{item.title}<ReminderSource item={item} /></span></div>
         {confirm === item.id ? <div className="widget-actions">
           <Button disabled={busy} onClick={() => change(() => request(`${path}/${item.id}`, { method: 'DELETE' }))}>{t('确认删除')}</Button>
           <Button disabled={busy} onClick={() => setConfirm(null)}>{t('取消')}</Button>
-        </div> : <IconButton label={t('删除{p1} {p2}', { p1: title, p2: item.title })} disabled={busy} onClick={() => setConfirm(item.id)}><X size={17} /></IconButton>}
+        </div> : <div className="widget-actions">
+          <IconButton label={t('重命名 {p1}', { p1: item.title })} disabled={busy} onClick={() => edit(item)}><Pencil size={16} /></IconButton>
+          <IconButton label={t('删除{p1} {p2}', { p1: title, p2: item.title })} disabled={busy}
+            onClick={() => { setRename(null); setConfirm(item.id); }}><X size={17} /></IconButton>
+        </div>}</>}
       </li>)}
     </ul> : <p className="section-empty">{data ? t('暂无事项') : t('正在读取…')}</p>}
   </section>;

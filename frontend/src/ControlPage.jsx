@@ -1,6 +1,6 @@
 import { t } from './i18n/messages.js';
 import { memo, Suspense, useEffect, useMemo, useRef, useState } from 'react';
-import { AnimatePresence } from 'framer-motion';
+import { AnimatePresence, motion, useIsPresent, useReducedMotion } from 'framer-motion';
 import { Maximize2, MessageSquareQuote, Mic, MicOff, Music2, Volume2, VolumeX } from 'lucide-react';
 import { postJson, request } from './api.js';
 import { IconButton, Modal, ProgressBar } from './ui.jsx';
@@ -49,16 +49,18 @@ function usePosition(track, received) {
   return Math.max(0, Math.min(track.duration_seconds ?? Infinity, track.position_seconds + elapsed));
 }
 
-function PlaybackProgress({ track, received, compact = false }) {
+function PlaybackProgress({ track, received, compact = false, remaining = false }) {
   const position = usePosition(track, received);
   const duration = track.duration_seconds;
   const progress = duration > 0 && position != null ? position / duration * 100 : null;
+  const endTime = remaining && progress != null && Number.isFinite(duration)
+    ? `-${clockText(duration - position)}` : clockText(remaining ? null : duration);
   const bar = <ProgressBar value={progress} tone="blue" label={t('播放进度')} />;
   return compact ? <div className="player-card-progress numeric">
     <span>{clockText(position)}</span>{bar}<span>{clockText(duration)}</span>
   </div> : <div className="now-progress">
     {bar}
-    <div className="player-times numeric"><span>{clockText(position)}</span><span>{clockText(duration)}</span></div>
+    <div className="player-times numeric"><span>{clockText(position)}</span><span>{endTime}</span></div>
   </div>;
 }
 
@@ -266,29 +268,32 @@ function PlaybackGlyph({ kind }) {
     previous: 'M23 5a1 1 0 0 0-1.6-.8L12 11V5a1 1 0 0 0-1.6-.8l-9 7a1 1 0 0 0 0 1.6l9 7A1 1 0 0 0 12 19v-6l9.4 6.8A1 1 0 0 0 23 19z',
     speaker: 'M3 9h3l4-3.6a1 1 0 0 1 1.7.74v11.72a1 1 0 0 1-1.7.74L6 15H3a1 1 0 0 1-1-1v-4a1 1 0 0 1 1-1z',
   };
-  const volume = kind === 'volume' || kind === 'muted';
+  const volume = kind === 'volume' || kind === 'volume-low' || kind === 'muted';
   return <svg className={volume ? 'now-volume-glyph' : 'now-playback-glyph'} viewBox="0 0 24 24"
     fill="currentColor" aria-hidden="true" focusable="false">
     <path d={shape[volume ? 'speaker' : kind]} />
-    {volume && <path d={kind === 'muted' ? 'm15.5 9 6 6m0-6-6 6' : 'M15 9a4 4 0 0 1 0 6m3-8a7 7 0 0 1 0 10'}
+    {volume && <path d={kind === 'muted' ? 'm15.5 9 6 6m0-6-6 6'
+      : kind === 'volume-low' ? 'M15 9a4 4 0 0 1 0 6' : 'M15 9a4 4 0 0 1 0 6m3-8a7 7 0 0 1 0 10'}
       fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />}
   </svg>;
 }
 
-function VolumeControls({ sound, immersive = false, input = false }) {
+function VolumeControls({ sound, immersive = false, input = false, phoneLandscape = false }) {
   const { available, percent, muted, switching, queue, flush, canAdjust = available, canMute = available } = sound;
   const disabled = !available || switching;
   const muteLabel = input ? (muted ? t('开启麦克风') : t('关闭麦克风')) : (muted ? t('取消静音') : t('静音'));
+  const volumeGlyph = muted ? 'muted' : phoneLandscape ? 'volume-low' : 'volume';
   return <div className="volume-controls">
     <IconButton label={muteLabel} aria-pressed={canMute ? Boolean(muted) : undefined}
       disabled={disabled || !canMute} onClick={() => queue({ muted: !muted }, true)}>
       {input ? (muted ? <MicOff size={20} /> : <Mic size={20} />)
-        : immersive ? <PlaybackGlyph kind={muted ? 'muted' : 'volume'} /> : muted ? <VolumeX size={21} /> : <Volume2 size={21} />}
+        : immersive ? <PlaybackGlyph kind={volumeGlyph} /> : muted ? <VolumeX size={21} /> : <Volume2 size={21} />}
     </IconButton>
     <input className="media-range" type="range" min="0" max="100" aria-label={input ? t('麦克风音量') : t('系统主音量')}
       aria-valuetext={percent == null ? t('音量不可用') : `${percent}%`}
       disabled={disabled || !canAdjust} value={percent ?? 0} style={{ '--range-fill': `${percent ?? 0}%` }}
       onChange={(event) => queue({ percent: Number(event.target.value) })} onPointerUp={flush} onBlur={flush} />
+    {phoneLandscape && <PlaybackGlyph kind="volume" />}
     {!immersive && <span className="numeric volume-readout">{percent != null ? `${percent}%` : '—'}</span>}
   </div>;
 }
@@ -320,8 +325,57 @@ function VolumeCard({ sound }) {
   </section>;
 }
 
+const phoneLandscapeQuery = '(pointer: coarse) and (orientation: landscape) and (max-height: 500px)';
+
+function usePhoneLandscape() {
+  const [matches, setMatches] = useState(() => window.matchMedia?.(phoneLandscapeQuery)?.matches ?? false);
+  useEffect(() => {
+    const query = window.matchMedia?.(phoneLandscapeQuery);
+    if (!query) return undefined;
+    const update = () => setMatches(query.matches);
+    query.addEventListener('change', update);
+    update();
+    return () => query.removeEventListener('change', update);
+  }, []);
+  return matches;
+}
+
+function NowPlayingGrabBar({ onClose }) {
+  const touch = useRef(null);
+  return <button type="button" className="button icon-button modal-close now-grab" aria-label={t('关闭播放器')}
+    onPointerDown={(event) => {
+      touch.current = null;
+      if (event.pointerType !== 'touch' || !event.isPrimary) return;
+      touch.current = { id: event.pointerId, x: event.clientX, y: event.clientY };
+      event.currentTarget.setPointerCapture?.(event.pointerId);
+    }}
+    onPointerCancel={() => { touch.current = null; }}
+    onPointerUp={(event) => {
+      const start = touch.current;
+      if (!start || event.pointerId !== start.id) return;
+      const distance = event.clientY - start.y;
+      if (distance < 44 || distance <= Math.abs(event.clientX - start.x)) return;
+      start.dismissed = true;
+      onClose();
+    }}
+    onClick={(event) => {
+      if (!event.detail || !touch.current?.dismissed) onClose();
+    }} />;
+}
+
+function PhonePlayerLayer({ className, children }) {
+  const present = useIsPresent();
+  const reduced = useReducedMotion();
+  return <motion.div className={className} inert={!present || undefined} aria-hidden={!present || undefined}
+    initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
+    transition={{ duration: reduced ? 0 : 0.16 }}>
+    {children}
+  </motion.div>;
+}
+
 export function NowPlaying({ media, sound, lyricsPreferred, onLyrics, onClose, onAction, commandStatus, commandError }) {
   const { track, sessions } = media;
+  const phoneLandscape = usePhoneLandscape();
   const foundLyrics = useTrackLyrics(track);
   const lyrics = Number.isFinite(track?.position_seconds) ? foundLyrics : { plain: foundLyrics?.plain };
   const hasLyrics = Boolean(lyrics?.amll_lines?.length || lyrics?.lines?.some((line) => line.text) || lyrics?.plain?.trim());
@@ -357,45 +411,81 @@ export function NowPlaying({ media, sound, lyricsPreferred, onLyrics, onClose, o
     </option>)}
   </select>;
 
-  return <Modal id="now-playing" title={t('正在播放')} className="now-playing-dialog" onClose={onClose} headerActions={sessionSelector}>
+  const trackDetails = <div className="now-track">
+    {!track && (media.unavailable || media.stale) ? <MediaUnavailable retry={media.reload} />
+      : <h3>{track ? track.title || t('未命名媒体') : emptyPlayback[media.reason] ?? t('当前未在播放媒体')}</h3>}
+    {track?.artist && <p>{track.artist}</p>}
+    {phoneLandscape ? sessionSelector : track?.album && <p className="muted">{track.album}</p>}
+  </div>;
+  const playbackControls = <>
+    {track && <PlaybackProgress track={track} received={media.received} remaining={phoneLandscape} />}
+    <div className="now-transport">
+      {track && <div className="player-actions">
+        <IconButton label={t('上一首')} disabled={pending || !track?.actions?.previous} onClick={() => send('previous')}><PlaybackGlyph kind="previous" /></IconButton>
+        <IconButton className="player-primary" label={playing ? t('暂停') : t('播放')} disabled={pending || !track?.actions?.[action]}
+          onClick={() => send(action)}><PlaybackGlyph kind={playing ? 'pause' : 'play'} /></IconButton>
+        <IconButton label={t('下一首')} disabled={pending || !track?.actions?.next} onClick={() => send('next')}><PlaybackGlyph kind="next" /></IconButton>
+      </div>}
+      <VolumeControls sound={sound} immersive phoneLandscape={phoneLandscape} />
+    </div>
+    {(feedback || sound.feedback || commandError) ? <p className="now-feedback" role="alert">{feedback || sound.feedback || commandError}</p>
+      : commandStatus && <p className="muted" role="status">{commandStatus}</p>}
+  </>;
+  const lyricsPanel = showLyrics && <SectionBoundary key={`${track.session_id}:${track.track_id}`} onBack={() => onLyrics(false)}>
+    <LyricsPanel lyrics={lyrics} track={track} received={media.received} />
+  </SectionBoundary>;
+  const lyricsLabel = phoneLandscape ? (showLyrics ? t('隐藏歌词') : t('显示歌词')) : t('歌词');
+  const lyricsHint = phoneLandscape && !hasLyrics ? t('暂无歌词') : undefined;
+  const phoneLyricsControl = {
+    'aria-pressed': Boolean(showLyrics), 'aria-controls': 'now-phone-lyrics', 'aria-description': lyricsHint,
+    disabled: !hasLyrics, onClick: () => { if (hasLyrics) onLyrics(!showLyrics); },
+  };
+
+  return <Modal id="now-playing" title={t('正在播放')} onClose={onClose}
+    className={`now-playing-dialog${phoneLandscape ? ' now-phone-landscape' : ''}`}
+    headerActions={phoneLandscape ? <NowPlayingGrabBar onClose={onClose} /> : sessionSelector}>
     {track?.artwork_version && <div className="now-ambient" aria-hidden="true"
       style={{ backgroundImage: `url("${artworkUrl(track)}")` }} />}
-    <div className="now-stage" data-lyrics={showLyrics}>
-      <div className="now-player">
-        <div className="now-identity">
-          <MediaCover track={track} />
-          <div className="now-track">
-            {!track && (media.unavailable || media.stale) ? <MediaUnavailable retry={media.reload} />
-              : <h3>{track ? track.title || t('未命名媒体') : emptyPlayback[media.reason] ?? t('当前未在播放媒体')}</h3>}
-            {track?.artist && <p>{track.artist}</p>}
-            {track?.album && <p className="muted">{track.album}</p>}
+    {phoneLandscape ? <div className="now-stage now-phone-stage">
+      <button type="button" className="now-phone-cover" aria-label={lyricsLabel} title={lyricsHint || lyricsLabel} {...phoneLyricsControl}>
+        <MediaCover track={track} />
+      </button>
+      <div className="now-phone-player">
+        <div className="now-phone-heading">
+          {trackDetails}
+          <IconButton className="now-lyrics-toggle" label={lyricsLabel} title={lyricsHint || lyricsLabel} {...phoneLyricsControl}>
+            <MessageSquareQuote size={23} aria-hidden="true" />
+          </IconButton>
+        </div>
+        <div className="now-phone-modes">
+          <AnimatePresence initial={false}>
+            {!showLyrics && <PhonePlayerLayer key="controls" className="now-phone-controls">{playbackControls}</PhonePlayerLayer>}
+          </AnimatePresence>
+          <div className="now-lyrics-slot" id="now-phone-lyrics">
+            <AnimatePresence initial={false}>
+              {showLyrics && <PhonePlayerLayer key="lyrics" className="now-phone-lyrics">{lyricsPanel}</PhonePlayerLayer>}
+            </AnimatePresence>
           </div>
         </div>
-        {track && <PlaybackProgress track={track} received={media.received} />}
-        <div className="now-transport">
-          {track && <div className="player-actions">
-            <IconButton label={t('上一首')} disabled={pending || !track?.actions?.previous} onClick={() => send('previous')}><PlaybackGlyph kind="previous" /></IconButton>
-            <IconButton className="player-primary" label={playing ? t('暂停') : t('播放')} disabled={pending || !track?.actions?.[action]}
-              onClick={() => send(action)}><PlaybackGlyph kind={playing ? 'pause' : 'play'} /></IconButton>
-            <IconButton label={t('下一首')} disabled={pending || !track?.actions?.next} onClick={() => send('next')}><PlaybackGlyph kind="next" /></IconButton>
-          </div>}
-          <VolumeControls sound={sound} immersive />
+      </div>
+    </div> : <>
+      <div className="now-stage" data-lyrics={showLyrics}>
+        <div className="now-player">
+          <div className="now-identity">
+            <MediaCover track={track} />
+            {trackDetails}
+          </div>
+          {playbackControls}
         </div>
-        {(feedback || sound.feedback || commandError) ? <p className="now-feedback" role="alert">{feedback || sound.feedback || commandError}</p>
-          : commandStatus && <p className="muted" role="status">{commandStatus}</p>}
+        <div className="now-lyrics-slot">{lyricsPanel}</div>
       </div>
-      <div className="now-lyrics-slot">
-        {showLyrics && <SectionBoundary key={`${track.session_id}:${track.track_id}`} onBack={() => onLyrics(false)}>
-          <LyricsPanel lyrics={lyrics} track={track} received={media.received} />
-        </SectionBoundary>}
+      <div className="now-footer">
+        {hasLyrics && <IconButton className="now-lyrics-toggle" label={lyricsLabel} aria-pressed={showLyrics}
+          aria-controls={showLyrics ? 'now-playing-lyrics' : undefined} onClick={() => onLyrics(!showLyrics)}>
+          <MessageSquareQuote size={23} />
+        </IconButton>}
       </div>
-    </div>
-    <div className="now-footer">
-      {hasLyrics && <IconButton className="now-lyrics-toggle" label={t('歌词')} aria-pressed={showLyrics}
-        aria-controls={showLyrics ? 'now-playing-lyrics' : undefined} onClick={() => onLyrics(!showLyrics)}>
-        <MessageSquareQuote size={23} />
-      </IconButton>}
-    </div>
+    </>}
   </Modal>;
 }
 

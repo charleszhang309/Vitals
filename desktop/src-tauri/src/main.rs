@@ -7,6 +7,8 @@ mod downloads;
 #[cfg(target_os = "macos")]
 mod keyboard;
 mod language;
+#[cfg(any(test, target_os = "macos"))]
+mod mac_controls;
 mod service;
 mod settings;
 
@@ -236,6 +238,67 @@ fn save_desktop_settings(
     let _ = window.close();
     open_window(window.app_handle(), MAIN_WINDOW);
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[tauri::command]
+fn save_mac_agent_preferences(
+    window: WebviewWindow,
+    store: tauri::State<'_, SettingsStore>,
+    operations: tauri::State<'_, Sender<Operation>>,
+    preferences: settings::MacAgentPreferences,
+) -> Result<settings::MacAgentPreferences, &'static str> {
+    require_bundled_page(&window, SETTINGS_WINDOW, "/settings.html")?;
+    store
+        .apply_mac_agent_preferences(preferences, |role| {
+            operations
+                .send(Operation::Configure(role))
+                .map_err(|_| service_unavailable(window.app_handle()))
+        })
+        .map_err(|error| settings_error(window.app_handle(), error))
+}
+
+#[cfg(target_os = "macos")]
+fn mac_controls_path(window: &WebviewWindow) -> Result<std::path::PathBuf, &'static str> {
+    require_bundled_page(window, SETTINGS_WINDOW, "/settings.html")?;
+    window
+        .path()
+        .app_data_dir()
+        .map(|home| home.join("macos-controls.json"))
+        .map_err(|_| "mac_controls_unavailable")
+}
+
+#[cfg(target_os = "macos")]
+#[tauri::command]
+fn read_mac_controls(window: WebviewWindow) -> Result<mac_controls::Controls, &'static str> {
+    mac_controls::read(&mac_controls_path(&window)?).map_err(|_| "mac_controls_unavailable")
+}
+
+#[cfg(target_os = "macos")]
+#[tauri::command]
+fn save_mac_controls(
+    window: WebviewWindow,
+    controls: mac_controls::Controls,
+) -> Result<mac_controls::Controls, &'static str> {
+    mac_controls::save(&mac_controls_path(&window)?, controls).map_err(|error| match error.kind() {
+        std::io::ErrorKind::InvalidInput => "mac_controls_invalid",
+        _ => "mac_controls_unavailable",
+    })
+}
+
+#[cfg(target_os = "macos")]
+#[tauri::command]
+async fn mac_hub_folders(
+    window: WebviewWindow,
+) -> Result<Vec<mac_controls::FolderChoice>, &'static str> {
+    require_bundled_page(&window, SETTINGS_WINDOW, "/settings.html")?;
+    let url = window.state::<DashboardOrigin>().lock().unwrap().clone();
+    let Some(url) = url else {
+        return Ok(Vec::new());
+    };
+    tauri::async_runtime::spawn_blocking(move || mac_controls::hub_folders(&url))
+        .await
+        .map_err(|_| "mac_controls_unavailable")
 }
 
 fn permits_dashboard_page(
@@ -1248,6 +1311,14 @@ fn main() {
             request_screen_capture,
             read_desktop_settings,
             save_desktop_settings,
+            #[cfg(target_os = "macos")]
+            save_mac_agent_preferences,
+            #[cfg(target_os = "macos")]
+            read_mac_controls,
+            #[cfg(target_os = "macos")]
+            save_mac_controls,
+            #[cfg(target_os = "macos")]
+            mac_hub_folders,
             desktop_window_action,
             downloads::reveal_download,
             app_info,
@@ -1483,6 +1554,7 @@ mod tests {
             url: "https://vitals.example.test/".into(),
             token: "fixture-token".into(),
             device_id: "fixture-device".into(),
+            mac_agent: Default::default(),
         });
         let hub = Url::parse("http://127.0.0.1:3993/").unwrap();
         let page = navigation_target(&remote, Status::Running, &hub, Language::English);
@@ -1513,6 +1585,7 @@ mod tests {
             url: "https://vitals.example.test:8443/".into(),
             token: "fixture-token".into(),
             device_id: "fixture-device".into(),
+            mac_agent: Default::default(),
         });
         let remote_url = Url::parse("https://vitals.example.test:8443/").unwrap();
         let grants = [
@@ -1553,6 +1626,7 @@ mod tests {
             url: "https://vitals.example.test/".into(),
             token: "fixture-token".into(),
             device_id: "fixture-device".into(),
+            mac_agent: Default::default(),
         });
         for (role, status, mode, status_name) in [
             (&Role::Hub, Status::Starting, "hub", "starting"),

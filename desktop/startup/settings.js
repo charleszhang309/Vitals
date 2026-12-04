@@ -111,6 +111,7 @@ async function load() {
     form.elements.role.value = settings.role ?? 'hub';
     url.value = settings.url;
     storedUrl = settings.has_token ? settings.url : '';
+    if (settings.mac_agent) setupMacPreferences(settings.mac_agent);
     if (!settings.role) feedback.textContent = messages.needsConfiguration;
     update();
     save.disabled = false;
@@ -120,6 +121,152 @@ async function load() {
 }
 
 load();
+
+const macEnglish = {
+  'Mac 代理': 'Mac agent', '设备名称': 'Device name', '提醒事项列表': 'Reminders list',
+  '列表留空时使用系统默认列表。名称留空时使用这台 Mac 的名称。': 'Leave the list blank to use the system default. Leave the device name blank to use this Mac’s name.',
+  'Mac 控制': 'Mac controls', '勿扰快捷指令名称': 'Do Not Disturb shortcut name', 'Deck 自定义文件夹': 'Deck custom folders',
+  '用于远程操作的文件夹 ID 必须与主机 Deck 中的文件夹 ID 一致。': 'Folder IDs used for remote actions must match the hub’s Deck folder IDs.',
+  '添加文件夹': 'Add folder', '文件夹 ID': 'Folder ID', '绝对文件夹路径': 'Absolute folder path',
+  '从主机选择文件夹 ID': 'Choose a hub folder ID', '删除': 'Delete', '保存': 'Save', '已保存': 'Saved',
+  '无法保存 Mac 代理设置。': 'Could not save Mac agent settings.',
+  '无法读取或保存 Mac 控制设置。': 'Could not read or save Mac controls.',
+  '请填写有效的快捷指令名称、唯一的文件夹 ID 和绝对路径。': 'Enter a valid shortcut name, unique folder IDs, and absolute paths.',
+};
+const t = (key) => chinese ? key : macEnglish[key];
+
+function setupMacPreferences(initialAgent) {
+  const labels = {
+    'mac-agent-heading': t('Mac 代理'), 'mac-name-label': t('设备名称'), 'mac-reminders-label': t('提醒事项列表'),
+    'mac-reminders-hint': t('列表留空时使用系统默认列表。名称留空时使用这台 Mac 的名称。'),
+    'mac-agent-save': t('保存'), 'mac-controls-heading': t('Mac 控制'), 'mac-shortcut-label': t('勿扰快捷指令名称'),
+    'mac-folders-label': t('Deck 自定义文件夹'), 'mac-folders-hint': t('用于远程操作的文件夹 ID 必须与主机 Deck 中的文件夹 ID 一致。'),
+    'mac-add-folder': t('添加文件夹'), 'mac-controls-save': t('保存'),
+  };
+  const element = (id) => document.getElementById(id);
+  for (const [id, label] of Object.entries(labels)) element(id).textContent = label;
+  const invoke = window.__TAURI__.core.invoke;
+  const agentForm = element('mac-agent-form');
+  const deviceName = element('mac-device-name');
+  const reminders = element('mac-reminders-list');
+  let savedAgent = initialAgent;
+  const agentDraft = () => ({ device_name: deviceName.value.trim(), reminders_list: reminders.value.trim() });
+  const showAgent = () => {
+    deviceName.value = savedAgent.device_name;
+    reminders.value = savedAgent.reminders_list;
+  };
+  showAgent();
+  bindForm(agentForm, 'mac-agent', agentDraft, () => savedAgent, async (preferences) => {
+    savedAgent = await invoke('save_mac_agent_preferences', { preferences });
+    showAgent();
+  }, (error) => typeof error === 'string' ? error : t('无法保存 Mac 代理设置。'));
+  element('mac-agent').hidden = false;
+
+  const controlsForm = element('mac-controls-form');
+  const fields = element('mac-controls-fields');
+  const shortcut = element('mac-shortcut');
+  const list = element('mac-folders');
+  const add = element('mac-add-folder');
+  let savedControls;
+  let folders = [];
+  let choices = [];
+  const controlsDraft = () => ({ dnd_shortcut: shortcut.value.trim(),
+    folders: folders.map(({ id, path }) => ({ id: id.trim(), path: path.trim() })) });
+  const controlsError = (error) => error === 'mac_controls_invalid'
+    ? t('请填写有效的快捷指令名称、唯一的文件夹 ID 和绝对路径。') : t('无法读取或保存 Mac 控制设置。');
+
+  function bindForm(form, id, draft, baseline, submit, describeError) {
+    const save = element(`${id}-save`);
+    const fields = element(`${id}-fields`);
+    const feedback = element(`${id}-feedback`);
+    const update = () => { save.disabled = fields.disabled || JSON.stringify(draft()) === JSON.stringify(baseline()); };
+    form.addEventListener('input', () => { feedback.textContent = ''; update(); });
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      if (save.disabled) return;
+      const values = draft();
+      fields.disabled = true;
+      update();
+      try { await submit(values); feedback.textContent = t('已保存'); }
+      catch (error) { feedback.textContent = describeError(error); }
+      finally { fields.disabled = false; update(); }
+    });
+    update();
+    return update;
+  }
+
+  function renderFolders() {
+    list.replaceChildren(...folders.map((folder) => {
+      const row = document.createElement('div');
+      row.className = 'mac-folder';
+      function input(key, label, maxLength) {
+        const wrapper = document.createElement('label');
+        const field = document.createElement('input');
+        Object.assign(field, { value: folder[key], required: true, maxLength, spellcheck: false });
+        field.addEventListener('input', () => { folder[key] = field.value; });
+        wrapper.append(label, field);
+        row.append(wrapper);
+        return field;
+      }
+      const id = input('id', t('文件夹 ID'), 48);
+      if (choices.length) {
+        const picker = document.createElement('select');
+        picker.setAttribute('aria-label', t('从主机选择文件夹 ID'));
+        picker.append(new Option(t('从主机选择文件夹 ID'), ''),
+          ...choices.map(({ id, name }) => new Option(`${name} · ${id}`, id)));
+        picker.addEventListener('change', () => {
+          if (picker.value) id.value = folder.id = picker.value;
+          picker.value = '';
+          updateControls();
+        });
+        row.append(picker);
+      }
+      input('path', t('绝对文件夹路径'), 1024);
+      const remove = document.createElement('button');
+      Object.assign(remove, { type: 'button', className: 'secondary', textContent: t('删除') });
+      remove.addEventListener('click', () => {
+        folders = folders.filter((item) => item !== folder);
+        renderFolders();
+        updateControls();
+      });
+      row.append(remove);
+      return row;
+    }));
+    add.disabled = folders.length >= 64;
+  }
+  function showControls() {
+    shortcut.value = savedControls.dnd_shortcut;
+    folders = savedControls.folders.map((folder) => ({ ...folder }));
+    renderFolders();
+  }
+  const updateControls = bindForm(controlsForm, 'mac-controls', controlsDraft, () => savedControls, async (controls) => {
+    savedControls = await invoke('save_mac_controls', { controls });
+    showControls();
+  }, controlsError);
+  fields.disabled = true;
+  updateControls();
+  add.addEventListener('click', () => {
+    if (folders.length >= 64) return;
+    folders.push({ id: '', path: '' });
+    renderFolders();
+    updateControls();
+    list.lastElementChild?.querySelector('input')?.focus();
+  });
+  element('mac-controls').hidden = false;
+  invoke('read_mac_controls').then((controls) => {
+    savedControls = controls;
+    showControls();
+    fields.disabled = false;
+    updateControls();
+    return invoke('mac_hub_folders');
+  }).then((items) => {
+    choices = items;
+    // A person may already be typing when the one-time catalog fetch finishes.
+    if (choices.length && !list.contains(document.activeElement)) renderFolders();
+  }).catch((error) => {
+    if (!savedControls) element('mac-controls-feedback').textContent = controlsError(error);
+  });
+}
 
 let permissionQueue = Promise.resolve();
 

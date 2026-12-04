@@ -17,6 +17,7 @@ import AiInstructionsSetting from './AiInstructions.jsx';
 import PowerModeSettings from './PowerModeSettings.jsx';
 import AlertSettings from './AlertSettings.jsx';
 import { HardwareSettings, PowerFanSettings, UploadLimitSettings } from './HostConfigSettings.jsx';
+import { DeckConfigSettings, HealthImportSettings, PeripheralSettings } from './HostDeviceSettings.jsx';
 import { NotificationSettings, RATES, RatesSettings, TaskSettings } from './PreferenceSettings.jsx';
 import { SettingsError, useSettingsResource } from './SettingsForm.jsx';
 
@@ -620,7 +621,7 @@ export function AppearanceDialog({ appearance, onClose, ai, telemetry, deviceSet
     return operation;
   }
 
-  const saveConfig = (patch) => writeHost('PATCH', '/api/setup/config', patch);
+  const saveConfig = (patch) => writeHost('PATCH', '/api/setup/config', patch, (_, { ingest_token, ...config }) => config);
   const saveModes = (patch) => writeHost('PUT', '/api/control/power/modes', patch, (previous, result) => ({
     ...previous, power_modes: result.power_modes,
     revision: previous.revision === patch.revision ? result.revision : previous.revision,
@@ -710,6 +711,8 @@ export function AppearanceDialog({ appearance, onClose, ai, telemetry, deviceSet
             <DockSetting />
             <KeyboardControlEntry hub={deviceSettings.hub} devices={deviceSettings.devices} loading={deviceSettings.loading} />
             <SystemStatus telemetry={telemetry} platform={deviceSettings.hub.platform} />
+            {hostConfig && deviceSettings.hub.platform === 'windows' &&
+              <PeripheralSettings config={hostConfig} saveConfig={saveConfig} reload={host.reload} />}
             <SamplingModeSettings />
             <DeviceSettings {...deviceSettings} />
             <BackupSettings />
@@ -717,7 +720,10 @@ export function AppearanceDialog({ appearance, onClose, ai, telemetry, deviceSet
           {category === 'host' && (hostConfig
             ? <SectionBoundary onBack={() => setCategory('appearance')}>
               <Suspense fallback={<p className="muted" role="status">{t('正在加载主机配置…')}</p>}>
-                <HostSetup config={hostConfig} save={saveConfig} onConfig={host.setData} onOpenWizard={onOpenWizard} />
+                <HostSetup config={hostConfig} save={saveConfig} onConfig={host.setData} onOpenWizard={onOpenWizard}>
+                  <HealthImportSettings config={hostConfig} saveConfig={saveConfig} reload={host.reload} />
+                  <DeckConfigSettings config={hostConfig} saveConfig={saveConfig} reload={host.reload} />
+                </HostSetup>
               </Suspense>
             </SectionBoundary>
             : <p className="muted" role="status">{t('正在加载主机配置…')}</p>)}

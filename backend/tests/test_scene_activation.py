@@ -221,14 +221,13 @@ def test_mac_scene_two_cycles_with_manual_output_change(tmp_path, monkeypatch, m
     monkeypatch.setattr(macos, "core_audio", lambda: audio)
     monkeypatch.setattr(macos, "native", lambda *_: "")
     monkeypatch.setattr(macos, "audio_tool", lambda: "switch-audio")
-    inputs = [{"id": "mic-a", "name": "Microphone A"}, {"id": "mic-b", "name": "Microphone B"}]
-    speakers = [{"id": "speakers", "name": "Speakers"}]
+
     def audio_devices(tool, direction):
         if direction == "output":
-            return "speakers", speakers
-        return {12: "mic-a", 34: "mic-b", 0: None}[defaults["dIn "]], inputs
+            return {"speakers": ("Speakers", "12")}
+        return {"mic-a": ("Microphone A", "12"), "mic-b": ("Microphone B", "34")}
 
-    monkeypatch.setattr(macos, "audio_device_snapshot", audio_devices)
+    monkeypatch.setattr(macos, "audio_devices", audio_devices)
     sampler = macos.Sampler()
     sampler.watch_audio(lambda: None)
     monkeypatch.setattr(sampler, "sample_hardware", lambda: {})

@@ -35,6 +35,7 @@ class FocusEdit(BaseModel):
 class FocusInput(FocusEdit):
     session_id: UUID
     completed_at: datetime | None = None
+    started_at: datetime | None = None
 
 
 class LifeStore:
@@ -61,10 +62,13 @@ class LifeStore:
                     note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS focus_sessions (
-                    id TEXT PRIMARY KEY, duration_minutes INTEGER NOT NULL, completed_at TEXT NOT NULL, day TEXT NOT NULL
+                    id TEXT PRIMARY KEY, duration_minutes INTEGER NOT NULL, completed_at TEXT NOT NULL, day TEXT NOT NULL,
+                    started_at TEXT
                 );
                 CREATE INDEX IF NOT EXISTS focus_day ON focus_sessions(day);
             """)
+            if "started_at" not in {row[1] for row in db.execute("PRAGMA table_info(focus_sessions)")}:
+                db.execute("ALTER TABLE focus_sessions ADD COLUMN started_at TEXT")
             migrate_reminders(db, self.day())
 
     def tasks(self, kind):
@@ -143,7 +147,9 @@ class LifeStore:
     def focus(self):
         today = self.day()
         with self.connect() as db:
-            rows = db.execute("SELECT id,duration_minutes,completed_at FROM focus_sessions WHERE day=? ORDER BY completed_at DESC", (today,))
+            rows = db.execute("""SELECT id,duration_minutes,completed_at,
+                COALESCE(started_at, strftime('%Y-%m-%dT%H:%M:%fZ', completed_at, '-' || duration_minutes || ' minutes')) AS started_at
+                FROM focus_sessions WHERE day=? ORDER BY completed_at DESC""", (today,))
             items = [dict(row) for row in rows]
         return {"date": today, "total_minutes": sum(item["duration_minutes"] for item in items), "items": items}
 
@@ -153,28 +159,38 @@ class LifeStore:
         if completed.utcoffset() is None or completed > now + timedelta(minutes=2):
             raise HTTPException(422, "专注完成时间必须包含时区，且不能明显晚于当前时间")
         completed = min(completed.astimezone(timezone.utc), now)
+        started = payload.started_at
+        if started is not None and (started.utcoffset() is None or started > completed):
+            raise HTTPException(422, "专注开始时间必须包含时区，且不能晚于完成时间")
+        started = started or completed - timedelta(minutes=payload.duration_minutes)
         with self.connect() as db:
-            db.execute("INSERT OR IGNORE INTO focus_sessions(id,duration_minutes,completed_at,day) VALUES (?,?,?,?)",
-                       (str(payload.session_id), payload.duration_minutes, completed.isoformat(), self.day(completed)))
+            db.execute("INSERT OR IGNORE INTO focus_sessions(id,duration_minutes,completed_at,day,started_at) VALUES (?,?,?,?,?)",
+                       (str(payload.session_id), payload.duration_minutes, completed.isoformat(), self.day(completed),
+                        started.astimezone(timezone.utc).isoformat()))
 
     def change_focus(self, session_id, minutes=None):
         with self.connect() as db:
             if minutes is None:
                 cursor = db.execute("DELETE FROM focus_sessions WHERE id=?", (str(session_id),))
             else:
-                cursor = db.execute("UPDATE focus_sessions SET duration_minutes=? WHERE id=?", (minutes, str(session_id)))
+                cursor = db.execute("""UPDATE focus_sessions SET duration_minutes=?, started_at=COALESCE(started_at,
+                    strftime('%Y-%m-%dT%H:%M:%fZ', completed_at, '-' || duration_minutes || ' minutes')) WHERE id=?""",
+                    (minutes, str(session_id)))
             if cursor.rowcount == 0:
                 raise HTTPException(404, "找不到这条专注记录")
 
 
-def life_router(store, authenticate):
+def life_router(store, authenticate, agents=None):
     router = APIRouter(prefix="/api", tags=["life"])
 
     def mount_tasks(kind):
         @router.get(f"/{kind}", name=f"list_{kind}")
         def list_tasks(response: Response):
             response.headers["Cache-Control"] = "no-store"
-            return store.tasks(kind)
+            result = store.tasks(kind)
+            if kind == "todos" and agents is not None and (status := agents.reminders_status()) is not None:
+                result["reminders"] = status
+            return result
 
         @router.post(f"/{kind}", status_code=201, name=f"create_{kind}")
         def create_task(payload: TaskInput):

@@ -129,7 +129,50 @@ static LOG_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(windows)]
 fn log_hub_warning(home: &Path, warning: &str) {
-    let message = format!("WARNING: {warning}\n");
+    use windows_sys::Win32::Foundation::SYSTEMTIME;
+    use windows_sys::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
+    use windows_sys::Win32::System::SystemServices::{
+        TIME_ZONE_ID_DAYLIGHT, TIME_ZONE_ID_STANDARD,
+    };
+    use windows_sys::Win32::System::Time::{
+        GetTimeZoneInformation, TIME_ZONE_ID_INVALID, TIME_ZONE_INFORMATION,
+    };
+
+    let mut time = SYSTEMTIME::default();
+    let mut zone = TIME_ZONE_INFORMATION::default();
+    let offset = unsafe {
+        let state = GetTimeZoneInformation(&mut zone);
+        if state == TIME_ZONE_ID_INVALID {
+            GetSystemTime(&mut time);
+            0
+        } else {
+            GetLocalTime(&mut time);
+            -(zone.Bias
+                + match state {
+                    TIME_ZONE_ID_DAYLIGHT => zone.DaylightBias,
+                    TIME_ZONE_ID_STANDARD => zone.StandardBias,
+                    _ => 0,
+                })
+        }
+    };
+    let sign = if offset < 0 { '-' } else { '+' };
+    let minutes = offset.unsigned_abs();
+    let prefix = format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}{sign}{:02}:{:02} WARNING desktop.service: ",
+        time.wYear,
+        time.wMonth,
+        time.wDay,
+        time.wHour,
+        time.wMinute,
+        time.wSecond,
+        time.wMilliseconds,
+        minutes / 60,
+        minutes % 60
+    );
+    let message = warning
+        .split('\n')
+        .map(|line| format!("{prefix}{line}\n"))
+        .collect::<String>();
     eprint!("{message}");
     let _ = append_log(&home.join("desktop-hub.log"), message.as_bytes(), LOG_LIMIT);
 }
@@ -634,11 +677,7 @@ impl Supervisor {
 
     #[cfg(target_os = "macos")]
     fn spawn_agent(&self, remote: &Remote) -> io::Result<Child> {
-        let input = serde_json::to_vec(&serde_json::json!({
-            "server_url": remote.url,
-            "token": remote.token,
-            "device_id": remote.device_id,
-        }))?;
+        let input = serde_json::to_vec(&remote.agent_payload())?;
         let mut child = Some(
             self.hub
                 .command(

@@ -13,6 +13,7 @@ identifier = "allow-manage-desktop-settings"
 description = "Read and save desktop settings from the bundled settings window."
 commands.allow = [
     "read_desktop_settings", "save_desktop_settings",
+    "save_mac_agent_preferences", "read_mac_controls", "save_mac_controls", "mac_hub_folders",
     "keyboard_control_status", "set_keyboard_control",
     "screen_capture_status", "request_screen_capture",
 ]

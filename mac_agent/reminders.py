@@ -153,6 +153,7 @@ class AppleReminders:
 
 def finish_pending(path, state, reminders, list_id, scope):
     actual_list, current = reminders.snapshot()
+    count = len(current)
     if actual_list != list_id:
         raise RuntimeError("已选的提醒事项列表发生变化，暂停应用待处理的同步")
     for change in state["pending"]:
@@ -172,6 +173,10 @@ def finish_pending(path, state, reminders, list_id, scope):
                 continue
             if not reminders.apply(list_id, external_id, desired, item):
                 continue
+            if desired is None:
+                count -= 1
+            elif item is None:
+                count += 1
         if desired is None:
             state["seen"].pop(external_id, None)
         else:
@@ -181,18 +186,19 @@ def finish_pending(path, state, reminders, list_id, scope):
         }
     state["pending"] = []
     save_state(path, state)
+    return count
 
 
 def sync_once(client, config, directory, reminders=None):
     if reminders is None:
         reminders = AppleReminders(config.reminders_list)
     list_id, items = reminders.snapshot()
+    count = len(items)
     scope = sha256(f"{config.server_url}\n{list_id}".encode()).hexdigest()[:20]
     path = directory / f"reminders-{scope}.json"
     state = load_state(path, {"seen": {}, "items": {}, "acks": {}, "pending": []})
     if state["pending"]:
-        finish_pending(path, state, reminders, list_id, scope)
-        return
+        return finish_pending(path, state, reminders, list_id, scope)
 
     changes = snapshot_changes(state["seen"], items)
     for key, change in changes.items():
@@ -220,6 +226,6 @@ def sync_once(client, config, directory, reminders=None):
             state["pending"] = pending
             save_state(path, state)
         if pending:
-            finish_pending(path, state, reminders, list_id, scope)
+            count = finish_pending(path, state, reminders, list_id, scope)
         if not state["items"] and not state["acks"]:
-            return
+            return count

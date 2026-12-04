@@ -31,7 +31,7 @@ PORTABLE_COLUMNS = {
     "habits": "id title",
     "habit_logs": "habit_id day",
     "countdowns": "id title target_date note created_at",
-    "focus_sessions": "id duration_minutes completed_at day",
+    "focus_sessions": "id duration_minutes completed_at day started_at",
     "health_samples": "metric at payload priority updated_at",
     "health_file_imports": "path modified_ns size",
     "health_sync": "id received_at",

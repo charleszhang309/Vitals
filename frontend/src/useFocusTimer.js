@@ -48,14 +48,15 @@ export function useFocusTimer(enabled = true) {
 
   useEffect(() => {
     if (!enabled || !finishing) return undefined;
-    const { id, minutes, deadline: completed } = timer;
+    const { id, minutes, deadline: completed, started } = timer;
     let active = true;
     async function submit() {
       if (writing.current) return;
       writing.current = true;
       try {
         const stats = await postJson('/api/focus', { session_id: id, duration_minutes: minutes,
-          completed_at: new Date(completed).toISOString() });
+          completed_at: new Date(completed).toISOString(),
+          ...(Number.isFinite(started) && { started_at: new Date(started).toISOString() }) });
         if (active) {
           setRecord(stats);
           setNotice(t('专注完成，已计入今日统计。'));
@@ -85,7 +86,7 @@ export function useFocusTimer(enabled = true) {
     if (deadline) {
       if (deadline > current) setTimer({ ...timer, remaining: deadline - current, deadline: null });
     } else {
-      setTimer({ ...timer, deadline: current + timer.remaining, id: timer.id ?? randomId() });
+      setTimer({ ...timer, deadline: current + timer.remaining, id: timer.id ?? randomId(), started: timer.started ?? current });
     }
   }
   function control(action, minutes = timer.minutes) {
@@ -102,7 +103,7 @@ export function useFocusTimer(enabled = true) {
       }
       if (action === 'pause') return previous;
       const next = previous.id && previous.minutes === minutes ? previous : initial(minutes);
-      return { ...next, id: next.id ?? id, deadline: current + next.remaining };
+      return { ...next, id: next.id ?? id, deadline: current + next.remaining, started: next.started ?? current };
     });
   }
   return { minutes: timer.minutes, running: Boolean(deadline) && !finishing, finishing, remaining,

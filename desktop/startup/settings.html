@@ -23,6 +23,37 @@
     <p id="feedback" class="feedback" role="alert"></p>
     <button id="save" type="submit" disabled>Save and apply</button>
   </form>
+  <section id="mac-agent" class="keyboard" aria-labelledby="mac-agent-heading" hidden>
+    <h2 id="mac-agent-heading"></h2>
+    <form id="mac-agent-form" autocomplete="off">
+      <fieldset class="connection" id="mac-agent-fields">
+        <label id="mac-name-label" for="mac-device-name"></label>
+        <input id="mac-device-name" name="device_name" maxlength="200">
+        <label id="mac-reminders-label" for="mac-reminders-list"></label>
+        <input id="mac-reminders-list" name="reminders_list" maxlength="200" aria-describedby="mac-reminders-hint">
+      </fieldset>
+      <p id="mac-reminders-hint" class="keyboard-note"></p>
+      <p id="mac-agent-feedback" role="status"></p>
+      <button id="mac-agent-save" type="submit" disabled></button>
+    </form>
+  </section>
+  <section id="mac-controls" class="keyboard" aria-labelledby="mac-controls-heading" hidden>
+    <h2 id="mac-controls-heading"></h2>
+    <form id="mac-controls-form" autocomplete="off">
+      <fieldset class="connection" id="mac-controls-fields">
+        <label id="mac-shortcut-label" for="mac-shortcut"></label>
+        <input id="mac-shortcut" name="dnd_shortcut" maxlength="256">
+        <fieldset>
+          <legend id="mac-folders-label"></legend>
+          <p id="mac-folders-hint" class="keyboard-note"></p>
+          <div id="mac-folders"></div>
+          <button id="mac-add-folder" class="secondary" type="button"></button>
+        </fieldset>
+      </fieldset>
+      <p id="mac-controls-feedback" role="status"></p>
+      <button id="mac-controls-save" type="submit" disabled></button>
+    </form>
+  </section>
   <section id="keyboard" class="keyboard" aria-labelledby="keyboard-heading" hidden>
     <h2 id="keyboard-heading">Deck keyboard control</h2>
     <p id="keyboard-summary">Let Vitals Deck on your hub press keys on this Mac: Spotlight, Show Desktop, custom hotkeys and text.</p>

@@ -232,6 +232,15 @@ function renderDeck(props) {
 }
 
 const actions = (suffix) => calls.filter(({ path }) => path === `/api/deck/${suffix}`).map(({ body }) => body);
+
+it('opens with the hub-confirmed scene without running its enter actions', async () => {
+  active = { scene: 'work', generation: 'already-active', pending: null };
+  renderDeck();
+  expect(screen.queryByRole('button', { name: 'Home', pressed: true })).toBeNull();
+  await screen.findByRole('button', { name: 'Work', pressed: true });
+  expect(actions('scene/active')).toEqual([null]);
+  expect(actions('scene/activate')).toEqual([]);
+});
 const reads = (endpoint) => calls.filter(({ path }) => path === endpoint).length;
 const battery = (name, age = 0, connected = true) => ({ id: name, name, battery: 9, connected,
   last_seen: new Date(Date.now() - age).toISOString() });

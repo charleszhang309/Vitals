@@ -140,9 +140,9 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, h
   const savedRevision = saved?.revision;
   const editing = Boolean(draft);
   const audioTarget = target.device_id;
-  const { activeScene, activate, reconnect } = useDeckScene(audioTarget, layoutReady ? savedRevision : undefined,
+  const { activeScene, ready: sceneReady, activate, reconnect } = useDeckScene(audioTarget, layoutReady ? savedRevision : undefined,
     canRun && !editing && savedRevision != null && savedRevision >= announcedRevision, completeScene, reportError, resetScene);
-  const scene = selectedScene(layout, sceneId ?? activeScene);
+  const scene = (editing || sceneReady || sceneId) ? selectedScene(layout, sceneId ?? activeScene) : undefined;
   const appIcons = useApps(audioTarget, canRun && Boolean(scene?.tiles.some((tile) => APP_ICON_RE.test(tile?.icon ?? ''))));
   const list = layout?.scenes.filter((item) => draft || !item.folder) ?? [];
   const initialParent = !sceneId && !draft && scene?.folder

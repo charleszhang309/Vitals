@@ -10,12 +10,15 @@ const SETTINGS_FILE: &str = "desktop-settings.json";
 const INVALID_URL: &str = "主机地址必须是 HTTPS 服务地址，例如 https://vitals.example.com。";
 const INVALID_TOKEN: &str = "请输入主机的配对令牌。令牌不能包含空白或非 ASCII 字符。";
 const SAVE_FAILED: &str = "无法保存 Vitals 桌面设置。";
+const INVALID_AGENT_PREFERENCES: &str =
+    "设备名称和提醒事项列表最多 200 个字符，且不能包含控制字符。";
 
 pub fn english_error(error: &'static str) -> &'static str {
     match error {
         INVALID_URL => "Enter the hub's HTTPS address, such as https://vitals.example.com.",
         INVALID_TOKEN => "Enter the hub's pairing token using ASCII characters without spaces.",
         SAVE_FAILED => "Could not save Vitals desktop settings.",
+        INVALID_AGENT_PREFERENCES => "Use up to 200 characters each for the device and Reminders list names, without control characters.",
         _ => error,
     }
 }
@@ -40,11 +43,48 @@ pub struct Remote {
     pub url: String,
     pub token: String,
     pub device_id: String,
+    #[serde(skip)]
+    pub mac_agent: MacAgentPreferences,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(default)]
+pub struct MacAgentPreferences {
+    device_name: String,
+    reminders_list: String,
+}
+
+impl MacAgentPreferences {
+    fn normalized(self) -> Result<Self, &'static str> {
+        let device_name = self.device_name.trim().to_owned();
+        let reminders_list = self.reminders_list.trim().to_owned();
+        if [&device_name, &reminders_list]
+            .into_iter()
+            .any(|value| value.chars().count() > 200 || value.chars().any(char::is_control))
+        {
+            return Err(INVALID_AGENT_PREFERENCES);
+        }
+        Ok(Self {
+            device_name,
+            reminders_list,
+        })
+    }
 }
 
 impl Remote {
     pub fn address(&self) -> Url {
         self.url.parse().expect("validated primary URL")
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub fn agent_payload(&self) -> serde_json::Value {
+        serde_json::json!({
+            "server_url": self.url,
+            "token": self.token,
+            "device_id": self.device_id,
+            "device_name": self.mac_agent.device_name,
+            "reminders_list": (!self.mac_agent.reminders_list.is_empty()).then_some(&self.mac_agent.reminders_list),
+        })
     }
 }
 
@@ -52,13 +92,18 @@ impl Remote {
 struct Settings {
     role: Selection,
     remote: Option<Remote>,
+    #[serde(default)]
+    mac_agent: MacAgentPreferences,
 }
 
 impl Settings {
     fn role(&self) -> Role {
         match (&self.role, &self.remote) {
             (Selection::Hub, _) => Role::Hub,
-            (Selection::Remote, Some(remote)) => Role::Remote(remote.clone()),
+            (Selection::Remote, Some(remote)) => Role::Remote(Remote {
+                mac_agent: self.mac_agent.clone(),
+                ..remote.clone()
+            }),
             (Selection::Remote, None) => Role::Unconfigured,
         }
     }
@@ -69,6 +114,8 @@ pub struct SettingsView {
     role: Option<Selection>,
     url: String,
     has_token: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mac_agent: Option<MacAgentPreferences>,
 }
 
 #[derive(Serialize)]
@@ -120,6 +167,13 @@ impl SettingsStore {
             role: settings.as_ref().map(|settings| settings.role),
             url: remote.map_or_else(String::new, |remote| remote.url.clone()),
             has_token: remote.is_some(),
+            mac_agent: cfg!(target_os = "macos").then(|| {
+                settings
+                    .as_ref()
+                    .map_or_else(MacAgentPreferences::default, |settings| {
+                        settings.mac_agent.clone()
+                    })
+            }),
         }
     }
 
@@ -174,10 +228,20 @@ impl SettingsStore {
                     url,
                     token,
                     device_id,
+                    mac_agent: MacAgentPreferences::default(),
                 })
             }
         };
-        let settings = Settings { role, remote };
+        let mac_agent = current
+            .as_ref()
+            .map_or_else(MacAgentPreferences::default, |settings| {
+                settings.mac_agent.clone()
+            });
+        let settings = Settings {
+            role,
+            remote,
+            mac_agent,
+        };
         save_json(&self.path, &settings).map_err(|error| {
             eprintln!("Could not save Vitals desktop settings: {error}");
             SAVE_FAILED
@@ -185,6 +249,28 @@ impl SettingsStore {
         let active = settings.role();
         *current = Some(settings);
         activate(active)
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub fn apply_mac_agent_preferences(
+        &self,
+        preferences: MacAgentPreferences,
+        activate: impl FnOnce(Role) -> Result<(), &'static str>,
+    ) -> Result<MacAgentPreferences, &'static str> {
+        let preferences = preferences.normalized()?;
+        let mut current = self.settings.lock().unwrap();
+        let settings = current.as_mut().ok_or(SAVE_FAILED)?;
+        if preferences != settings.mac_agent {
+            let next = Settings {
+                role: settings.role,
+                remote: settings.remote.clone(),
+                mac_agent: preferences.clone(),
+            };
+            save_json(&self.path, &next).map_err(|_| SAVE_FAILED)?;
+            *settings = next;
+            activate(settings.role())?;
+        }
+        Ok(preferences)
     }
 }
 
@@ -221,6 +307,7 @@ fn valid_token(token: &str) -> bool {
 
 fn read_settings(file: File) -> Result<Settings, &'static str> {
     let mut settings: Settings = serde_json::from_reader(file).map_err(|_| "invalid JSON")?;
+    settings.mac_agent = settings.mac_agent.normalized()?;
     if let Some(remote) = &mut settings.remote {
         remote.url = primary_url(&remote.url)?;
         if !valid_token(&remote.token)

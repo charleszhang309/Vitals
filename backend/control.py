@@ -67,7 +67,7 @@ def local_fan_path(value, suffix, *, allow_legacy_relative=False):
     if raw.startswith("//") or ".." in raw.split("/"):
         raise ValueError("须使用本机绝对路径，禁止网络路径、设备路径及 ..")
     path = Path(value)
-    if path.suffix.lower() != suffix:
+    if suffix and path.suffix.lower() != suffix:
         raise ValueError(f"须指向 {suffix} 文件")
     if not path.is_absolute():
         if not allow_legacy_relative or PureWindowsPath(raw).anchor:
@@ -82,7 +82,7 @@ def local_fan_path(value, suffix, *, allow_legacy_relative=False):
     return path
 
 
-def regular_fan_file(path):
+def regular_fan_file(path, *, directory=False):
     if os.name == "nt":
         drive_type = ctypes.windll.kernel32.GetDriveTypeW(ctypes.c_wchar_p(path.anchor))
         if drive_type not in {2, 3, 5, 6}:  # Removable, fixed, optical, and RAM disks.
@@ -93,7 +93,9 @@ def regular_fan_file(path):
         info = component.lstat()
         if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
             raise ValueError("禁止使用符号链接或重解析点")
-    if not stat.S_ISREG(info.st_mode):
+    if directory and not stat.S_ISDIR(info.st_mode):
+        raise ValueError("指定的路径须为目录")
+    if not directory and not stat.S_ISREG(info.st_mode):
         raise ValueError("指定的路径须为普通文件")
     return path
 

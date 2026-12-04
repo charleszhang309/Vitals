@@ -42,7 +42,9 @@ fn remote_url_requires_an_https_origin_and_keeps_token_private() {
         .contains("private-test-token"));
     let mut view = serde_json::to_value(store.mode_view()).unwrap();
     // The agent's device ID is generated per install; it is not a secret.
-    assert!(view["device_id"].as_str().is_some_and(|id| id.starts_with("mac-")));
+    assert!(view["device_id"]
+        .as_str()
+        .is_some_and(|id| id.starts_with("mac-")));
     view.as_object_mut().unwrap().remove("device_id");
     assert_eq!(
         view,
@@ -62,4 +64,45 @@ fn corrupted_settings_require_reconfiguration() {
     std::fs::write(home.path().join("desktop-settings.json"), "invalid").unwrap();
     let (_, active) = SettingsStore::load(home.path());
     assert!(matches!(active, Role::Unconfigured));
+}
+
+#[test]
+fn local_mac_preferences_restart_the_agent_and_survive_reloading() {
+    let home = tempfile::tempdir().unwrap();
+    let (store, _) = SettingsStore::load(home.path());
+    store
+        .apply(
+            Selection::Remote,
+            "https://example.test",
+            "fixture-token",
+            |_| Ok(()),
+        )
+        .unwrap();
+    let preference = || {
+        serde_json::from_value(serde_json::json!({
+            "device_name": " Studio ", "reminders_list": "Work"
+        }))
+        .unwrap()
+    };
+    let mut activated = None;
+    store
+        .apply_mac_agent_preferences(preference(), |role| {
+            activated = Some(role);
+            Ok(())
+        })
+        .unwrap();
+    let Role::Remote(remote) = activated.unwrap() else {
+        panic!("remote role")
+    };
+    let payload = remote.agent_payload();
+    assert_eq!(payload["device_name"], "Studio");
+    assert_eq!(payload["reminders_list"], "Work");
+    assert_eq!(payload["token"], "fixture-token");
+    let (_, reloaded) = SettingsStore::load(home.path());
+    assert!(reloaded == Role::Remote(remote));
+    store
+        .apply_mac_agent_preferences(preference(), |_| {
+            panic!("unchanged preferences should not restart")
+        })
+        .unwrap();
 }
