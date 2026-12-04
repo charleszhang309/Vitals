@@ -168,6 +168,8 @@ class SceneControls:
                 if error.detail == "unconfirmed":
                     record_dispatch()
                 raise
+            if name in scene_control.AUDIO_FIELDS and result.value is False and result.message == scene_control.AUDIO_DEVICE_CHANGED:
+                raise SceneCommandError(scene_control.AUDIO_DEVICE_CHANGED)
             observed = result.value.value if result.value is not False else None
             partial = result.message == scene_control.PARTIAL_AUDIO_WRITE
         elif self.actions.platform == "macos":
@@ -177,6 +179,8 @@ class SceneControls:
                 if error.code == "unconfirmed":
                     record_dispatch()
                 raise SceneCommandError(error.code) from None
+            if reading == scene_control.AUDIO_DEVICE_CHANGED:
+                raise SceneCommandError(scene_control.AUDIO_DEVICE_CHANGED)
             observed = reading["value"] if reading is not False else None
             partial = bool(reading and reading.get("partial"))
         elif name == "media":
@@ -266,7 +270,7 @@ class SceneControls:
                     if not matched:
                         row["detail"] = "readback_mismatch"
             except SceneCommandError as error:
-                status = "failed"
+                status = "skipped" if error.detail == scene_control.AUDIO_DEVICE_CHANGED else "failed"
                 row.update(error.report())
             except Exception as error:
                 logger.warning("Scene restore failed for %s on %s (%s)", setting.name, self.target, type(error).__name__)

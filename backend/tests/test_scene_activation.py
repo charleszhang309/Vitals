@@ -17,7 +17,8 @@ from backend.deck import DeckStore, deck_router
 from backend.deck_actions import DeckActions
 from backend.native_inventory import NativeInventory
 from backend.scratchpad import Scratchpad
-from mac_agent import native_bridge, native_inventory as mac_apps
+from mac_agent import agent, macos, native_bridge, native_inventory as mac_apps, playback
+from mac_agent.core_audio import AudioPropertyError, CoreAudio
 
 
 def step(op, **params):
@@ -57,13 +58,13 @@ def setup(tmp_path, steps, target="hub", *, engine=None):
     return app, client, actions, volume, activate
 
 
-def remote_setup(tmp_path, steps, *capabilities):
+def remote_setup(tmp_path, steps, *capabilities, platform="linux"):
     agents = AgentRegistry()
     heartbeat = Heartbeat(name="Mac", os="macos", timestamp=datetime.now(timezone.utc),
                           capabilities=["scene_control_v2", SCENE_COMMAND_CAPABILITY, *capabilities])
     agents.heartbeat("mac", heartbeat)
     inventory = NativeInventory("linux", agents)
-    engine = DeckActions(Settings(), None, "linux", agents, None, None, None, inventory)
+    engine = DeckActions(Settings(), None, platform, agents, None, None, None, inventory)
     app, client, _, volume, activate = setup(tmp_path, steps, "mac", engine=engine)
     return app, client, agents, heartbeat, inventory, volume, activate
 
@@ -183,6 +184,158 @@ def test_agent_fresh_conditional_writes_and_device_identity(tmp_path):
     activate("work")
     volume["device_id"] = "headphones"
     assert all(r["status"] == "skipped" for r in activate("home")["restore"])
+
+
+@pytest.mark.parametrize("mic_change", ["none", "unmuted", "switched", "disappeared"])
+def test_mac_scene_two_cycles_with_manual_output_change(tmp_path, monkeypatch, mic_change):
+    steps = [step("volume", step=-5), step("mute", direction="input"), step("media", action="toggle")]
+    _, _, agents, _, _, _, activate = remote_setup(tmp_path, steps, platform="windows")
+    # A duplex device can share a HAL ID across input and output.
+    defaults = {"dOut": 12, "dIn ": 12}
+    properties = {(12, "outp", "volm"): .35, (12, "outp", "mute"): 0,
+                  (12, "inpt", "volm"): .4, (12, "inpt", "mute"): 0,
+                  (34, "inpt", "volm"): .55, (34, "inpt", "mute"): 0}
+    native_writes = []
+
+    def read(device, selector, scope, kind, element=0):
+        if device == 1 and scope == "glob" and selector in defaults:
+            return defaults[selector]
+        if element == 0 and (device, scope, selector) in properties:
+            return properties[device, scope, selector]
+        raise AudioPropertyError("Property unavailable")
+
+    def write(device, selector, value, *, scope, element):
+        assert device == 12 and element == 0 and (device, scope, selector) in properties
+        native_writes.append((scope, selector))
+        properties[device, scope, selector] = value.value
+
+    audio = CoreAudio.__new__(CoreAudio)
+    audio.read, audio.write, audio.property_settable = read, write, Mock(return_value=True)
+    audio.add_listener = audio.remove_listener = Mock(return_value=0)
+
+    def settable(_, _address, result):
+        result._obj.value = 1
+        return 0
+
+    audio.is_settable = settable
+    monkeypatch.setattr(macos, "core_audio", lambda: audio)
+    monkeypatch.setattr(macos, "native", lambda *_: "")
+    monkeypatch.setattr(macos, "audio_tool", lambda: "switch-audio")
+    inputs = [{"id": "mic-a", "name": "Microphone A"}, {"id": "mic-b", "name": "Microphone B"}]
+    speakers = [{"id": "speakers", "name": "Speakers"}]
+    def audio_devices(tool, direction):
+        if direction == "output":
+            return "speakers", speakers
+        return {12: "mic-a", 34: "mic-b", 0: None}[defaults["dIn "]], inputs
+
+    monkeypatch.setattr(macos, "audio_device_snapshot", audio_devices)
+    sampler = macos.Sampler()
+    sampler.watch_audio(lambda: None)
+    monkeypatch.setattr(sampler, "sample_hardware", lambda: {})
+    monkeypatch.setattr(sampler.playback, "sample", lambda: None)
+    monkeypatch.setattr(agent.keyboard_policy, "status", lambda: {})
+    monkeypatch.setattr(agent.screenshot, "screen_recording_allowed", lambda: False)
+    track = {"source": "music", "identity": "track", "status": "playing"}
+    monkeypatch.setattr(playback, "read_playback", lambda **_: playback.ActiveTrack({}, track))
+
+    def change_playback(script, action, player, expected, identity, wanted, *args, **kwargs):
+        assert (action, player, identity) == ("scene", "music", "track")
+        if expected != track["status"]:
+            return "skipped"
+        track["status"] = wanted
+        return wanted
+
+    monkeypatch.setattr(playback, "javascript", change_playback)
+    inbox, media_refresh, audio_refresh = agent.SceneInbox(), Event(), agent.AudioRefresh()
+    config = SimpleNamespace(device_id="mac", device_name="Mac")
+    enqueue = agents.enqueue
+    mic_commands = []
+    traffic = []
+
+    def hub(request):
+        if request.url.path.endswith("/heartbeat"):
+            traffic.append("heartbeat")
+            reply = agents.heartbeat("mac", Heartbeat.model_validate_json(request.content))
+            return httpx.Response(200, json=reply, headers=agents.scene_clock_headers())
+        identifier = UUID(request.url.path.split("/")[-2])
+        result = CommandResult.model_validate_json(request.content)
+        traffic.append("skipped" if result.value is False else "receipt")
+        agents.result("mac", identifier, result)
+        return httpx.Response(204)
+
+    def deliver(target, command, **kwargs):
+        receipt = enqueue(target, command, **kwargs)
+        publisher.hardware({}, publisher.revision(), None)
+        commands = inbox.get_nowait()
+        delivered_at = len(traffic)
+        if command.action == "scene_write" and command.payload.field == "input_muted":
+            mic_commands.append(command.payload.expected.value)
+        agent.process_commands(client, config, commands, tmp_path, None, None, publisher, media_refresh,
+                               sampler.invalidate_volume, scene_inbox=inbox, audio_refresh=audio_refresh)
+        if command.action == "scene_write" and "skipped" in traffic[delivered_at:]:
+            assert traffic[delivered_at:] == ["skipped"]
+        return receipt
+
+    def displayed_volume():
+        return agents.list()[0]["snapshot"]["volume"]
+
+    with httpx.Client(base_url="http://hub", transport=httpx.MockTransport(hub)) as client:
+        publisher = agent.SnapshotPublisher(client, config, None, inbox)
+
+        def hardware_heartbeat():
+            stopped = Mock()
+            stopped.is_set.side_effect = [False, True]
+            agent.hardware_heartbeats(publisher, sampler, SimpleNamespace(ident=1), stopped, Event(), audio_refresh)
+
+        hardware_heartbeat()
+        monkeypatch.setattr(agents, "enqueue", deliver)
+        for cycle in (1, 2):
+            assert activate("work")["enter_error"] is None
+            assert round(properties[12, "outp", "volm"] * 100) == displayed_volume()["percent"] == 30
+            assert properties[12, "inpt", "mute"] == 1 and displayed_volume()["input_muted"] is True
+            hardware_heartbeat()
+            assert sampler.cached_volume["input_muted"] is True
+            assert sampler.volume_expires > macos.monotonic()
+            assert track["status"] == "paused"
+            if cycle == 2:
+                properties[12, "outp", "volm"] = .45
+                if mic_change == "unmuted":
+                    properties[12, "inpt", "mute"] = 0
+                elif mic_change in ("switched", "disappeared"):
+                    defaults["dIn "] = 34 if mic_change == "switched" else 0
+
+            report = {row["field"]: row for row in activate("home")["restore"]}
+            skip_mic = cycle == 2 and mic_change != "none"
+            assert {field: row["status"] for field, row in report.items()} == {
+                "media": "restored", "input_muted": "skipped" if skip_mic else "restored",
+                "percent": "restored" if cycle == 1 else "skipped",
+            }
+            assert report["input_muted"].get("detail") == (
+                "audio_device_changed" if cycle == 2 and mic_change in ("switched", "disappeared") else None
+            )
+            assert track["status"] == "playing"
+            expected_output = 35 if cycle == 1 else 45
+            assert round(properties[12, "outp", "volm"] * 100) == expected_output
+            expected_input = {
+                "switched": ("mic-b", 55, False), "disappeared": (None, None, None),
+            }.get(mic_change if cycle == 2 else "none", ("mic-a", 40, False))
+            assert (audio_refresh.pending() is not None) == (cycle == 2)
+            sent_at = len(traffic)
+            hardware_heartbeat()
+            assert traffic[sent_at:] == ["heartbeat"]
+            # A missing default mic is stable and clears the refresh on this heartbeat.
+            assert audio_refresh.pending() is None
+            refreshed = sampler.cached_volume
+            hardware_heartbeat()
+            assert sampler.cached_volume is refreshed
+            for shown in (refreshed, displayed_volume()):
+                assert (shown["input_device_id"], shown["input_percent"], shown["input_muted"]) == expected_input
+                assert shown["percent"] == expected_output
+            assert properties[12, "inpt", "mute"] == int(cycle == 2 and mic_change in ("switched", "disappeared"))
+
+    assert mic_commands == [False, True, False, True]
+    assert native_writes.count(("outp", "volm")) == 3
+    assert native_writes.count(("inpt", "mute")) == (4 if mic_change == "none" else 3)
 
 
 @pytest.mark.parametrize("field, observed, expected_status", [

@@ -1,6 +1,7 @@
+import json
 import sys
 from queue import Queue
-from threading import Event
+from threading import Event, Lock
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -33,8 +34,169 @@ def test_view_hint_restores_full_snapshot_before_waiting_for_next_heartbeat():
     publisher.hardware.side_effect = heartbeat
     agent.hardware_heartbeats(publisher, sampler, listener, stop, hint)
     sampler.sample_idle.assert_called_once_with()
-    sampler.sample.assert_called_once_with()
+    sampler.sample.assert_called_once_with(include_volume=True)
     assert publisher.hardware.call_count == 2
+
+
+def test_idle_heartbeat_retries_mic_refresh_after_output_update(monkeypatch):
+    monkeypatch.setattr(agent.keyboard_policy, "status", lambda: {})
+    monkeypatch.setattr(agent.screenshot, "screen_recording_allowed", lambda: False)
+    published = []
+
+    def hub(request):
+        published.append(json.loads(request.content)["volume"])
+        return httpx.Response(200, json={"commands": []}, headers={"X-Vitals-Sample-Detail": "idle"})
+
+    config = SimpleNamespace(device_id="mac", device_name="Mac")
+    listener = SimpleNamespace(ident=1)
+    sampler = Mock()
+    sampler.sample_idle.side_effect = dict
+    audio_refresh = agent.AudioRefresh()
+    mic_a = {"input_device_id": "mic-a", "input_percent": 40, "input_muted": True}
+    mic_b = {"input_device_id": "mic-b", "input_percent": 55, "input_muted": False}
+
+    with httpx.Client(base_url="http://hub", transport=httpx.MockTransport(hub)) as client:
+        publisher = agent.SnapshotPublisher(client, config, None, Queue())
+        publisher.control({"volume": {"percent": 35, **mic_a}})
+        assert not publisher.live
+        audio_refresh.request()
+        request = audio_refresh.pending()
+
+        def sample_during_output_change(*, force):
+            assert force
+            sampled = {"percent": 35, **mic_b}
+            publisher.control({"volume": {"percent": 45}})
+            return sampled, frozenset()
+
+        sampler.sample_volume_reading.side_effect = sample_during_output_change
+        stopped = Mock()
+        stopped.is_set.side_effect = [False, True]
+        agent.hardware_heartbeats(publisher, sampler, listener, stopped, Mock(), audio_refresh)
+        assert published[1:] == [{"percent": 45, **mic_a}] * 2
+        assert audio_refresh.pending() is request
+
+        sampler.sample_volume_reading.side_effect = None
+        sampler.sample_volume_reading.return_value = {"percent": 45, **mic_b}, frozenset()
+        stopped.is_set.side_effect = [False, False, True]
+        agent.hardware_heartbeats(publisher, sampler, listener, stopped, Mock(), audio_refresh)
+        assert published[3:] == [{"percent": 45, **mic_b}] * 2
+        assert audio_refresh.pending() is None
+        assert sampler.sample_volume_reading.call_count == 2
+        sampler.sample.assert_not_called()
+
+
+@pytest.mark.parametrize(("scope", "unstable_attempts", "recovers"), [
+    ("output", 1, True), ("input", 2, True), ("input", 3, False),
+], ids=["output-switch", "input-switch", "input-exhausted"])
+def test_idle_heartbeat_retries_unstable_audio(monkeypatch, caplog, scope, unstable_attempts, recovers):
+    monkeypatch.setattr(agent.keyboard_policy, "status", lambda: {})
+    monkeypatch.setattr(agent.screenshot, "screen_recording_allowed", lambda: False)
+    published = []
+    baseline = {"device_id": "speakers-a", "percent": 45, "muted": False,
+                "input_device_id": "mic-a", "input_percent": 40, "input_muted": True}
+    if scope == "output":
+        switched = (3, 2)
+        replacement = {"device_id": "speakers-b", "percent": 0, "muted": True}
+    else:
+        switched = (1, 3)
+        replacement = {"input_device_id": "mic-b", "input_percent": 0, "input_muted": False}
+    updated = baseline | replacement
+    cleared = baseline | dict.fromkeys(replacement)
+    original = (1, 2)
+    identities = [original, switched, switched, original] * unstable_attempts
+    readings = [baseline, updated] * unstable_attempts
+    if recovers:
+        identities.extend([switched, switched])
+        readings.append(updated)
+    defaults = Mock(side_effect=identities)
+    samples = iter(readings)
+    read_volume = Mock(side_effect=lambda *_: next(samples).copy())
+    monkeypatch.setattr(macos, "default_audio_devices", defaults)
+    monkeypatch.setattr(macos, "volume", read_volume)
+    monkeypatch.setattr(macos, "native", lambda *_: "")
+
+    def hub(request):
+        published.append(json.loads(request.content)["volume"])
+        return httpx.Response(200, json={"commands": []}, headers={"X-Vitals-Sample-Detail": "idle"})
+
+    config = SimpleNamespace(device_id="mac", device_name="Mac")
+    listener = SimpleNamespace(ident=1)
+    sampler = macos.Sampler()
+    monkeypatch.setattr(sampler, "sample_idle", dict)
+    audio_refresh = agent.AudioRefresh()
+    audio_refresh.request()
+    expected = [cleared] * unstable_attempts + ([updated, updated] if recovers else [cleared])
+    stopped = Mock()
+    stopped.is_set.side_effect = [False] * len(expected) + [True]
+
+    with httpx.Client(base_url="http://hub", transport=httpx.MockTransport(hub)) as client:
+        publisher = agent.SnapshotPublisher(client, config, None, Queue())
+        publisher.live = False
+        agent.hardware_heartbeats(publisher, sampler, listener, stopped, Mock(), audio_refresh)
+
+    assert defaults.call_count == len(identities)
+    assert read_volume.call_count == len(readings)
+    assert published == expected
+    assert audio_refresh.pending() is None
+    warnings = [message for message in caplog.messages if "Scene audio refresh" in message]
+    assert len(warnings) == (0 if recovers else 1)
+
+
+def test_idle_heartbeat_completes_refresh_with_two_missing_defaults(monkeypatch, caplog):
+    monkeypatch.setattr(agent.keyboard_policy, "status", lambda: {})
+    monkeypatch.setattr(agent.screenshot, "screen_recording_allowed", lambda: False)
+    monkeypatch.setattr(macos, "native", lambda *_: "")
+    monkeypatch.setattr(macos, "apple", lambda *_: "")
+    monkeypatch.setattr(macos, "read_input_mute", lambda: None)
+    monkeypatch.setattr(macos, "audio_tool", lambda: None)
+    monkeypatch.setattr(macos, "default_audio_devices", lambda: (0, 0))
+    published = []
+
+    def hub(request):
+        published.append(json.loads(request.content)["volume"])
+        return httpx.Response(200, json={"commands": []}, headers={"X-Vitals-Sample-Detail": "idle"})
+
+    sampler = macos.Sampler()
+    monkeypatch.setattr(sampler, "sample_idle", dict)
+    audio_refresh = agent.AudioRefresh()
+    config = SimpleNamespace(device_id="mac", device_name="Mac")
+    previous = {"device_id": "speakers", "percent": 45, "muted": False,
+                "input_device_id": "mic", "input_percent": 40, "input_muted": True}
+    stopped = Mock()
+    stopped.is_set.side_effect = [False, True]
+
+    with httpx.Client(base_url="http://hub", transport=httpx.MockTransport(hub)) as client:
+        publisher = agent.SnapshotPublisher(client, config, None, Queue())
+        publisher.control({"volume": previous})
+        assert not publisher.live
+        audio_refresh.request()
+        agent.hardware_heartbeats(publisher, sampler, SimpleNamespace(ident=1), stopped, Mock(), audio_refresh)
+
+    assert audio_refresh.pending() is None
+    assert published == [previous, dict.fromkeys(previous)]
+    assert not any("Scene audio refresh" in message for message in caplog.messages)
+
+
+@pytest.mark.parametrize("settles", [True, False], ids=["settles", "switches-again"])
+def test_volume_sample_retries_once_on_mic_switch(monkeypatch, settles):
+    sampler = macos.Sampler.__new__(macos.Sampler)
+    sampler.audio_lock = Lock()
+    sampler.audio_inventory = Mock()
+    sampler.output_listener = None
+    sampler.volume_expires = 0
+    defaults = Mock(side_effect=[(1, 2), (1, 3), (1, 3), (1, 3 if settles else 4)])
+    monkeypatch.setattr(macos, "default_audio_devices", defaults)
+    mic_a = {"input_device_id": "mic-a", "input_percent": 40, "input_muted": True}
+    mic_b = {"input_device_id": "mic-b", "input_percent": 55, "input_muted": False}
+    read_volume = Mock(side_effect=[{"percent": 45, **mic_a}, {"percent": 45, **mic_b}])
+    monkeypatch.setattr(macos, "volume", read_volume)
+
+    expected_input = mic_b if settles else dict.fromkeys(mic_b)
+    snapshot, unstable_scopes = sampler.sample_volume_reading()
+    assert snapshot == {"percent": 45, **expected_input}
+    assert unstable_scopes == (set() if settles else {"input"})
+    assert read_volume.call_count == 2
+    assert defaults.call_count == 4
 
 
 @pytest.mark.parametrize(("frame", "wake_after"), [(": keepalive", 25), (": viewer", 20), (None, 20)],

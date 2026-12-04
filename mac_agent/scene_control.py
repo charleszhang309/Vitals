@@ -3,7 +3,7 @@
 from subprocess import TimeoutExpired
 
 from . import macos, playback
-from .core_audio import PARTIAL_AUDIO_WRITE
+from .core_audio import AUDIO_DEVICE_CHANGED, PARTIAL_AUDIO_WRITE
 from .scene_clock import SceneCommandRejected, script_budget
 
 AUDIO_FIELDS = {"percent", "muted", "input_muted", "input_percent"}

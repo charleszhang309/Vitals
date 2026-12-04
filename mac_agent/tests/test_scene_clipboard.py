@@ -315,9 +315,9 @@ def test_agent_scene_current_device_compare_and_command_result(tmp_path, monkeyp
     invalidate.assert_called_once()
     assert not scene_control.write(params)  # Volume drift.
     state.update(volume=.30, default=34)
-    assert not scene_control.write(params)  # Default endpoint changed.
+    assert scene_control.write(params) == "audio_device_changed"
     audio.read.side_effect = [12, .30, 34]  # Default changes during native comparison.
-    assert not scene_control.write(params)
+    assert scene_control.write(params) == "audio_device_changed"
     assert audio.write.call_count == 1
     assert audio.write.call_args.args[0] == 12
 

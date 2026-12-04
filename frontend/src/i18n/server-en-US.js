@@ -356,6 +356,7 @@ export default {
   '场景激活仅支持主机和 Mac Agent': 'Scene activation supports the hub and Mac agents.',
   '找不到该 Deck 场景': 'Couldn’t find that Deck scene.',
   'readback_mismatch': 'The setting did not match the requested value.',
+  'audio_device_changed': 'The default audio device changed or is no longer available.',
   'unconfirmed': 'The playback change was sent, but the player did not confirm it.',
   '没有可切换的音频输出设备': 'No other audio output to switch to.',
   '找不到该设备的 Deck 布局': 'No Deck layout found for this device.',

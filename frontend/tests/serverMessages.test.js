@@ -34,4 +34,6 @@ test('Mac scene and clipboard receipt details are translated', () => {
     'Core Audio 读取 dIn  失败（-50）', 'Core Audio 设置 volm 失败（-1）', 'AppleScript 执行失败',
     '剪贴板指令无效', '剪贴板图片传输超过大小限制', '无法解码图片，仅支持 PNG、JPEG、GIF、WebP 和可解码的 HEIC',
   ]) assert.doesNotMatch(en(detail), /\p{Script=Han}/u, detail);
+  assert.equal(en('audio_device_changed'), 'The default audio device changed or is no longer available.');
+  assert.equal(translate('zh-CN', 'audio_device_changed'), '默认音频设备已更改或不可用。');
 });

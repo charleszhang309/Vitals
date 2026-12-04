@@ -10,6 +10,7 @@ from .scene_clock import SceneCommandRejected
 logger = logging.getLogger(__name__)
 VOLUME_SELECTORS = ("volm", "vmvc")
 PARTIAL_AUDIO_WRITE = "partial_audio_write"
+AUDIO_DEVICE_CHANGED = "audio_device_changed"
 
 
 def fourcc(value):
@@ -123,10 +124,10 @@ class CoreAudio:
         with _write_lock:
             device = self.read(1, default, "glob", C.c_uint32())
             if not device:
-                return None
+                return AUDIO_DEVICE_CHANGED if expected is not None else None
             identity = f"coreaudio:{device}"
             if expected is not None and expected["identity"] != identity:
-                return None
+                return AUDIO_DEVICE_CHANGED
 
             properties = audio_properties(self, device, scope, selectors, kind)
             first = next(properties, None)
@@ -155,7 +156,9 @@ class CoreAudio:
                     return None
                 if isinstance(value, dict) and (not isinstance(observed, dict) or value.keys() != observed.keys()):
                     raise ValueError("Scene audio channels changed")
-                if self.read(1, default, "glob", C.c_uint32()) != device or read_value() != expected["value"]:
+                if self.read(1, default, "glob", C.c_uint32()) != device:
+                    return AUDIO_DEVICE_CHANGED
+                if read_value() != expected["value"]:
                     return None
                 for index, element in enumerate(values):
                     level = value[str(element)] if isinstance(value, dict) else value

@@ -5,4 +5,5 @@ export default {
   'language.switch': '切换语言',
   'month.short': '{month}月',
   '电源模式·静音': '静音',
+  'audio_device_changed': '默认音频设备已更改或不可用。',
 };

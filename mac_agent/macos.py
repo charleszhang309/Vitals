@@ -108,6 +108,10 @@ def read_input_mute():
     return read_optional("input mute", lambda: core_audio().input_mute())
 
 
+def default_audio_devices():
+    return read_optional("default audio devices", lambda: core_audio().default_devices())
+
+
 class AudioInventory:
     """Keep expensive device listings until defaults change or the short TTL expires."""
     def __init__(self):
@@ -115,7 +119,7 @@ class AudioInventory:
         self.expires = 0
 
     def devices(self, tool):
-        defaults = read_optional("default audio devices", lambda: core_audio().default_devices())
+        defaults = default_audio_devices()
         key = (tool, defaults)
         now = monotonic()
         if self.rows is None or key != self.key or now >= self.expires:
@@ -500,23 +504,46 @@ class Sampler:
                 self.output_listener = None
 
     def _read_volume(self):
-        settings = None
-        if self.output_listener:
-            settings = read_optional("output listener", self.output_listener.snapshot)
-        self.cached_volume = volume(self.audio_inventory, settings)
-        self.volume_expires = monotonic() + (30 if settings is not None else 0)
-        return self.cached_volume
+        for _ in range(2):
+            before = default_audio_devices() or (None, None)
+            settings = None
+            if self.output_listener:
+                settings = read_optional("output listener", self.output_listener.snapshot)
+            snapshot = volume(self.audio_inventory, settings)
+            after = default_audio_devices() or (None, None)
+            if before == after:
+                break
+        scopes = ("output", "input")
+        unstable_scopes = frozenset(scope for scope, previous, current in zip(scopes, before, after)
+                                    if previous != current)
+        # Device IDs and controls come from separate reads. Clear each invalid scope together.
+        for scope, prefix, device in zip(scopes, ("", "input_"), after):
+            if device == 0 or scope in unstable_scopes:
+                if snapshot is None:
+                    snapshot = {}
+                snapshot.update(dict.fromkeys(prefix + field for field in ("device_id", "percent", "muted")))
+        self.cached_volume = snapshot
+        self.volume_expires = monotonic() + (30 if settings is not None and not unstable_scopes else 0)
+        return snapshot, unstable_scopes
 
-    def sample_volume(self, *, force=False):
+    def sample_volume_reading(self, *, force=False) -> tuple[dict | None, frozenset[str]]:
+        """Return the volume and the scopes whose defaults kept changing during the reads."""
         with self.audio_lock:
             if not force and monotonic() < self.volume_expires:
-                return self.cached_volume
+                return self.cached_volume, frozenset()
             return self._read_volume()
+
+    def sample_volume(self, *, force=False):
+        snapshot, _ = self.sample_volume_reading(force=force)
+        return snapshot
 
     def invalidate_volume(self):
         with self.audio_lock:
             self.volume_expires = 0
 
-    def sample(self):
-        return {**self.sample_hardware(), "volume": read_optional("volume", self.sample_volume),
-                "media": self.playback.sample()}
+    def sample(self, *, include_volume=True):
+        snapshot = self.sample_hardware()
+        if include_volume:
+            snapshot["volume"] = read_optional("volume", self.sample_volume)
+        snapshot["media"] = self.playback.sample()
+        return snapshot
