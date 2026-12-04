@@ -1,13 +1,17 @@
 from datetime import datetime
+from hashlib import sha256
 from io import BytesIO
+import json
 from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import httpx
+import pytest
 
 from mac_agent import agent, macos
 from mac_agent.core_audio import AudioPropertyError, CoreAudio
+from mac_agent.reminders import sync_once
 
 
 def test_desktop_agent_uses_saved_names_and_defaults(monkeypatch):
@@ -85,7 +89,7 @@ def test_sampler_uses_ids_from_the_sampled_defaults_and_rejects_aba_controls(mon
     listener.snapshot.return_value = {"percent": 25, "muted": False}
     sampler.output_listener = listener
     reading, unstable = sampler._read_volume()
-    assert unstable == {"output"} and reading["device_id"] is None and reading["percent"] is None
+    assert unstable == {"output", "input"} and reading["device_id"] is None and reading["percent"] is None
     assert listener.snapshot.call_count == 2
 
 
@@ -105,4 +109,30 @@ def test_failed_input_identity_does_not_hide_an_output_switch(monkeypatch):
     sampler.audio_inventory = None
     sampler.output_listener = None
     reading, unstable = sampler._read_volume()
-    assert reading["percent"] == 20 and not unstable
+    assert reading["percent"] == 20 and unstable == {"input"} and reading.get("input_muted") is None
+
+
+def test_replayed_reminders_require_hub_acknowledgment(tmp_path):
+    config = SimpleNamespace(server_url="https://hub.example.test")
+    scope = sha256(f"{config.server_url}\nwork".encode()).hexdigest()[:20]
+    path = tmp_path / f"reminders-{scope}.json"
+    updated = "2026-11-25T10:00:00+00:00"
+    change = {"action": "create", "local_id": 1, "external_id": None, "title": "Write",
+              "done": False, "deleted": False, "updated_at": updated}
+    path.write_text(json.dumps({"seen": {}, "items": {}, "acks": {}, "pending": [change]}), encoding="utf-8")
+    key = f"vitals-{scope}-1"
+    reminders = Mock()
+    reminders.snapshot.side_effect = [("work", {}), ("work", {}), ("work", {key: change})]
+    reminders.apply.return_value = True
+    client = Mock()
+    client.post.side_effect = httpx.ConnectError("offline")
+
+    with pytest.raises(httpx.ConnectError):
+        sync_once(client, config, tmp_path, reminders)
+    ack = {"local_id": 1, "external_id": key, "updated_at": updated}
+    assert json.loads(path.read_text(encoding="utf-8"))["acks"] == {"1": ack}
+    client.post.side_effect = None
+    client.post.return_value.json.return_value = {"changes": [], "has_more": False}
+    assert sync_once(client, config, tmp_path, reminders) == 1
+    assert client.post.call_args.kwargs["json"] == {"items": [], "acknowledgements": [ack]}
+    assert json.loads(path.read_text(encoding="utf-8"))["acks"] == {}

@@ -18,6 +18,7 @@ from mac_agent import macos
 from .agents import (AudioDeviceCommand, ButtonCommand, ClipboardSetCommand, DeckKeyboardCommand,
                      KeepAwake, KeepAwakeCommand, MuteCommand, OpenUrl, OpenUrlCommand, VolumeCommand)
 from .config import load_settings
+from . import deck_webhooks
 from . import control_models as controls
 from .inventory_models import AppID
 from .deck_plugins import DeckPluginError
@@ -386,11 +387,14 @@ class DeckActions:
             if not entry:
                 raise HTTPException(404, "未配置该 Deck Webhook")
             kwargs = {"json": json.loads(args.body)} if entry.method == "POST" and args.body else {}
+            listeners = {(self.settings.host, self.settings.port), (settings.host, settings.port)}
             try:
-                async with httpx.AsyncClient(timeout=5, trust_env=False) as outbound:
-                    async with outbound.stream(entry.method, str(entry.url), follow_redirects=False, **kwargs) as response:
-                        response.raise_for_status()
-            except httpx.HTTPError:
+                await deck_webhooks.send(entry, listeners, **kwargs)
+            except deck_webhooks.BlockedDestination:
+                raise HTTPException(403, deck_webhooks.BLOCKED) from None
+            except deck_webhooks.UnresolvedDestination:
+                raise HTTPException(502, deck_webhooks.UNRESOLVED) from None
+            except (httpx.HTTPError, OSError, TimeoutError):
                 raise HTTPException(502, "Deck Webhook 请求失败") from None
         elif action_id in {"mute", "volume", "audio_device", "audio_cycle"}:
             prefix = "input_" if args.direction == "input" else ""

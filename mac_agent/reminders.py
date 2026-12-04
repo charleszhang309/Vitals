@@ -198,17 +198,17 @@ def sync_once(client, config, directory, reminders=None):
     path = directory / f"reminders-{scope}.json"
     state = load_state(path, {"seen": {}, "items": {}, "acks": {}, "pending": []})
     if state["pending"]:
-        return finish_pending(path, state, reminders, list_id, scope)
-
-    changes = snapshot_changes(state["seen"], items)
-    for key, change in changes.items():
-        if change.get("deleted"):
-            state["seen"].pop(key, None)
-        else:
-            state["seen"][key] = change
-        state["items"][key] = change
-    if changes:
-        save_state(path, state)
+        count = finish_pending(path, state, reminders, list_id, scope)
+    else:
+        changes = snapshot_changes(state["seen"], items)
+        for key, change in changes.items():
+            if change.get("deleted"):
+                state["seen"].pop(key, None)
+            else:
+                state["seen"][key] = change
+            state["items"][key] = change
+        if changes:
+            save_state(path, state)
 
     # The server retries unacknowledged changes. Persist the reply before touching
     # Apple Reminders so restarting between a write and its ack is safe.

@@ -7,8 +7,12 @@ import { reloadOnce } from './lazyWithRetry.js';
 import './styles.css';
 import './views.css';
 
+// Optional chunks fall back on their own (refractive glass → classic glass); never reload the app for them.
+const OPTIONAL_CHUNKS = /GlisseGlass/;
+
 window.addEventListener('vite:preloadError', (event) => {
   event.preventDefault();
+  if (OPTIONAL_CHUNKS.test(String(event.payload?.message ?? event.payload ?? ''))) return;
   reloadOnce();
 });
 window.addEventListener('error', (event) => console.error('[Vitals] Window error', event.error ?? event.message));

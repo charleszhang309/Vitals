@@ -256,7 +256,7 @@ def open_folder(folder: str, custom_folders: Mapping[str, str | Path] | None = N
             raise ValueError("找不到该文件夹")
         path = Path(configured)
         if not path.is_absolute():
-            raise ValueError("自定义文件夹必须是已存在的绝对目录")
+            raise ValueError("文件夹不可用")
     try:
         if kind == "custom":
             path = path.resolve()
@@ -272,7 +272,7 @@ def open_folder(folder: str, custom_folders: Mapping[str, str | Path] | None = N
             raise NotADirectoryError
     except (KeyError, OSError, RuntimeError) as exc:
         logger.warning("Folder check failed (%s): %s", kind, type(exc).__name__)
-        raise ValueError("找不到该文件夹或无法访问") from None
+        raise ValueError("文件夹不可用" if kind == "custom" else "找不到该文件夹或无法访问") from None
     if check_fresh is not None:
         check_fresh()
     try:

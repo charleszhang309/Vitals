@@ -265,6 +265,7 @@ class DeckWebhook(ConfigModel):
     name: str = Field(min_length=1, max_length=64)
     url: HttpUrl | None = None
     method: Literal["GET", "POST"] = "POST"
+    allow_local: StrictBool = False
 
     @model_validator(mode="after")
     def validate_url(self):
@@ -280,11 +281,10 @@ class DeckFolder(ConfigModel):
 
     @field_validator("path")
     @classmethod
-    def existing_directory(cls, value):
-        path = Path(value)
-        if not path.is_absolute() or not path.is_dir():
-            raise ValueError("自定义文件夹必须是已存在的绝对目录")
-        return str(path.resolve())
+    def absolute_directory(cls, value):
+        if not Path(value).is_absolute():
+            raise ValueError("自定义文件夹必须使用绝对路径")
+        return value
 
 
 class DeckConfig(ConfigModel):

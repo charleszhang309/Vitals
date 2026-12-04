@@ -71,7 +71,7 @@ TAILNET_V6 = ipaddress.ip_network("fd7a:115c:a1e0::/48")
 DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 HTTP_AUTHORITY = re.compile(r"(?:\[[^\[\]]+\]|[^:\[\]]+)(?::[0-9]+)?")
 DISCONNECT_ERRORS = (WebSocketDisconnect, RuntimeError, OSError, ConnectionClosed)
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("backend.main")
 
 
 class SamplingPreference(ConfigModel):
@@ -579,6 +579,18 @@ def main():
     handler = logging.StreamHandler()
     handler.setFormatter(HubLogFormatter())
     logging.basicConfig(level=logging.INFO, handlers=[handler])
+    try:
+        run_hub(args)
+    except ValidationError as error:
+        # Validation errors can contain the original configuration, including credentials.
+        logger.error("Vitals 启动失败：%s（%d 项配置无效）", type(error).__name__, error.error_count())
+        raise SystemExit(1) from None
+    except Exception:
+        logger.exception("Vitals 启动失败")
+        raise SystemExit(1) from None
+
+
+def run_hub(args):
     settings = load_settings(args.config, port_override=args.port)
     if args.host is not None:
         settings = Settings.model_validate({**settings.model_dump(), "host": args.host})

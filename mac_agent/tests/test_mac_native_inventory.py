@@ -137,6 +137,14 @@ def test_open_missing_folder_reports_directory_check_failure(tmp_path, monkeypat
     assert str(tmp_path) not in caplog.text
 
 
+def test_open_missing_custom_folder_reports_unavailable(tmp_path, monkeypatch):
+    native = Mock()
+    monkeypatch.setattr(inventory, "native", native)
+    with pytest.raises(ValueError, match="^文件夹不可用$"):
+        inventory.open_folder("custom:projects", {"projects": str(tmp_path / "disconnected")})
+    native.assert_not_called()
+
+
 def test_open_failure_reports_exit_code_and_redacted_stderr(tmp_path, monkeypatch, caplog):
     folder = tmp_path / "Downloads"
     folder.mkdir()

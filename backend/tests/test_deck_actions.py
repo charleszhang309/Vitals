@@ -1,5 +1,6 @@
 import asyncio
 import ctypes
+import socket
 from datetime import datetime, timezone
 from threading import Event, get_ident
 from types import SimpleNamespace
@@ -7,6 +8,7 @@ from unittest.mock import AsyncMock, Mock
 from uuid import UUID
 
 from fastapi import HTTPException
+import httpx
 import pytest
 
 from backend import deck_windows
@@ -20,6 +22,74 @@ from mac_agent.desktop_input import PRESETS
 def engine(platform="windows", *, agents=None, media=None, power=None):
     return DeckActions(Settings(), None, platform, agents or AgentRegistry(), power, media,
                        SimpleNamespace(catalog=lambda: []))
+
+
+@pytest.mark.parametrize("address", ["127.0.0.1", "192.168.20.5", "fe80::1", "::ffff:127.0.0.1"])
+def test_deck_webhook_blocks_local_destinations_by_default(monkeypatch, address):
+    action = Action(id="webhook", params={"id": "hook"})
+    subject = engine()
+    subject.settings = Settings(deck={"webhooks": [{"id": "hook", "name": "Hook", "url": f"http://[{address}]/"
+                                                    if ":" in address else f"http://{address}/"}]})
+    outbound = Mock(side_effect=AssertionError("a blocked destination must not connect"))
+    monkeypatch.setattr(httpx, "AsyncClient", outbound)
+    with pytest.raises(HTTPException) as caught:
+        asyncio.run(subject.invoke(action, "hub", None))
+    assert caught.value.status_code == 403
+    assert caught.value.detail == "Deck Webhook 无法访问本机或局域网地址"
+
+
+def test_deck_webhook_pins_validated_dns_and_does_not_follow_redirects(monkeypatch):
+    async def run():
+        subject = engine()
+        subject.settings = Settings(deck={"webhooks": [
+            {"id": "hook", "name": "Hook", "url": "https://hooks.example.test/notify?q=1"},
+        ]})
+        action = Action(id="webhook", params={"id": "hook"})
+        resolver = AsyncMock(side_effect=[
+            [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+            [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.168.20.5", 443))],
+            [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.168.20.5", 443))],
+        ])
+        monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", resolver)
+        requests = []
+
+        def respond(request):
+            requests.append(request)
+            if len(requests) == 1:
+                return httpx.Response(302, headers={"Location": "https://hooks.example.test/elsewhere"})
+            return httpx.Response(204)
+
+        client = httpx.AsyncClient
+        monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: client(transport=httpx.MockTransport(respond), **kwargs))
+        with pytest.raises(HTTPException) as redirect:
+            await subject.invoke(action, "hub", None)
+        assert redirect.value.status_code == 502
+        assert [(str(req.url), req.headers["host"], req.extensions["sni_hostname"]) for req in requests] == [
+            ("https://93.184.216.34/notify?q=1", "hooks.example.test", "hooks.example.test"),
+        ]
+        with pytest.raises(HTTPException) as blocked:
+            await subject.invoke(action, "hub", None)
+        assert blocked.value.status_code == 403 and len(requests) == 1
+        subject.settings.deck.webhooks[0].allow_local = True
+        assert await subject.invoke(action, "hub", None) == {}
+        assert requests[1].url.host == "192.168.20.5"
+        assert resolver.await_count == 3
+
+    asyncio.run(run())
+
+
+def test_deck_webhook_blocks_a_public_address_of_the_hub_listener(monkeypatch):
+    subject = engine()
+    subject.settings = Settings(host="0.0.0.0", port=3993, deck={"webhooks": [
+        {"id": "hook", "name": "Hook", "url": "http://93.184.216.34:3993/"},
+    ]})
+    monkeypatch.setattr("backend.deck_webhooks.psutil.net_if_addrs", lambda: {
+        "ethernet": [SimpleNamespace(family=socket.AF_INET, address="93.184.216.34")],
+    })
+    monkeypatch.setattr(httpx, "AsyncClient", Mock(side_effect=AssertionError("hub listener must not be contacted")))
+    with pytest.raises(HTTPException) as caught:
+        asyncio.run(subject.invoke(Action(id="webhook", params={"id": "hook"}), "hub", None))
+    assert caught.value.status_code == 403
 
 
 def test_catalog_advertises_platforms_live_sources_and_url_field():

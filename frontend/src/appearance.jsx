@@ -17,14 +17,15 @@ import AiInstructionsSetting from './AiInstructions.jsx';
 import PowerModeSettings from './PowerModeSettings.jsx';
 import AlertSettings from './AlertSettings.jsx';
 import { HardwareSettings, PowerFanSettings, UploadLimitSettings } from './HostConfigSettings.jsx';
-import { DeckConfigSettings, HealthImportSettings, PeripheralSettings } from './HostDeviceSettings.jsx';
+import { DeckConfigSettings, HealthImportSettings, HealthIngestToken, PeripheralSettings } from './HostDeviceSettings.jsx';
 import { NotificationSettings, RATES, RatesSettings, TaskSettings } from './PreferenceSettings.jsx';
 import { SettingsError, useSettingsResource } from './SettingsForm.jsx';
+import { GlassEffectProvider, GlassEffectSetting } from './glassEffect.jsx';
 
 const HostSetup = lazyWithRetry(() => import('./HostSetup.jsx'), 'HostSetup');
 
 const STORAGE_KEY = 'pcc-appearance';
-const defaults = { theme: 'light', material: 'glass', opacity: 46, strength: 60, clockStyle: 'flip', widgets: readOverviewWidgets(null),
+const defaults = { theme: 'light', material: 'glass', glassEffect: 'classic', opacity: 46, strength: 60, clockStyle: 'flip', widgets: readOverviewWidgets(null),
   cardOrder: defaultCardOrder, cardWidths: {}, defaultDevice: HUB_DEVICE_ID, autoUpdateCheck: true, updateChannel: null };
 const level = (value, fallback) => Number.isFinite(value) ? Math.max(0, Math.min(100, value)) : fallback;
 const themes = [{ value: 'system', get label() { return t('跟随系统'); } }, { value: 'light', get label() { return t('浅色'); } }, { value: 'dark', get label() { return t('深色'); } }];
@@ -182,6 +183,7 @@ function initialPreferences() {
     return {
       theme: themes.some(({ value }) => value === stored?.theme) ? stored.theme : defaults.theme,
       material: stored?.material === 'acrylic' ? 'acrylic' : 'glass',
+      glassEffect: stored?.glassEffect === 'refractive' ? 'refractive' : defaults.glassEffect,
       opacity: level(stored?.opacity, defaults.opacity),
       strength: level(stored?.strength, defaults.strength),
       clockStyle: clockStyles.some(({ value }) => value === stored?.clockStyle) ? stored.clockStyle : defaults.clockStyle,
@@ -335,7 +337,9 @@ export function AppearanceFrame({ appearance, children }) {
   return (
     <div className={`app-frame${image ? ' has-wallpaper' : ''}`} style={properties}>
       {image && <div className="wallpaper" aria-hidden="true"><img key={image} src={image} alt="" /></div>}
-      <div className="app-layer">{children}</div>
+      <div className="app-layer">
+        <GlassEffectProvider effect={preferences.glassEffect} update={appearance.update}>{children}</GlassEffectProvider>
+      </div>
     </div>
   );
 }
@@ -601,6 +605,8 @@ export function AppearanceDialog({ appearance, onClose, ai, telemetry, deviceSet
   const input = useRef(null);
   const hostWrites = useRef(Promise.resolve());
   const [category, setCategory] = useState(initialCategory);
+  const [healthToken, setHealthToken] = useState('');
+  const [tokenPending, setTokenPending] = useState(false);
   const host = useSettingsResource(directHost && !wizardOpen ? '/api/setup/config' : null);
   const hostConfig = host.data;
   const [notificationCooldown, setNotificationCooldown] = useState(0);
@@ -621,7 +627,17 @@ export function AppearanceDialog({ appearance, onClose, ai, telemetry, deviceSet
     return operation;
   }
 
-  const saveConfig = (patch) => writeHost('PATCH', '/api/setup/config', patch, (_, { ingest_token, ...config }) => config);
+  async function saveConfig(patch) {
+    const generatingToken = patch.health?.ingest_token_action === 'generate';
+    if (generatingToken) setTokenPending(true);
+    try {
+      const result = await writeHost('PATCH', '/api/setup/config', patch, (_, { ingest_token, ...config }) => config);
+      if (result.ingest_token) setHealthToken(result.ingest_token);
+      return result;
+    } finally {
+      if (generatingToken) setTokenPending(false);
+    }
+  }
   const saveModes = (patch) => writeHost('PUT', '/api/control/power/modes', patch, (previous, result) => ({
     ...previous, power_modes: result.power_modes,
     revision: previous.revision === patch.revision ? result.revision : previous.revision,
@@ -679,6 +695,7 @@ export function AppearanceDialog({ appearance, onClose, ai, telemetry, deviceSet
             <div className="settings-row">
               <span>{t('卡片质感')}</span><Segmented id="material" label={t('卡片质感')} options={materials} value={preferences.material} onChange={(value) => update('material', value)} />
             </div>
+            <GlassEffectSetting />
             <Slider label={t('玻璃强度')} value={preferences.strength} onChange={(value) => update('strength', value)} />
             <label className="settings-row"><span>{t('表盘样式')}</span>
               <select value={preferences.clockStyle} onChange={(event) => update('clockStyle', event.target.value)}>
@@ -721,7 +738,7 @@ export function AppearanceDialog({ appearance, onClose, ai, telemetry, deviceSet
             ? <SectionBoundary onBack={() => setCategory('appearance')}>
               <Suspense fallback={<p className="muted" role="status">{t('正在加载主机配置…')}</p>}>
                 <HostSetup config={hostConfig} save={saveConfig} onConfig={host.setData} onOpenWizard={onOpenWizard}>
-                  <HealthImportSettings config={hostConfig} saveConfig={saveConfig} reload={host.reload} />
+                  <HealthImportSettings config={hostConfig} saveConfig={saveConfig} reload={host.reload} tokenPending={tokenPending} />
                   <DeckConfigSettings config={hostConfig} saveConfig={saveConfig} reload={host.reload} />
                 </HostSetup>
               </Suspense>
@@ -745,6 +762,7 @@ export function AppearanceDialog({ appearance, onClose, ai, telemetry, deviceSet
           </div>}
         </div>
       </div>
+      {healthToken && <HealthIngestToken token={healthToken} onClose={() => setHealthToken('')} />}
     </Modal>
   );
 }

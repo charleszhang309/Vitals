@@ -126,9 +126,9 @@ function TaskList({ title, resource, kind }) {
           <Button type="submit" disabled={busy || !rename.title.trim()}>{t('保存')}</Button>
           <Button disabled={busy} onClick={() => setRename(null)}>{t('取消')}</Button>
         </form> : <>
-        <div className="widget-checkbox"><input type="checkbox" checked={item.done} disabled={busy} aria-label={item.title}
+        <label className="widget-checkbox"><input type="checkbox" checked={item.done} disabled={busy} aria-label={item.title}
           onChange={(event) => { const done = event.target.checked; change(() => sendJson('PUT', `${path}/${item.id}/check`, { done })); }} />
-          <span onDoubleClick={() => edit(item)}>{item.title}<ReminderSource item={item} /></span></div>
+          <span>{item.title}<ReminderSource item={item} /></span></label>
         {confirm === item.id ? <div className="widget-actions">
           <Button disabled={busy} onClick={() => change(() => request(`${path}/${item.id}`, { method: 'DELETE' }))}>{t('确认删除')}</Button>
           <Button disabled={busy} onClick={() => setConfirm(null)}>{t('取消')}</Button>

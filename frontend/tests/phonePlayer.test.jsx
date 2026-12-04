@@ -17,7 +17,7 @@ const plainLyrics = { status: 'plain', plain: 'A line from the song' };
 const showLabel = t('显示歌词');
 const hideLabel = t('隐藏歌词');
 
-function renderPlayer({ matches = true, lyrics = plainLyrics, multiple = false } = {}) {
+function renderPlayer({ matches = true, lyrics = plainLyrics, multiple = false, onAction } = {}) {
   const matchMedia = window.matchMedia;
   const query = Object.assign(new EventTarget(), { matches, media: phoneQuery });
   vi.stubGlobal('matchMedia', (value) => value === phoneQuery ? query : matchMedia(value));
@@ -29,8 +29,8 @@ function renderPlayer({ matches = true, lyrics = plainLyrics, multiple = false }
 
   function Player() {
     const [preferred, setPreferred] = useState(false);
-    return <NowPlaying media={{ track, sessions, select }} sound={{ available: true, percent: 35 }}
-      lyricsPreferred={preferred} onClose={onClose} onLyrics={(value) => {
+    return <NowPlaying media={{ track, sessions, select, reload() {} }} sound={{ available: true, percent: 35 }}
+      lyricsPreferred={preferred} onClose={onClose} onAction={onAction} onLyrics={(value) => {
         onLyrics(value);
         setPreferred(value);
       }} />;
@@ -49,6 +49,21 @@ function renderPlayer({ matches = true, lyrics = plainLyrics, multiple = false }
   };
 }
 
+it('announces a transport failure in the same live region after switching to lyrics', async () => {
+  let fail;
+  const onAction = () => new Promise((_, reject) => { fail = reject; });
+  const { dialog, player } = renderPlayer({ onAction });
+  const region = dialog.querySelector('[aria-live][aria-atomic="true"]');
+  expect(region).toBeTruthy();
+  const toggle = dialog.querySelector('.now-lyrics-toggle');
+  await waitFor(() => expect(toggle.disabled).toBe(false));
+  fireEvent.click(player.getByRole('button', { name: t('播放') }));
+  fireEvent.click(toggle);
+  await act(async () => fail(new Error('Playback failed')));
+  expect(region.textContent).toBe('Playback failed');
+  expect(player.getAllByText('Playback failed')).toEqual([region]);
+});
+
 it('shows only the phone controls, elapsed and remaining time, and keeps multiple sessions reachable', async () => {
   const { dialog, player, select } = renderPlayer({ multiple: true });
   expect(dialog.querySelector('.now-footer')).toBeNull();
@@ -57,7 +72,7 @@ it('shows only the phone controls, elapsed and remaining time, and keeps multipl
   expect(player.getByText('-3:53')).toBeTruthy();
   expect(player.getByRole('slider', { name: t('系统主音量') })).toBeTruthy();
   expect(player.getAllByRole('button').map((button) => button.getAttribute('aria-label'))).toEqual([
-    t('关闭播放器'), t('关闭'), showLabel, showLabel, t('上一首'), t('播放'), t('下一首'), t('静音'),
+    t('关闭播放器'), t('关闭窗口'), showLabel, showLabel, t('上一首'), t('播放'), t('下一首'), t('静音'),
   ]);
   fireEvent.change(player.getByRole('combobox', { name: t('切换播放器') }), { target: { value: 'other' } });
   expect(select).toHaveBeenCalledWith('other');

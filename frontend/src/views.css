@@ -183,6 +183,7 @@
 .settings-fields { gap: var(--space-lg); }
 .settings-row { gap: var(--space-sm) var(--space-md); min-height: 38px; }
 .settings-row > span { font-weight: 620; }
+.glass-effect-setting > p { margin-top: var(--space-xs); font-size: var(--text-caption); line-height: 1.5; overflow-wrap: anywhere; }
 .host-listen-scope .segments { flex-wrap: nowrap; }
 .host-listen-scope .segment { flex: 0 1 auto; min-width: 0; white-space: normal; overflow-wrap: anywhere; }
 @media (max-width: 600px) {

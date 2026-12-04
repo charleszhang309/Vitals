@@ -142,6 +142,40 @@ def test_idle_heartbeat_retries_unstable_audio(monkeypatch, caplog, scope, unsta
     assert len(warnings) == (0 if recovers else 1)
 
 
+@pytest.mark.parametrize("before,after,needs_retry", [
+    ((1, 2), (None, 2), True),
+    ((None, None), (None, None), False),
+], ids=["unverified-output", "stable-unknown-without-tool"])
+def test_idle_heartbeat_publishes_controls_when_device_identity_is_unknown(monkeypatch, before, after, needs_retry):
+    monkeypatch.setattr(macos, "native", lambda *_: "")
+    monkeypatch.setattr(macos, "audio_tool", lambda: None)
+    monkeypatch.setattr(macos, "default_audio_devices", Mock(side_effect=[before, after, (1, 2), (1, 2)]))
+    monkeypatch.setattr(macos, "input_level", lambda device=None: 40)
+    monkeypatch.setattr(macos, "core_audio", Mock(return_value=Mock(input_mute=Mock(return_value=False))))
+    sampler = macos.Sampler()
+    sampler.output_listener = Mock(device=1, snapshot=Mock(return_value={"percent": 70, "muted": False}))
+    monkeypatch.setattr(sampler, "sample_idle", dict)
+    publisher = Mock(live=False, interval=25, hardware=Mock(return_value=True))
+    listener = SimpleNamespace(ident=1)
+    stopped, hint = Mock(), Mock()
+    audio_refresh = agent.AudioRefresh()
+    audio_refresh.request()
+    request = audio_refresh.pending()
+
+    stopped.is_set.side_effect = [False, True]
+    agent.hardware_heartbeats(publisher, sampler, listener, stopped, hint, audio_refresh)
+
+    volume = publisher.hardware.call_args.args[0]["volume"]
+    assert (volume["percent"], volume["muted"]) == (70, False)
+    assert (volume["input_percent"], volume["input_muted"]) == (40, False)
+    assert audio_refresh.pending() is (request if needs_retry else None)
+
+    if needs_retry:
+        stopped.is_set.side_effect = [False, True]
+        agent.hardware_heartbeats(publisher, sampler, listener, stopped, hint, audio_refresh)
+        assert audio_refresh.pending() is None
+
+
 def test_idle_heartbeat_completes_refresh_with_two_missing_defaults(monkeypatch, caplog):
     monkeypatch.setattr(agent.keyboard_policy, "status", lambda: {})
     monkeypatch.setattr(agent.screenshot, "screen_recording_allowed", lambda: False)

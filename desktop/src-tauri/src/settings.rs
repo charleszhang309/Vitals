@@ -323,6 +323,14 @@ fn read_settings(file: File) -> Result<Settings, &'static str> {
 }
 
 pub fn save_json(path: &Path, settings: &impl Serialize) -> io::Result<()> {
+    save_json_checked(path, settings, || Ok(()))
+}
+
+pub fn save_json_checked(
+    path: &Path,
+    settings: &impl Serialize,
+    before_replace: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
     let directory = path.parent().expect("settings directory");
     fs::create_dir_all(directory)?;
     // NamedTempFile is created owner-only on Unix and inherits the user's profile ACL on Windows.
@@ -330,6 +338,7 @@ pub fn save_json(path: &Path, settings: &impl Serialize) -> io::Result<()> {
     serde_json::to_writer(&mut pending, settings)?;
     pending.write_all(b"\n")?;
     pending.as_file().sync_all()?;
+    before_replace()?;
     pending.persist(path)?;
     Ok(())
 }

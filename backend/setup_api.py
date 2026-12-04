@@ -24,6 +24,7 @@ from starlette.responses import JSONResponse
 from .config import (CalendarSource, HealthConfig, LhmConfig, OPENAI_HOSTS, Settings,
                      WebhookConfig, load_settings_snapshot, update_settings_snapshot)
 from .control import check_fancontrol_file, local_fan_path, regular_fan_file
+from .deck_webhooks import destination_warning
 from .weather import location_by_id, search_locations
 
 
@@ -134,6 +135,13 @@ async def localized_cities(client, query, language):
     return results
 
 
+def folder_available(path):
+    try:
+        return Path(path).is_dir()
+    except OSError:
+        return False
+
+
 def config_view(settings: Settings, running: Settings, monitor=None, *, invalid_port=False):
     webhook = settings.webhook
     latest = getattr(monitor, "latest", None) or {}
@@ -153,7 +161,7 @@ def config_view(settings: Settings, running: Settings, monitor=None, *, invalid_
         "health": {"timezone": settings.health.timezone,
                    "export_dir": str(settings.health.export_dir) if settings.health.export_dir is not None else None,
                    "has_ingest_token": bool(settings.health.ingest_token)},
-        "deck": {"folders": [folder.model_dump() for folder in settings.deck.folders],
+        "deck": {"folders": [folder.model_dump() | {"available": folder_available(folder.path)} for folder in settings.deck.folders],
                  "webhooks": [entry.model_dump(exclude={"url"}) | {"url_configured": bool(entry.url)}
                               for entry in settings.deck.webhooks]},
         "peripherals_vendor_hid": settings.peripherals_vendor_hid,
@@ -226,9 +234,12 @@ def deck_patch(current, updates):
                 if not isinstance(row_id, str) or path is None or path != previous.get(row_id):
                     check_directory(path, "deck.folders")
         else:
-            previous = {row["id"]: row.get("url") for row in current.get(key, [])}
-            updates[key] = [{"url": previous.get(row["id"]) if isinstance(row.get("id"), str) else None, **row}
-                            for row in rows]
+            previous = {row["id"]: row for row in current.get(key, [])}
+            entries = []
+            for row in rows:
+                prior = previous.get(row["id"], {}) if isinstance(row.get("id"), str) else {}
+                entries.append({"url": prior.get("url"), "allow_local": prior.get("allow_local", False), **row})
+            updates[key] = entries
 
 
 def section_patch(document, patch):
@@ -529,8 +540,14 @@ def setup_router(path: Path, running: Settings, power, *, health=None, inventory
         except (ValueError, OSError):
             raise HTTPException(409, "无法读取主机配置文件") from None
 
-    def view(settings, request, revision, *, invalid_port=False, ingest_token=None):
-        config = config_view(settings, running, getattr(request.app.state, "monitor", None), invalid_port=invalid_port)
+    async def view(settings, request, revision, *, invalid_port=False, ingest_token=None):
+        config = await run_in_threadpool(config_view, settings, running, getattr(request.app.state, "monitor", None),
+                                         invalid_port=invalid_port)
+        listeners = {(running.host, running.port), (settings.host, settings.port)}
+        warnings = await asyncio.gather(*(destination_warning(entry, listeners) for entry in settings.deck.webhooks))
+        for row, warning in zip(config["deck"]["webhooks"], warnings):
+            if warning:
+                row["destination_warning"] = warning
         if ingest_token is not None:
             config["ingest_token"] = ingest_token
         return JSONResponse({**config, "revision": revision}, headers=PRIVATE)
@@ -563,9 +580,9 @@ def setup_router(path: Path, running: Settings, power, *, health=None, inventory
                              "restart_required": settings.agents != running.agents}, headers=PRIVATE)
 
     @router.get("/config")
-    def get_config(request: Request):
-        settings, invalid_port, revision = read_config()
-        return view(settings, request, revision, invalid_port=invalid_port)
+    async def get_config(request: Request):
+        settings, invalid_port, revision = await run_in_threadpool(read_config)
+        return await view(settings, request, revision, invalid_port=invalid_port)
 
     @router.get("/health/imports")
     def health_imports():
@@ -623,7 +640,7 @@ def setup_router(path: Path, running: Settings, power, *, health=None, inventory
                         running.lhm = saved.lhm
                 if peripheral_keys and inventory is not None:
                     inventory.set_peripheral_options(saved.peripherals_vendor_hid, saved.peripherals_include_phones)
-                return view(saved, request, saved_revision, ingest_token=ingest_token)
+            return await view(saved, request, saved_revision, ingest_token=ingest_token)
 
         listener = {key: values[key] for key in ("port", "host") if key in values}
         section_patch({}, listener)

@@ -66,7 +66,9 @@ beforeEach(() => {
       return Response.json({ device, source: layoutRevision === 1 ? 'hub' : device, revision: layoutRevision, layout: { scenes: layout } });
     }
     if (path === '/api/deck/catalog') return Response.json({ actions: [], launchers: [], plugins: [] });
-    if (path === '/api/deck/scene/active') return Response.json({ revision: layoutRevision, ...active });
+    if (path === '/api/deck/scene/active') {
+      return Response.json({ revision: layoutRevision, target: url.searchParams.get('target'), ...active });
+    }
     if (path === '/api/deck/scene/activate') return activate(body);
     if (path === '/api/alerts/settings') return Response.json(rules);
     if (path === '/api/peripherals') return Response.json({ devices: peripherals() });
@@ -240,6 +242,17 @@ it('opens with the hub-confirmed scene without running its enter actions', async
   await screen.findByRole('button', { name: 'Work', pressed: true });
   expect(actions('scene/active')).toEqual([null]);
   expect(actions('scene/activate')).toEqual([]);
+});
+
+it('keeps Deck read-only after a mismatched active scene revision and allows a retry', async () => {
+  active = { scene: 'work', revision: 0, generation: 'old' };
+  renderDeck();
+  const retry = await screen.findByRole('button', { name: 'Could not confirm the active scene. Retry' });
+  expect(screen.queryByRole('button', { name: 'Home', pressed: true })).toBeNull();
+  expect(actions('scene/activate')).toEqual([]);
+  active = { scene: 'work', revision: 1, generation: 'current' };
+  fireEvent.click(retry);
+  expect(await screen.findByRole('button', { name: 'Work', pressed: true })).toBeTruthy();
 });
 const reads = (endpoint) => calls.filter(({ path }) => path === endpoint).length;
 const battery = (name, age = 0, connected = true) => ({ id: name, name, battery: 9, connected,

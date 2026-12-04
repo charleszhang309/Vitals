@@ -96,7 +96,7 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, h
   // Services from v3.2 return `device` and keep one layout per target host.
   const profilesSupported = typeof saved?.device === 'string';
   const layoutReady = !profilesSupported || saved.device === target.device_id;
-  const canRun = !target.statusUnknown && layoutReady;
+  const targetReady = !target.statusUnknown && layoutReady;
   const blockReason = keyboardBlockReason(target);
   const keysBlocked = blockReason !== null;
   const [announcedRevision, setAnnouncedRevision] = useState(-1);
@@ -140,9 +140,12 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, h
   const savedRevision = saved?.revision;
   const editing = Boolean(draft);
   const audioTarget = target.device_id;
-  const { activeScene, ready: sceneReady, activate, reconnect } = useDeckScene(audioTarget, layoutReady ? savedRevision : undefined,
-    canRun && !editing && savedRevision != null && savedRevision >= announcedRevision, completeScene, reportError, resetScene);
-  const scene = (editing || sceneReady || sceneId) ? selectedScene(layout, sceneId ?? activeScene) : undefined;
+  const { activeScene, ready: sceneReady, failed: sceneFailed, activate, reconnect } = useDeckScene(
+    audioTarget, layoutReady ? savedRevision : undefined,
+    targetReady && !editing && savedRevision != null && savedRevision >= announcedRevision,
+    completeScene, reportError, resetScene, saved?.layout.scenes);
+  const canRun = targetReady && sceneReady && savedRevision >= announcedRevision;
+  const scene = (editing || sceneReady) ? selectedScene(layout, sceneId ?? activeScene) : undefined;
   const appIcons = useApps(audioTarget, canRun && Boolean(scene?.tiles.some((tile) => APP_ICON_RE.test(tile?.icon ?? ''))));
   const list = layout?.scenes.filter((item) => draft || !item.folder) ?? [];
   const initialParent = !sceneId && !draft && scene?.folder
@@ -392,6 +395,7 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, h
     void activate(id);
   }
   function changePage(id) {
+    if (!editing && !canRun) return;
     manualFor.current = { device: audioTarget, app: foreground?.app };
     setChip('');
     navigate(id);
@@ -844,9 +848,11 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, h
               onClose={() => setEntry(null)} onRemove={() => { updateScene(changeTile(entry, null)); setEntry(null); }} />
           </>}
         </div>
-      </> : !message && <p className="deck-loading" role="status">{t('正在加载 Deck…')}</p>}
+      </> : sceneFailed ? <div className="deck-loading">
+        <Button onClick={reconnect}>{t('无法确认当前场景，重试')}</Button>
+      </div> : !message && <p className="deck-loading" role="status">{t('正在加载 Deck…')}</p>}
       <DeckTouchStrip key={audioTarget} deviceId={audioTarget} target={target} track={targetTrack} faders={faders} reportError={reportError} disabled={!canRun}
-        onMediaChange={localTarget ? media.reload : refreshDevices} />
+        onMediaChange={localTarget ? media.reload : refreshDevices} visible={!ambient} />
       {(message || restoreNotice) && <div className={`deck-toast ${message?.error ? 'is-error' : ''}`}>
         {message && <div className="deck-toast-line" role={message.error ? 'alert' : 'status'}>
         {!message.error && <Check size={14} aria-hidden="true" />}

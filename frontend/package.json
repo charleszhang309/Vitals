@@ -17,6 +17,7 @@
     "dompurify": "^3.5.0",
     "echarts": "^6.0.0",
     "framer-motion": "^12.23.0",
+    "glisse": "1.0.2",
     "lucide-react": "^0.577.0",
     "mammoth": "^1.13.0",
     "qrcode-generator": "2.0.4",

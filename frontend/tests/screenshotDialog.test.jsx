@@ -23,7 +23,7 @@ it('keeps preview toolbar buttons at icon width inside the full-width quick-cont
     expect(getComputedStyle(opener).width).toBe('100%');
     fireEvent.click(opener);
     const dialog = within(screen.getByRole('dialog'));
-    const close = dialog.getByRole('button', { name: t('关闭') });
+    const close = dialog.getByRole('button', { name: t('关闭窗口') });
     close.focus();
     expect(document.activeElement).toBe(close);
     for (const button of dialog.getAllByRole('button')) expect(getComputedStyle(button).width).toBe('38px');

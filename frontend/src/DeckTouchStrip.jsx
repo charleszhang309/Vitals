@@ -8,6 +8,7 @@ import { IconButton, Modal } from './ui.jsx';
 import AppMixer from './AppMixer.jsx';
 import { reports } from './controlDevice.js';
 import { sendJson } from './api.js';
+import { useRefractiveGlass } from './glassEffect.jsx';
 
 const faderInterval = 120;
 
@@ -88,7 +89,7 @@ export function useDeckFaders(target, snapshot, setHostAudio, refreshDevices, re
   return { values, change, flush };
 }
 
-function Fader({ audio, input = false, disabled, onMixer }) {
+function Fader({ audio, input = false, disabled, onMixer, Glass }) {
   const volumeField = input ? 'input_percent' : 'percent';
   const muteField = input ? 'input_muted' : 'muted';
   const percent = audio.values?.[volumeField];
@@ -100,6 +101,7 @@ function Fader({ audio, input = false, disabled, onMixer }) {
   const muteLabel = input ? t(muted ? '开启麦克风' : '关闭麦克风') : t(muted ? '取消静音' : '静音');
   const Icon = input ? (muted ? MicOff : Mic) : (muted ? VolumeX : Volume2);
   return <div className="deck-strip-module deck-fader" role="group" aria-label={label}>
+    {Glass && <Glass className="deck-glass-layer" aria-hidden="true" />}
     <span className="deck-strip-label">{label}
       {onMixer && <button type="button" className="deck-strip-link" onClick={onMixer}>
         <AudioLines size={13} aria-hidden="true" />{t('应用混音')}</button>}</span>
@@ -145,8 +147,9 @@ function BrightnessFader({ target, disabled, reportError }) {
   </div>;
 }
 
-export default function DeckTouchStrip({ deviceId, target, track, faders, onMediaChange, reportError, disabled }) {
+export default function DeckTouchStrip({ deviceId, target, track, faders, onMediaChange, reportError, disabled, visible = true }) {
   const mixerId = useId();
+  const Glass = useRefractiveGlass(visible);
   const [mixerOpen, setMixerOpen] = useState(false);
   const brightness = reports(target, 'brightness');
   const mixer = reports(target, 'app_audio');
@@ -178,10 +181,11 @@ export default function DeckTouchStrip({ deviceId, target, track, faders, onMedi
   }
 
   return <div className="deck-touch-strip" role="group" aria-label={t('触控条')} data-modules={brightness ? 4 : 3}>
-    <Fader audio={faders} disabled={disabled} onMixer={mixer ? () => setMixerOpen(true) : null} />
-    <Fader audio={faders} input disabled={disabled} />
+    <Fader audio={faders} disabled={disabled} onMixer={mixer ? () => setMixerOpen(true) : null} Glass={Glass} />
+    <Fader audio={faders} input disabled={disabled} Glass={Glass} />
     {brightness && <BrightnessFader target={deviceId} disabled={disabled} reportError={reportError} />}
     <div className="deck-strip-module deck-strip-media">
+      {Glass && <Glass className="deck-glass-layer" aria-hidden="true" />}
       <MediaCover compact track={track} />
       <div className="deck-strip-track">
         <strong title={track?.title}>{activeTrack ? track.title || t('未命名媒体') : t('当前未在播放媒体')}</strong>

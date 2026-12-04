@@ -47,14 +47,19 @@ def known_folder(folder):
 
 
 def open_folder(folder, folders):
-    if folder.startswith("custom:"):
-        path = folders.get(folder.removeprefix("custom:"))
-        directory = Path(path) if path else None
-    else:
-        directory = known_folder(folder)
-    if directory is None or not directory.is_absolute() or not directory.is_dir():
-        raise HTTPException(404, "找不到该文件夹")
-    os.startfile(str(directory))
+    try:
+        if folder.startswith("custom:"):
+            path = (folders or {}).get(folder.removeprefix("custom:"))
+            if path is None:
+                raise HTTPException(404, "找不到该文件夹")
+            directory = Path(path)
+        else:
+            directory = known_folder(folder)
+        if not directory.is_absolute() or not directory.is_dir():
+            raise NotADirectoryError
+        os.startfile(str(directory))
+    except OSError:
+        raise HTTPException(404, "文件夹不可用") from None
 
 
 def _theme_value(registry, key, name):

@@ -347,7 +347,7 @@ export function TileEditor({ tile, set, onClose, onRemove, scenes, scene, ensure
   return <aside className="deck-editor surface" aria-label={t('配置按键')} onKeyDown={(event) => {
     if (event.key === 'Escape' && !event.nativeEvent.isComposing) { event.stopPropagation(); onClose(); }
   }}>
-    <div className="deck-editor-heading"><h2>{t('配置按键')}</h2><IconButton label={t('关闭')} onClick={onClose}><X size={18} /></IconButton></div>
+    <div className="deck-editor-heading"><h2>{t('配置按键')}</h2><IconButton label={t('关闭窗口')} onClick={onClose}><X size={18} /></IconButton></div>
     <label className="deck-field"><span>{t('按键类型')}</span><select value={tile.kind} onChange={(event) => changeKind(event.target.value)}>
       {Object.entries(typeLabels).map(([key, label]) => <option key={key} value={key}>{t(label)}</option>)}
     </select></label>

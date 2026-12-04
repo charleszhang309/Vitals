@@ -497,6 +497,7 @@ class Sampler:
         self.audio_lock = Lock()
         self.output_listener = None
         self.cached_volume = None
+        self.volume_refresh_scopes = frozenset()
         self.volume_expires = 0
         self.details_at = float("-inf")
         self.details = {}
@@ -555,6 +556,7 @@ class Sampler:
                 self.output_listener = None
 
     def _read_volume(self):
+        scopes = ("output", "input")
         for _ in range(2):
             before = default_audio_devices() or (None, None)
             settings = None
@@ -563,28 +565,32 @@ class Sampler:
             sampled_output = self.output_listener.device if settings is not None else None
             snapshot = volume(self.audio_inventory, settings, before)
             after = default_audio_devices() or (None, None)
-            unstable_scopes = {scope for scope, previous, current in zip(("output", "input"), before, after)
-                               if previous != current}
-            if isinstance(sampled_output, int) and sampled_output != before[0]:
-                unstable_scopes.add("output")
-            if not unstable_scopes:
+            changed_scopes = {scope for scope, previous, current in zip(scopes, before, after)
+                              if previous is not None and current is not None and previous != current}
+            if before[0] is not None and isinstance(sampled_output, int) and sampled_output != before[0]:
+                changed_scopes.add("output")
+            if not changed_scopes:
                 break
-        scopes = ("output", "input")
-        # Device IDs and controls come from separate reads. Clear each invalid scope together.
+        unverified_scopes = {scope for scope, previous, current in zip(scopes, before, after)
+                             if previous is None or current is None}
+        if before == after == (None, None) and audio_tool() is None:
+            unverified_scopes.clear()
+        # Clear controls for confirmed device changes or absent devices.
         for scope, prefix, device in zip(scopes, ("", "input_"), after):
-            if device == 0 or scope in unstable_scopes:
+            if device == 0 or scope in changed_scopes:
                 if snapshot is None:
                     snapshot = {}
                 snapshot.update(dict.fromkeys(prefix + field for field in ("device_id", "percent", "muted")))
         self.cached_volume = snapshot
-        self.volume_expires = monotonic() + (30 if settings is not None and not unstable_scopes else 0)
-        return snapshot, frozenset(unstable_scopes)
+        self.volume_refresh_scopes = frozenset(changed_scopes | unverified_scopes)
+        self.volume_expires = monotonic() + (30 if settings is not None and not changed_scopes else 0)
+        return snapshot, self.volume_refresh_scopes
 
     def sample_volume_reading(self, *, force=False) -> tuple[dict | None, frozenset[str]]:
-        """Return the volume and the scopes whose defaults kept changing during the reads."""
+        """Return the volume and the scopes that still need a scene refresh."""
         with self.audio_lock:
             if not force and monotonic() < self.volume_expires:
-                return self.cached_volume, frozenset()
+                return self.cached_volume, self.volume_refresh_scopes
             return self._read_volume()
 
     def sample_volume(self, *, force=False):

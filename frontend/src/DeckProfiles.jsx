@@ -2,6 +2,7 @@ import { useId, useState } from 'react';
 import { Copy, Download, RotateCcw, Upload } from 'lucide-react';
 import { Button, Modal, Segmented } from './ui.jsx';
 import { t } from './i18n/messages.js';
+import { GlassEffectSetting } from './glassEffect.jsx';
 
 /**
  * Per-device Deck profile management: export / import the current device's layout,
@@ -35,6 +36,7 @@ export default function DeckProfiles({ close, device, sources, status, supported
           ...[2, 5, 10].map((value) => ({ value, label: t('{p1} 分钟', { p1: value }) })),
         ]} />
       </div>
+      <GlassEffectSetting />
     </section>}
     <section className="deck-profile-section" aria-labelledby={`${id}-file`}>
       <h3 id={`${id}-file`}>{t('导入 / 导出')}</h3>

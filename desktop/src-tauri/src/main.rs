@@ -278,10 +278,12 @@ fn read_mac_controls(window: WebviewWindow) -> Result<mac_controls::Controls, &'
 #[tauri::command]
 fn save_mac_controls(
     window: WebviewWindow,
-    controls: mac_controls::Controls,
+    controls: mac_controls::ControlsPatch,
 ) -> Result<mac_controls::Controls, &'static str> {
     mac_controls::save(&mac_controls_path(&window)?, controls).map_err(|error| match error.kind() {
         std::io::ErrorKind::InvalidInput => "mac_controls_invalid",
+        std::io::ErrorKind::NotFound => "mac_controls_folder_unavailable",
+        std::io::ErrorKind::WouldBlock => "mac_controls_changed",
         _ => "mac_controls_unavailable",
     })
 }

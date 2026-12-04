@@ -69,6 +69,28 @@ beforeEach(() => {
   vi.stubGlobal('location', new URL('http://127.0.0.1:3993/'));
 });
 
+it('keeps an in-flight token generation result in Settings across categories', async () => {
+  let respond;
+  const health = { ...hostConfig.health, has_ingest_token: false, export_dir: null };
+  mockHub((path, method) => {
+    if (path === setup && method === 'PATCH') return new Promise((resolve) => { respond = resolve; });
+  }, { config: { ...hostConfig, health } });
+  openSettings('host');
+  let section = await form('Health data');
+  fireEvent.click(section.getByRole('button', { name: 'Generate new token' }));
+  fireEvent.click(save(section));
+  await waitFor(() => expect(respond).toBeTypeOf('function'));
+  tab('Scratchpad');
+  await act(async () => respond(json({ ...hostConfig, revision: 'host-2',
+    health: { ...health, has_ingest_token: true }, ingest_token: 'once-only' })));
+  expect((await screen.findByDisplayValue('once-only')).readOnly).toBe(true);
+  fireEvent.click(screen.getByRole('button', { name: 'Close token dialog', exact: true }));
+  tab('Host configuration');
+  section = await form('Health data');
+  expect(section.getByText('Configured', { exact: true })).toBeTruthy();
+  expect(screen.queryByDisplayValue('once-only')).toBeNull();
+});
+
 it('confirms local-only access, saves IPv6 scope alone, and keeps the restart banner across tabs', async () => {
   const invoke = vi.fn().mockResolvedValue(undefined);
   vi.stubGlobal('__TAURI__', { core: { invoke } });

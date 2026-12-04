@@ -12,6 +12,7 @@ from backend.config import DeckConfig
 from backend.control_models import ReadBrightnessCommand
 from backend.deck import Tile, default_layout
 from backend.deck_actions import BUILTINS, parameters
+from backend.setup_api import deck_patch
 from mac_agent.desktop_input import PRESETS
 
 
@@ -33,10 +34,16 @@ def test_native_deck_fields_and_backwards_compatibility():
         parameters("app", {"app_id": "../program.exe"})
 
 
-def test_folders_are_local_existing_directories_with_unique_ids(tmp_path):
+def test_saved_folders_can_be_missing_but_setup_requires_existing_paths(tmp_path):
     entry = {"name": "Studio", "id": "studio", "path": str(tmp_path)}
     assert DeckConfig(folders=[entry]).folders[0].path == str(tmp_path.resolve())
-    for entries in [[entry, entry], [dict(entry, path="relative")], [dict(entry, path=str(tmp_path / "absent"))]]:
+    missing = dict(entry, path=str(tmp_path / "absent"))
+    assert DeckConfig.model_validate({"folders": [missing]}).folders[0].path == missing["path"]
+    for current in ({}, {"folders": [entry]}):
+        with pytest.raises(HTTPException) as rejected:
+            deck_patch(current, {"folders": [missing]})
+        assert rejected.value.status_code == 422
+    for entries in [[entry, entry], [dict(entry, path="relative")]]:
         with pytest.raises(ValidationError):
             DeckConfig(folders=entries)
 

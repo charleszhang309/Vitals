@@ -14,16 +14,17 @@ import { reports } from './controlDevice.js';
 import { SectionBoundary } from './ErrorBoundary.jsx';
 import { lazyWithRetry } from './lazyWithRetry.js';
 import { useI18n } from './i18n/index.jsx';
+import { useRefractiveGlass } from './glassEffect.jsx';
 
 export const playbackLabels = { get playing() { return t('播放中'); }, get paused() { return t('已暂停'); }, get stopped() { return t('已停止'); }, get offline() { return t('设备离线'); }, get unavailable() { return t('设备状态暂不可用'); } };
 const volumePath = '/api/media/volume';
 const AmllLyrics = lazyWithRetry(() => import('./AmllLyrics.jsx'), 'AmllLyrics');
 
-export function MediaCover({ track, compact = false }) {
+export function MediaCover({ track, compact = false, glisseBackdrop }) {
   const [failedVersion, setFailedVersion] = useState(null);
   const available = track?.artwork_version && failedVersion !== track.artwork_version;
   return <span className={`media-cover${compact ? ' media-cover-small' : ''}`} aria-hidden="true">
-    {available ? <img key={track.artwork_version} src={artworkUrl(track)} alt=""
+    {available ? <img key={track.artwork_version} src={artworkUrl(track)} alt="" data-glisse-backdrop={glisseBackdrop}
       onError={() => setFailedVersion(track.artwork_version)} /> : <Music2 size={compact ? 18 : 35} />}
   </span>;
 }
@@ -49,7 +50,16 @@ function usePosition(track, received) {
   return Math.max(0, Math.min(track.duration_seconds ?? Infinity, track.position_seconds + elapsed));
 }
 
-function PlaybackProgress({ track, received, compact = false, remaining = false }) {
+function NowGlassControl({ glass, className, children }) {
+  const Glass = glass?.Glass;
+  return <div className={`now-glass-control ${className}`} onPointerMove={glass?.sampleArtwork}
+    onPointerDown={glass?.sampleArtwork} onKeyDown={glass?.sampleArtwork}>
+    {Glass && <Glass className="now-glass-layer" aria-hidden="true" data-glisse-refraction={glass.refract ? undefined : 'off'} />}
+    {children}
+  </div>;
+}
+
+function PlaybackProgress({ track, received, compact = false, remaining = false, glass }) {
   const position = usePosition(track, received);
   const duration = track.duration_seconds;
   const progress = duration > 0 && position != null ? position / duration * 100 : null;
@@ -59,7 +69,7 @@ function PlaybackProgress({ track, received, compact = false, remaining = false 
   return compact ? <div className="player-card-progress numeric">
     <span>{clockText(position)}</span>{bar}<span>{clockText(duration)}</span>
   </div> : <div className="now-progress">
-    {bar}
+    <NowGlassControl glass={glass} className="now-glass-progress">{bar}</NowGlassControl>
     <div className="player-times numeric"><span>{clockText(position)}</span><span>{endTime}</span></div>
   </div>;
 }
@@ -278,21 +288,22 @@ function PlaybackGlyph({ kind }) {
   </svg>;
 }
 
-function VolumeControls({ sound, immersive = false, input = false, phoneLandscape = false }) {
+function VolumeControls({ sound, immersive = false, input = false, phoneLandscape = false, glass }) {
   const { available, percent, muted, switching, queue, flush, canAdjust = available, canMute = available } = sound;
   const disabled = !available || switching;
   const muteLabel = input ? (muted ? t('开启麦克风') : t('关闭麦克风')) : (muted ? t('取消静音') : t('静音'));
   const volumeGlyph = muted ? 'muted' : phoneLandscape ? 'volume-low' : 'volume';
+  const range = <input className="media-range" type="range" min="0" max="100" aria-label={input ? t('麦克风音量') : t('系统主音量')}
+    aria-valuetext={percent == null ? t('音量不可用') : `${percent}%`}
+    disabled={disabled || !canAdjust} value={percent ?? 0} style={{ '--range-fill': `${percent ?? 0}%` }}
+    onChange={(event) => queue({ percent: Number(event.target.value) })} onPointerUp={flush} onBlur={flush} />;
   return <div className="volume-controls">
     <IconButton label={muteLabel} aria-pressed={canMute ? Boolean(muted) : undefined}
       disabled={disabled || !canMute} onClick={() => queue({ muted: !muted }, true)}>
       {input ? (muted ? <MicOff size={20} /> : <Mic size={20} />)
         : immersive ? <PlaybackGlyph kind={volumeGlyph} /> : muted ? <VolumeX size={21} /> : <Volume2 size={21} />}
     </IconButton>
-    <input className="media-range" type="range" min="0" max="100" aria-label={input ? t('麦克风音量') : t('系统主音量')}
-      aria-valuetext={percent == null ? t('音量不可用') : `${percent}%`}
-      disabled={disabled || !canAdjust} value={percent ?? 0} style={{ '--range-fill': `${percent ?? 0}%` }}
-      onChange={(event) => queue({ percent: Number(event.target.value) })} onPointerUp={flush} onBlur={flush} />
+    {immersive ? <NowGlassControl glass={glass} className="now-glass-volume">{range}</NowGlassControl> : range}
     {phoneLandscape && <PlaybackGlyph kind="volume" />}
     {!immersive && <span className="numeric volume-readout">{percent != null ? `${percent}%` : '—'}</span>}
   </div>;
@@ -380,10 +391,29 @@ export function NowPlaying({ media, sound, lyricsPreferred, onLyrics, onClose, o
   const lyrics = Number.isFinite(track?.position_seconds) ? foundLyrics : { plain: foundLyrics?.plain };
   const hasLyrics = Boolean(lyrics?.amll_lines?.length || lyrics?.lines?.some((line) => line.text) || lyrics?.plain?.trim());
   const showLyrics = lyricsPreferred && hasLyrics;
+  const present = useIsPresent();
+  const Glass = useRefractiveGlass(present && !(phoneLandscape && showLyrics));
+  const [interacting, setInteracting] = useState(false);
+  const glassIdleTimer = useRef(null);
+  const glisseBackdrop = Glass ? '' : undefined;
+  const glass = { Glass, refract: !track?.artwork_version || interacting, sampleArtwork: Glass ? sampleArtwork : undefined };
   const [pending, setPending] = useState(false);
   const [feedback, setFeedback] = useState('');
   const playing = track?.status === 'playing';
   const action = track?.actions?.toggle ? 'toggle' : playing ? 'pause' : 'play';
+
+  useEffect(() => {
+    if (!Glass) setInteracting(false);
+    return () => window.clearTimeout(glassIdleTimer.current);
+  }, [Glass]);
+
+  function sampleArtwork() {
+    if (!Glass || !track?.artwork_version || document.hidden) return;
+    // Marked backdrops keep Glisse's frame loop running until refraction is turned off.
+    window.clearTimeout(glassIdleTimer.current);
+    setInteracting(true);
+    glassIdleTimer.current = window.setTimeout(() => setInteracting(false), 240);
+  }
 
   async function send(operation) {
     if (pending || !track?.actions?.[operation]) return;
@@ -418,18 +448,22 @@ export function NowPlaying({ media, sound, lyricsPreferred, onLyrics, onClose, o
     {phoneLandscape ? sessionSelector : track?.album && <p className="muted">{track.album}</p>}
   </div>;
   const playbackControls = <>
-    {track && <PlaybackProgress track={track} received={media.received} remaining={phoneLandscape} />}
+    {track && <PlaybackProgress track={track} received={media.received} remaining={phoneLandscape} glass={glass} />}
     <div className="now-transport">
       {track && <div className="player-actions">
-        <IconButton label={t('上一首')} disabled={pending || !track?.actions?.previous} onClick={() => send('previous')}><PlaybackGlyph kind="previous" /></IconButton>
-        <IconButton className="player-primary" label={playing ? t('暂停') : t('播放')} disabled={pending || !track?.actions?.[action]}
-          onClick={() => send(action)}><PlaybackGlyph kind={playing ? 'pause' : 'play'} /></IconButton>
-        <IconButton label={t('下一首')} disabled={pending || !track?.actions?.next} onClick={() => send('next')}><PlaybackGlyph kind="next" /></IconButton>
+        <NowGlassControl glass={glass} className="now-glass-button">
+          <IconButton label={t('上一首')} disabled={pending || !track?.actions?.previous} onClick={() => send('previous')}><PlaybackGlyph kind="previous" /></IconButton>
+        </NowGlassControl>
+        <NowGlassControl glass={glass} className="now-glass-button">
+          <IconButton className="player-primary" label={playing ? t('暂停') : t('播放')} disabled={pending || !track?.actions?.[action]}
+            onClick={() => send(action)}><PlaybackGlyph kind={playing ? 'pause' : 'play'} /></IconButton>
+        </NowGlassControl>
+        <NowGlassControl glass={glass} className="now-glass-button">
+          <IconButton label={t('下一首')} disabled={pending || !track?.actions?.next} onClick={() => send('next')}><PlaybackGlyph kind="next" /></IconButton>
+        </NowGlassControl>
       </div>}
-      <VolumeControls sound={sound} immersive phoneLandscape={phoneLandscape} />
+      <VolumeControls sound={sound} immersive phoneLandscape={phoneLandscape} glass={glass} />
     </div>
-    {(feedback || sound.feedback || commandError) ? <p className="now-feedback" role="alert">{feedback || sound.feedback || commandError}</p>
-      : commandStatus && <p className="muted" role="status">{commandStatus}</p>}
   </>;
   const lyricsPanel = showLyrics && <SectionBoundary key={`${track.session_id}:${track.track_id}`} onBack={() => onLyrics(false)}>
     <LyricsPanel lyrics={lyrics} track={track} received={media.received} />
@@ -441,14 +475,15 @@ export function NowPlaying({ media, sound, lyricsPreferred, onLyrics, onClose, o
     disabled: !hasLyrics, onClick: () => { if (hasLyrics) onLyrics(!showLyrics); },
   };
 
+  const playbackError = feedback || sound.feedback || commandError;
   return <Modal id="now-playing" title={t('正在播放')} onClose={onClose}
     className={`now-playing-dialog${phoneLandscape ? ' now-phone-landscape' : ''}`}
     headerActions={phoneLandscape ? <NowPlayingGrabBar onClose={onClose} /> : sessionSelector}>
-    {track?.artwork_version && <div className="now-ambient" aria-hidden="true"
+    {track?.artwork_version && <div className="now-ambient" aria-hidden="true" data-glisse-backdrop={glisseBackdrop}
       style={{ backgroundImage: `url("${artworkUrl(track)}")` }} />}
     {phoneLandscape ? <div className="now-stage now-phone-stage">
       <button type="button" className="now-phone-cover" aria-label={lyricsLabel} title={lyricsHint || lyricsLabel} {...phoneLyricsControl}>
-        <MediaCover track={track} />
+        <MediaCover track={track} glisseBackdrop={glisseBackdrop} />
       </button>
       <div className="now-phone-player">
         <div className="now-phone-heading">
@@ -472,7 +507,7 @@ export function NowPlaying({ media, sound, lyricsPreferred, onLyrics, onClose, o
       <div className="now-stage" data-lyrics={showLyrics}>
         <div className="now-player">
           <div className="now-identity">
-            <MediaCover track={track} />
+            <MediaCover track={track} glisseBackdrop={glisseBackdrop} />
             {trackDetails}
           </div>
           {playbackControls}
@@ -486,6 +521,8 @@ export function NowPlaying({ media, sound, lyricsPreferred, onLyrics, onClose, o
         </IconButton>}
       </div>
     </>}
+    <p className={`now-command-feedback ${playbackError ? 'now-feedback' : 'muted'}`}
+      aria-live="polite" aria-atomic="true">{playbackError || commandStatus}</p>
   </Modal>;
 }
 

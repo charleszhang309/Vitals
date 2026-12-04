@@ -14,21 +14,29 @@ const wait = (ms, signal) => new Promise((resolve) => {
   }
 });
 
-export default function useDeckScene(target, revision, enabled, onComplete, onError, onStale) {
+export default function useDeckScene(target, revision, enabled, onComplete, onError, onStale, scenes) {
   const [active, setActive] = useState(null);
-  const [initialRead, setInitialRead] = useState(null);
+  const [failedRead, setFailedRead] = useState(null);
   const session = useRef(null);
   const current = useRef(null);
-  current.current = { target, revision, enabled, onComplete, onError, onStale };
+  current.current = { target, revision, enabled, onComplete, onError, onStale, scenes };
 
   const refresh = useCallback(async (state = session.current) => {
     if (!state || state.revision == null || state.controller.signal.aborted) return null;
     const { signal } = state.controller;
     const read = ++state.read;
     const { revision, version } = state;
-    const value = await request(`${root}/active?target=${encodeURIComponent(state.target)}`, { signal, timeoutMs: 4000 });
-    if (signal.aborted || read !== state.read || version !== state.version || value?.revision !== revision ||
-        typeof value.generation !== 'string') return null;
+    const target = state.target;
+    if (!state.active) setFailedRead(null);
+    const value = await request(`${root}/active?target=${encodeURIComponent(target)}`, { signal, timeoutMs: 4000 })
+      .catch(() => null);
+    if (signal.aborted || read !== state.read || version !== state.version) return null;
+    if (value?.revision !== revision || value.target !== target ||
+        typeof value.generation !== 'string' || !value.generation ||
+        (value.scene !== null && !current.current.scenes?.some((scene) => scene.id === value.scene))) {
+      if (!state.active) setFailedRead({ target, revision });
+      return null;
+    }
     state.active = value;
     setActive({ target: state.target, revision, scene: value.scene });
     return value;
@@ -47,13 +55,10 @@ export default function useDeckScene(target, revision, enabled, onComplete, onEr
     state.version += 1;
     state.active = null;
     setActive(null);
-    const version = state.version;
-    state.initial = refresh(state).catch(() => null).finally(() => {
-      if (!state.controller.signal.aborted && state.version === version) setInitialRead({ target, revision });
-    });
+    state.initial = refresh(state);
   }, [target, revision, refresh]);
 
-  const reconnect = useCallback(() => { void refresh().catch(() => {}); }, [refresh]);
+  const reconnect = useCallback(() => { void refresh(); }, [refresh]);
 
   const activate = useCallback(async (scene) => {
     const state = session.current;
@@ -119,6 +124,6 @@ export default function useDeckScene(target, revision, enabled, onComplete, onEr
   }, [refresh]);
 
   const confirmed = active?.target === target && active.revision === revision;
-  const ready = revision == null || confirmed || (initialRead?.target === target && initialRead.revision === revision);
-  return { activeScene: confirmed ? active.scene : null, ready, activate, reconnect };
+  const failed = !confirmed && failedRead?.target === target && failedRead.revision === revision;
+  return { activeScene: confirmed ? active.scene : null, ready: confirmed, failed, activate, reconnect };
 }

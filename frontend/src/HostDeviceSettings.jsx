@@ -7,27 +7,20 @@ import { SettingsError, SettingsField, SettingsForm, SettingsLoad, useSettingsDr
 
 const importLabels = { imported: '已导入', skipped: '已跳过', failed: '导入失败' };
 const importReasons = { too_large: '文件过大', changed: '文件仍在写入', empty: '没有支持的健康数据',
-  unreadable: '无法读取文件', invalid: '文件格式无效', database: '无法写入健康数据库' };
+  unreadable: '无法读取文件', invalid: '文件格式无效', database: '无法写入健康数据库', redirected: '导出目录已被重定向' };
 
-export function HealthImportSettings({ config, saveConfig, reload }) {
-  const [token, setToken] = useState('');
-  const [copyStatus, setCopyStatus] = useState('');
+export function HealthImportSettings({ config, saveConfig, reload, tokenPending }) {
   const imports = useSettingsResource(config.health.has_ingest_token === undefined ? null : '/api/setup/health/imports');
   const form = useSettingsDraft({ export_dir: config.health.export_dir ?? '', ingest_token_action: null }, async (changes, _, revision) => {
     const health = { ...changes };
     if ('export_dir' in health) health.export_dir = health.export_dir.trim() || null;
-    const saved = await saveConfig({ health, revision });
-    if (saved.ingest_token) {
-      setCopyStatus('');
-      setToken(saved.ingest_token);
-    }
+    await saveConfig({ health, revision });
   }, { revision: config.revision, reload, replacement: ['export_dir', 'ingest_token_action'],
     matchField: (detail) => detail.startsWith('health.export_dir') ? 'export_dir' : undefined });
   const action = form.values.ingest_token_action;
 
   if (config.health.has_ingest_token === undefined) return null;
-  return <>
-    <SettingsForm title={t('健康数据')} form={form}>
+  return <SettingsForm title={t('健康数据')} form={{ ...form, busy: form.busy || tokenPending }}>
       <SettingsField label={t('健康导出目录')} value={form.values.export_dir} maxLength={1024} error={form.errors.export_dir}
         onChange={(event) => form.change({ export_dir: event.target.value })} />
       <div className="host-setup-actions">
@@ -56,35 +49,41 @@ export function HealthImportSettings({ config, saveConfig, reload }) {
           <div className="host-setup-actions"><Button onClick={() => imports.reload(true)}>{t('刷新')}</Button></div>
         </SettingsLoad>
       </fieldset>
-    </SettingsForm>
-    {token && <Modal id="health-ingest-token" title={t('新的健康数据接收令牌')} onClose={() => setToken('')}>
+    </SettingsForm>;
+}
+
+export function HealthIngestToken({ token, onClose }) {
+  const [copyStatus, setCopyStatus] = useState('');
+  return <Modal id="health-ingest-token" title={t('新的健康数据接收令牌')} onClose={onClose}>
       <p className="muted">{t('请立即复制令牌。关闭后将无法再次查看。')}</p>
       <SettingsField label={t('令牌')} value={token} readOnly onFocus={(event) => event.target.select()} />
       <div className="host-setup-actions"><Button onClick={async () => {
         try { await navigator.clipboard.writeText(token); setCopyStatus(t('已复制')); }
         catch { setCopyStatus(t('请手动复制令牌。')); }
-      }}>{t('复制令牌')}</Button><Button onClick={() => setToken('')}>{t('关闭令牌窗口')}</Button></div>
+      }}>{t('复制令牌')}</Button><Button onClick={onClose}>{t('关闭令牌窗口')}</Button></div>
       {copyStatus && <p role="status">{copyStatus}</p>}
-    </Modal>}
-  </>;
+    </Modal>;
 }
+
+const deckLists = ['folders', 'webhooks'];
 
 export function DeckConfigSettings({ config, saveConfig, reload }) {
   const form = useSettingsDraft(config.deck ?? { folders: [], webhooks: [] }, async (changes, _, revision) => {
     const deck = {};
     if (changes.folders) deck.folders = changes.folders.map(({ id, name, path }) => ({ id, name: name.trim(), path: path.trim() }));
-    if (changes.webhooks) deck.webhooks = changes.webhooks.map(({ id, name, method, url }) => ({
-      id, name: name.trim(), method, ...(url !== undefined && { url: url?.trim() || null }),
+    if (changes.webhooks) deck.webhooks = changes.webhooks.map(({ id, name, method, url, allow_local }) => ({
+      id, name: name.trim(), method, ...(allow_local !== undefined && { allow_local }),
+      ...(url !== undefined && { url: url === null ? null : url.trim() }),
     }));
     await saveConfig({ deck, revision });
-  }, { revision: config.revision, reload, replacement: ['folders', 'webhooks'],
+  }, { revision: config.revision, reload, replacement: deckLists, discardOnConflict: deckLists,
     matchField: (detail) => detail.startsWith('deck.folders') ? 'folders' : undefined,
     validate: (_, changes) => {
       const errors = {};
       for (const row of [...(changes.folders ?? []), ...(changes.webhooks ?? [])]) {
         if (!row.name.trim()) errors[`${row.id}.name`] = t('请输入名称。');
         if ('path' in row && !row.path.trim()) errors[`${row.id}.path`] = t('请输入文件夹路径。');
-        if (row.url === '') errors[`${row.id}.url`] = t('请输入 Webhook URL。');
+        if (typeof row.url === 'string' && !row.url.trim()) errors[`${row.id}.url`] = t('请输入 Webhook URL。');
       }
       return errors;
     } });
@@ -95,7 +94,7 @@ export function DeckConfigSettings({ config, saveConfig, reload }) {
   }
 
   return <SettingsForm title={t('Deck')} form={form}>
-    {['folders', 'webhooks'].map((key) => {
+    {deckLists.map((key) => {
       const folders = key === 'folders';
       const rows = form.values[key];
       const max = folders ? 64 : 32;
@@ -104,13 +103,21 @@ export function DeckConfigSettings({ config, saveConfig, reload }) {
         {rows.map((row) => <div className="config-settings-mode" key={row.id}>
           <SettingsField label={t('名称')} value={row.name} maxLength={64} error={form.errors[`${row.id}.name`]}
             onChange={(event) => edit(key, row.id, { name: event.target.value })} />
-          {folders ? <SettingsField label={t('文件夹路径')} value={row.path} maxLength={1024}
+          {folders ? <><SettingsField label={t('文件夹路径')} value={row.path} maxLength={1024}
             hint={t('文件夹 ID：{p1}', { p1: row.id })} error={form.errors[`${row.id}.path`]}
-            onChange={(event) => edit(key, row.id, { path: event.target.value })} /> : <>
+            onChange={(event) => edit(key, row.id, { path: event.target.value })} />
+            {row.available === false && config.deck.folders.some(({ id, path }) => id === row.id && path === row.path) &&
+              <p className="feedback error">{t('文件夹不可用')}</p>}
+          </> : <>
             <div className="settings-row"><span>{t('请求方法')}</span>
               <Segmented label={t('请求方法')} value={row.method} options={[{ value: 'GET', label: 'GET' }, { value: 'POST', label: 'POST' }]}
                 onChange={(method) => edit(key, row.id, { method })} />
             </div>
+            <label className="settings-row"><span>{t('允许访问本机或局域网地址')}</span>
+              <input className="toggle-switch" type="checkbox" role="switch" checked={row.allow_local ?? false}
+                onChange={(event) => edit(key, row.id, { allow_local: event.target.checked })} />
+            </label>
+            {row.url === undefined && row.destination_warning && <p className="feedback error">{t(row.destination_warning)}</p>}
             {row.url === undefined || row.url === null ? <div className="settings-row">
               <span>{t('Webhook URL')}</span><span className="muted">{row.url === null ? t('保存后清除')
                 : row.url_configured ? t('已设置') : t('未设置')}</span>

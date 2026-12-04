@@ -1,0 +1,130 @@
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { beforeEach, expect, it, vi } from 'vitest';
+import { AppearanceDialog, AppearanceFrame, useAppearance } from '../src/appearance.jsx';
+import { NowPlaying } from '../src/ControlPage.jsx';
+import DeckProfiles from '../src/DeckProfiles.jsx';
+import DeckTouchStrip from '../src/DeckTouchStrip.jsx';
+import { GlassEffectProvider } from '../src/glassEffect.jsx';
+import { I18nProvider } from '../src/i18n/index.jsx';
+import { setLocale, t } from '../src/i18n/messages.js';
+
+const loadGlass = vi.hoisted(() => vi.fn());
+vi.mock('../src/GlisseGlass.jsx', () => {
+  loadGlass();
+  return { default: (props) => <div data-testid="glisse" {...props} /> };
+});
+
+const track = {
+  title: 'Song', artist: 'Artist', status: 'paused', session_id: 'music', artwork_version: 'art',
+  position_seconds: 12, duration_seconds: 100, actions: { previous: true, play: true, next: true },
+};
+const hub = { name: 'Hub', device_id: 'hub' };
+
+beforeEach(() => {
+  setLocale('en-US');
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({})));
+});
+
+it('keeps lazy glass off on classic and applies it only to the pilot controls when selected', async () => {
+  const queue = vi.fn();
+  const flush = vi.fn();
+  const present = (effect) => <GlassEffectProvider effect={effect}>
+    <NowPlaying media={{ track, sessions: [track] }} sound={{ available: true, percent: 35, queue, flush }} />
+    <DeckTouchStrip deviceId="hub" target={hub} track={track} faders={{ values: {} }} />
+  </GlassEffectProvider>;
+  const { rerender } = render(present('classic'));
+  const player = screen.getByRole('dialog', { name: t('正在播放') });
+  const volume = within(player).getByRole('slider', { name: t('系统主音量') });
+  expect(screen.queryAllByTestId('glisse')).toHaveLength(0);
+  expect(player.querySelector('[data-glisse-backdrop]')).toBeNull();
+  expect(loadGlass).not.toHaveBeenCalled();
+
+  rerender(present('refractive'));
+  await waitFor(() => expect(screen.getAllByTestId('glisse')).toHaveLength(8));
+  expect(within(player).getAllByTestId('glisse')).toHaveLength(5);
+  expect(player.querySelectorAll('[data-glisse-backdrop]')).toHaveLength(2);
+  expect(new URL(player.querySelector('img[data-glisse-backdrop]').src).origin).toBe(window.location.origin);
+  expect(within(player).getByRole('progressbar', { name: t('播放进度') }).getAttribute('aria-valuenow')).toBe('12');
+  expect(within(player).getByRole('slider', { name: t('系统主音量') })).toBe(volume);
+  fireEvent.change(volume, { target: { value: '45' } });
+  fireEvent.pointerUp(volume);
+  expect(queue).toHaveBeenCalledWith({ percent: 45 });
+  expect(flush).toHaveBeenCalledOnce();
+
+  for (const panel of ['.deck-fader', '.deck-strip-media']) {
+    const layers = document.querySelectorAll(`${panel} > [data-testid="glisse"]`);
+    expect(layers).toHaveLength(panel === '.deck-fader' ? 2 : 1);
+  }
+  rerender(present('classic'));
+  expect(screen.queryAllByTestId('glisse')).toHaveLength(0);
+});
+
+it('pauses marked artwork when idle and unmounts glass when the document is hidden', async () => {
+  const matchMedia = window.matchMedia;
+  vi.stubGlobal('matchMedia', (query) => query.includes('orientation: landscape')
+    ? { ...matchMedia(query), matches: true } : matchMedia(query));
+  render(<GlassEffectProvider effect="refractive">
+    <NowPlaying media={{ track, sessions: [track] }} sound={{ available: true, percent: 35 }} />
+  </GlassEffectProvider>);
+  const player = screen.getByRole('dialog', { name: t('正在播放') });
+  expect(player.classList.contains('now-phone-landscape')).toBe(true);
+  const layers = await within(player).findAllByTestId('glisse');
+  expect(layers).toHaveLength(5);
+  expect(layers.every((layer) => layer.dataset.glisseRefraction === 'off')).toBe(true);
+
+  fireEvent.pointerMove(within(player).getByRole('button', { name: t('下一首') }));
+  expect(layers.every((layer) => !layer.hasAttribute('data-glisse-refraction'))).toBe(true);
+  await waitFor(() => expect(layers.every((layer) => layer.dataset.glisseRefraction === 'off')).toBe(true));
+
+  vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+  act(() => document.dispatchEvent(new Event('visibilitychange')));
+  expect(within(player).queryAllByTestId('glisse')).toHaveLength(0);
+  expect(within(player).getByRole('slider', { name: t('系统主音量') })).toBeTruthy();
+});
+
+it.each(['prefers-reduced-motion', 'prefers-reduced-transparency'])('uses classic for %s', async (preference) => {
+  const matchMedia = window.matchMedia;
+  vi.stubGlobal('matchMedia', (query) => ({ ...matchMedia(query), matches: query.includes(`${preference}: reduce`) }));
+  await act(async () => render(<GlassEffectProvider effect="refractive">
+    <DeckTouchStrip deviceId="hub" target={hub} faders={{ values: {} }} />
+  </GlassEffectProvider>));
+  expect(screen.queryAllByTestId('glisse')).toHaveLength(0);
+  expect(screen.getByRole('slider', { name: t('扬声器') })).toBeTruthy();
+});
+
+it('shares the device preference between Personalization and Deck and persists it across mounts', async () => {
+  localStorage.setItem('pcc-appearance', JSON.stringify({ autoUpdateCheck: false }));
+  function Settings({ deck }) {
+    const appearance = useAppearance(null, null, true);
+    return <I18nProvider><AppearanceFrame appearance={appearance}>
+      {deck ? <DeckProfiles device={hub} sources={[]} status={{}} ambientMinutes={0} onAmbientMinutes={() => {}} />
+        : <AppearanceDialog appearance={appearance} initialCategory="appearance" />}
+    </AppearanceFrame></I18nProvider>;
+  }
+  const controls = () => within(screen.getByRole('group', { name: 'Glass effect' }));
+  const appearance = render(<Settings />);
+  expect(controls().getByRole('button', { name: 'Classic glass' }).getAttribute('aria-pressed')).toBe('true');
+  fireEvent.click(controls().getByRole('button', { name: 'Refractive glass' }));
+  expect(JSON.parse(localStorage.getItem('pcc-appearance')).glassEffect).toBe('refractive');
+  appearance.unmount();
+
+  render(<Settings deck />);
+  const display = screen.getByRole('region', { name: 'Display on this device' });
+  expect(within(display).getByRole('group', { name: 'Glass effect' })).toBeTruthy();
+  expect(controls().getByRole('button', { name: 'Refractive glass' }).getAttribute('aria-pressed')).toBe('true');
+  fireEvent.click(controls().getByRole('button', { name: 'Classic glass' }));
+  expect(JSON.parse(localStorage.getItem('pcc-appearance')).glassEffect).toBe('classic');
+  await act(async () => {});
+});
+
+it('does not reload the app when the optional Glisse chunk fails to preload', async () => {
+  const lazy = await import('../src/lazyWithRetry.js');
+  const reload = vi.spyOn(lazy, 'reloadOnce').mockImplementation(() => {});
+  await import('../src/main.jsx').catch(() => {});
+  const glisse = new Event('vite:preloadError', { cancelable: true });
+  glisse.payload = new Error('Failed to fetch dynamically imported module: /assets/GlisseGlass-abc.js');
+  window.dispatchEvent(glisse);
+  expect(glisse.defaultPrevented).toBe(true);
+  expect(reload).not.toHaveBeenCalled();
+  reload.mockRestore();
+});

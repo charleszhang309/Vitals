@@ -20,7 +20,7 @@ export function IconButton({ label, children, href, className = '', disabled, ..
     : <motion.button type="button" disabled={disabled} {...attributes}>{children}</motion.button>;
 }
 
-export function Segmented({ id, label, options, value, onChange, tabs = false, disabled = false }) {
+export function Segmented({ id, label, describedBy, options, value, onChange, tabs = false, disabled = false }) {
   const locale = getLocale();
   const groupRef = useRef(null);
   const highlightRef = useRef(null);
@@ -75,7 +75,8 @@ export function Segmented({ id, label, options, value, onChange, tabs = false, d
   }
 
   return (
-    <div ref={groupRef} className="segments" role={tabs ? 'tablist' : 'group'} aria-label={label} onKeyDown={moveFocus}>
+    <div ref={groupRef} className="segments" role={tabs ? 'tablist' : 'group'} aria-label={label}
+      aria-describedby={describedBy} onKeyDown={moveFocus}>
       <span ref={highlightRef} className="segment-highlight" aria-hidden="true" />
       {options.map((option) => {
         const selected = option.value === value;
@@ -166,7 +167,7 @@ export function Modal({ id, title, onClose, className = '', headerActions, style
       <div className="modal-body surface" inert={!present || undefined}>
         <div className="modal-header">
           <h2 id={`${id}-title`}>{title}</h2>
-          <div className="modal-controls">{headerActions}<IconButton className="modal-close" label={t('关闭')} onClick={dismiss}><X size={19} aria-hidden="true" /></IconButton></div>
+          <div className="modal-controls">{headerActions}<IconButton className="modal-close" label={t('关闭窗口')} onClick={dismiss}><X size={19} aria-hidden="true" /></IconButton></div>
         </div>
         {children}
       </div>

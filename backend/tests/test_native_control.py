@@ -188,7 +188,11 @@ def test_folder_allowlist_rechecked_at_execution(monkeypatch, tmp_path):
     monkeypatch.setattr(controls_windows.os, "startfile", start, raising=False)
     controls_windows.open_folder("custom:project", {"project": tmp_path})
     start.assert_called_once_with(str(tmp_path))
-    for allowlist in ({}, {"project": "relative"}, {"project": tmp_path / "removed"}):
-        with pytest.raises(HTTPException, match="找不到该文件夹"):
+    for allowlist, message in (
+        ({}, "找不到该文件夹"),
+        ({"project": "relative"}, "文件夹不可用"),
+        ({"project": tmp_path / "removed"}, "文件夹不可用"),
+    ):
+        with pytest.raises(HTTPException, match=message):
             controls_windows.open_folder("custom:project", allowlist)
     assert start.call_count == 1

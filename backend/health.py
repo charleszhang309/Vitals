@@ -18,6 +18,7 @@ from fastapi import APIRouter, HTTPException, Request
 from starlette.concurrency import run_in_threadpool
 
 from .config import HealthConfig, MIB, ROOT
+from .control import local_fan_path, regular_fan_file
 from . import health_android as android
 from .monitor import utc_now
 
@@ -673,7 +674,13 @@ class HealthStore:
     def scan(self):
         if self.export_dir is None:
             return
-        root = self.export_dir.resolve()
+        try:
+            root = regular_fan_file(local_fan_path(self.export_dir, None), directory=True)
+        except ValueError:
+            self._record_import(self.export_dir, None, "skipped", "redirected")
+            return
+        except OSError:
+            return
         apple, android_files = [], []
         for path in root.rglob("*"):
             if path.suffix.lower() not in {".json", ".csv"}:

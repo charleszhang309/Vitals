@@ -33,6 +33,7 @@ beforeEach(() => {
     const path = new URL(url).pathname;
     if (path === '/api/deck') return Response.json({ revision: 1, device: 'mac', source: 'mac', layout });
     if (path === '/api/deck/catalog') return Response.json({ actions: [], launchers: [], plugins: [] });
+    if (path === '/api/deck/scene/active') return Response.json({ revision: 1, target: 'mac', scene: null, generation: 'initial' });
     return Response.json({});
   }));
 });
@@ -55,6 +56,7 @@ it('shows plugin errors as compact warnings on feedback and variable keys', asyn
     const path = new URL(url).pathname;
     if (path === '/api/deck') return Response.json({ revision: 1, device: 'mac', source: 'mac', layout: pluginLayout });
     if (path === '/api/deck/catalog') return Response.json({ actions: [], launchers: [], plugins: [] });
+    if (path === '/api/deck/scene/active') return Response.json({ revision: 1, target: 'mac', scene: null, generation: 'initial' });
     if (path === '/api/deck/feedback') return Response.json({ values: { 0: { error: 'plugin_unavailable' }, 1: { error: 'plugin_error' } } });
     return Response.json({});
   });

@@ -93,7 +93,8 @@ const sameValue = (value, saved) => JSON.stringify(value) === JSON.stringify(sav
 const identity = (changes) => changes;
 
 export function useSettingsDraft(saved, submit, {
-  validate = () => ({}), matchField = () => undefined, toPatch = identity, replacement = [], revision, reload,
+  validate = () => ({}), matchField = () => undefined, toPatch = identity, replacement = [],
+  discardOnConflict = [], revision, reload,
 } = {}) {
   const [draft, setDraft] = useState({ edits: {}, revision: undefined });
   const [errors, setErrors] = useState({});
@@ -138,10 +139,15 @@ export function useSettingsDraft(saved, submit, {
       setDraft({ edits: {}, revision: undefined });
       setNotice('已保存');
     } catch (failure) {
-      const fresh = failure.code === 'config_changed' && reload ? await reload() : null;
+      const conflicted = failure.status === 409 && discardOnConflict.some((key) => key in changes);
+      if (conflicted) accept(discardOnConflict);
+      const fresh = (conflicted || failure.code === 'config_changed') && reload ? await reload() : null;
       if (fresh) {
-        setDraft((previous) => ({ ...previous, revision: fresh.revision }));
-        setNotice('设置已在其他设备上更改，已重新载入。');
+        setDraft((previous) => ({
+          ...previous,
+          revision: replacement.some((key) => key in previous.edits) ? fresh.revision : undefined,
+        }));
+        setNotice(conflicted ? '其他设备已修改，已重新载入' : '设置已在其他设备上更改，已重新载入。');
       } else {
         setErrors(saveErrors(failure, matchField));
       }

@@ -132,6 +132,8 @@ const macEnglish = {
   '无法保存 Mac 代理设置。': 'Could not save Mac agent settings.',
   '无法读取或保存 Mac 控制设置。': 'Could not read or save Mac controls.',
   '请填写有效的快捷指令名称、唯一的文件夹 ID 和绝对路径。': 'Enter a valid shortcut name, unique folder IDs, and absolute paths.',
+  '文件夹不可用': 'Folder unavailable',
+  '其他设备已修改，已重新载入': 'Settings changed on another device and have been reloaded.',
 };
 const t = (key) => chinese ? key : macEnglish[key];
 
@@ -168,12 +170,16 @@ function setupMacPreferences(initialAgent) {
   const list = element('mac-folders');
   const add = element('mac-add-folder');
   let savedControls;
+  let controlsBaseline;
   let folders = [];
   let choices = [];
   const controlsDraft = () => ({ dnd_shortcut: shortcut.value.trim(),
     folders: folders.map(({ id, path }) => ({ id: id.trim(), path: path.trim() })) });
-  const controlsError = (error) => error === 'mac_controls_invalid'
-    ? t('请填写有效的快捷指令名称、唯一的文件夹 ID 和绝对路径。') : t('无法读取或保存 Mac 控制设置。');
+  const controlsError = (error) => t({
+    mac_controls_invalid: '请填写有效的快捷指令名称、唯一的文件夹 ID 和绝对路径。',
+    mac_controls_folder_unavailable: '文件夹不可用',
+    mac_controls_changed: '其他设备已修改，已重新载入',
+  }[error] ?? '无法读取或保存 Mac 控制设置。');
 
   function bindForm(form, id, draft, baseline, submit, describeError) {
     const save = element(`${id}-save`);
@@ -221,7 +227,17 @@ function setupMacPreferences(initialAgent) {
         });
         row.append(picker);
       }
-      input('path', t('绝对文件夹路径'), 1024);
+      const pathField = input('path', t('绝对文件夹路径'), 1024);
+      const saved = savedControls.folders.find(({ id }) => id === folder.id);
+      if (saved?.available === false) {
+        const warning = document.createElement('small');
+        warning.textContent = t('文件夹不可用');
+        const updateWarning = () => { warning.hidden = folder.path.trim() !== saved.path || folder.id.trim() !== saved.id; };
+        row.addEventListener('input', updateWarning);
+        row.addEventListener('change', updateWarning);
+        updateWarning();
+        pathField.parentElement.append(warning);
+      }
       const remove = document.createElement('button');
       Object.assign(remove, { type: 'button', className: 'secondary', textContent: t('删除') });
       remove.addEventListener('click', () => {
@@ -237,10 +253,22 @@ function setupMacPreferences(initialAgent) {
   function showControls() {
     shortcut.value = savedControls.dnd_shortcut;
     folders = savedControls.folders.map((folder) => ({ ...folder }));
+    controlsBaseline = controlsDraft();
     renderFolders();
   }
-  const updateControls = bindForm(controlsForm, 'mac-controls', controlsDraft, () => savedControls, async (controls) => {
-    savedControls = await invoke('save_mac_controls', { controls });
+  const updateControls = bindForm(controlsForm, 'mac-controls', controlsDraft, () => controlsBaseline, async (draft) => {
+    const controls = Object.fromEntries(Object.entries(draft).filter(([key, value]) =>
+      JSON.stringify(value) !== JSON.stringify(controlsBaseline[key])));
+    if ('folders' in controls) controls.revision = savedControls.revision;
+    try {
+      savedControls = await invoke('save_mac_controls', { controls });
+    } catch (error) {
+      if (error === 'mac_controls_changed') {
+        savedControls = await invoke('read_mac_controls');
+        showControls();
+      }
+      throw error;
+    }
     showControls();
   }, controlsError);
   fields.disabled = true;

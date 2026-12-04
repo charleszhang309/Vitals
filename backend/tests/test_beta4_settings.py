@@ -4,10 +4,15 @@ import logging
 import re
 from uuid import uuid4
 from zoneinfo import ZoneInfo
+import subprocess
+import sys
 
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
+import pytest
 
-from backend.config import Settings
+from backend.config import ROOT, Settings, load_settings
+from backend import controls_windows
 from backend.health import HealthStore
 from backend.life import LifeStore
 from backend.main import HubLogFormatter, create_app, desktop_access_errors
@@ -77,6 +82,10 @@ def test_import_results_are_bounded_safe_and_keep_last_success(tmp_path, monkeyp
 
 
 def test_deck_lists_and_windows_peripheral_options_apply_live(tmp_path, monkeypatch):
+    async def allowed(*_):
+        return None
+
+    monkeypatch.setattr("backend.setup_api.destination_warning", allowed)
     path = tmp_path / "fixture.json"
     client = local_client(tmp_path, Settings(), path)
     client.app.state.host_platform = "windows"
@@ -91,7 +100,9 @@ def test_deck_lists_and_windows_peripheral_options_apply_live(tmp_path, monkeypa
     assert result.status_code == 200 and not result.json()["restart_required"]
     assert seen == [(False, True)]
     assert "fixture-secret" not in result.text
-    assert result.json()["deck"]["webhooks"] == [{"id": "build", "name": "Build", "method": "POST", "url_configured": True}]
+    assert result.json()["deck"]["webhooks"] == [
+        {"id": "build", "name": "Build", "method": "POST", "url_configured": True, "allow_local": False},
+    ]
     assert client.get("/api/deck/catalog").json()["folders"] == [{"id": "projects", "name": "Projects"}]
     del webhook["url"]
     webhook["method"] = "GET"
@@ -104,6 +115,76 @@ def test_deck_lists_and_windows_peripheral_options_apply_live(tmp_path, monkeypa
     assert client.get("/api/deck/catalog").json()["webhooks"] == []
     client.app.state.host_platform = "macos"
     assert client.patch(endpoint, json={"peripherals_include_phones": False}).status_code == 422
+
+
+def test_missing_saved_deck_folder_can_load_be_renamed_and_removed(tmp_path):
+    path = tmp_path / "fixture.json"
+    folder = tmp_path / "removable"
+    folder.mkdir()
+    client = local_client(tmp_path, Settings(), path)
+    endpoint = "/api/setup/config"
+    entry = {"id": "projects", "name": "Projects", "path": str(folder)}
+    assert client.patch(endpoint, json={"deck": {"folders": [entry]}}).status_code == 200
+    folder.rmdir()
+    assert load_settings(path).deck.folders[0].path == str(folder)
+    saved = client.get(endpoint).json()
+    assert saved["deck"]["folders"] == [entry | {"available": False}]
+    renamed = client.patch(endpoint, json={"revision": saved["revision"], "deck": {"folders": [entry | {"name": "Work"}]}})
+    assert renamed.status_code == 200
+    assert client.patch(endpoint, json={"deck": {"folders": [entry | {"path": str(folder / "other")}]}}).status_code == 422
+    assert client.patch(endpoint, json={"deck": {"folders": []}}).status_code == 200
+    with pytest.raises(HTTPException) as caught:
+        controls_windows.open_folder("custom:projects", {"projects": str(folder)})
+    assert caught.value.detail == "文件夹不可用"
+
+
+def test_setup_warns_about_a_blocked_webhook_without_exposing_its_url(tmp_path):
+    path = tmp_path / "fixture.json"
+    path.write_text(json.dumps({"deck": {"webhooks": [
+        {"id": "hook", "name": "Hook", "url": "http://127.0.0.1/private-path"},
+    ]}}), encoding="utf-8")
+    client = local_client(tmp_path, Settings(), path)
+    result = client.get("/api/setup/config")
+    assert "private-path" not in result.text
+    row = result.json()["deck"]["webhooks"][0]
+    assert row["destination_warning"] == "Deck Webhook 无法访问本机或局域网地址"
+    updated = client.patch("/api/setup/config", json={"revision": result.json()["revision"], "deck": {"webhooks": [
+        {"id": "hook", "name": "Hook", "allow_local": True},
+    ]}}).json()["deck"]["webhooks"][0]
+    assert updated["allow_local"] and updated["url_configured"] and "destination_warning" not in updated
+
+
+def test_health_scan_skips_replaced_export_root(tmp_path):
+    folder = tmp_path / "exports"
+    folder.mkdir()
+    scratch = Scratchpad(tmp_path / "store")
+    scratch.initialize()
+    store = HealthStore(scratch.connect, Settings(health={"export_dir": folder}).health)
+    store.initialize()
+    store.scan()
+    folder.rmdir()
+    replacement = tmp_path / "elsewhere"
+    replacement.mkdir()
+    (replacement / "unapproved.json").write_text("{", encoding="utf-8")
+    if sys.platform == "win32":
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(folder), str(replacement)], check=True, capture_output=True)
+    else:
+        folder.symlink_to(replacement, target_is_directory=True)
+    store.scan()
+    items = store.import_status()["items"]
+    assert [(row["file"], row["status"], row["reason"]) for row in items] == [("exports", "skipped", "redirected")]
+
+
+def test_startup_failure_exits_through_timestamped_logger(tmp_path):
+    path = tmp_path / "invalid.json"
+    path.write_text("{", encoding="utf-8")
+    result = subprocess.run([sys.executable, "-m", "backend.main", "--config", str(path),
+                             "--data-dir", str(tmp_path / "unused")],
+                            cwd=ROOT, capture_output=True, text=True, encoding="utf-8", timeout=20)
+    assert result.returncode == 1
+    assert re.search(r"^\d{4}-\d\d-\d\dT\S+ ERROR backend\.main:", result.stderr, re.MULTILINE)
+    assert "ValidationError" in result.stderr
+    assert not (tmp_path / "unused").exists()
 
 
 def test_todos_receives_reminders_status_and_focus_preserves_start(tmp_path):
