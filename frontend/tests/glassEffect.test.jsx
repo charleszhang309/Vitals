@@ -103,16 +103,16 @@ it('shares the device preference between Personalization and Deck and persists i
   }
   const controls = () => within(screen.getByRole('group', { name: 'Glass effect' }));
   const appearance = render(<Settings />);
-  expect(controls().getByRole('button', { name: 'Classic glass' }).getAttribute('aria-pressed')).toBe('true');
-  fireEvent.click(controls().getByRole('button', { name: 'Refractive glass' }));
+  expect(controls().getByRole('button', { name: 'Classic', exact: true }).getAttribute('aria-pressed')).toBe('true');
+  fireEvent.click(controls().getByRole('button', { name: 'Refractive', exact: true }));
   expect(JSON.parse(localStorage.getItem('pcc-appearance')).glassEffect).toBe('refractive');
   appearance.unmount();
 
   render(<Settings deck />);
   const display = screen.getByRole('region', { name: 'Display on this device' });
   expect(within(display).getByRole('group', { name: 'Glass effect' })).toBeTruthy();
-  expect(controls().getByRole('button', { name: 'Refractive glass' }).getAttribute('aria-pressed')).toBe('true');
-  fireEvent.click(controls().getByRole('button', { name: 'Classic glass' }));
+  expect(controls().getByRole('button', { name: 'Refractive', exact: true }).getAttribute('aria-pressed')).toBe('true');
+  fireEvent.click(controls().getByRole('button', { name: 'Classic', exact: true }));
   expect(JSON.parse(localStorage.getItem('pcc-appearance')).glassEffect).toBe('classic');
   await act(async () => {});
 });

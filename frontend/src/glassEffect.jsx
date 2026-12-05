@@ -5,8 +5,8 @@ import { Segmented } from './ui.jsx';
 const GlassEffectContext = createContext(null);
 const reducedEffects = '(prefers-reduced-motion: reduce), (prefers-reduced-transparency: reduce)';
 const options = [
-  { value: 'classic', get label() { return t('原来的玻璃'); } },
-  { value: 'refractive', get label() { return t('折射玻璃'); } },
+  { value: 'classic', get label() { return t('经典'); } },
+  { value: 'refractive', get label() { return t('折射'); } },
 ];
 
 export function GlassEffectProvider({ effect, update, children }) {

@@ -535,7 +535,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
   .settings-nav { flex-flow: row wrap; gap: 4px; border-inline-end: 0; padding: 2px 1px 10px; }
   .settings-nav .settings-category { flex: none; white-space: nowrap; border-radius: 999px; min-height: 36px; font-size: 12px; padding-inline: 6px; gap: 3px; }
   .settings-nav .settings-category svg { width: 13px; height: 13px; }
-  .settings-panel { border-top: 1px solid var(--border); padding: 12px 2px 5px; }
+  .settings-panel { border-top: 1px solid var(--border); padding: 12px 12px 5px 4px; scrollbar-gutter: stable; }
 }
 @media (max-width: 365px) {
   .settings-nav .settings-category { padding-inline: 7px; }
