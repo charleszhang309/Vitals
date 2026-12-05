@@ -9,7 +9,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 import pytest
 
-from backend.agents import AgentRegistry, Heartbeat
+from backend.agents import AgentRegistry, EnrollmentRequest, Heartbeat
 from backend.alerts import alerts_router
 from backend.backup import Backups, backup_router
 from backend.config import FinanceConfig, Settings
@@ -99,7 +99,7 @@ def test_forecast_uses_cache_preserves_anchor_and_excludes_projections_from_rece
 
 
 def test_receipts_require_target_fetch_open_is_idempotent_and_sender_can_cancel(store):
-    registry = AgentRegistry()
+    registry = AgentRegistry(store.connect)
     registry.heartbeat("mac", Heartbeat(name="Mac", os="macos", timestamp=datetime.now(timezone.utc)))
     changes = []
     api = client(scratchpad_router(store, 10000, agents=registry, identify=lambda r: r.headers.get("X-Vitals-Device-Id"),
@@ -107,7 +107,9 @@ def test_receipts_require_target_fetch_open_is_idempotent_and_sender_can_cancel(
     item = store.add_text("note")["id"]
     path = f"/api/scratchpad/{item}/deliveries"
     sender, target = ({"X-Vitals-Device-Id": d} for d in ("hub", "mac"))
-    receipt = api.post(path, json={"target": "mac"}, headers=sender).json()
+    assert api.post(path, json={"target": "mac"}, headers=sender).status_code == 404
+    registry.enroll("mac", EnrollmentRequest(kind="agent", name="Mac"))
+    receipt = api.post(path, json={"target": "mac"}, headers=sender).raise_for_status().json()
     assert receipt["delivered_at"] is None
     assert "incoming" not in api.get("/api/scratchpad", headers={"X-Vitals-Viewed-Device": "mac"}).json()[0]
     assert api.get("/api/scratchpad", headers=target).json()[0]["incoming"][0]["delivered_at"]

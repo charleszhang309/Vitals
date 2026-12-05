@@ -9,6 +9,7 @@ from uuid import UUID
 from fastapi import HTTPException
 
 from . import controls_windows
+from .control import SceneFanError
 from .agents import ReadSceneCommand, SceneDispatch, WriteSceneCommand
 from .media import SceneAudioChange, SceneMediaChange
 from mac_agent import scene_control
@@ -35,7 +36,13 @@ class ActiveScene:
     enter_error: dict | None = None
     restore: list = field(default_factory=list)
 
+    definition: object = None
+    media_initial: dict = field(default_factory=dict)
+
     def record(self, setting, before, after):
+        if setting.name == "media":
+            before = self.media_initial.setdefault(setting, before)
+            self.changes.pop(setting, None)
         if before == after:
             return
         previous = self.changes.pop(setting, None)
@@ -146,7 +153,12 @@ class SceneControls:
                                          expected=before, **{name: wanted})
             return row[name] if row else None
         if name == "power":
-            return await asyncio.to_thread(self.actions.power.scene_power, before, wanted)
+            try:
+                return await asyncio.to_thread(self.actions.power.scene_power, before, wanted)
+            except SceneFanError as error:
+                if active is not None:
+                    active.record(setting, before, error.observed)
+                raise
         payload = {"field": name, "value": wanted, "expected": {"identity": setting.identity, "value": before}}
         def record_dispatch():
             if active is not None and name == "media":
@@ -185,8 +197,14 @@ class SceneControls:
             partial = bool(reading and reading.get("partial"))
         elif name == "media":
             session, track = setting.identity.split("/", 1)
-            changed = await self.actions.media.scene_media(self.client, SceneMediaChange(
-                session_id=session, track_id=track or None, expected=before, value=wanted))
+            try:
+                changed = await self.actions.media.scene_media(self.client, SceneMediaChange(
+                    session_id=session, track_id=track or None, expected=before, value=wanted))
+            except HTTPException as error:
+                if error.detail == "unconfirmed":
+                    record_dispatch()
+                    raise SceneCommandError("unconfirmed") from None
+                raise
             return wanted if changed else None
         else:
             return await self.actions.media.scene_audio(self.client, SceneAudioChange(**payload))
@@ -205,7 +223,7 @@ class SceneControls:
         if (not conditional or op not in RESTORABLE or (op == "media" and args["action"] != "toggle")
                 or (op in {"app_volume", "app_mute", "power"} and (platform != "windows" or self.target != "hub"))):
             options = {"scene": self} if self.target != "hub" else {}
-            if op == "launcher":
+            if op in {"launcher", "power"}:
                 options["on_enter"] = True
             return await self.actions.invoke(action, self.target, self.client, **options)
         name = {"volume": "percent", "mute": "muted", "app_volume": "percent", "app_mute": "muted"}.get(op, op)

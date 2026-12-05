@@ -32,7 +32,7 @@ from .audio_windows import audio_session, stop_audio
 from .ai import AiState, DailyBriefing, ai_router
 from .ai_tools import AiTools
 from .ai_usage import AiUsage, UsageLedger, usage_router
-from .backup import Backups, backup_router
+from .backup import Backups, PORTABLE_MARKER, backup_router
 from .calendar_service import CalendarService, calendar_router
 from .config import ConfigChanged, ConfigModel, MIB, ROOT, SamplingMode, Settings, load_settings, update_settings_file
 from .deck import DeckStore, deck_router
@@ -59,7 +59,7 @@ from .dated_rate_history import DatedRateHistory as RateHistory
 from .scratchpad import RECEIPT_COOKIE, Scratchpad, scratchpad_router
 from .scratchpad_clipboard import clipboard_router
 from .setup_api import (TAILSCALE_ERRORS, direct_setup_request, has_proxy_headers, http_origin, loopback_host, setup_router,
-                        tailscale_candidates, tailscale_json)
+                        tailscale_candidates, tailscale_json, tailscale_status)
 from .screenshot import screenshot_router
 from .streaming import HubServer
 from .updates import updates_router
@@ -94,7 +94,15 @@ def local_address(value: str) -> bool:
     return address.is_loopback or address in TAILNET_V4 or address in TAILNET_V6
 
 
-def tailnet_dnsname():
+def tailnet_address(value):
+    try:
+        address = ipaddress.ip_address(value)
+        return address in TAILNET_V4 or address in TAILNET_V6
+    except ValueError:
+        return False
+
+
+def running_tailnet():
     deadline = monotonic() + 3
     reason = "Tailscale CLI not found"
     try:
@@ -110,15 +118,20 @@ def tailnet_dnsname():
             if status.get("BackendState") != "Running":
                 reason = "Tailscale is not running"
                 continue
-            name = (status.get("Self") or {}).get("DNSName")
-            if isinstance(name, str):
-                name = name.lower().rstrip(".")
-                if re.fullmatch(r"[a-z0-9-]+\.[a-z0-9-]+\.ts\.net", name):
-                    return name
-            reason = "Tailscale status has no valid MagicDNS name"
+            return status
         except (AttributeError, *TAILSCALE_ERRORS) as error:
             reason = f"Tailscale status failed ({type(error).__name__})"
     raise RuntimeError(reason)
+
+
+def tailnet_dnsname():
+    node = running_tailnet().get("Self")
+    name = node.get("DNSName") if isinstance(node, dict) else None
+    if isinstance(name, str):
+        name = name.lower().rstrip(".")
+        if re.fullmatch(r"[a-z0-9-]+\.[a-z0-9-]+\.ts\.net", name):
+            return name
+    raise RuntimeError("Tailscale status has no valid MagicDNS name")
 
 
 def trusted_host(value: str, dnsname: str = "") -> bool:
@@ -141,9 +154,14 @@ class FrontendFiles(StaticFiles):
 
 
 class PrivateNetwork:
-    def __init__(self, app, local_only=False):
+    def __init__(self, app, local_only=False, port=3993, tailnet_listeners=None):
         self.app = app
         self.local_only = local_only
+        self.port = port
+        self.tailnet_listeners = tailnet_listeners
+        self.ingress_lock = asyncio.Lock()
+        self.ingress_expires = 0
+        self.ingress = {}
         self.dnsname = ""
         self.dns_expires = 0
         self.dns_task = None
@@ -179,6 +197,39 @@ class PrivateNetwork:
             return False
         self.schedule_dns_refresh()
         return trusted_host(host, self.dnsname)
+
+    async def accepts_ingress(self, peer, host, scope, headers):
+        proxied = has_proxy_headers(headers)
+        if not proxied and ipaddress.ip_address(peer).is_loopback:
+            return True
+        local = scope.get("server")
+        if self.local_only or not local or local[1] != self.port:
+            return False
+        if proxied:
+            forwarded = headers.getlist("x-forwarded-for")
+            if (not ipaddress.ip_address(peer).is_loopback or local[0] not in {"127.0.0.1", "::1"}
+                    or "tailscale-funnel-request" in headers or headers.getlist("x-forwarded-proto") != ["https"]
+                    or len(forwarded) != 1 or not tailnet_address(forwarded[0])):
+                return False
+        elif self.tailnet_listeners is not None:
+            return local[0] in self.tailnet_listeners
+        elif not tailnet_address(local[0]):
+            return False
+        if monotonic() >= self.ingress_expires:
+            async with self.ingress_lock:
+                if monotonic() >= self.ingress_expires:
+                    _, self.ingress = await asyncio.to_thread(lambda: tailscale_status(tailscale_candidates(), self.port))
+                    self.ingress_expires = monotonic() + (60 if self.ingress["logged_in"] else 5)
+        if not self.ingress["logged_in"]:
+            return False
+        if proxied:
+            authority = http_origin(f"https://{host}")
+            if not (self.ingress["serve_enabled"] and authority and authority[2] == 443
+                    and authority[1].rstrip(".") == self.ingress["dns_name"]):
+                return False
+            scope["vitals.client_ip"] = forwarded[0]
+            return True
+        return local[0] in self.ingress["ip_addresses"]
 
     async def __call__(self, scope, receive, send):
         scope_type = scope["type"]
@@ -221,19 +272,12 @@ class PrivateNetwork:
                                        headers={"Cache-Control": "no-store"})(scope, receive, send)
                 return
         allowed = bool(peer and local_address(peer[0]) and len(headers.getlist("host")) == 1
-                       and await self.accepts_host(host))
+                       and await self.accepts_ingress(peer[0], host, scope, headers)
+                       and ("vitals.client_ip" in scope or await self.accepts_host(host)))
         if allowed and (scope_type == "websocket" or path.startswith("/api/") or headers.get("origin") is not None):
             secure = scope.get("scheme") in {"https", "wss"}
-            if ipaddress.ip_address(peer[0]).is_loopback and headers.get("x-forwarded-proto") == "https":
+            if "vitals.client_ip" in scope:
                 secure = True
-                # Serve supplies the peer in X-Forwarded-For. Only use it for
-                # quota accounting on the locally verified Serve hostname.
-                if self.dnsname and http_origin(f"https://{host}")[1].rstrip(".") == self.dnsname:
-                    forwarded = headers.getlist("x-forwarded-for")
-                    if forwarded:
-                        address = forwarded[-1].rsplit(",", 1)[-1].strip()
-                        if local_address(address):
-                            scope["vitals.client_ip"] = str(ipaddress.ip_address(address))
             scheme = "https" if secure else "http"
             origins = headers.getlist("origin")
             allowed = headers.get("sec-fetch-site") != "cross-site" and (
@@ -269,7 +313,8 @@ async def periodic(label, interval, action, *, initial_delay=0):
 
 
 def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data", static_dir: Path = ROOT / "backend" / "static",
-               config_path: Path | None = None, interactive_media: bool = False, publish_desktop_pairing=False) -> FastAPI:
+               config_path: Path | None = None, interactive_media: bool = False, publish_desktop_pairing=False,
+               tailnet_listeners=None) -> FastAPI:
     if settings is None:
         config_path = config_path or ROOT / "config.json"
         settings = load_settings(config_path)
@@ -330,7 +375,7 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
             usage_ledger.initialize()
             deck.initialize()
             plugin_manager.initialize()
-            agents.restore_profiles()
+            agents.restore_profiles(adopt_legacy=not (data_dir / PORTABLE_MARKER).exists())
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -405,7 +450,8 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
     app.state.stream_shutdown = asyncio.Event()
     app.state.host_platform = identity["platform"]
     app.state.notification_test = NotificationTest()
-    app.add_middleware(PrivateNetwork, local_only=loopback_host(settings.host))
+    app.add_middleware(PrivateNetwork, local_only=settings.local_only, port=settings.port,
+                       tailnet_listeners=tailnet_listeners)
 
     @app.exception_handler(ConfigChanged)
     async def config_changed(request: Request, error: ConfigChanged):
@@ -589,11 +635,26 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
 @contextmanager
 def bound_sockets(host: str, port: int, desktop: bool = False):
     # 先占用端口，再启动数据库和后台任务。Windows 需要独占绑定以阻止通配地址与指定接口重复监听。
-    addresses = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP)
+    hosts = [host]
+    if not loopback_host(host):
+        host = str(ipaddress.ip_address(host))
+        try:
+            verified = [str(ipaddress.ip_address(ip)) for ip in (running_tailnet().get("TailscaleIPs") or [])
+                        if isinstance(ip, str) and tailnet_address(ip)]
+        except RuntimeError:
+            verified = []
+        if host in {"0.0.0.0", "::"}:
+            hosts = [ip for ip in verified if (":" in ip) == (":" in host)]
+        elif host in verified:
+            hosts = [host]
+        else:
+            raise OSError("Configured listener is not an active Tailscale address")
+    addresses = [addr for value in hosts for addr in
+                 socket.getaddrinfo(value, port, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP)]
     bound_hosts = {address[0] for *_, address in addresses}
     # A standalone hub bound to a specific tailnet interface also needs its local redemption origin.
     for loopback, wildcard in (("127.0.0.1", "0.0.0.0"), ("::1", "::")):
-        if (desktop or (":" in host) == (":" in loopback)) and not {loopback, wildcard} & bound_hosts:
+        if (desktop or loopback == "127.0.0.1" or ":" in host) and not {loopback, wildcard} & bound_hosts:
             addresses.extend(socket.getaddrinfo(loopback, port, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP))
     with ExitStack() as resources:
         listeners = []
@@ -603,7 +664,9 @@ def bound_sockets(host: str, port: int, desktop: bool = False):
                 listener.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
             option = getattr(socket, "SO_EXCLUSIVEADDRUSE", socket.SO_REUSEADDR)
             listener.setsockopt(socket.SOL_SOCKET, option, 1)
-            listener.bind(address)
+            listener.bind((address[0], port, *address[2:]))
+            if port == 0:
+                port = listener.getsockname()[1]
             listener.listen()
             listeners.append(listener)
         yield listeners
@@ -661,7 +724,8 @@ def run_hub(args):
             logger.error("Vitals 无法绑定 %s:%s（%s）", settings.host, settings.port, error)
             raise SystemExit(1) from None
         app = create_app(settings, data_dir=args.data_dir.resolve(), config_path=args.config.resolve(),
-                         interactive_media=args.desktop_stdio, publish_desktop_pairing=True)
+                         interactive_media=args.desktop_stdio, publish_desktop_pairing=True,
+                         tailnet_listeners={s.getsockname()[0] for s in listeners if tailnet_address(s.getsockname()[0])})
         log_config = deepcopy(uvicorn.config.LOGGING_CONFIG)
         log_config["formatters"] = {name: {"()": HubLogFormatter} for name in log_config["formatters"]}
         config = uvicorn.Config(

@@ -15,6 +15,10 @@ if __name__ == "__main__":
         del sys.argv[1]
         raise SystemExit(import_module("mac_agent.agent").main())
 
+    if sys.argv[1:] == ["--check-caldav"]:
+        from caldav import DAVClient
+        raise SystemExit(0 if callable(DAVClient) else 1)
+
     from backend.main import main
 
     main()

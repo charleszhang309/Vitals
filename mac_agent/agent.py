@@ -295,7 +295,7 @@ class SnapshotPublisher:
                     logger.warning("封面上传失败：%s", exc)
         return volume_published
 
-    def control(self, updates):
+    def control(self, updates, *, passive=False):
         with self.lock:
             if "volume" in updates:
                 updates = {"volume_checked_at": self.snapshot.get("volume_checked_at"), **updates,
@@ -307,7 +307,8 @@ class SnapshotPublisher:
             self.generation += 1
             self.changed.update(dict.fromkeys(updates, self.generation))
             self.snapshot.update(updates)
-            self._post()
+            if not passive or self.live:
+                self._post()
 
 
 def command_events(lines, refresh_hint=None):
@@ -520,7 +521,7 @@ def process_commands(client, config, commands, directory, caffeinate, quick, pub
             client.post(route, json=result).raise_for_status()
         except httpx.HTTPError as exc:
             status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else 0
-            if 400 <= status < 500 and status not in (408, 429):
+            if 400 <= status < 500 and status not in (401, 408, 429):
                 logger.warning("指令 %s 回报被拒绝，已丢弃（HTTP %s）", command_id, status)
             else:
                 logger.warning("指令 %s 回报失败，将重试：%s", command_id, exc)
@@ -606,6 +607,13 @@ def process_commands(client, config, commands, directory, caffeinate, quick, pub
                 update = execute_command(action, params, caffeinate=caffeinate, clipboard_push=send_clipboard, **freshness)
             logger.debug("指令 %s %s 本机执行耗时 %.1f ms", command_id, action, 1000 * (monotonic() - started))
             receipt["result"] = {"ok": True, "message": "已完成"}
+            # A relative Deck step can start as soon as the hub accepts this receipt.
+            # Publish the observed level first, including before persisting a replayable success.
+            if action in {"volume_set", "input_volume_set", "volume_mute", "input_volume_mute"} and update:
+                if invalidate_volume is not None:
+                    invalidate_volume()
+                publisher.control(update)
+                update = None
             if action == "scene_write":
                 if update == scene_control.AUDIO_DEVICE_CHANGED:
                     receipt["result"]["message"] = scene_control.AUDIO_DEVICE_CHANGED
@@ -682,7 +690,7 @@ def command_worker(client, config, directory, caffeinate, stopped, inbox, quick,
                 logger.warning("处理指令失败：%s", exc)
 
 
-def hardware_heartbeats(publisher, sampler, listener, stopped, refresh_hint, audio_refresh=None):
+def hardware_heartbeats(publisher, sampler, listener, stopped, refresh_hint, audio_refresh=None, passive_media=None):
     while not stopped.is_set():
         started = monotonic()
         refresh_hint.clear()
@@ -691,6 +699,9 @@ def hardware_heartbeats(publisher, sampler, listener, stopped, refresh_hint, aud
         refreshed = False
         try:
             revision = publisher.revision()
+            if passive_media is not None and passive_media.is_set():
+                passive_media.clear()
+                sampler.playback.sample(force=True)
             snapshot = sampler.sample(include_volume=refresh_request is None) if live else sampler.sample_idle()
             if refresh_request is not None:
                 # Fold all skipped writes into the ordinary heartbeat, including in idle mode.
@@ -726,6 +737,16 @@ def refresh_media(publisher, playback, requested, stopped):
             logger.warning("播放状态即时心跳失败：%s", exc)
 
 
+def publish_notified_media(publisher, playback, deferred):
+    if not publisher.live:
+        deferred.set()
+        return
+    try:
+        publisher.control({"media": playback.sample(force=True)}, passive=True)
+    except FAILURES as exc:
+        logger.warning("播放状态即时心跳失败：%s", exc)
+
+
 def publish_notified_volume(publisher, sampler):
     # Drop stale audio from outgoing heartbeats until the next live sample.
     if publisher.defer_idle_volume(sampler.invalidate_volume):
@@ -759,6 +780,7 @@ def sync_reminders(config, directory, stopped, publisher):
 def run_agent(config, directory, stopped):
     sampler = Sampler()
     refresh_hint = Event()
+    passive_media = Event()
     inbox, media_refresh, audio_refresh = SceneInbox(), Event(), AudioRefresh(refresh_hint)
     listener = Thread(target=listen_commands, args=(config, stopped, inbox, refresh_hint), name="vitals-command-stream", daemon=True)
     # AppleScript must run on the main thread. Warm the scripting engine so
@@ -772,7 +794,7 @@ def run_agent(config, directory, stopped):
           ThreadPoolExecutor(max_workers=4) as workers):
         publisher = SnapshotPublisher(client, config, caffeinate, inbox, sampler.playback)
         workers.submit(publisher.native.collect, stopped, lambda: publisher.live)
-        workers.submit(hardware_heartbeats, publisher, sampler, listener, stopped, refresh_hint, audio_refresh)
+        workers.submit(hardware_heartbeats, publisher, sampler, listener, stopped, refresh_hint, audio_refresh, passive_media)
         workers.submit(refresh_media, publisher, sampler.playback, media_refresh, stopped)
         workers.submit(sync_reminders, config, directory, stopped, publisher)
         try:
@@ -783,7 +805,13 @@ def run_agent(config, directory, stopped):
                     nonlocal pending
                     if pending is not None:
                         pending.cancel()
-                    pending = sender.submit(publisher.control, {"foreground_app": value})
+                    pending = sender.submit(publisher.control, {"foreground_app": value}, passive=True)
+
+                def playback_changed():
+                    if publisher.live:
+                        sender.submit(publish_notified_media, publisher, sampler.playback, passive_media)
+                    else:
+                        passive_media.set()
 
                 def on_wake():
                     inbox.invalidate_clock()
@@ -791,7 +819,7 @@ def run_agent(config, directory, stopped):
 
                 with (observe_sleep(lambda: inbox.invalidate_clock(sleeping=True), on_wake),
                       observe(inbox, publish) as receive):
-                    controls = (observe_controls(sampler, media_refresh.set,
+                    controls = (observe_controls(sampler, playback_changed,
                                                  lambda: sender.submit(publish_notified_volume, publisher, sampler))
                                 if receive is not None else nullcontext())
                     with controls:
@@ -860,17 +888,31 @@ def main() -> int:
                 stopped = Event()
                 for signal_type in (signal.SIGTERM, signal.SIGINT):
                     signal.signal(signal_type, lambda *_: stopped.set())
+                revoked = Event()
+                def pairing_stopped():
+                    revoked.set()
+                    stopped.set()
                 if args.desktop_stdio:
-                    rejected = Event()
+                    rejected, stale = Event(), Event()
 
                     def request_enrollment():
                         rejected.set()
                         stopped.set()
 
-                    config = replace(config, auth=DesktopAuth(config.token, request_enrollment))
+                    def reload_saved_bearer():
+                        stale.set()
+                        stopped.set()
+
+                    config = replace(config, auth=DesktopAuth(config.token, request_enrollment, pairing_stopped, reload_saved_bearer))
                     Thread(target=watch_desktop, args=(sys.stdin.buffer, stopped), daemon=True).start()
+                else:
+                    config.auth.on_revoked = pairing_stopped
                 logger.info("Vitals Mac agent 已启动 (%s)", config.device_id)
                 run_agent(config, directory, stopped)
+                if revoked.is_set():
+                    return 78 if args.desktop_stdio else 0
+                if args.desktop_stdio and stale.is_set():
+                    return 79
                 if args.desktop_stdio and rejected.is_set():
                     return 77  # Desktop supervisor refreshes the credential before relaunch.
     except FAILURES as exc:

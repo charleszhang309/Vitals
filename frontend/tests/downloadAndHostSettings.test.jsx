@@ -2,15 +2,15 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { beforeEach, expect, it, vi } from 'vitest';
 import { AppearanceDialog } from '../src/appearance.jsx';
 import DownloadToast from '../src/DownloadToast.jsx';
-import { PowerCard } from '../src/HostControls.jsx';
+import { PowerCard, usePowerControls } from '../src/HostControls.jsx';
 import PowerModeSettings from '../src/PowerModeSettings.jsx';
 import ScratchpadPage from '../src/ScratchpadPage.jsx';
-import { request, sendJson } from '../src/api.js';
+import { postJson, request, sendJson } from '../src/api.js';
 import { I18nProvider } from '../src/i18n/index.jsx';
 import { setLocale } from '../src/i18n/messages.js';
 
 vi.mock('../src/api.js', async (importOriginal) => ({
-  ...await importOriginal(), request: vi.fn(), sendJson: vi.fn(),
+  ...await importOriginal(), postJson: vi.fn(), request: vi.fn(), sendJson: vi.fn(),
 }));
 
 beforeEach(() => {
@@ -30,13 +30,13 @@ it('announces the latest desktop download, routes reveal through IPC and unregis
   expect(event).toBe('vitals://download-finished');
   expect(options.target).toEqual({ kind: 'Webview', label: 'main' });
 
-  const path = '/Users/fixture/Downloads/backup.zip';
-  act(() => finish({ payload: { file_name: 'backup.zip', path, success: true } }));
+  const id = "completed-download";
+  act(() => finish({ payload: { file_name: 'backup.zip', id, success: true } }));
   expect(within(screen.getByRole('dialog', { name: 'Backup' })).getByRole('status').textContent)
     .toBe('Saved to Downloads: backup.zip');
   expect(screen.getByTitle('backup.zip')).toBeTruthy();
   fireEvent.click(screen.getByRole('button', { name: 'Show in folder' }));
-  expect(invoke).toHaveBeenCalledWith('reveal_download', { path });
+  expect(invoke).toHaveBeenCalledWith('reveal_download', { id });
 
   act(() => finish({ payload: { file_name: 'report.pdf', path: null, success: false } }));
   expect(screen.getByRole('alert').textContent).toBe('Download failed: report.pdf');
@@ -84,7 +84,7 @@ it('previews Scratchpad cleanup, submits only on confirmation and refreshes the 
   const unpinned = entry(2, false, 'Loose card');
   let cleared = false;
   vi.mocked(request).mockImplementation(async (path) => {
-    if (path === '/api/scratchpad/clear/preview') return { count: 1, bytes: 1024 };
+    if (path === '/api/scratchpad/clear/preview') return { count: 1, bytes: 1024, ids: [2] };
     if (path === '/api/scratchpad/clear') {
       cleared = true;
       return { deleted: 1, freed_bytes: 1024 };
@@ -100,14 +100,38 @@ it('previews Scratchpad cleanup, submits only on confirmation and refreshes the 
   expect(cleared).toBe(false);
   fireEvent.click(dialog.getByRole('button', { name: 'Clear' }));
   expect(await screen.findByText('Cards cleared: 1')).toBeTruthy();
-  expect(request).toHaveBeenCalledWith('/api/scratchpad/clear', { method: 'POST' });
+  expect(request).toHaveBeenCalledWith('/api/scratchpad/clear', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '[2]' });
   await waitFor(() => expect(toolbar.disabled).toBe(true));
   expect(screen.getByText('Pinned card')).toBeTruthy();
 });
 
+it('refuses an older cleanup preview without item IDs', async () => {
+  vi.mocked(request).mockImplementation(async path => path.endsWith('/preview') ? { count: 1, bytes: 0 } : [entry(1, false, 'Card')]);
+  render(<I18nProvider><ScratchpadPage /></I18nProvider>);
+  const clear = screen.getByRole('button', { name: 'Clear' });
+  await waitFor(() => expect(clear.disabled).toBe(false));
+  fireEvent.click(clear);
+  expect(await screen.findByText('Update the hub before clearing the Scratchpad.')).toBeTruthy();
+  expect(request.mock.calls.some(([path]) => path.endsWith('/clear'))).toBe(false);
+});
+
+it('coalesces slow Scratchpad polling and shows the first completed list', async () => {
+  vi.useFakeTimers();
+  try {
+    let finish;
+    vi.mocked(request).mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+    render(<I18nProvider><ScratchpadPage /></I18nProvider>);
+    act(() => { vi.advanceTimersByTime(12000); window.dispatchEvent(new Event('focus')); });
+    expect(request.mock.calls.filter(([p]) => p === '/api/scratchpad')).toHaveLength(1);
+    await act(async () => finish([entry(1, false, 'Slow card')]));
+    expect(screen.getByText('Slow card')).toBeTruthy();
+    expect(request.mock.calls.filter(([p]) => p === '/api/scratchpad')).toHaveLength(2);
+  } finally { vi.useRealTimers(); }
+});
+
 it('shows a Scratchpad clear error inside the confirmation and omits the size for text', async () => {
   vi.mocked(request).mockImplementation(async (path) => {
-    if (path.endsWith('/preview')) return { count: 1, bytes: 0 };
+    if (path.endsWith('/preview')) return { count: 1, bytes: 0, ids: [1] };
     if (path.endsWith('/clear')) throw new Error('The file is in use.');
     return [entry(1, false, 'Loose card')];
   });
@@ -161,6 +185,17 @@ it('uses the Windows slider note for a single plan with overlay support', async 
   render(<PowerModeSettings />);
   expect(await screen.findByText(/uses the Windows 11 power mode slider/)).toBeTruthy();
   expect(screen.queryByRole('combobox')).toBeNull();
+});
+
+it('translates partial fan dispatch failures in the power controls', async () => {
+  vi.mocked(request).mockResolvedValue({ modes: ['balanced', 'performance'], mode: 'balanced' });
+  vi.mocked(postJson).mockResolvedValue({ mode: 'performance', fan_control: {
+    status: 'failed', message: '电源计划已切换，FanControl 配置派发失败',
+  } });
+  function Controls() { return <PowerCard controller={usePowerControls(true)} />; }
+  render(<Controls />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Performance' }));
+  expect((await screen.findByRole('alert')).textContent).toBe('The power plan changed. FanControl couldn’t load its configuration.');
 });
 
 it('shows the actual unmatched power plan and omits unconfigured slot buttons', () => {

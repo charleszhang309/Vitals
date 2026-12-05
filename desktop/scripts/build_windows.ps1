@@ -35,6 +35,7 @@ Push-Location (Join-Path $project 'frontend')
 try {
     Invoke-Step $npm @('ci')
     Invoke-Step $npm @('run', 'build', '--', '--outDir', $static)
+    Copy-Item -LiteralPath "node_modules/glisse/LICENSE" -Destination (Join-Path $static "glisse-LICENSE.txt")
     Invoke-Step $python @((Join-Path $PSScriptRoot 'check_frontend.py'), $static)
 } finally { Pop-Location }
 

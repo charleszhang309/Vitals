@@ -202,6 +202,30 @@ it('releases the Today toggle when a different track appears', async () => {
   expect(toggle().getAttribute('aria-label')).toBe(t('暂停'));
 });
 
+it('keeps a delivered toggle disabled after the animation expires', async () => {
+  const { toggle, update, send } = await startRemote('playing');
+  vi.useFakeTimers();
+  try {
+    await act(async () => fireEvent.click(toggle()));
+    act(() => vi.advanceTimersByTime(9000));
+    expect(toggle().disabled).toBe(true);
+    update({ status: 'delivered' });
+    fireEvent.click(toggle());
+    expect(toggle().disabled).toBe(true);
+    expect(send).toHaveBeenCalledTimes(1);
+    update({ status: 'expired' });
+    expect(toggle().disabled).toBe(false);
+  } finally { vi.useRealTimers(); }
+});
+
+it('announces a failed media command on the hub player card', async () => {
+  await act(async () => render(<I18nProvider><App /></I18nProvider>));
+  fireEvent.click(within(document.querySelector('.music-strip')).getByRole('button', { name: t('控制') }));
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ detail: 'Player unavailable' }, { status: 502 })));
+  fireEvent.click(within(document.querySelector('.player-card')).getByRole('button', { name: t('播放') }));
+  expect(await within(document.querySelector('.player-card')).findByRole('alert')).toHaveProperty('textContent', 'Player unavailable');
+});
+
 it('restores the reported Today playback state after eight seconds without media confirmation', async () => {
   const { toggle, update } = await startRemote('playing');
   vi.useFakeTimers();

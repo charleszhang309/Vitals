@@ -44,6 +44,7 @@ def forbidden(response):
 
 def test_bootstrap_cookie_replay_and_restart(app):
     browser = client(app)
+    forbidden(browser.post("/api/host/restart-ticket"))
     assert browser.get("/api/setup/status").json()["service"] == "Vitals"
     info = browser.get("/api/system/info").json()
     assert info["direct_host"] is True and info["host_session"] is False
@@ -58,6 +59,8 @@ def test_bootstrap_cookie_replay_and_restart(app):
     assert response.headers["X-Vitals-New-Session"] == "1"
     browser.headers[host.PROOF_HEADER] = response.headers[host.PROOF_HEADER]
     assert browser.get("/api/system/info").json()["host_session"]
+    ticket = browser.post("/api/host/restart-ticket").json()
+    assert ticket["signature"] == app.state.host_sessions._proof("restart", "3993", str(ticket["expires"]))
     assert browser.get("/api/setup/config").status_code == 200
     again = browser.post("/api/host/session", json={"code": issue(browser)})
     assert again.status_code == 204 and "X-Vitals-New-Session" not in again.headers
@@ -66,6 +69,7 @@ def test_bootstrap_cookie_replay_and_restart(app):
     app.state.host_sessions = host.HostSessions(SECRET)
     assert not browser.get("/api/system/info").json()["host_session"]
     forbidden(browser.get("/api/setup/config"))
+    forbidden(browser.post("/api/host/restart-ticket"))
     forbidden(browser.post("/api/host/session", json={"code": another_code}))
 
 
@@ -143,10 +147,11 @@ def test_legacy_deck_key_cannot_read_or_change_plugin_config(app, tmp_path):
     ("100.64.0.2", "127.0.0.1"), ("fd7a:115c:a1e0::2", "::1"),
 ])
 def test_standalone_tailnet_listener_includes_redemption_origin(interface, loopback):
-    with patch("backend.main.socket.socket") as socket_factory:
+    with patch("backend.main.running_tailnet", return_value={"TailscaleIPs": [interface]}), \
+            patch("backend.main.socket.socket") as socket_factory:
         with bound_sockets(interface, 3993):
             addresses = [call.args[0][0] for call in socket_factory.return_value.__enter__.return_value.bind.call_args_list]
-            assert addresses == [interface, loopback]
+            assert addresses == ([interface, "127.0.0.1", loopback] if ":" in interface else [interface, loopback])
 
 
 def test_bootstrap_logging_and_sidecar_secret(monkeypatch, caplog):

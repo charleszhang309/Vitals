@@ -117,6 +117,22 @@ it('shares the device preference between Personalization and Deck and persists i
   await act(async () => {});
 });
 
+it('keeps the open draft when WebKit rejects the optional import without a filename', async () => {
+  vi.resetModules();
+  const failed = vi.fn(() => { throw new TypeError('Importing a module script failed.'); });
+  vi.doMock('../src/GlisseGlass.jsx', failed);
+  try {
+    const { GlassEffectProvider, useRefractiveGlass } = await import('../src/glassEffect.jsx');
+    function Draft() {
+      const Glass = useRefractiveGlass();
+      return <><input aria-label="draft" defaultValue="unsaved" />{Glass && <Glass />}</>;
+    }
+    render(<GlassEffectProvider effect="refractive"><Draft /></GlassEffectProvider>);
+    await waitFor(() => expect(failed).toHaveBeenCalledOnce());
+    expect(screen.getByLabelText('draft').value).toBe('unsaved');
+  } finally { vi.doUnmock('../src/GlisseGlass.jsx'); }
+});
+
 it('does not reload the app when the optional Glisse chunk fails to preload', async () => {
   const lazy = await import('../src/lazyWithRetry.js');
   const reload = vi.spyOn(lazy, 'reloadOnce').mockImplementation(() => {});
@@ -125,7 +141,12 @@ it('does not reload the app when the optional Glisse chunk fails to preload', as
   const glisse = new Event('vite:preloadError', { cancelable: true });
   glisse.payload = new Error('Failed to fetch dynamically imported module: /assets/GlisseGlass-abc.js');
   window.dispatchEvent(glisse);
-  expect(glisse.defaultPrevented).toBe(true);
+  // Vite rethrows into the import promise, where optional glass falls back.
+  expect(glisse.defaultPrevented).toBe(false);
+  const anonymous = new Event('vite:preloadError', { cancelable: true });
+  anonymous.payload = new TypeError('Importing a module script failed.');
+  window.dispatchEvent(anonymous);
+  expect(anonymous.defaultPrevented).toBe(false);
   expect(reload).not.toHaveBeenCalled();
   reload.mockRestore();
 });

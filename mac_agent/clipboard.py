@@ -12,6 +12,7 @@ if __package__ in ("", None):
 
 from mac_agent.api import CONFIG_PATH, Config
 from mac_agent.macos import apple, native
+from mac_agent.localization import t
 
 
 def pasteboard_content(pasteboard=None):
@@ -63,7 +64,7 @@ def pull(client: httpx.Client):
 
 
 def notify(action: str):
-    message = "已发送到 Vitals 中转站" if action == "push" else "已复制中转站最新文字"
+    message = t("已发送到 Vitals 中转站") if action == "push" else t("已复制中转站最新文字")
     try:
         apple(f'display notification "{message}" with title "Vitals"')
     except (RuntimeError, OSError, subprocess.TimeoutExpired) as error:

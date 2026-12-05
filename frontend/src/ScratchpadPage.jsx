@@ -275,14 +275,14 @@ export default memo(function ScratchpadPage({ aiEnabled = false, directHost = fa
       .catch((error) => { if (!controller.signal.aborted) setDeliveryError(error.message); });
     return () => controller.abort();
   }, [sendItem]);
-  const targets = useMemo(() => [hub, ...(recipients ?? devices)].filter(Boolean), [hub, recipients, devices]);
+  const targets = useMemo(() => [hub, ...(recipients ?? [])].filter(Boolean), [hub, recipients]);
   // Telemetry snapshots change much more often than device names.
   const labels = JSON.stringify([...targets, ...devices].map(({ device_id, name }) => [device_id, name]));
   const names = useMemo(() => new Map(JSON.parse(labels)), [labels]);
   const deliveryName = useCallback((id) => id ? names.get(id) ?? id : t('网页客户端'), [names, t]);
   const delivery = useMemo(() => ({
     self, name: deliveryName,
-    choose(item) { setSendItem(item); setRecipient(null); setDeliveryError(''); },
+    choose(item) { setRecipients(null); setSendItem(item); setRecipient(null); setDeliveryError(''); },
     async open(itemId, rows) {
       const ids = rows.map((r) => r.id).filter((id) => !openedReceipts.current.has(id));
       if (!ids.length) return;
@@ -392,11 +392,15 @@ export default memo(function ScratchpadPage({ aiEnabled = false, directHost = fa
 
   useEffect(() => {
     const controller = new AbortController();
+    let reading = false;
+    let queued = false;
     async function refresh(reportError = false, initial = false) {
       // Background tabs skip refreshes, but the first load always runs so a tab opened
       // in the background doesn't sit on "Loading…" until it becomes visible.
       if (changing.current || (document.hidden && !initial)) return;
-      const sequence = ++revision.current;
+      if (reading) { queued = true; return; }
+      reading = true;
+      const sequence = revision.current;
       try {
         const all = await request(SCRATCHPAD, { signal: controller.signal, headers: deliveryHeaders }, (response) => {
           const id = response.headers.get('X-Vitals-Device-Id');
@@ -409,6 +413,12 @@ export default memo(function ScratchpadPage({ aiEnabled = false, directHost = fa
         if (!controller.signal.aborted && sequence === revision.current) setItems((previous) => mergeItems(previous, all));
       } catch (error) {
         if (reportError && !controller.signal.aborted && sequence === revision.current) setNotice({ error: true, text: error.message });
+      } finally {
+        reading = false;
+        if (queued && !controller.signal.aborted) {
+          queued = false;
+          void refresh();
+        }
       }
     }
     refresh(true, true);
@@ -453,7 +463,9 @@ export default memo(function ScratchpadPage({ aiEnabled = false, directHost = fa
   async function previewClear() {
     setLoadingClearPreview(true);
     try {
-      setClearDialog({ preview: await request(`${SCRATCHPAD}/clear/preview`) });
+      const preview = await request(`${SCRATCHPAD}/clear/preview`);
+      if (!Array.isArray(preview.ids) || preview.ids.length !== preview.count) throw new Error(t('请更新主机后再清理中转站。'));
+      setClearDialog({ preview });
     } catch (error) {
       setClearDialog({ error: error.message });
     } finally {
@@ -464,7 +476,8 @@ export default memo(function ScratchpadPage({ aiEnabled = false, directHost = fa
   function clearUnpinned() {
     setClearDialog((current) => ({ ...current, error: null }));
     change(async () => {
-      const { deleted } = await request(`${SCRATCHPAD}/clear`, { method: 'POST' });
+      const { deleted } = await request(`${SCRATCHPAD}/clear`, { method: 'POST',
+        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(clearDialog.preview.ids) });
       setClearDialog(null);
       return { text: t('已清理 {p1} 张卡片', { p1: deleted }), transient: true };
     }, null, (error) => setClearDialog((current) => ({ ...current, error: error.message })));

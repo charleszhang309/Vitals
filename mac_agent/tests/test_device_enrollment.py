@@ -22,10 +22,13 @@ def test_standalone_enrolls_reuses_and_refreshes_on_rejection(tmp_path, monkeypa
             assert request.url.host == "hub.test"
             assert request.headers["Host"] == "hub.test"
             assert json.loads(request.content) == {"kind": "agent", "name": "Studio"}
+            current = json.loads(path.read_text())
+            current["unrelated"] = 73
+            path.write_text(json.dumps(current))
             issued.append(str(len(issued)) * 43)
             return httpx.Response(200, json={"device_token": issued[-1]})
         used.append(auth)
-        return httpx.Response(401 if len(used) == 3 else 200)
+        return httpx.Response(401 if len(used) == 3 else 200, headers={"X-Vitals-Pairing": "device_not_enrolled"})
 
     def client(config, timeout=5, **kwargs):
         return httpx.Client(base_url=config.server_url, auth=config.auth, transport=httpx.MockTransport(respond),
@@ -37,16 +40,18 @@ def test_standalone_enrolls_reuses_and_refreshes_on_rejection(tmp_path, monkeypa
             assert session.post("/api/agents/studio/heartbeat").status_code == 200
     assert used == [f"Bearer {issued[0]}"] * 3 + [f"Bearer {issued[1]}"]
     data = json.loads(path.read_text(encoding="utf-8"))
-    assert data["device_token"] == issued[1] and data["token"] == "shared" and data["unrelated"] == 42
+    credential = path.with_name(path.name + ".credential")
+    assert json.loads(credential.read_text())["device_token"] == issued[1]
+    assert "device_token" not in data and data["token"] == "shared" and data["unrelated"] == 73
     if os.name == "posix":
-        assert path.stat().st_mode & 0o777 == 0o600
+        assert credential.stat().st_mode & 0o777 == 0o600
 
 
 def test_desktop_agent_signals_supervisor_only_on_unauthorized():
     rejected = []
     def deny(request):
         assert request.headers["Authorization"] == "Bearer device"
-        return httpx.Response(int(request.url.path[1:]))
+        return httpx.Response(int(request.url.path[1:]), headers={"X-Vitals-Pairing": "device_not_enrolled"})
     with httpx.Client(auth=DesktopAuth("device", lambda: rejected.append(True)),
                       transport=httpx.MockTransport(deny)) as client:
         for status in (200, 503, 401):

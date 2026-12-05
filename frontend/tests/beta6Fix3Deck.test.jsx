@@ -50,7 +50,7 @@ it('releases the reservation when a per-step eligibility check stops the run', a
   await act(async () => finish(Response.json({ generation: 'run-grant', results: [] })));
   expect((await screen.findByRole('alert')).textContent).toBe('Not synced');
   expect(calls).toEqual([
-    ['/api/deck/run', { target: 'hub', revision: 1, scene: 'work', slot: 0, step: 0 }],
+    ['/api/deck/run', { target: 'hub', revision: 1, scene: 'work', slot: 0, step: 0, generation: 'scene' }],
     ['/api/deck/run/cancel', { target: 'hub', generation: 'run-grant' }],
   ]);
 });
@@ -60,6 +60,6 @@ it('echoes the run generation and needs no cleanup request after the final step'
   fireEvent.click(await screen.findByRole('button', { name: 'Macro' }));
   await screen.findByText('Action complete');
   expect(calls.map(([path, body]) => [path, body.step, body.generation])).toEqual([
-    ['/api/deck/run', 0, undefined], ['/api/deck/run', 1, 'run-grant'],
+    ['/api/deck/run', 0, 'scene'], ['/api/deck/run', 1, 'run-grant'],
   ]);
 });

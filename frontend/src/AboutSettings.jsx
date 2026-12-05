@@ -75,9 +75,12 @@ function writeCheck(channel, value) {
 export function useReleaseUpdates(enabled, channel, releaseIdentity) {
   const { currentVersion: version, shown, local, identity } = releaseIdentity;
   const ready = Boolean(window.__VITALS_DESKTOP_PLATFORM__) && releaseIdentity.ready;
-  const platform = shown?.platform ?? null;
+  const clientArch = { x86_64: 'x64', aarch64: 'arm64', x86: 'x86' }[local?.architecture] ?? local?.architecture;
+  const hubArch = identity?.architecture;
+  // Cache an installer only for the client and hub pair used to choose it.
+  const platform = JSON.stringify([shown?.platform, clientArch, identity?.platform, hubArch]);
   const hubPlatform = identity?.platform;
-  const matchingInstaller = Boolean(platform && platform === hubPlatform);
+  const matchingInstaller = Boolean(local?.platform && local.platform === hubPlatform && clientArch && clientArch === hubArch);
   const legacyMatches = !local || (matchingInstaller && identity?.version === version);
   const [checks, setChecks] = useState({});
   const records = useRef({});
@@ -148,7 +151,7 @@ export function useReleaseIdentity(identity, hubReady) {
   }, [invoke]);
   const shown = local ?? identity;
   const currentVersion = shown?.version || frontendVersion;
-  const ready = Boolean(local) || ((typeof invoke !== 'function' || localReady) && hubReady);
+  const ready = hubReady && (typeof invoke !== 'function' || localReady);
   return { local, identity, shown, currentVersion, ready, defaultChannel: betaVersion.test(currentVersion) ? 'beta' : 'stable' };
 }
 

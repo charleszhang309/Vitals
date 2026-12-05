@@ -88,7 +88,7 @@ def test_update_checks_semver_selects_platform_asset_and_caches(tmp_path, monkey
     monkeypatch.setattr("backend.main.host_identity", lambda: {"platform": platform, "name": "test"})
     monkeypatch.setattr("platform.machine", lambda: "AMD64")
     client = mock_client(tmp_path, release)
-    assert client.get("/api/system/version").json() == {"version": current, "build_id": None, "platform": platform, "desktop": False}
+    assert client.get("/api/system/version").json() == {"version": current, "build_id": None, "architecture": "x64", "platform": platform, "desktop": False}
     for _ in range(2):
         assert client.get("/api/system/update/check").json() == {
             "current_version": current, "latest_version": "3.1.10", "latest_build": "3.1.10", "has_update": True,

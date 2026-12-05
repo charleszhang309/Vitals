@@ -25,7 +25,8 @@ class LegacyTimer(BaseModel):
     revision: int = Field(ge=0, strict=True)
     session_id: UUID
     started_at: AwareDatetime
-    deadline: AwareDatetime
+    deadline: AwareDatetime | None
+    remaining_s: float | None = Field(default=None, ge=0, le=10800, allow_inf_nan=False)
     duration_s: int = Field(ge=1, le=10800, strict=True)
     label: str | None = Field(default=None, max_length=520)
 
@@ -109,21 +110,26 @@ class FocusTimer:
     def apply_command(db, row, command, now):
         state = row["state"]
         if isinstance(command, LegacyTimer):
-            deadline = command.deadline.timestamp()
+            deadline = command.deadline.timestamp() if command.deadline else None
             if state != "idle":
                 return 409
             started = command.started_at
             skew = max(0, started.timestamp() - now)
-            if skew > 300 or started.timestamp() > deadline:
+            paused = deadline is None
+            if (paused != (command.remaining_s is not None) or skew > 300
+                    or (paused and command.remaining_s > command.duration_s)
+                    or (not paused and started.timestamp() > deadline)):
                 return 422
             if skew:
                 started = datetime.fromtimestamp(now, timezone.utc)
-                deadline -= skew
-            if deadline > now + command.duration_s + 2:
+                if not paused:
+                    deadline -= skew
+            if not paused and deadline > now + command.duration_s + 2:
                 return 422
             session = str(command.session_id)
             db.execute("INSERT INTO focus_timer_imports VALUES (?)", (session,))
-            row.update(state="running", session_id=session, started_at=started.isoformat(),
+            row.update(state="paused" if paused else "running", remaining_s=command.remaining_s if paused else command.duration_s,
+                       session_id=session, started_at=started.isoformat(),
                        deadline=deadline, duration_s=command.duration_s, label=command.label)
         elif state == "paused" and (
             command.action == "resume" or

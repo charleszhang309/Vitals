@@ -79,6 +79,7 @@ it.each(['hub', 'desktop without a session', 'browser'])('sends from %s without 
     vi.stubGlobal('__TAURI__', { core: { invoke: async () => ({ mode: 'remote', device_id: 'mac' }) } });
   }
   vi.stubGlobal('fetch', vi.fn(async (url, options) => {
+    if (url.pathname.endsWith('/recipients')) return Response.json([{ device_id: 'mac', name: 'Studio' }]);
     if (url.pathname.endsWith('/deliveries')) {
       calls.push([options.headers.get('X-Vitals-Device-Id'), JSON.parse(options.body)]);
       return Response.json({ id: 3 });
@@ -92,7 +93,7 @@ it.each(['hub', 'desktop without a session', 'browser'])('sends from %s without 
   expect(screen.queryByText('Generate code')).toBeNull();
   expect(screen.queryByText('Enter the code generated for this Mac on the hub')).toBeNull();
   const dialog = within(screen.getByRole('dialog'));
-  fireEvent.click(dialog.getByRole('button', { name: 'Studio' }));
+  fireEvent.click(await dialog.findByRole('button', { name: 'Studio' }));
   expect(dialog.getByText('Send to Studio?')).toBeTruthy();
   expect(calls).toEqual([]);
   fireEvent.click(dialog.getByRole('button', { name: 'Send' }));
@@ -129,4 +130,12 @@ it('temporarily disables only stale Mac audio, and releases on a new sample or a
   view.rerender(strip(stale, 2));
   act(() => vi.advanceTimersByTime(3000));
   expect(screen.getAllByRole('slider')[0].disabled).toBe(false);
+});
+
+it('warns about omitted history before restoring a legacy backup', () => {
+  const preview = { counts: {}, total_bytes: 1024, legacy_format: true };
+  const view = render(<BackupContents preview={preview} />);
+  expect(screen.getByRole('alert').textContent).toMatch(/upgrade it in place and export a new backup/i);
+  view.rerender(<BackupContents preview={{ ...preview, legacy_format: false }} />);
+  expect(screen.queryByRole('alert')).toBeNull();
 });

@@ -1,5 +1,6 @@
 """Dispatch configured application entries with no arguments from callers."""
 
+import os
 from pathlib import Path
 import subprocess
 from threading import Thread
@@ -25,7 +26,8 @@ def launch_app(entry: Launcher, platform: str) -> None:
                 and not target.as_posix().startswith("//") and target.is_file()):
             process = subprocess.Popen(
                 [str(target)], cwd=target.parent, shell=False, close_fds=True,
-                creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
+                creationflags=(subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+                               | (subprocess.CREATE_BREAKAWAY_FROM_JOB if os.getenv("VITALS_DESKTOP_JOB") == "1" else 0)),
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
             # 窗口应用可能长期运行，后台回收子进程，不让 HTTP 等待。

@@ -110,8 +110,8 @@ export function useTelemetry(enabled = true, { activeTelemetry = false } = {}) {
         const epoch = Date.parse(sample?.timestamp);
         if (!Number.isFinite(epoch) || !sample.cpu || !sample.memory || !Array.isArray(sample.gpus)) return;
         if (Number.isInteger(sample.focus_revision) && sample.focus_revision !== advertisedRevision) {
-          advertisedRevision = sample.focus_revision;
-          window.dispatchEvent(new CustomEvent('vitals-focus-revision', { detail: advertisedRevision }));
+          const frame = new CustomEvent('vitals-focus-revision', { detail: sample.focus_revision, cancelable: true });
+          if (window.dispatchEvent(frame)) advertisedRevision = sample.focus_revision;
         }
         attempts = 0;
         lastFrameAt = Date.now();

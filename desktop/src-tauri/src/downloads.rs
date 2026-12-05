@@ -15,6 +15,23 @@ const FINISHED: &str = "vitals://download-finished";
 #[derive(Default)]
 pub(super) struct Downloads(Mutex<Vec<(Url, PathBuf)>>);
 
+#[derive(Default)]
+pub(super) struct Completed(Mutex<std::collections::VecDeque<(String, PathBuf)>>);
+
+impl Completed {
+    fn record(&self, path: &Path) -> String {
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut files = self.0.lock().unwrap();
+        if files.len() >= 64 { files.pop_front(); }
+        files.push_back((id.clone(), path.to_owned()));
+        id
+    }
+
+    fn lookup(&self, id: &str) -> Option<PathBuf> {
+        self.0.lock().unwrap().iter().find(|(key, _)| key == id).map(|(_, path)| path.clone())
+    }
+}
+
 impl Downloads {
     pub(super) fn handle(
         &self,
@@ -60,11 +77,9 @@ impl Downloads {
                         .clone()
                         .find(|(_, (_, destination))| destination == path)
                 } else {
-                    matching
-                        .clone()
-                        .find(|(_, (_, destination))| destination.is_file() == success)
+                    matching.clone().find(|(_, (_, destination))| destination.is_file() == success)
+                        .or_else(|| matching.into_iter().next())
                 }
-                .or_else(|| matching.into_iter().next())
                 .map(|(index, _)| index);
                 if let Some(index) = index {
                     let (_, destination) = pending.remove(index);
@@ -99,7 +114,7 @@ fn emit_finished(webview: &Webview, file_name: &str, path: Option<&Path>, succes
     let _ = webview.emit_to(
         EventTarget::webview(MAIN_WINDOW),
         FINISHED,
-        serde_json::json!({ "file_name": file_name, "path": path, "success": success }),
+        serde_json::json!({ "file_name": file_name, "id": path.map(|p| webview.state::<Completed>().record(p)), "success": success }),
     );
 }
 
@@ -191,7 +206,7 @@ pub(super) fn reveal_download(
     window: WebviewWindow,
     active: tauri::State<'_, DashboardOrigin>,
     scope: CommandScope<String>,
-    path: PathBuf,
+    id: String,
 ) -> Result<(), &'static str> {
     require_dashboard(&window, &active, &scope)?;
     let app = window.app_handle();
@@ -202,9 +217,7 @@ pub(super) fn reveal_download(
         )
     };
     let dir = app.path().download_dir().map_err(|_| error())?;
-    if !path.is_absolute() {
-        return Err(error());
-    }
+    let path = app.state::<Completed>().lookup(&id).ok_or_else(error)?;
     let path = download_file(&dir, &path).map_err(|_| error())?;
     reveal_file(&path).map_err(|_| error())
 }
@@ -252,6 +265,15 @@ fn reveal_file(_path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reveal_only_resolves_completed_download_ids() {
+        let records = Completed::default();
+        let path = Path::new("example.pdf");
+        let id = records.record(path);
+        assert_eq!(records.lookup(&id).as_deref(), Some(path));
+        assert!(records.lookup(r"\\server\file").is_none());
+    }
 
     #[test]
     fn only_dashboard_origin_can_download() {

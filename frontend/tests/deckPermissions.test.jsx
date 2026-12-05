@@ -109,7 +109,13 @@ describe('Deck keyboard permission status', () => {
       const key = screen.getByRole('button', { name: new RegExp(name) });
       expect(key.querySelector('[data-permission="blocked"]')).not.toBeNull();
       expect(key.title).toMatch(/hasn't allowed Vitals to send keystrokes/);
-      expect(key.disabled).toBe(true);
+      expect(key.disabled).toBe(false);
+      expect(key.getAttribute('aria-description')).toMatch(/send keystrokes/);
+      key.focus();
+      expect(document.activeElement).toBe(key);
+      fireEvent.click(key);
+      expect(screen.getByRole('alert').textContent).toMatch(/send keystrokes/);
+      expect(fetch.mock.calls.some(([url]) => new URL(url).pathname === '/api/deck/run')).toBe(false);
     }
     const lock = screen.getByRole('button', { name: 'Lock' });
     expect(lock.disabled).toBe(false);

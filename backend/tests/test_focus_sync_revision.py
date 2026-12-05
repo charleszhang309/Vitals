@@ -16,7 +16,8 @@ from backend.scratchpad import Scratchpad
 def test_metrics_advertise_committed_focus_revision_without_timer_queries(tmp_path, monkeypatch):
     store = Scratchpad(tmp_path)
     LifeStore(store.connect, ZoneInfo("UTC")).initialize()
-    app = create_app(Settings(), data_dir=tmp_path, config_path=tmp_path / "settings.json")
+    app = create_app(Settings(), data_dir=tmp_path, config_path=tmp_path / "settings.json",
+                     tailnet_listeners={"100.64.1.1"})
     monitor = app.state.monitor = Monitor(Settings())
     endpoint = next(r.endpoint for r in app.routes if getattr(r, "path", "") == "/ws/metrics")
 

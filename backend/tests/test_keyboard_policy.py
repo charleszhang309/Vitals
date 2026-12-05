@@ -168,7 +168,10 @@ def test_deck_limits_macro_starts_per_ip_and_target(monkeypatch):
     app.include_router(deck.deck_router(store, actions))
     first = TestClient(app, client=("127.0.0.1", 101))
     other = TestClient(app, client=("127.0.0.2", 102))
+    initial = first.get("/api/deck/scene/active").json()["generation"]
     def run(client=first, **fields):
+        if fields.get("step") == 0:
+            fields.setdefault("generation", initial)
         return client.post("/api/deck/run", json={"revision": 0, "scene": "test", "slot": 0, **fields})
     for _ in range(56):
         assert run().is_success
@@ -296,14 +299,16 @@ def test_serve_rate_identity_uses_last_peer_only_on_verified_local_proxy(monkeyp
         downstream = AsyncMock()
         guard = main.PrivateNetwork(downstream)
         await guard.refresh_dns()
+        guard.ingress = {"logged_in": True, "serve_enabled": True, "dns_name": name}
+        guard.ingress_expires = float("inf")
         for peer, host, identity in [("127.0.0.1", name, "100.64.0.2"),
                                      ("100.64.0.1", name, None), ("127.0.0.1", "localhost", None)]:
-            scope = {"type": "http", "path": "/api/deck/run", "client": (peer, 123),
+            scope = {"type": "http", "path": "/api/deck/run", "client": (peer, 123), "server": ("127.0.0.1", 3993),
                      "headers": [(b"host", host.encode()), (b"x-forwarded-proto", b"https"),
-                                 (b"x-forwarded-for", b"100.64.0.1, 100.64.0.2")]}
+                                 (b"x-forwarded-for", b"100.64.0.2")]}
             await guard(scope, AsyncMock(), AsyncMock())
             assert scope.get("vitals.client_ip") == identity
-        assert downstream.await_count == 3
+        assert downstream.await_count == 1
     asyncio.run(check())
 
 

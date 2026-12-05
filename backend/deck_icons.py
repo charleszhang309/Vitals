@@ -150,6 +150,8 @@ def deck_icons_router(data_dir: Path) -> APIRouter:
 
     def store(data: bytes, filename: str) -> dict[str, str]:
         image, extension = read_image(data, filename)
+        if len(image) > MAX_ICON_BYTES:
+            raise HTTPException(413, "Deck 图标大小上限为 512 KiB")
         icon_id = f"{sha256(image).hexdigest()}.{extension}"
         path = directory / icon_id
         with save_lock:

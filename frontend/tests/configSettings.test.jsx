@@ -82,6 +82,58 @@ it.each([
   expect(writes).toEqual([]);
 });
 
+it.each(['calendar', 'launchers'])('rebases a stale %s rename by ID while retaining an addition', async kind => {
+  const calendar = kind === 'calendar';
+  const row = calendar ? { id: 'a', name: 'Work', type: 'ics', color: '#123456', writable: false, has_url: true }
+    : { id: 'a', name: 'Work', kind: 'url', target: 'https://example.org' };
+  const added = { ...row, id: 'b', name: 'Added' };
+  const config = rows => ({ ...hostConfig, [kind]: calendar ? { sources: rows } : rows });
+  const base = config([row]);
+  const fresh = { ...config([row, added]), revision: 'host-2' };
+  let concurrent = false;
+  mockHub((path, method, body) => {
+    if (path !== setup) return;
+    if (method === 'GET') return json(concurrent ? fresh : base);
+    if (body.revision !== fresh.revision) return json({ code: 'config_changed' }, 409);
+    return json({ ...fresh, [kind]: body[kind], revision: 'host-3' });
+  });
+  openSettings('host');
+  const section = within((await screen.findByRole('heading', { name: t(calendar ? '日历源' : '快捷启动') })).closest('form'));
+  change(section.getByRole('textbox', { name: t('名称') }), 'My edit');
+  concurrent = true;
+  fireEvent.click(section.getByRole('button', { name: t(calendar ? '保存日历源' : '保存') }));
+  await waitFor(() => expect(writes.length).toBe(2));
+  expect(writes.map(([, , body]) => body.revision)).toEqual(['host-1', 'host-2']);
+  const list = writes[1][2][kind];
+  expect((calendar ? list.sources : list).map(({ id, name }) => [id, name])).toEqual([['a', 'My edit'], ['b', 'Added']]);
+});
+
+it('keeps redacted credentials safe when a stale tab removes a calendar', async () => {
+  const row = { id: 'a', name: 'Work', type: 'ics', color: '#123456', writable: false, has_url: true };
+  const config = { ...hostConfig, calendar: { sources: [row] } };
+  mockHub((path, method) => path === setup && method === 'PATCH' ? json({ code: 'config_changed' }, 409) : undefined, { config });
+  openSettings('host');
+  fireEvent.click(await screen.findByRole('button', { name: t('移除{p1}', { p1: 'Work' }) }));
+  fireEvent.click(screen.getByRole('button', { name: t('保存日历源') }));
+  expect(await screen.findByText(t('此项已在其他设备上更改，请重新打开设置后再编辑。'))).toBeTruthy();
+  expect(writes).toHaveLength(1);
+});
+
+it('requires a decision before replacing another device’s fan mapping', async () => {
+  let current = hostConfig;
+  mockHub((path, method) => path === setup ? method === 'GET' ? json(current) : json({ code: 'config_changed' }, 409) : undefined);
+  openSettings('system');
+  const hardware = await form(t('硬件监控'));
+  fireEvent.click(hardware.getByRole('button', { name: t('添加') }));
+  current = { ...hostConfig, revision: 'host-2', lhm: { ...hostConfig.lhm, fan_mapping: { '/remote': 'gpu' } } };
+  fireEvent.click(save(hardware));
+  expect(await hardware.findByText('/remote · gpu')).toBeTruthy();
+  expect(save(hardware).disabled).toBe(true);
+  fireEvent.click(hardware.getByRole('button', { name: 'Use the other device’s list' }));
+  expect(save(hardware).disabled).toBe(true);
+  expect(writes).toHaveLength(1);
+});
+
 it('keeps an in-flight token generation result in Settings across categories', async () => {
   let respond;
   const health = { ...hostConfig.health, has_ingest_token: false, export_dir: null };
@@ -126,11 +178,11 @@ it('confirms local-only access, saves IPv6 scope alone, and keeps the restart ba
   expect(writes).toEqual([]);
   fireEvent.click(save(network));
   expect(await network.findByText('Saved')).toBeTruthy();
-  expect(writes).toEqual([['PATCH', setup, { host: '::1' }]]);
+  expect(writes).toEqual([['PATCH', setup, { host: '::1', local_only: true }]]);
   tab('Scratchpad');
   expect(screen.getByText('Some settings require a Vitals restart.')).toBeTruthy();
   fireEvent.click(screen.getByRole('button', { name: 'Restart now' }));
-  expect(invoke).toHaveBeenCalledWith('restart_desktop_hub');
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith('restart_desktop_hub', { ticket: expect.anything() }));
 });
 
 it('keeps the running port visible and puts the Serve conflict and next steps beside the rejected port', async () => {
@@ -333,14 +385,14 @@ it('shows a custom binding with both presets available and allows saving the dis
   openSettings('host');
   const network = await form('Network');
   expect(network.getByRole('button', { name: 'Custom: 192.168.1.5', pressed: true }).disabled).toBe(true);
-  expect(network.getByRole('button', { name: 'All interfaces (recommended)', pressed: false }).disabled).toBe(false);
+  expect(network.getByRole('button', { name: 'Local and Tailscale (recommended)', pressed: false }).disabled).toBe(false);
   expect(network.getByRole('button', { name: 'Local only', pressed: false }).disabled).toBe(false);
   expect(save(network).disabled).toBe(false);
   fireEvent.click(save(network));
   expect(await network.findByText('Saved')).toBeTruthy();
   expect(writes).toEqual([['PATCH', setup, { port: 3993 }]]);
-  fireEvent.click(network.getByRole('button', { name: 'All interfaces (recommended)' }));
-  expect(network.getByRole('button', { name: 'All interfaces (recommended)', pressed: true })).toBeTruthy();
+  fireEvent.click(network.getByRole('button', { name: 'Local and Tailscale (recommended)' }));
+  expect(network.getByRole('button', { name: 'Local and Tailscale (recommended)', pressed: true })).toBeTruthy();
 });
 
 it('refreshes the clean base on focus and keeps the reordered targets through a revision conflict', async () => {
@@ -362,9 +414,11 @@ it('refreshes the clean base on focus and keeps the reordered targets through a 
   expect(await exchange.findByText('Settings changed on another device and have been reloaded.')).toBeTruthy();
   expect(exchange.getAllByRole('listitem').map((row) => row.firstElementChild.textContent)).toEqual(['USD', 'CNY']);
   expect(writes.at(-1)[2]).toEqual({ target_currencies: ['USD', 'CNY'], revision: 'rates-1' });
-  fireEvent.click(save(exchange));
-  expect(await exchange.findByText('Saved')).toBeTruthy();
-  expect(writes.at(-1)[2]).toEqual({ target_currencies: ['USD', 'CNY'], revision: 'rates-2' });
+  expect(save(exchange).disabled).toBe(true);
+  expect(exchange.getByText('CNY, USD, JPY')).toBeTruthy();
+  fireEvent.click(exchange.getByRole('button', { name: 'Use the other device’s list' }));
+  expect(exchange.getAllByRole('listitem').map(row => row.firstElementChild.textContent)).toEqual(['CNY', 'USD', 'JPY']);
+  expect(save(exchange).disabled).toBe(true);
 });
 
 it('keeps the slot edit on conflict and uses refreshed clean slots when retrying', async () => {

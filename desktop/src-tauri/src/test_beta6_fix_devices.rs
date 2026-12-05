@@ -5,8 +5,8 @@ fn transient_agent_enrollment_stays_pending_and_caps_at_five_minutes() {
     let mut retry = EnrollmentRetry::default();
     for (error, delay) in [
         (0, 5),
-        (408, 10),
-        (425, 20),
+        (404, 10),
+        (405, 20),
         (429, 40),
         (500, 80),
         (502, 160),
@@ -84,6 +84,19 @@ fn write_fixture(service: &Supervisor, body: &str) {
     let script = format!("#!/bin/sh\ntrap 'exit 0' TERM\nIFS= read -r payload || exit 1\nprintf '%s\\n' \"$payload\" >> payloads\n{body}\n");
     fs::write(&service.hub.sidecar, script).unwrap();
     fs::set_permissions(&service.hub.sidecar, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn dead_leader_still_cleans_the_worker_group() {
+    use std::os::unix::process::CommandExt;
+    let mut leader = Command::new("/bin/sh").args(["-c", "sleep 60 & exit 0"]).process_group(0).spawn().unwrap();
+    let pid = leader.id();
+    leader.wait().unwrap();
+    let mut slot = Some(leader);
+    assert!(group_alive(pid));
+    stop_child(&mut slot);
+    assert!(slot.is_none() && !group_alive(pid));
 }
 
 #[cfg(target_os = "macos")]
@@ -282,7 +295,7 @@ fn exit_77_uses_enrollment_backoff_and_recovers_with_a_new_bearer() {
     assert_eq!(service.poll(Status::Running), Status::Starting);
     assert!(service.enrollment_retry.deadline.is_some());
     assert!(service.agent_restart.deadline.is_none());
-    assert_eq!(crate::enrollment::ENROLL_REQUESTS.get(), 1);
+    assert_eq!(crate::enrollment::ENROLL_REQUESTS.get(), 0);
     service
         .settings
         .save_device_token(&remote, "agent", "new".into())
@@ -290,7 +303,7 @@ fn exit_77_uses_enrollment_backoff_and_recovers_with_a_new_bearer() {
     assert_eq!(service.poll(Status::Starting), Status::Running);
     service.stop();
     assert_eq!(payloads(temp.path())[1]["token"], "new");
-    assert_eq!(crate::enrollment::ENROLL_REQUESTS.get(), 1);
+    assert_eq!(crate::enrollment::ENROLL_REQUESTS.get(), 0);
 }
 
 #[cfg(target_os = "macos")]
@@ -333,6 +346,19 @@ fn stop_quit_and_configure_interrupt_the_pending_restart() {
 }
 
 #[test]
+fn stop_abandons_pending_enrollment_before_dns_returns() {
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    let home = tempfile::tempdir().unwrap();
+    let (mut supervisor, _) = remote_service(home.path());
+    let flag = Arc::new(AtomicBool::new(false));
+    let (send, receive) = std::sync::mpsc::channel();
+    supervisor.pending = Some(PendingEnrollment { receive, cancel: flag.clone() });
+    supervisor.stop();
+    assert!(flag.load(Ordering::Acquire));
+    assert!(send.send(Err(crate::enrollment::EnrollmentError::Transient)).is_err());
+}
+
+#[test]
 fn restarting_menu_keeps_stop_and_exhaustion_enables_start() {
     let temp = tempfile::tempdir().unwrap();
     let (service, _) = remote_service(temp.path());
@@ -353,8 +379,7 @@ fn windows_remote_is_a_viewer_without_an_agent_worker_or_crash_retry() {
         .settings
         .save_device_token(&remote, "viewer", "issued".into())
         .unwrap();
-    // There is no sidecar executable. A viewer must still start and stay Running.
-    assert_eq!(service.manual_start(), Status::Running);
-    assert_eq!(service.poll(Status::Running), Status::Running);
+    // A previously saved bearer does not authorize a public destination.
+    assert_eq!(service.manual_start(), Status::Failed);
     assert!(!temp.path().join("desktop-agent.log").exists());
 }

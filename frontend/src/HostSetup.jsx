@@ -104,8 +104,60 @@ function TailscaleSetup() {
   </section>;
 }
 
-function CalendarSetup({ config, save }) {
-  const [sources, setSources] = useState(config.sources);
+// Keep the revision paired with the rows that populated the editor.
+function reconcileSetupRows(base, draft, fresh) {
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  const result = new Map(fresh.map(row => [row.id, row]));
+  const original = new Map(base.map(row => [row.id, row]));
+  const desired = new Map(draft.map(row => [row.id, row]));
+  for (const id of new Set([...original.keys(), ...desired.keys()])) {
+    const before = original.get(id), after = desired.get(id), current = result.get(id);
+    if (same(before, after) || same(after, current)) continue;
+    // A redacted snapshot cannot reveal a concurrent rotation of an existing credential.
+    const changesSecret = before && Object.keys(before).some(key => key.startsWith('has_') && before[key]
+      && (!after || after.type !== before.type || after[key.slice(4)]));
+    if (!same(before, current) || changesSecret) {
+      throw new Error(t('此项已在其他设备上更改，请重新打开设置后再编辑。'));
+    }
+    if (after) result.set(id, after);
+    else result.delete(id);
+  }
+  return [...result.values()];
+}
+
+function useSetupRows(rows, revision, save, select, patch) {
+  const base = useRef({ rows, revision });
+  const [items, setItems] = useState(rows);
+  async function submit() {
+    let result;
+    try {
+      result = await save({ ...patch(items), revision: base.current.revision });
+    } catch (error) {
+      if (error.code !== 'config_changed') throw error;
+      const fresh = await request(`${BASE}/config`);
+      const merged = reconcileSetupRows(base.current.rows, items, select(fresh));
+      result = await save({ ...patch(merged), revision: fresh.revision });
+    }
+    base.current = { rows: select(result), revision: result.revision };
+    setItems(base.current.rows);
+  }
+  return [items, setItems, submit];
+}
+
+function calendarPatch(sources) {
+  return { calendar: { sources: sources.map((source) => {
+    const { id, name, type, color, writable, calendar_id, tenant } = source;
+    return {
+      id, name: name.trim(), type, color, writable: type !== 'ics' && writable,
+      calendar_id: calendar_id?.trim() || null,
+      ...(type === 'outlook' ? { tenant: tenant || 'common' } : {}),
+      ...Object.fromEntries(credentials[type].map(([key]) => [key, source[key] || ''])),
+    };
+  }) } };
+}
+
+function CalendarSetup({ config, revision, save }) {
+  const [sources, setSources, saveRows] = useSetupRows(config.sources, revision, save, value => value.calendar.sources, calendarPatch);
   const action = useSetupAction();
   const update = (id, values) => setSources((current) => current.map((source) => source.id === id ? { ...source, ...values } : source));
   function add() {
@@ -114,18 +166,7 @@ function CalendarSetup({ config, save }) {
   }
   const submit = (event) => {
     event.preventDefault();
-    action.run(async () => {
-      const result = await save({ calendar: { sources: sources.map((source) => {
-        const { id, name, type, color, writable, calendar_id, tenant } = source;
-        return {
-          id, name: name.trim(), type, color, writable: type !== 'ics' && writable,
-          calendar_id: calendar_id?.trim() || null,
-          ...(type === 'outlook' ? { tenant: tenant || 'common' } : {}),
-          ...Object.fromEntries(credentials[type].map(([key]) => [key, source[key] || ''])),
-        };
-      }) } });
-      setSources(result.calendar.sources);
-    }, t('日历源已保存'));
+    action.run(saveRows, t('日历源已保存'));
   };
   return <form className="settings-subsection host-setup-section" onSubmit={submit}>
     <h3>{t('日历源')}</h3>
@@ -209,15 +250,15 @@ function WeatherSetup({ weather, timezone, save }) {
   </SetupForm>;
 }
 
-function LauncherSetup({ entries, save }) {
-  const [items, setItems] = useState(entries);
+function LauncherSetup({ entries, revision, save }) {
+  const [items, setItems, saveRows] = useSetupRows(entries, revision, save, value => value.launchers, launchers => ({ launchers }));
   const action = useSetupAction();
   function edit(id, key, value) {
     setItems((previous) => previous.map((item) => item.id === id ? { ...item, [key]: value } : item));
   }
   return <form className="settings-subsection host-setup-section" onSubmit={(event) => {
     event.preventDefault();
-    action.run(async () => setItems((await save({ launchers: items })).launchers), t('启动项已保存'));
+    action.run(saveRows, t('启动项已保存'));
   }}>
     <h3>{t('快捷启动')}</h3>
     {items.map((item, index) => <fieldset key={item.id} className="launcher-settings-item" disabled={action.busy}
@@ -274,8 +315,8 @@ export default function HostSetup({ config, onConfig, onOpenWizard, save, childr
       </div>
     </SetupForm>
     <WeatherSetup weather={config.weather} timezone={config.health.timezone} save={save} />
-    <CalendarSetup config={config.calendar} save={save} />
-    <LauncherSetup entries={config.launchers ?? []} save={save} />
+    <CalendarSetup revision={config.revision} config={config.calendar} save={save} />
+    <LauncherSetup revision={config.revision} entries={config.launchers ?? []} save={save} />
     <AgentSetup config={config.agents} onChange={(restart_required) =>
       onConfig((previous) => ({ ...previous, restart_required: previous.restart_required || restart_required, agents: { has_token: true } }))} />
     {children}

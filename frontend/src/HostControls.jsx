@@ -25,7 +25,7 @@ export function usePowerControls(enabled) {
         const result = await postJson(powerPath, { mode });
         replace({ ...data, mode: result.mode, guid: result.guid,
           name: result.guid === data?.guid ? data.name : null, vendor_managed_hint: false });
-        if (result.fan_control?.status === 'failed') setFeedback(result.fan_control.message);
+        if (result.fan_control?.status === 'failed') setFeedback(t(result.fan_control.message));
       } catch (error) {
         setFeedback(error.message);
       } finally {

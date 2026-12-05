@@ -207,7 +207,7 @@ def collect_calls(calls, deltas):
 
 async def chat_rounds(request, config, messages, tools, prompt, parts, usage=None):
     allowed = allowed_writes(prompt)
-    definitions = tools.definitions(allowed)
+    definitions = tools.definitions(allowed, prompt)
     used, seen = set(), set()
     size = 0
     expires = monotonic() + 75
@@ -266,11 +266,12 @@ async def vitals_context(request, health, weather, control, calendar=None):
     if health is not None:
         summary = await run_in_threadpool(health.summary, now)
         if summary["available"]:
-            sleep = summary.get("sleep") or {}
+            sleep = (summary.get("sleep") or {}) if summary.get("sleep_status") == "recorded" else {}
             start = sleep.get("start") or sleep.get("in_bed_start")
             end = sleep.get("end") or sleep.get("in_bed_end")
             health_data = {"date": summary["date"], "totals": summary["totals"], "latest": summary["latest"],
-                           "heart_rate": summary["heart_rate"]["today"], "sleep_minutes": sleep.get("total_minutes"),
+                           "heart_rate": summary["heart_rate"]["today"], "sleep_minutes": summary.get("sleep_minutes"),
+                           "sleep_status": summary.get("sleep_status"),
                            "sleep_start": datetime.fromisoformat(start).astimezone(health.zone).isoformat() if start else None,
                            "sleep_end": datetime.fromisoformat(end).astimezone(health.zone).isoformat() if end else None}
     snapshot = getattr(getattr(request.app.state, "monitor", None), "latest", None) or {}
@@ -344,6 +345,7 @@ class DailyBriefing:
         self.instructions = AgentInstructions(store)
         self.lock = asyncio.Lock()
         self.retry = None
+        self.checked_health = None
 
     def cached(self, day):
         with self.store.connect() as db:
@@ -389,6 +391,9 @@ class DailyBriefing:
             if cooling_down and not cached:
                 return {"available": False}
             try:
+                revision = (day, self.health.revision)
+                if cached and not refresh and self.checked_health == (revision, previous):
+                    return fallback
                 summary = await run_in_threadpool(self.health.summary, requested)
                 sleep_minutes = summary["sleep_minutes"]
                 totals, heart_rate = summary["totals"], summary["heart_rate"]["today"]
@@ -396,6 +401,7 @@ class DailyBriefing:
                                "sleep_minutes": sleep_minutes, "heart_rate_today": heart_rate, **totals}
                 if cached and not self.has_new_health(previous, fingerprint):
                     if not refresh or datetime.fromisoformat(cached["created_at"]) >= requested:
+                        self.checked_health = (revision, previous)
                         return fallback
                 if cooling_down:
                     return {**fallback, "refresh_failed": True}
@@ -420,7 +426,9 @@ class DailyBriefing:
                     result = await complete_text(client, config, system, prompt, 2400, self.usage)
                 content = " ".join(result.split())[:180]
                 created_at = datetime.now(timezone.utc).isoformat()
-                await run_in_threadpool(self.save, day, content, created_at, json.dumps(fingerprint, separators=(",", ":")))
+                encoded = json.dumps(fingerprint, separators=(",", ":"))
+                await run_in_threadpool(self.save, day, content, created_at, encoded)
+                self.checked_health = (revision, encoded)
             except (*COMPLETION_ERRORS, sqlite3.Error) as error:
                 self.retry = (day, monotonic() + 60)
                 logger.info("每日简报暂不可用（%s）", type(error).__name__)

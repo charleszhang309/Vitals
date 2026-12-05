@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { AppearanceDialog, useAppearance } from '../src/appearance.jsx';
-import { setLocale } from '../src/i18n/messages.js';
+import { setLocale, t } from '../src/i18n/messages.js';
 import { version } from '../package.json';
 
 const versionInfo = (version, platform = 'windows') => ({ version, platform, desktop: true });
@@ -34,6 +34,19 @@ it('uses the hub version for the default and the package version if the hub requ
   const defaultName = /-beta\.\d+$/.test(version) ? 'Beta' : 'Stable';
   expect(screen.getByRole('button', { name: defaultName, pressed: true })).toBeTruthy();
 });
+
+it.each([['aarch64', '下载安装包'], ['x86_64', '查看发布页'], [undefined, '查看发布页']])(
+  'selects the stable channel and an appropriate Mac download for %s', async (architecture, label) => {
+    const hub = { ...versionInfo('3.5.0', 'macos'), architecture: 'arm64' };
+    const local = { ...hub, architecture };
+    vi.stubGlobal('__TAURI__', { core: { invoke: vi.fn().mockResolvedValue(local) } });
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ ...release('stable', hub.version),
+      latest_version: '3.6.0', download_url: 'https://example.org/mac-arm.dmg' })));
+    render(<Settings hub={hub} />);
+    expect((await screen.findByRole('link', { name: t(label) })).href).toBe(
+      label === '查看发布页' ? 'https://example.org/release' : 'https://example.org/mac-arm.dmg');
+    expect(screen.getByRole('button', { name: 'Stable', pressed: true })).toBeTruthy();
+  });
 
 it('uses the desktop channel, checks a newly selected channel and keeps each channel’s result separate', async () => {
   const running = '3.5.0-beta.1';
@@ -74,6 +87,18 @@ it('uses the desktop channel, checks a newly selected channel and keeps each cha
   expect(card.querySelector('.agent-version-badge')?.textContent).toBe('Beta');
   expect(screen.getByRole('link', { name: 'View release' }).href).toBe(beta.release_url);
   expect(screen.getByRole('img', { name: 'Update available' })).toBeTruthy();
+});
+
+it('waits for hub architecture before starting an automatic installer check', async () => {
+  vi.stubGlobal('__TAURI__', { core: { invoke: vi.fn().mockResolvedValue({ ...versionInfo('3.5.0'), architecture: 'x86_64' }) } });
+  const fetch = vi.fn(async () => Response.json(release('stable', '3.5.0')));
+  vi.stubGlobal('fetch', fetch);
+  const view = render(<Settings hub={null} hubReady={false} />);
+  await act(async () => {});
+  const checks = () => fetch.mock.calls.filter(([url]) => url.pathname.endsWith('/update/check'));
+  expect(checks()).toHaveLength(0);
+  view.rerender(<Settings hub={{ ...versionInfo('3.5.0'), architecture: 'x64' }} />);
+  await waitFor(() => expect(checks()).toHaveLength(1));
 });
 
 it('normalizes the unscoped Stable result and honors its throttle without using it for Beta', async () => {

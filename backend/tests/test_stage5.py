@@ -179,7 +179,8 @@ class BriefingTests(IsolatedAsyncioTestCase):
                 with patch("backend.health.utc_now", return_value="2026-11-25T02:12:00+00:00"):
                     self.assertEqual(health.ingest(steps, 2), 1)
                 first = await briefing.get(client, state, now=early)
-                self.assertEqual(await briefing.get(client, state, now=early), first)
+                with patch.object(health, "summary", side_effect=AssertionError("cached summary recomputed")):
+                    self.assertEqual(await briefing.get(client, state, now=early), first)
                 self.assertEqual(len(contexts), 1)
                 self.assertIsNone(contexts[0]["sleep_minutes"])
                 self.assertEqual(contexts[0]["sleep_status"], "pending_sync")

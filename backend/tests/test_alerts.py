@@ -184,7 +184,7 @@ def test_history_api_and_peripherals_without_push(store, tmp_path):
 
 def test_daily_briefing_alert_context_keeps_health_fingerprint(store, monkeypatch):
     health = SimpleNamespace(
-        zone=timezone.utc, summary=lambda _: {"totals": {"steps": 200}, "heart_rate": {"today": None},
+        revision=0, zone=timezone.utc, summary=lambda _: {"totals": {"steps": 200}, "heart_rate": {"today": None},
                                               "sleep_minutes": 420, "sleep_status": "recorded",
                                               "last_health_sync": None, "no_data_today": False},
     )

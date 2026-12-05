@@ -65,6 +65,14 @@ it.each([60, 420])('shows overnight minutes without stages or times from a %s-mi
   expect(sleep.queryByText(t('入睡'))).toBeNull();
 });
 
+it('uses the hub-selected after-midnight sleep in both views', async () => {
+  const sleep = { total_minutes: 420, stages: { deep: 75 }, start: '2026-11-25T06:00:00Z', end: '2026-11-25T13:00:00Z' };
+  renderHealth({ sleep, sleep_status: 'recorded', sleep_minutes: 420, sleep_is_last_night: true });
+  expect(await screen.findByText(t('{p1}分', { p1: 75 }))).toBeTruthy();
+  const detail = await openSleep(openHealth());
+  expect(detail.getByText(/01:00/)).toBeTruthy();
+});
+
 it('keeps the overnight session’s minutes, stages and times when detail returns a different session', async () => {
   const overnight = { total_minutes: 420, stages: { deep: 90 }, start: '2026-11-25T03:00:00Z', end: '2026-11-25T10:00:00Z' };
   renderHealth({ sleep: overnight, sleep_status: 'recorded', sleep_minutes: overnight.total_minutes });

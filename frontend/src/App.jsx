@@ -299,7 +299,7 @@ export default function App() {
               {view === 'today' && <TodayPage telemetry={primaryDevice || widgets.host === false ? undefined : telemetry}
                 media={media} dark={dark} widgets={widgets} calendar={calendar}
                 cardOrder={cardOrder} cardWidths={cardWidths}
-                hub={hub} primaryDevice={primaryDevice} waitingForPrimary={waitingForPrimary}
+                hub={hub} primaryDevice={primaryDevice} peripheralDeviceId={defaultDevice} waitingForPrimary={waitingForPrimary}
                 openMonitor={openPrimaryMonitor} openControl={openPrimaryControl} openPlayer={openTodayPlayer}
                 briefingEnabled={Boolean(ai.settings?.enabled && ai.settings.configured && ai.settings.include_vitals_context)} />}
               {view === 'control' && <ControlPage media={media} open={Boolean(player.origin)}

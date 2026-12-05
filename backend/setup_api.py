@@ -165,6 +165,7 @@ def config_view(settings: Settings, running: Settings, monitor=None, *, invalid_
     latest = getattr(monitor, "latest", None) or {}
     return {
         "host": settings.host,
+        "local_only": settings.local_only,
         "port": settings.port,
         "effective_port": running.port,
         "config_error": "已保存的端口无效，当前使用实际监听端口，请保存有效的端口" if invalid_port else None,
@@ -198,7 +199,7 @@ def config_view(settings: Settings, running: Settings, monitor=None, *, invalid_
         ]},
         "agents": {"has_token": bool(settings.agents.token)},
         "restart_required": any(getattr(settings, section) != getattr(running, section)
-                                for section in ("host", "port", "upload_limit_mib", "fancontrol_mode_sensor",
+                                for section in ("host", "local_only", "port", "upload_limit_mib", "fancontrol_mode_sensor",
                                                 "weather", "health", "webhook", "calendar", "agents", "ai_usage")) or any(
             getattr(settings.ai, key) != getattr(running.ai, key) for key in ("api_key", "model", "base_url")
         ),
@@ -276,8 +277,10 @@ def section_patch(document, patch):
             if not isinstance(values, str) or values not in LISTENER_HOSTS:
                 raise HTTPException(422, "host 须为 0.0.0.0、127.0.0.1、:: 或 ::1")
             document[section] = values
+            if "local_only" not in patch:
+                document["local_only"] = values in LOOPBACK
             continue
-        if section in {"fancontrol_mode_sensor", "peripherals_vendor_hid", "peripherals_include_phones"}:
+        if section in {"local_only", "fancontrol_mode_sensor", "peripherals_vendor_hid", "peripherals_include_phones"}:
             if type(values) is not bool:
                 raise HTTPException(422, f"{section} 须为布尔值")
             document[section] = values
@@ -485,6 +488,25 @@ def proxy_matches(handler, port):
                                     for host in ("127.0.0.1", "localhost") for slash in ("", "/")}
 
 
+async def verify_serve_upstream(port, sessions):
+    nonce = secrets.token_hex(16)
+    try:
+        async with httpx.AsyncClient(trust_env=False, timeout=2) as client:
+            async with client.stream("POST", f"http://127.0.0.1:{port}/api/host/challenge",
+                                     json={"client_nonce": nonce}) as response:
+                if response.status_code != 200:
+                    return False
+                body = bytearray()
+                async for chunk in response.aiter_raw():
+                    if len(body) + len(chunk) > 1024:
+                        return False
+                    body.extend(chunk)
+        reply = json.loads(body)
+        return isinstance(reply, dict) and sessions.verifies_challenge(nonce, reply)
+    except (httpx.HTTPError, ValueError):
+        return False
+
+
 def tailscale_status(candidates, port):
     result = {"installed": bool(candidates), "logged_in": False, "ip_addresses": [], "dns_name": None,
               "serve_enabled": False, "https_url": None, "blocked": False, "error": None}
@@ -666,9 +688,9 @@ def setup_router(path: Path, running: Settings, power, *, health=None, inventory
                     inventory.set_peripheral_options(saved.peripherals_vendor_hid, saved.peripherals_include_phones)
             return await view(saved, request, saved_revision, ingest_token=ingest_token)
 
-        listener = {key: values[key] for key in ("port", "host") if key in values}
+        listener = {key: values[key] for key in ("port", "host", "local_only") if key in values}
         section_patch({}, listener)
-        local_only = listener.get("host") in LOOPBACK
+        local_only = listener.get("local_only", listener.get("host") in LOOPBACK)
         if "port" not in listener and not local_only:
             return await save_and_apply()
         async with serve_lock:
@@ -737,7 +759,7 @@ def setup_router(path: Path, running: Settings, power, *, health=None, inventory
             effective_port = running.port
             if enabled:
                 saved, invalid_port, _ = await run_in_threadpool(read_config)
-                if loopback_host(running.host) or loopback_host(saved.host):
+                if running.local_only or saved.local_only:
                     raise HTTPException(409, "仅本机模式下不能开启 Tailscale Serve。")
                 if invalid_port or saved.port != effective_port:
                     raise HTTPException(409, "端口修改尚未生效，请先重启 Vitals。")
@@ -746,6 +768,8 @@ def setup_router(path: Path, running: Settings, power, *, health=None, inventory
                 raise HTTPException(409, "请启动并登录 Tailscale，在管理后台开启 MagicDNS 和 HTTPS")
             if current["blocked"]:
                 raise HTTPException(409, "HTTPS 443 根路径或 Funnel 已由其他规则占用，请先在 Tailscale 中检查")
+            if enabled and not await verify_serve_upstream(effective_port, request.app.state.host_sessions):
+                raise HTTPException(502, "Tailscale Serve 更新失败，请检查 HTTPS 设置和本机操作权限")
             if current["serve_enabled"] != enabled:
                 args = ("serve", "--bg", "--https=443", "--set-path=/", str(effective_port) if enabled else "off")
                 try:

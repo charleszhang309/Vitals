@@ -218,7 +218,8 @@ function overnightSleep(summary) {
   if (!summary?.sleep_status) return { sleep, minutes: sleep?.total_minutes };
   if (summary.sleep_status !== 'recorded') return { sleep: null, minutes: null };
   const minutes = summary.sleep_minutes;
-  // The Hub exposes last night's total but attaches its latest session, which can be a nap.
+  if (summary.sleep_is_last_night === true) return { sleep, minutes };
+  // Older hubs could pair last night's total with a later nap.
   const start = Date.parse(sleep?.in_bed_start ?? sleep?.start);
   const end = Date.parse(sleep?.end ?? sleep?.in_bed_end);
   if (sleep?.total_minutes !== minutes || !Number.isFinite(start) || !Number.isFinite(end) || !summary.date) {
@@ -478,7 +479,7 @@ function Health({ resource, weekly, dark }) {
   );
 }
 
-function TodayPage({ telemetry, media, hub, primaryDevice, waitingForPrimary, dark, openMonitor, openControl, openPlayer, calendar,
+function TodayPage({ telemetry, media, hub, primaryDevice, peripheralDeviceId = primaryDevice?.device_id ?? hub?.device_id, waitingForPrimary, dark, openMonitor, openControl, openPlayer, calendar,
   briefingEnabled, widgets, cardOrder, cardWidths }) {
   const { locale } = useI18n();
   const [open, setOpen] = useState(null);
@@ -509,7 +510,7 @@ function TodayPage({ telemetry, media, hub, primaryDevice, waitingForPrimary, da
     rates: <RatePreview resource={rates} wide={isWide('rates')} />,
     'ai-usage': <AiUsagePreview resource={aiUsage} wide={isWide('ai-usage')} preferredSource={usageSource} />,
     expenses: <ExpensesPreview resource={expenses} wide={isWide('expenses')} />,
-    peripherals: visible('peripherals') && <PeripheralsPreview target={primaryDevice ?? hub} wide={isWide('peripherals')} />,
+    peripherals: visible('peripherals') && <PeripheralsPreview key={peripheralDeviceId} deviceId={peripheralDeviceId} wide={isWide('peripherals')} />,
   };
   const details = {
     weather: <Weather resource={weather} dark={dark} />, health: <Health resource={health} weekly={healthWeek} dark={dark} />,
@@ -517,7 +518,7 @@ function TodayPage({ telemetry, media, hub, primaryDevice, waitingForPrimary, da
     countdowns: <CountdownDetails resource={countdowns} />, rates: <RateDetails resource={rates} dark={dark} />,
     'ai-usage': <AiUsageDetails resource={aiUsage} preferredSource={usageSource} onSource={setUsageSource} readAt={usageReadAt} />,
     expenses: <ExpensesDetails resource={expenses} />,
-    peripherals: <PeripheralsDetails target={primaryDevice ?? hub} />,
+    peripherals: <PeripheralsDetails key={peripheralDeviceId} deviceId={peripheralDeviceId} />,
   };
   const shown = orderedCards(cardOrder).filter(({ id }) => visible(id));
   const selected = shown.find(({ id }) => id === open);

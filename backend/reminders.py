@@ -11,7 +11,7 @@ APPLE_REMINDERS = "apple_reminders"
 MAX_CHANGES = 500
 ExternalId = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=256)]
 Title = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
-LocalId = Annotated[int, Field(gt=0, strict=True)]
+LocalId = Annotated[int, Field(gt=0, le=2**63 - 1, strict=True)]
 
 
 class ReminderItem(BaseModel):
@@ -75,15 +75,18 @@ def migrate_reminders(db, today):
 def acknowledge(db, ack):
     row = db.execute("SELECT * FROM todos WHERE id=?", (ack.local_id,)).fetchone()
     if row is None:
-        return
+        return "missing"
     revision = stamp(ack.updated_at)
-    if revision > row["updated_at"]:
-        raise HTTPException(422, "确认版本晚于本地待办版本")
     if row["external_id"] and row["external_id"] != ack.external_id:
-        raise HTTPException(409, "该待办已经关联另一条提醒事项")
+        return "mapping_changed"
     if db.execute("SELECT 1 FROM todos WHERE external_source=? AND external_id=? AND id<>?",
                   (APPLE_REMINDERS, ack.external_id, ack.local_id)).fetchone():
-        raise HTTPException(409, "该提醒事项已关联另一条待办")
+        return "mapping_changed"
+    if revision > row["updated_at"]:
+        # Re-send the restored hub revision against the verified external ID.
+        db.execute("UPDATE todos SET external_source=?,external_id=?,reminders_synced_at=NULL WHERE id=?",
+                   (APPLE_REMINDERS, ack.external_id, ack.local_id))
+        return "restored_revision"
     db.execute("UPDATE todos SET external_source=?,external_id=?,reminders_synced_at=? WHERE id=?",
                (APPLE_REMINDERS, ack.external_id, max(revision, row["reminders_synced_at"] or ""), ack.local_id))
 
@@ -112,8 +115,10 @@ def sync_reminders(store, payload):
         raise HTTPException(422, "提醒事项更新时间明显晚于中心端时间")
     with store.connect() as db:
         db.execute("BEGIN IMMEDIATE")
+        conflicts = []
         for ack in payload.acknowledgements:
-            acknowledge(db, ack)
+            if reason := acknowledge(db, ack):
+                conflicts.append({"local_id": ack.local_id, "external_id": ack.external_id, "reason": reason})
         for item in payload.items:
             merge_item(db, item, store.day)
         rows = db.execute("""SELECT id,title,done,external_id,updated_at,deleted FROM todos
@@ -126,4 +131,4 @@ def sync_reminders(store, payload):
              "done": bool(row["done"]), "updated_at": row["updated_at"], "deleted": bool(row["deleted"])}
             for row in rows[:MAX_CHANGES]
         ]
-        return {"changes": changes, "has_more": len(rows) > MAX_CHANGES}
+        return {"changes": changes, "has_more": len(rows) > MAX_CHANGES, **({"conflicts": conflicts} if conflicts else {})}

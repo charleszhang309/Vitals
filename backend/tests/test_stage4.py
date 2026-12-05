@@ -295,16 +295,16 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
                 context = json.loads(snapshot["content"].split("\n", 1)[1])
                 self.assertEqual(context["today_date"], "2026-11-25")
                 self.assertEqual(context["health"]["date"], "2026-11-25")
-                self.assertEqual(context["health"]["sleep_start"], "2026-11-23T22:00:00-05:00")
-                self.assertEqual(context["health"]["sleep_end"], "2026-11-24T07:00:00-05:00")
-                self.assertEqual(context["health"]["sleep_minutes"], 420)
+                self.assertEqual(context["health"]["sleep_status"], "pending_sync")
+                for field in ("sleep_start", "sleep_end", "sleep_minutes"):
+                    self.assertIsNone(context["health"][field])
                 self.assertNotIn("stages", context["health"])
                 self.assertEqual(len(messages), 15)
                 return httpx.Response(200, content=b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n')
 
             async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as external, local_client(app) as client:
                 app.state.external_client = external
-                with patch("backend.ai.datetime", wraps=datetime) as clock:
+                with patch("backend.ai.datetime", wraps=datetime) as clock, patch("backend.health.datetime", clock):
                     clock.now.return_value = datetime(2026, 11, 26, 2, tzinfo=timezone.utc)
                     reply = await client.post("/api/ai/chat", json={"message": "context"})
                 self.assertIn("event: done", reply.text)
@@ -402,7 +402,9 @@ def test_complete_fragmented_sleep_on_home_detail_and_briefing(tmp_path, raw):
     morning = datetime.fromisoformat("2026-01-03T09:00:00-05:00")
     expected = count * duration
     for now in (morning, morning + timedelta(days=14)):
-        homepage = health.summary(now)["sleep"]
+        summary = health.summary(now)
+        assert summary["sleep_is_last_night"] == (now == morning)
+        homepage = summary["sleep"]
         detail = health.detail("sleep", now)
         for record in (homepage, detail["sleep"]):
             assert datetime.fromisoformat(record["start"]) == start

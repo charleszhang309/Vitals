@@ -261,8 +261,6 @@ def test_mac_hub_decodes_heif_and_rejects_invalid_bounds_before_conversion(tmp_p
     convert, write = Mock(return_value=b"png"), Mock()
     monkeypatch.setattr(transfer, "mac_heif_png", convert)
     monkeypatch.setattr(transfer, "write_mac", write)
-    enqueue = Mock()
-    monkeypatch.setattr(registry, "enqueue", enqueue)
 
     def add(source):
         return store.add_file(BytesIO(source), "image.HEIF", len(source), "image/heif")["id"]
@@ -277,12 +275,11 @@ def test_mac_hub_decodes_heif_and_rejects_invalid_bounds_before_conversion(tmp_p
                             (heif_file(dimensions=None), 415), (valid[:-1], 415)):
         item = add(invalid)
         assert push(client, item).status_code == status
-        assert push(client, item, "mac").status_code == status
+        assert push(client, item, "mac").status_code == 404
     monkeypatch.setattr(transfer, "IMAGE_BYTES", len(valid) - 1)
     assert push(client, add(valid)).status_code == 413
-    assert push(client, add(valid), "mac").status_code == 413
+    assert push(client, add(valid), "mac").status_code == 404
     assert convert.call_count == write.call_count == 1
-    enqueue.assert_not_called()
 
 
 @pytest.mark.parametrize("platform", ["windows", "macos"])
@@ -462,6 +459,8 @@ def test_agent_pending_authenticated_image_and_result(tmp_path, monkeypatch):
     heartbeat = Heartbeat(name="Mac", os="macos", timestamp=datetime.now(timezone.utc), capabilities=["clipboard"])
     registry.heartbeat("mac", heartbeat)
     item = image_item(store)
+    convert = Mock(wraps=transfer.image_data)
+    monkeypatch.setattr(transfer, "image_data", convert)
     monkeypatch.setattr(registry, "wait_result", AsyncMock(return_value=None))
     pending = push(client, item, "mac")
     assert pending.status_code == 202 and pending.json()["status"] == "pending"
@@ -473,7 +472,9 @@ def test_agent_pending_authenticated_image_and_result(tmp_path, monkeypatch):
         {"id": cmd_id, "action": "clipboard_set", "payload": {"kind": "image", "item_id": item}}]
     assert client.get(url).status_code == 401
     assert client.get(url.replace("/mac/", "/other/"), headers=auth).status_code == 404
+    convert.assert_not_called()
     assert Image.open(BytesIO(client.get(url, headers=auth).content)).format == "PNG"
+    convert.assert_called_once()
     registry.result("mac", UUID(cmd_id), CommandResult(ok=True))
     assert client.get(url, headers=auth).status_code == 404
     monkeypatch.setattr(registry, "wait_result", AsyncMock(return_value=CommandResult(ok=False, message="private")))

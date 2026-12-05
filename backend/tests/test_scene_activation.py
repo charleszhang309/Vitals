@@ -95,7 +95,7 @@ def test_enter_restore_and_user_changes(tmp_path):
     assert volume["percent"] == 35 and not volume["muted"] and not volume["input_muted"]
 
 
-def test_failed_restore_continues_and_edit_discards_snapshot(tmp_path, caplog):
+def test_failed_restore_continues_and_unchanged_save_keeps_snapshot(tmp_path, caplog):
     _, client, actions, volume, activate = setup(tmp_path, [step("volume", step=10), step("mute")])
     activate("work")
     write_audio = actions.media.scene_audio.side_effect
@@ -111,8 +111,66 @@ def test_failed_restore_continues_and_edit_discards_snapshot(tmp_path, caplog):
     loaded = client.get("/api/deck").json()
     assert client.put("/api/deck", json={"revision": 1, "layout": loaded["layout"]}).is_success
     assert activate("work", 2)["noop"]
-    assert not activate("home", 2)["restore"] and volume["percent"] == 45
+    assert activate("home", 2)["restore"] and volume["percent"] == 35
     assert "detail" in activate("work", 1)
+
+
+@pytest.mark.parametrize("paired,manual,permitted", [(True, False, False), (False, True, False), (True, True, True)])
+def test_shared_scene_power_requires_manual_paired_request(tmp_path, paired, manual, permitted):
+    from backend.control import power_host_request
+    _, client, actions, _, _ = setup(tmp_path, [step("power", mode="balanced")])
+    actions.power = Mock()
+    actions.power.active_power.return_value = {"guid": "one", "mode": None, "overlay": {"active": None}}
+    def apply(*args):
+        if not power_host_request.get():
+            raise HTTPException(403, "host only")
+        return ("one", "balanced", None)
+    actions.power.scene_power.side_effect = apply
+    token = power_host_request.set(paired)
+    try:
+        generation = client.get("/api/deck/scene/active").json()["generation"]
+        result = client.post("/api/deck/scene/activate", params={"manual": True} if manual else {},
+                             json={"scene": "work", "revision": 1, "expected_generation": generation})
+        error = result.json()["enter_error"]
+        assert error is None if permitted else error["detail"] == "host only"
+    finally:
+        power_host_request.reset(token)
+
+
+def test_scene_selector_requires_targets_resolved_profile(tmp_path):
+    _, client, _, _, _ = setup(tmp_path, [])
+    shared = client.get("/api/deck").json()
+    params = {"device": "hub", "target": "mac"}
+    assert client.get("/api/deck/scene/active", params=params).status_code == 200
+    client.put("/api/deck?device=mac", json={"revision": 1, "layout": shared["layout"]}).raise_for_status()
+    assert client.get("/api/deck/scene/active", params=params).status_code == 404
+    active = client.get("/api/deck/scene/active?target=mac").json()
+    assert client.post("/api/deck/scene/activate", json={**params, "revision": 2, "scene": "work",
+                       "expected_generation": active["generation"]}).status_code == 404
+
+
+@pytest.mark.parametrize("start", ["playing", "paused"])
+def test_two_media_toggles_have_no_net_undo(start):
+    from backend.deck_scenes import ActiveScene, Setting
+    active = ActiveScene("work")
+    track = Setting("media", "player/song")
+    middle = "paused" if start == "playing" else "playing"
+    active.record(track, start, middle)
+    active.record(track, middle, start)
+    assert not active.changes
+
+
+def test_failed_scene_fan_dispatch_retains_partial_plan_change(tmp_path):
+    from backend.control import SceneFanError
+    _, _, actions, _, activate = setup(tmp_path, [step("power", mode="quiet"), step("mute")])
+    actions.power = Mock()
+    actions.power.active_power.return_value = {"guid": "first", "mode": "balanced", "overlay": {"active": None}}
+    before, after = ("first", "balanced", None), ("second", "quiet", None)
+    actions.power.scene_power.side_effect = [SceneFanError(after), before]
+    assert activate("work")["enter_error"]["step"] == 0
+    actions.media.scene_audio.assert_not_awaited()
+    assert activate("home")["restore"][0]["status"] == "restored"
+    actions.power.scene_power.assert_called_with(after, before)
 
 
 def test_partial_enter_and_replay(tmp_path):

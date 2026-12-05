@@ -66,6 +66,7 @@ AMOUNT = Annotated[Decimal, BeforeValidator(parse_amount), Field(gt=0, le=999_99
 class BudgetInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     amount: AMOUNT | None
+    currency: CURRENCY | None = None
 
 
 class BaseCurrencyInput(BaseModel):
@@ -102,6 +103,12 @@ class PaymentPatch(BaseModel):
     model_config = ConfigDict(extra="forbid")
     amount: AMOUNT | None = None
     currency: CURRENCY | None = None
+    expected: dict[str, str | bool | None] = Field(default_factory=dict)
+
+    def checked_fields(self, current):
+        if any(key not in current or current[key] != value for key, value in self.expected.items()):
+            raise HTTPException(409, "记录已更改，请重新打开编辑器。")
+        return self.model_dump(exclude_unset=True, exclude={"expected"})
 
 
 class ReceiptPatch(PaymentPatch):
@@ -305,10 +312,12 @@ class ExpenseStore:
         row = db.execute("SELECT amount_minor FROM expense_budgets WHERE currency=?", (currency,)).fetchone()
         return {"currency": currency, "amount": amount_text(row["amount_minor"], currency) if row else None}
 
-    def set_budget(self, amount):
+    def set_budget(self, amount, expected_currency=None):
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             currency = self._base_currency(db)
+            if expected_currency is not None and expected_currency != currency:
+                raise HTTPException(409, "预算币种已更改，请重新打开编辑器。")
             if amount is None:
                 db.execute("DELETE FROM expense_budgets WHERE currency=?", (currency,))
             else:
@@ -340,8 +349,9 @@ class ExpenseStore:
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             fields = self.receipt(db, item_id)
+            patch = update.checked_fields(fields)
             fields["amount"] = Decimal(fields["amount"])
-            fields.update(update.model_dump(exclude_unset=True))
+            fields.update(patch)
             if any(fields[key] is None for key in ("merchant", "category", "card", "note")):
                 raise HTTPException(422, "请填写有效的账单资料")
             amount_minor, currency = self.money(fields["amount"], fields["currency"])
@@ -393,7 +403,7 @@ class ExpenseStore:
             db.execute("BEGIN IMMEDIATE")
             row = self.subscription_row(db, item_id)
             current = public_subscription(row, today)
-            fields = {**current, "amount": Decimal(current["amount"]), **update.model_dump(exclude_unset=True)}
+            fields = {**current, "amount": Decimal(current["amount"]), **update.checked_fields(current)}
             if any(fields[key] is None for key in ("name", "cycle", "active")) or (
                 "next_billing_date" in update.model_fields_set and update.next_billing_date is None
             ):
@@ -604,7 +614,7 @@ def expenses_router(store: ExpenseStore):
         return store.list_receipts()
 
     @router.get("/expenses/forecast")
-    def forecast(response: Response, after_date: date | None = None, after_id: Annotated[int, Query(ge=0)] = 0,
+    def forecast(response: Response, after_date: date | None = None, after_id: Annotated[int, Query(ge=0, le=2**63 - 1)] = 0,
                  limit: Annotated[int, Query(ge=1, le=100)] = 30):
         response.headers["Cache-Control"] = "no-store"
         return store.forecast(after_date=after_date, after_id=after_id, limit=limit)
@@ -621,7 +631,7 @@ def expenses_router(store: ExpenseStore):
 
     @router.put("/expenses/budget")
     def set_budget(payload: BudgetInput):
-        return store.set_budget(payload.amount)
+        return store.set_budget(payload.amount, payload.currency)
 
     @router.put("/expenses/base-currency")
     def set_base_currency(payload: BaseCurrencyInput):

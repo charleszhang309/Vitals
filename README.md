@@ -49,7 +49,7 @@ Deck keyboard control starts **off** on each Mac. The bundled desktop settings r
 
 **Understand the grant before enabling it.** A full macOS 27.3 *System & App Protection Override* grant allows an app to read, change, delete and export all data, including data in other accounts, browse websites as you, monitor keystrokes and windows (including background windows), and control Mac settings and apps. Vitals executes keystrokes sent from the Hub. A compromised device with access to the Hub could drive the Mac as you. [Apple’s explanation](https://support.apple.com/en-us/149699)
 
-Enable this only on trusted networks. Use **Tailscale Serve**, never Funnel. Restrict tailnet ACLs or grants to your own devices. Never share the Hub node or pairing token. For Serve-only deployments, bind the Hub to loopback to close direct network access. [Tailscale Serve](https://tailscale.com/docs/features/tailscale-serve)
+Enable this only on trusted networks. Use **Tailscale Serve**, never Funnel. Restrict tailnet ACLs or grants to your own devices. Never share the Hub node or pairing token. For Serve-only deployments, bind the Hub to loopback in the source configuration and leave `local_only` false. Choosing **Local only** in Network settings also disables Serve access after restart. [Tailscale Serve](https://tailscale.com/docs/features/tailscale-serve)
 
 To revoke, turn off **Deck Keyboard Control** on that Mac first. Then remove Vitals in **System Settings → Privacy & Security → System & App Protection Override**, or run `tccutil reset PostEvent org.vitals.desktop`. Keyboard dispatches are recorded in `~/Library/Logs/vitals-input.log` (1 MiB, one rotated copy). Text snippets are represented only by their length.
 
@@ -149,7 +149,7 @@ Click the grid icon in the top bar (especially great in fullscreen on an iPad ne
   - **OS Desktop Presets**: Switch virtual desktops, snap windows, `Win+Tab` / Mission Control / `Cmd+Tab`.
   - **Multi-Action Macros** (up to 8 steps with configurable millisecond delays), **HTTP Webhooks** (configured on the hub in `config.json`), and native Vitals actions.
 - **In-App Plugin Store & Open Plugin SDK (`plugins/`)**:
-  - Install official or GitHub ZIP plugins, toggle enable/disable, and save plugin settings (such as OBS host/port/password) directly from iPad or desktop using the hub admin key (`GET /api/setup/deck/plugins/key`).
+  - Install official or GitHub ZIP plugins, enable or disable them, and save settings such as the OBS connection from a paired host session on the hub computer.
   - Ships with official cross-platform plugins for **OBS Studio** (9 actions + live recording/streaming/scene feedbacks via `obs-websocket` v5) and **DaVinci Resolve** (14 editing/color/transport actions).
   - Build your own plugins with our lightweight declarative contract in [Deck Plugin SDK](plugins/README.md).
 

@@ -102,13 +102,49 @@ def obs(registry, monkeypatch, tmp_path):
     connect = Mock(side_effect=AssertionError("Unexpected OBS connection"))
     monkeypatch.setattr(module, "CONFIG_PATH", config)
     monkeypatch.setattr(module, "connect", connect)
+    monkeypatch.setattr(module, "create_connection", Mock())
     monkeypatch.setattr(module, "monotonic", clock)
     return SimpleNamespace(config=config, clock=clock, connect=connect)
 
 
+def test_obs_pins_only_verified_peer_and_rejects_lan(registry, obs, monkeypatch):
+    from backend import setup_api
+    monkeypatch.setattr(setup_api, "tailscale_candidates", lambda: ["ts"])
+    monkeypatch.setattr(setup_api, "tailscale_json", lambda *a, **kw: {
+        "BackendState": "Running", "Peer": {"key": {"DNSName": "studio.example.ts.net.",
+                                                     "TailscaleIPs": ["100.100.1.2"]}}})
+    module = registry.find(OBS).module
+    for host in ("192.168.1.25", "100.100.1.3", "other.example.ts.net"):
+        obs.config.write_text(json.dumps({"host": host}))
+        assert registry.execute_action(OBS, "start-recording")["ok"] is False
+        module.create_connection.assert_not_called()
+    obs.config.write_text(json.dumps({"host": "studio.example.ts.net"}))
+    obs.connect.side_effect = None
+    obs.connect.return_value = MockOBS().socket
+    assert registry.execute_action(OBS, "start-recording")["ok"]
+    assert module.create_connection.call_args.args == (("100.100.1.2", 4455),)
+    assert obs.connect.call_args.kwargs["sock"] is module.create_connection.return_value
+
+
+def test_previous_official_obs_source_uses_updated_transport(tmp_path, monkeypatch):
+    from hashlib import sha256
+    from backend import deck_plugins
+    directory = tmp_path / OBS
+    directory.mkdir()
+    source = b"raise AssertionError('obsolete transport loaded')"
+    (directory / "plugin.py").write_bytes(source)
+    (directory / "manifest.json").write_bytes((PLUGINS / OBS / "manifest.json").read_bytes())
+    monkeypatch.setattr(deck_plugins, "LEGACY_OBS_HASH", sha256(source).hexdigest())
+    registry = DeckPluginRegistry(tmp_path, enabled=[OBS])
+    registry.load_enabled()
+    module = registry.find(OBS).module
+    assert module._peer_address("localhost") == "127.0.0.1"
+    assert module.CONFIG_PATH.parent == directory
+
+
 def test_obs_auth_and_all_control_requests(registry, obs):
     stub = MockOBS(authenticated=True)
-    obs.config.write_text('{"host":"192.168.1.25","port":4460,"password":"obs-test-password"}', encoding="utf-8")
+    obs.config.write_text('{"host":"127.0.0.1","port":4460,"password":"obs-test-password"}', encoding="utf-8")
     obs.connect.side_effect = None
     obs.connect.return_value = stub.socket
     for action, args in [
@@ -122,7 +158,7 @@ def test_obs_auth_and_all_control_requests(registry, obs):
         assert registry.execute_action(OBS, action, args) == {"ok": True}
 
     obs.connect.assert_called_once()
-    assert obs.connect.call_args.args == ("ws://192.168.1.25:4460",)
+    assert obs.connect.call_args.args == ("ws://127.0.0.1:4460",)
     assert obs.connect.call_args.kwargs["open_timeout"] == 1.5
     assert stub.messages[0] == {"op": 1, "d": {
         "rpcVersion": 1, "eventSubscriptions": 0, "authentication": "L2paUmwK1c84qEzhR8STbylgb4zWX8dvqUZUrcbXQfQ=",

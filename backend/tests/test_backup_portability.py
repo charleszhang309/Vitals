@@ -148,7 +148,7 @@ def test_legacy_restore_preserves_destination_plugin_state_at_restart(tmp_path):
 
 
 @pytest.mark.parametrize("legacy", [True, False])
-def test_deck_profiles_and_global_revision_survive_restore(tmp_path, legacy):
+def test_restore_preserves_profiles_and_advances_global_revision(tmp_path, legacy):
     source = fixture_hub(tmp_path / "source")
     deck = DeckStore(source.store.connect)
     deck.initialize()
@@ -158,6 +158,10 @@ def test_deck_profiles_and_global_revision_survive_restore(tmp_path, legacy):
     layout.scenes[0].auto_apps = ["code.exe", "com.microsoft.VSCode"]
     deck.write(WriteLayout(revision=0, layout=layout))
     target = fixture_hub(tmp_path / "target")
+    live = DeckStore(target.store.connect)
+    live.initialize()
+    with target.store.connect() as db:
+        db.execute("UPDATE deck_layout SET revision=?", (12 if legacy else 1,))
     if legacy:
         with source.store.connect() as db:
             db.execute("DROP TABLE deck_profiles")
@@ -179,13 +183,24 @@ def test_deck_profiles_and_global_revision_survive_restore(tmp_path, legacy):
         view = restored.read("mac")
         assert view["layout"].auto_switch is False
         assert view["layout"].scenes[0].auto_apps == ["code.exe", "com.microsoft.VSCode"]
-        assert view["revision"] == (1 if legacy else 2)
+        assert view["revision"] == (13 if legacy else 3)
         assert view["profiles"] == (["hub"] if legacy else ["hub", "mac"])
         assert view["source"] == ("hub" if legacy else "mac")
         assert view["layout"].scenes[0].title == ("Main display" if legacy else "Laptop")
         with target.store.connect() as db:
             assert db.execute("""SELECT l.document=p.document FROM deck_layout l CROSS JOIN deck_profiles p
                                  WHERE l.id=1 AND p.device_id='hub'""").fetchone()[0]
+
+
+@pytest.mark.parametrize("profile", ["hub", "second"])
+def test_restore_rejects_invalid_stored_layout(tmp_path, profile):
+    hub = fixture_hub(tmp_path / "hub")
+    DeckStore(hub.store.connect).initialize()
+    with hub.store.connect() as db:
+        db.execute("INSERT OR REPLACE INTO deck_profiles VALUES (?, ?)", (profile, '{"scenes":[]}'))
+    with pytest.raises(ValueError, match="Deck 场景配置无效"):
+        hub.stage(archive_bytes(hub.store.database))
+    assert not hub.pending.exists()
 
 
 @pytest.mark.parametrize("limit", ["count", "bytes"])
@@ -256,3 +271,56 @@ def test_invalid_attachment_paths_never_read_or_delete(tmp_path, monkeypatch):
             for action in (hub.store.open_file, hub.store.delete):
                 with pytest.raises(HTTPException):
                     action(item)
+
+
+@pytest.mark.parametrize("interrupted_after", ["journal", "backup", "promotion", "merge"])
+def test_restart_finishes_local_merge_before_migrations(tmp_path, interrupted_after):
+    import json
+    from uuid import uuid4
+    from backend.agents import AgentRegistry, EnrollmentRequest
+    from backend.backup_database import retain_local_plugin_settings
+    hub = fixture_hub(tmp_path / "destination")
+    HealthStore(hub.store.connect, HealthConfig()).initialize()
+    hub.stage(archive_bytes(hub.store.database))
+    agents = AgentRegistry(hub.store.connect)
+    agents.restore_profiles()
+    agents.enroll("retired", EnrollmentRequest(kind="agent", name="Retired"))
+    agents.revoke("retired")
+    with hub.store.connect() as db:
+        db.execute("INSERT INTO health_export_targets VALUES('export', 'original-directory')")
+    restore_id = "20261204-" + uuid4().hex
+    previous = hub.work / f"previous-{restore_id}"
+    journal = hub.work / "restore-phase"
+    journal.write_text(json.dumps([restore_id, True, "install"]), encoding="ascii")
+    if interrupted_after != "journal":
+        hub.data_dir.rename(previous)
+    if interrupted_after in {"promotion", "merge"}:
+        hub.pending.rename(hub.data_dir)
+    if interrupted_after == "merge":
+        retain_local_plugin_settings(previous / "app.db", hub.store.database)
+    restarted = Backups(hub.store, hub.data_dir, Lock())
+    with restarted.restore_on_startup():
+        with hub.store.connect() as db:
+            assert tuple(db.execute("SELECT device_kind,device_token_hash FROM agent_profiles WHERE device_id='retired'").fetchone()) == ("agent", None)
+            assert tuple(db.execute("SELECT * FROM health_export_targets").fetchone()) == ("export", "original-directory")
+    assert not journal.exists()
+
+
+def test_locked_promotion_can_retry_after_restart(tmp_path, monkeypatch):
+    import backend.backup as module
+    hub = fixture_hub(tmp_path / "hub")
+    hub.store.add_text("snapshot")
+    hub.stage(archive_bytes(hub.store.database))
+    hub.store.add_text("destination only")
+    rename = module.move_restore_directory
+    def locked(source, destination):
+        if source == hub.pending:
+            raise PermissionError("busy")
+        rename(source, destination)
+    with monkeypatch.context() as patch:
+        patch.setattr(module, "move_restore_directory", locked)
+        with pytest.raises(PermissionError), hub.restore_on_startup():
+            pytest.fail("served before migration")
+    assert len(hub.store.list_items()) == 2 and hub.pending.is_dir()
+    with hub.restore_on_startup():
+        assert [row["text"] for row in hub.store.list_items()] == ["snapshot"]

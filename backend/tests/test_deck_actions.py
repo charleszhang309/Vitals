@@ -92,6 +92,23 @@ def test_deck_webhook_blocks_a_public_address_of_the_hub_listener(monkeypatch):
     assert caught.value.status_code == 403
 
 
+@pytest.mark.parametrize("plugin", ["obs-studio", "davinci-resolve", "custom"])
+def test_official_failure_stops_macro_and_custom_json_is_preserved(plugin):
+    from backend.deck import Step
+    from backend.deck_actions import PluginCallError, execute_macro
+    subject = engine()
+    subject.plugins.execute_action = Mock(return_value={"ok": False})
+    action = Action(id="plugin", params={"plugin_id": plugin, "action_id": "run", "args": {}})
+    steps = [Step(action=action), Step(action=action)]
+    run = execute_macro(steps, lambda action: subject.invoke(action, "hub", None))
+    if plugin == "custom":
+        assert asyncio.run(run) == [{"value": {"ok": False}}] * 2
+    else:
+        with pytest.raises(PluginCallError):
+            asyncio.run(run)
+        subject.plugins.execute_action.assert_called_once()
+
+
 def test_catalog_advertises_platforms_live_sources_and_url_field():
     catalog = asyncio.run(engine().catalog())
     assert catalog["live_sources"] == ["cpu", "gpu", "system", "focus", "ai", "peripherals", "memory", "network"]

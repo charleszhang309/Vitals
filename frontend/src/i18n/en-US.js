@@ -1305,4 +1305,40 @@ export default {
   // 3.5.0 agent-restart
   "远程模式：Mac agent 正在重启": "Remote mode: Mac agent restarting",
   "远程模式：查看端注册失败": "Remote mode: viewer enrollment failed",
+  // 3.5.0 fix-deck
+  "设备状态与请求的设置不一致": "The setting did not match the requested value.",
+  "请重新加载 Deck 后再执行宏": "Reload Deck before running this macro.",
+  "FanControl 配置派发失败": "FanControl could not apply the profile.",
+  "Deck 布局版本无效": "The Deck layout revision is invalid.",
+  // 3.5.0 fix-data
+  "未命名日程": "Untitled event",
+  "旧版备份可能缺少告警、投递回执或专注计时数据。如能访问原数据库，请先原地升级，再重新导出。": "Older backups may omit alert history, delivery receipts, or focus timer data. If you still have the original database, upgrade it in place and export a new backup.",
+  // 3.5.0 fix-native
+  "已发送到 Vitals 中转站": "Sent to the Vitals scratchpad",
+  "已复制中转站最新文字": "Copied the latest scratchpad text",
+  // 3.5.0 fix-host
+  "本机与 Tailscale（推荐）": "Local and Tailscale (recommended)",
+  // 3.5.0 fix-native
+  "请保存由 Vitals 启动的应用中的工作，退出旧版 Vitals 桌面端，然后重试安装。": "Save your work in apps launched by Vitals, quit the older Vitals desktop, and retry setup.",
+  "关闭已安装的 Vitals 桌面端和主机服务以继续吗？": "Close the installed Vitals desktop and Hub to continue?",
+  // 3.5.0 fix-native
+  "设备配对需要主机授权": "Device pairing needs host authorization",
+  "macbook 配对冲突，请检查每台 Mac 的设备 ID": "macbook pairing conflict: check the device ID on each Mac",
+  // 3.5.0 fix-ui
+  "此项已在其他设备上更改，请重新打开设置后再编辑。": "This item changed on another device. Reopen settings to edit the current version.",
+  "预算币种已更改，请重新打开编辑器。": "The budget currency changed. Reopen the editor to review it.",
+  "记录已更改，请重新打开编辑器。": "This record changed. Reopen the editor to review it.",
+  "请比较两个版本，选择要保留的列表。": "Compare the lists and choose which one to keep.",
+  "其他设备的列表": "List on the other device",
+  "我的列表": "My list",
+  "采用其他设备的列表": "Use the other device’s list",
+  "保留我的列表": "Keep my list",
+  "请更新主机后再清理中转站。": "Update the hub before clearing the Scratchpad.",
+  "采样记录": "Sample readings",
+  "采样时间": "Sample time",
+  "测量值": "Reading",
+  "下载文件夹": "Downloads",
+  "标准键 1×1": "1×1",
+  "关闭编辑窗口": "Close Window",
+  "确认锁定屏幕": "Confirm Lock",
 };

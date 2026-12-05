@@ -27,7 +27,7 @@ from mac_agent.scene_control import audio_level
 from .command_limits import BurstLimit
 from .control_models import DisplayList
 from .inventory_models import APPS_UPLOAD_VERSION, AgentPeripheral, live_peripherals
-from .host_session import require_host
+from .host_session import is_host, require_host
 from .streaming import EventStreamResponse
 from mac_agent.deck_url import validate_url
 from .lyrics import metadata_track_id
@@ -80,6 +80,8 @@ class DeviceAccessError(HTTPException):
     def __init__(self, status, detail, code):
         super().__init__(status, detail, headers={"WWW-Authenticate": "Bearer"} if status == 401 else {})
         self.code = code
+        if code in {"device_revoked", "device_not_enrolled"}:
+            self.headers["X-Vitals-Pairing"] = code
 
 
 async def device_access_error(request, error):
@@ -100,26 +102,27 @@ class AgentAuthentication:
         shared = bool(self.shared and compare_digest(token, self.shared))
         device_id = request.path_params.get("device_id")
         route = request.scope["route"].path.rsplit("/", 1)[-1]
-        if route == "enroll":
-            if shared:
-                return
-        elif self.registry is not None:
+        if route == "enroll" and shared:
+            return None
+        if self.registry is not None:
             digest = sha256(token).hexdigest()
             with self.registry.lock:
                 profile = self.registry.enrollments.get(device_id)
+                if not profile and device_id and self.registry.is_revoked(device_id):
+                    raise DeviceAccessError(403, "Agent token 无效", "device_revoked")
                 if profile and profile.token_hash and compare_digest(digest, profile.token_hash):
-                    if profile.kind != "viewer" or route == "receipt-code":
+                    if profile.kind != "viewer" or route in {"receipt-code", "enroll"}:
                         return profile.token_hash
                     raise HTTPException(403, "无法确认本机设备身份")
                 # Reminders sync has no device ID or device-scoped resources in its payload.
                 if device_id is None and digest in self.registry.agent_hashes:
                     return
-                if shared and (profile or route == "receipt-code" or self.registry.is_revoked(device_id)):
-                    raise DeviceAccessError(401, "Agent token 无效", "device_token_required")
+                if self.shared and token and device_id and not profile and not shared and route != "enroll":
+                    raise DeviceAccessError(401, "Agent token 无效", "device_not_enrolled")
                 if shared:
-                    return
-        elif shared and route != "receipt-code":
-            return
+                    if device_id is None or (device_id in self.registry.legacy_ids and not profile and route != "receipt-code"):
+                        return
+                    raise DeviceAccessError(401, "Agent token 无效", "device_token_required")
         if not self.shared:
             raise HTTPException(503, "尚未配置 Agent token")
         raise HTTPException(401, "Agent token 无效", headers={"WWW-Authenticate": "Bearer"})
@@ -477,7 +480,7 @@ class Device:
     rate: BurstLimit = field(default_factory=lambda: BurstLimit(40))
 
     def online(self, now):
-        return now - self.heartbeat_at <= self.heartbeat_timeout
+        return not self.revoked and now - self.heartbeat_at <= self.heartbeat_timeout
 
     def claim(self, now, minimum_age=0):
         # 由注册表持锁调用，SSE 和心跳共用同一份下发状态。
@@ -503,6 +506,7 @@ class AgentRegistry:
         self.devices: dict[str, Device] = {}
         self.enrollments: dict[str, Enrollment] = {}
         self.agent_hashes = set()
+        self.legacy_ids = set()
         self.has_revocations = False
         self._aliases: dict[str, str] = {}
         self.connect = connect
@@ -516,20 +520,28 @@ class AgentRegistry:
         return {"X-Vitals-Scene-Epoch": self.scene_epoch, "X-Vitals-Hub-Time-Ms": str(self.hub_time_ms(monotonic()))}
 
     @staticmethod
-    def migrate_enrollment(db):
+    def migrate_enrollment(db, *, adopt_legacy=True):
         columns = {row[1] for row in db.execute("PRAGMA main.table_info(agent_profiles)")}
         for column in ("device_token_hash", "device_kind", "device_name"):
             if column not in columns:
                 db.execute(f"ALTER TABLE agent_profiles ADD COLUMN {column} TEXT")
 
-    def restore_profiles(self):
+        if "legacy_agent" not in columns:
+            db.execute("ALTER TABLE agent_profiles ADD COLUMN legacy_agent INTEGER NOT NULL DEFAULT 0")
+            if adopt_legacy:
+                db.execute("UPDATE agent_profiles SET legacy_agent=1 WHERE device_kind IS NULL AND snapshot IS NOT NULL")
+
+    def restore_profiles(self, *, adopt_legacy=True):
         with self.connect() as db:
-            self.migrate_enrollment(db)
+            self.migrate_enrollment(db, adopt_legacy=adopt_legacy)
+            db.execute("UPDATE agent_profiles SET receipt_session_hash=NULL WHERE device_token_hash IS NULL "
+                       "AND receipt_session_hash IS NOT NULL")
             self.has_revocations = bool(db.execute("SELECT 1 FROM agent_profiles WHERE device_kind IS NOT NULL "
                                                    "AND device_token_hash IS NULL LIMIT 1").fetchone())
             rows = db.execute("SELECT * FROM agent_profiles WHERE device_token_hash IS NOT NULL "
-                              "OR alias IS NOT NULL OR snapshot IS NOT NULL ORDER BY last_seen DESC").fetchall()
+                              "OR alias IS NOT NULL OR snapshot IS NOT NULL OR legacy_agent=1 ORDER BY last_seen DESC").fetchall()
         with self.lock:
+            self.legacy_ids = {row["device_id"] for row in rows if row["legacy_agent"] and not row["device_kind"]}
             self.enrollments = {
                 row["device_id"]: Enrollment(row["device_kind"], row["device_name"], row["device_token_hash"],
                                              row["receipt_session_hash"])
@@ -548,8 +560,7 @@ class AgentRegistry:
                         continue
                 except (ValidationError, ValueError, TypeError):
                     continue
-                self.devices[device_id] = Device(snapshot, seen, float("-inf"), receipt_session_hash=row["receipt_session_hash"],
-                                                 revoked=bool(row["device_kind"] and not row["device_token_hash"]))
+                self.devices[device_id] = Device(snapshot, seen, float("-inf"), revoked=bool(row["device_kind"] and not row["device_token_hash"]))
                 if len(self.devices) >= MAX_DEVICES:
                     break
 
@@ -568,7 +579,7 @@ class AgentRegistry:
         if previous := self.enrollments.pop(device_id, None):
             self.agent_hashes.discard(previous.token_hash)
 
-    def enroll(self, device_id, payload):
+    def enroll(self, device_id, payload, token_hash=None, host=False):
         if device_id == HUB_DEVICE_ID:
             raise HTTPException(422, "设备 ID hub 保留给本机")
         token = token_urlsafe(32)
@@ -576,17 +587,25 @@ class AgentRegistry:
         with self.profile_lock, self.connect() as db, self.lock:
             db.execute("BEGIN IMMEDIATE")
             self.migrate_enrollment(db)
-            existed = device_id in self.enrollments
+            previous = self.enrollments.get(device_id)
+            if self.is_revoked(device_id) and not host:
+                raise DeviceAccessError(403, "Agent token 无效", "device_revoked")
+            if previous and not host and (token_hash != previous.token_hash or previous.kind != payload.kind):
+                raise DeviceAccessError(401, "Agent token 无效", "device_token_required")
+            if token_hash and not previous:
+                raise DeviceAccessError(401, "Agent token 无效", "device_token_required")
+            existed = previous is not None
             if not existed and len(self.enrollments) >= MAX_DEVICES:
                 raise HTTPException(409, "Agent 设备数量已达上限")
             db.execute("""INSERT INTO agent_profiles(device_id,device_kind,device_name,device_token_hash)
                           VALUES(?,?,?,?) ON CONFLICT(device_id) DO UPDATE SET device_kind=excluded.device_kind,
                           device_name=excluded.device_name,device_token_hash=excluded.device_token_hash,
-                          receipt_session_hash=NULL""", (device_id, profile.kind, profile.name, profile.token_hash))
+                          receipt_session_hash=NULL,legacy_agent=0""", (device_id, profile.kind, profile.name, profile.token_hash))
             if profile.kind == "viewer":
                 db.execute("UPDATE agent_profiles SET snapshot=NULL,last_seen=NULL WHERE device_id=?", (device_id,))
             db.commit()
             self.invalidate_sessions(device_id)
+            self.legacy_ids.discard(device_id)
             if profile.kind == "viewer":
                 self.devices.pop(device_id, None)
             elif device := self.devices.get(device_id):
@@ -602,6 +621,15 @@ class AgentRegistry:
         # Called under the registry lock on rotation and revocation.
         device = self.devices.get(device_id)
         if device:
+            device.heartbeat_at = float("-inf")
+            for command in device.commands.values():
+                if waiter := command.waiter:
+                    def finish(future=waiter):
+                        if not future.done():
+                            future.set_result(None)
+                    waiter.get_loop().call_soon_threadsafe(finish)
+            device.commands.clear()
+            device.late_scene_commands.clear()
             device.receipt_session_hash = None
             if device.stream_wake is not None:
                 device.stream_loop.call_soon_threadsafe(device.stream_wake.set)
@@ -623,10 +651,9 @@ class AgentRegistry:
 
     def recipients(self):
         with self.lock:
-            names = {key: device.snapshot["name"] for key, device in self.devices.items() if not device.revoked}
-            for key, profile in self.enrollments.items():
-                names.setdefault(key, profile.name)
-            return [{"device_id": key, "name": self._aliases.get(key, name)} for key, name in names.items()]
+            return [{"device_id": key, "name": self._aliases.get(key,
+                     self.devices[key].snapshot["name"] if key in self.devices else profile.name)}
+                    for key, profile in self.enrollments.items()]
 
     @staticmethod
     def save_profile(db, device_id, snapshot, last_seen):
@@ -698,6 +725,7 @@ class AgentRegistry:
                     self.has_revocations = True
                     self.discard_enrollment(device_id)
                 self._aliases.pop(device_id, None)
+                self.legacy_ids.discard(device_id)
                 del self.devices[device_id]
                 wake, device.stream_wake = device.stream_wake, None
                 return wake
@@ -735,7 +763,7 @@ class AgentRegistry:
         if not session:
             return None
         with self.lock:
-            device = self.enrollments.get(device_id) or self.devices.get(device_id)
+            device = self.enrollments.get(device_id)
             if device and device.receipt_session_hash and compare_digest(
                     device.receipt_session_hash, sha256(session.encode()).hexdigest()):
                 return device_id
@@ -822,9 +850,12 @@ class AgentRegistry:
             device = self.devices.get(device_id)
             return device.snapshot["media"] if device and device.online(monotonic()) else None
 
-    def set_artwork(self, device_id, version, contents):
+    def set_artwork(self, device_id, version, contents, token_hash=None):
         with self.lock:
             device = self.devices.get(device_id)
+            profile = self.enrollments.get(device_id)
+            if (device and device.revoked) or token_hash != (profile.token_hash if profile else None):
+                raise DeviceAccessError(401, "Agent token 无效", "device_token_required")
             media = device.snapshot["media"] if device else None
             if not media or media["artwork_version"] != version or not media["track_id"]:
                 raise HTTPException(409, "封面与当前曲目不匹配")
@@ -955,12 +986,14 @@ class AgentRegistry:
             with self.lock:
                 command.waiter = None
 
-    def require_screenshot_delivery(self, device_id, cmd_id):
+    def require_screenshot_delivery(self, device_id, cmd_id, *, publish=None):
         with self.lock:
             device = self.devices.get(device_id)
             command = device.commands.get(cmd_id) if device else None
             if command is None or command.action != "screenshot" or command.status(monotonic()) != "delivered":
                 raise HTTPException(404, "截图请求已失效")
+            if publish is not None:
+                publish()
 
     def discard_screenshot(self, device_id, cmd_id):
         with self.lock:
@@ -1147,10 +1180,11 @@ def agents_router(registry, authenticate, on_peripherals=None, on_foreground=Non
         if wake is not None:
             wake.set()
 
-    @router.post("/{device_id}/enroll", dependencies=[Depends(authenticate)])
-    def enroll(device_id: DeviceId, payload: EnrollmentRequest, response: Response):
+    @router.post("/{device_id}/enroll")
+    def enroll(device_id: DeviceId, payload: EnrollmentRequest, request: Request, response: Response,
+               token_hash=Depends(authenticate)):
         response.headers["Cache-Control"] = "no-store"
-        return {"device_token": registry.enroll(device_id, payload)}
+        return {"device_token": registry.enroll(device_id, payload, token_hash, is_host(request))}
 
     @router.delete("/{device_id}/token", status_code=204, dependencies=[Depends(require_host)])
     def revoke(device_id: DeviceId):
@@ -1177,8 +1211,9 @@ def agents_router(registry, authenticate, on_peripherals=None, on_foreground=Non
         response.headers.update(registry.scene_clock_headers())
         return result
 
-    @router.post("/{device_id}/artwork", status_code=204, dependencies=[Depends(authenticate)])
-    async def upload_artwork(device_id: DeviceId, request: Request, version: Annotated[str, Query(pattern=HASH_PATTERN)]):
+    @router.post("/{device_id}/artwork", status_code=204)
+    async def upload_artwork(device_id: DeviceId, request: Request, version: Annotated[str, Query(pattern=HASH_PATTERN)],
+                             token_hash=Depends(authenticate)):
         from PIL import Image
 
         if request.headers.get("content-type", "").split(";", 1)[0].lower() != "image/jpeg":
@@ -1195,7 +1230,7 @@ def agents_router(registry, authenticate, on_peripherals=None, on_foreground=Non
                 image.load()
         except (OSError, ValueError, Image.DecompressionBombError):
             raise HTTPException(422, "封面必须是最长边不超过 512 像素的有效 JPEG") from None
-        registry.set_artwork(device_id, version, bytes(data))
+        registry.set_artwork(device_id, version, bytes(data), token_hash)
 
     @router.get("/{device_id}/artwork")
     def artwork(device_id: DeviceId, request: Request, version: Annotated[str | None, Query(pattern=HASH_PATTERN)] = None):

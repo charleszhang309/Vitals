@@ -38,7 +38,10 @@ def icon_png():
 def connection(inventory):
     app = FastAPI()
     settings = Settings(agents={"token": TOKEN})
-    app.include_router(inventory_router(inventory, require_agent_token(settings.agents)))
+    auth = require_agent_token(settings.agents)
+    auth.registry = inventory.agents
+    auth.registry.legacy_ids.add("mac")
+    app.include_router(inventory_router(inventory, auth))
     return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://vitals.test")
 
 
@@ -105,7 +108,7 @@ def test_remote_inventory_checks_token_delivery_identity_and_valid_png():
             upload = f"/api/agents/mac/apps/{command['id']}"
             assert (await client.post(upload, json=payload)).status_code == 401
             wrong_device = upload.replace("/mac/", "/other/")
-            assert (await client.post(wrong_device, headers=HEADERS, json=payload)).status_code == 404
+            assert (await client.post(wrong_device, headers=HEADERS, json=payload)).status_code == 401
             invalid = {**payload, "icons": {APP_ID: base64.b64encode(b"not png").decode("ascii")}}
             assert (await client.post(upload, headers=HEADERS, json=invalid)).status_code == 422
             assert (await client.post(upload, headers=HEADERS, json=payload)).status_code == 204
@@ -245,6 +248,7 @@ def test_remote_open_folder_failure_receipt_is_returned_as_http_409(tmp_path, mo
             args, 1, stdout="", stderr="Permission denied"))
 
     registry = AgentRegistry()
+    registry.legacy_ids.add("mac")
     device = heartbeat("open_folder")
     registry.heartbeat("mac", device)
     settings = Settings(agents={"token": TOKEN})

@@ -18,8 +18,9 @@ LINK = {"id": "status", "name": "状态页", "kind": "url", "target": "https://e
 def test_launcher_api_uses_only_saved_ids_and_hides_application_paths(tmp_path, monkeypatch):
     path = tmp_path / "config.json"
     path.write_text(json.dumps({"launchers": [APP, LINK]}), encoding="utf-8")
-    app = create_app(config_path=path, data_dir=tmp_path / "data", static_dir=tmp_path / "static")
-    main = TestClient(app, base_url="https://100.64.0.1", client=("100.80.1.2", 45000))
+    app = create_app(config_path=path, data_dir=tmp_path / "data", static_dir=tmp_path / "static",
+                     tailnet_listeners={"100.64.0.1"})
+    main = TestClient(app, base_url="http://100.64.0.1:3993", client=("100.80.1.2", 45000))
     start = Mock()
     monkeypatch.setattr(launchers, "launch_app", start)
 
@@ -45,9 +46,10 @@ def test_launcher_api_uses_only_saved_ids_and_hides_application_paths(tmp_path, 
 def test_only_local_setup_can_save_launchers_and_changes_apply_immediately(tmp_path):
     path = tmp_path / "config.json"
     path.write_text('{"agents":{"token":"fixture-token"}}', encoding="utf-8")
-    app = create_app(config_path=path, data_dir=tmp_path / "data", static_dir=tmp_path / "static")
+    app = create_app(config_path=path, data_dir=tmp_path / "data", static_dir=tmp_path / "static",
+                     tailnet_listeners={"100.64.0.1"})
     local = host_client(app)
-    remote = TestClient(app, base_url="https://100.64.0.1", client=("100.80.1.2", 45000))
+    remote = TestClient(app, base_url="http://100.64.0.1:3993", client=("100.80.1.2", 45000))
     denied = remote.patch("/api/setup/config", json={"launchers": [APP]})
     assert denied.status_code == 403 and denied.json() == HOST_DENIAL
     response = local.patch("/api/setup/config", json={"launchers": [APP, LINK]})
@@ -85,7 +87,10 @@ def test_windows_dispatch_has_a_single_executable_argument(tmp_path, monkeypatch
     monkeypatch.setattr(launchers.subprocess, "Popen", popen)
     monkeypatch.setattr(launchers.subprocess, "DETACHED_PROCESS", 8, raising=False)
     monkeypatch.setattr(launchers.subprocess, "CREATE_NEW_PROCESS_GROUP", 512, raising=False)
+    monkeypatch.setenv("VITALS_DESKTOP_JOB", "1")
+    monkeypatch.setattr(launchers.subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000, raising=False)
     launchers.launch_app(item, "windows")
+    assert popen.call_args.kwargs["creationflags"] & 0x01000000
     assert popen.call_args.args == ([str(exe.resolve())],)
     assert popen.call_args.kwargs["shell"] is False
     assert popen.call_args.kwargs["cwd"] == exe.parent

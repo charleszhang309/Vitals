@@ -1,6 +1,7 @@
 import { localizedDate, t } from './i18n/messages.js';
 import { useEffect, useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight, Plus, RefreshCw } from 'lucide-react';
+import { randomId } from './randomId.js';
 import { request, sendJson } from './api.js';
 import { Button, IconButton, Modal } from './ui.jsx';
 
@@ -107,7 +108,7 @@ export function nextCalendarEvent(data, now) {
   if (!event) return null;
   const time = event.all_day ? t('全天') : Date.parse(event.start) <= now ? t('进行中')
     : localizedDate({ ...clockOptions, timeZone: zone }).format(Date.parse(event.start));
-  return { title: event.title, time };
+  return { title: event.title || t('未命名日程'), time };
 }
 
 export function CalendarPreview({ resource, wide }) {
@@ -143,7 +144,7 @@ export function CalendarPreview({ resource, wide }) {
         ? t('进行中') : `${relativeDay(eventDay, today)} ${eventStart}`;
       return <li className="calendar-preview-event" key={`${item.source_id}-${item.id}-${item.start}`}>
         <p className="widget-muted numeric widget-truncate" title={starts}>{starts}</p>
-        <p className="calendar-preview-title"><Dot color={item.color} /><strong className="widget-truncate" title={item.title}>{item.title}</strong></p>
+        <p className="calendar-preview-title"><Dot color={item.color} /><strong className="widget-truncate" title={item.title || t('未命名日程')}>{item.title || t('未命名日程')}</strong></p>
       </li>;
     })}</ul> : <div className={wide ? 'preview-secondary' : 'calendar-preview-event'}><p className="widget-muted">
       {unavailable ? t('日历暂不可用') : data ? t('近期暂无日程') : t('正在读取日历…')}</p></div>}
@@ -178,16 +179,17 @@ function CalendarForm({ event, data, day, onSave, onCancel, busy, savingError })
     submission.preventDefault();
     setError('');
     try {
-      const start = fields.all_day ? fields.start : instantFor(fields.start, zone);
-      const end = fields.all_day ? dayAfter(fields.end) : instantFor(fields.end, zone);
-      if (end <= start) throw new Error(t('结束时间须晚于开始时间'));
-      const payload = { ...fields, start, end };
+      const { start, end, all_day, ...payload } = fields;
+      const original = event && eventFields(event, data);
+      if (!original || all_day !== original.all_day || start !== original.start || end !== original.end) {
+        payload.all_day = all_day;
+        payload.start = all_day ? start : instantFor(start, zone);
+        payload.end = all_day ? dayAfter(end) : instantFor(end, zone);
+        if (payload.end <= payload.start) throw new Error(t('结束时间须晚于开始时间'));
+      }
       if (event) {
         delete payload.source_id;
         for (const key of ['title', 'location', 'notes']) if (payload[key] === event[key]) delete payload[key];
-        if (fields.all_day === event.all_day && fields.start === eventFields(event, data).start && fields.end === eventFields(event, data).end) {
-          delete payload.start; delete payload.end; delete payload.all_day;
-        }
       }
       await onSave(payload);
     } catch (failure) { setError(failure.message); }
@@ -219,6 +221,7 @@ export function CalendarDetails({ resource, onClose }) {
   const [selectedDay, setSelectedDay] = useState(null);
   const [writes, setWrites] = useState(() => new Map());
   const [editing, setEditing] = useState(null);
+  const createAttempt = useRef(null);
   const [confirm, setConfirm] = useState(null);
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState('');
@@ -248,7 +251,8 @@ export function CalendarDetails({ resource, onClose }) {
     finally { setBusy(false); }
   }
   function open(event) {
-    setFailure(''); setNotice(''); setConfirm(null); setEditing({ event });
+    createAttempt.current = null;
+    setFailure(''); setNotice(''); setConfirm(null); setEditing({ event, data });
   }
   const today = localDateTime(Date.now(), data?.timezone).slice(0, 10);
   const firstDay = windowStart ?? today;
@@ -282,7 +286,13 @@ export function CalendarDetails({ resource, onClose }) {
 
   function saveEvent(payload, event) {
     return change(async () => {
-      const saved = await sendJson(event ? 'PATCH' : 'POST', event ? eventPath(event) : endpoint, payload);
+      let body = payload;
+      if (!event) {
+        const signature = JSON.stringify(payload);
+        if (createAttempt.current?.signature !== signature) createAttempt.current = { signature, id: randomId() };
+        body = { ...payload, operation_id: createAttempt.current.id };
+      }
+      const saved = await sendJson(event ? 'PATCH' : 'POST', event ? eventPath(event) : endpoint, body);
       const date = saved.date ?? calendarDate(saved.start, data.timezone);
       const updatedAt = sourceUpdatedAt(saved);
       setWrites((current) => {
@@ -335,8 +345,8 @@ export function CalendarDetails({ resource, onClose }) {
         })}
       </div>
       {sources.length > 0 && <ul className="calendar-sources" aria-label={t('日历来源')}>{sources.map((source) => <li key={source.id}><Dot color={source.color} />{source.name}{!source.writable && t(' · 只读')}{source.status === 'stale' && t(' · 缓存')}{source.status === 'unavailable' && t(' · 暂不可用')}</li>)}</ul>}
-      {editing?.event === null && <CalendarForm data={data} day={day} busy={busy} savingError={failure} onCancel={() => setEditing(null)}
-        onSave={(payload) => saveEvent(payload)} />}
+      {editing && <CalendarForm event={editing.event} data={editing.data} day={day} busy={busy} savingError={failure} onCancel={() => setEditing(null)}
+        onSave={(payload) => saveEvent(payload, editing.event)} />}
       {!editing && (failure || error) && <p className="feedback error" role="alert">{failure || error}</p>}
       {notice && <p className="feedback" role="status">{notice}</p>}
       <section className="widget-detail-stack calendar-group" aria-labelledby="calendar-day-heading">
@@ -345,20 +355,17 @@ export function CalendarDetails({ resource, onClose }) {
           : !sources.length ? t('请在服务端配置日历来源。') : outsideSync ? t('这一天不在日历同步范围内。') : t('当天暂无日程')}</p>}
         {items.map((event) => {
           const key = eventPath(event);
-          const active = editing?.event && eventPath(editing.event) === key;
+          if (editing?.event && eventPath(editing.event) === key) return null;
           const canWrite = event.writable && listed.has(key) && (!writes.has(key) || inListRange(event, data));
           return <article className="widget-list-row calendar-event" key={key}>
-            {active ? <CalendarForm key={key} event={editing.event} data={data} busy={busy} savingError={failure} onCancel={() => setEditing(null)}
-              onSave={(payload) => saveEvent(payload, event)} /> : <>
-              <div className="calendar-event-title"><Dot color={event.color} /><strong>{event.title}</strong></div>
+              <div className="calendar-event-title"><Dot color={event.color} /><strong>{event.title || t('未命名日程')}</strong></div>
               <p className="muted numeric">{eventTime(event, data.timezone)} · {event.source_name}{event.location && ` · ${event.location}`}</p>
               {event.notes && <p className="calendar-notes">{event.notes}</p>}
               {canWrite && <div className="widget-actions">{confirm === key ? <>
                 <Button disabled={busy} onClick={() => deleteEvent(event)}>{t('确认删除')}</Button>
                 <Button disabled={busy} onClick={() => setConfirm(null)}>{t('取消')}</Button>
-              </> : <><Button disabled={busy || Boolean(editing)} aria-label={t('编辑日程 {p1}', { p1: event.title })} onClick={() => open(event)}>{t('编辑')}</Button>
-                <Button disabled={busy || Boolean(editing)} aria-label={t('删除日程 {p1}', { p1: event.title })} onClick={() => setConfirm(key)}>{t('删除')}</Button></>}</div>}
-            </>}
+              </> : <><Button disabled={busy || Boolean(editing)} aria-label={t('编辑日程 {p1}', { p1: event.title || t('未命名日程') })} onClick={() => open(event)}>{t('编辑')}</Button>
+                <Button disabled={busy || Boolean(editing)} aria-label={t('删除日程 {p1}', { p1: event.title || t('未命名日程') })} onClick={() => setConfirm(key)}>{t('删除')}</Button></>}</div>}
           </article>;
         })}
       </section>

@@ -21,6 +21,7 @@ SNAPSHOT = {"name": "MacBook", "os": "macos", "timestamp": "2026-01-01T00:00:00Z
 
 def make_client(platform="windows"):
     registry = AgentRegistry()
+    registry.legacy_ids.add("macbook")
     authenticate = require_agent_token(Settings(agents={"token": "fixture-agent-token"}).agents)
     app = FastAPI()
     app.add_middleware(PrivateNetwork)
@@ -77,8 +78,9 @@ def test_remote_only_accepts_upload_for_active_delivered_command():
             assert (await client.post(route, content=body, headers=image_headers)).status_code == 409
             assert (await client.post(route + "/start", headers=TOKEN)).status_code == 204
             assert (await client.post(route + "/start", headers=TOKEN)).status_code == 409
-            for wrong_route in (route.replace("macbook", "elsewhere"), route.replace(str(command_id), str(uuid4()))):
-                assert (await client.post(wrong_route, headers=image_headers, content=body)).status_code == 404
+            for wrong_route, status in ((route.replace("macbook", "elsewhere"), 401),
+                                        (route.replace(str(command_id), str(uuid4())), 404)):
+                assert (await client.post(wrong_route, headers=image_headers, content=body)).status_code == status
             assert (await client.post(route, headers=image_headers, content=b"not an image")).status_code == 422
             assert (await client.post(route, headers={**image_headers, "Content-Length": str(MAX_BYTES + 1)})).status_code == 413
             too_wide = BytesIO()

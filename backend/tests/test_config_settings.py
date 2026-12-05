@@ -42,7 +42,7 @@ def hub(tmp_path, monkeypatch):
         path = tmp_path / "hub-settings.json"
         path.write_text(json.dumps(config or {}), encoding="utf-8")
         running = running if running is not None else load_settings(path)
-        app = main.create_app(running, data_dir=tmp_path / "state", config_path=path)
+        app = main.create_app(running, data_dir=tmp_path / "state", config_path=path, tailnet_listeners={peer})
         client = (host_client(app) if peer == "127.0.0.1" else
                   TestClient(app, base_url=f"http://{peer}:3993", client=(peer, 50000)))
         return client, path, running
@@ -76,8 +76,7 @@ def test_system_info_reports_direct_host_from_the_request(hub, monkeypatch):
     client, _, _ = hub()
     info = client.get("/api/system/info").json()
     assert info["direct_host"] is True and info["host_session"] is True
-    forwarded = client.get("/api/system/info", headers={"X-Forwarded-Proto": "http"}).json()
-    assert forwarded["direct_host"] is False and forwarded["host_session"] is False
+    assert client.get("/api/system/info", headers={"X-Forwarded-Proto": "http"}).status_code == 403
     remote, _, _ = hub(peer="100.80.1.2")
     info = remote.get("/api/system/info").json()
     assert info["direct_host"] is False and info["host_session"] is False
@@ -172,6 +171,7 @@ def serve_cli(monkeypatch):
 
     monkeypatch.setattr(setup_api, "tailscale_candidates", lambda: ("tailscale",))
     monkeypatch.setattr(setup_api, "run_tailscale", run)
+    monkeypatch.setattr(setup_api, "verify_serve_upstream", AsyncMock(return_value=True))
     return handlers, serve, updates
 
 
@@ -201,11 +201,19 @@ def test_managed_serve_blocks_a_local_only_save_until_disabled(hub, serve_cli, h
     assert client.patch(SETUP, json={"host": host}).json()["restart_required"] is True
 
 
+def test_existing_loopback_deployment_can_enable_private_serve(hub, serve_cli):
+    handlers, _, _ = serve_cli
+    del handlers["/"]
+    client, _, _ = hub({"host": "127.0.0.1"})
+    assert client.post(SERVE, json={"enabled": True}).json()["serve_enabled"]
+
+
 @pytest.mark.parametrize(("saved", "effective"), [("127.0.0.1", "0.0.0.0"), ("::", "::1")])
 def test_cannot_enable_serve_with_a_saved_or_effective_loopback_binding(hub, serve_cli, saved, effective):
     handlers, _, updates = serve_cli
     del handlers["/"]
-    client, _, _ = hub({"host": saved}, running=Settings(host=effective))
+    client, _, _ = hub({"host": saved, "local_only": saved == "127.0.0.1"},
+                       running=Settings(host=effective, local_only=effective == "::1"))
     response = client.post(SERVE, json={"enabled": True})
     assert response.status_code == 409
     assert response.json()["detail"] == "仅本机模式下不能开启 Tailscale Serve。"
@@ -217,7 +225,7 @@ def test_cannot_enable_serve_with_a_saved_or_effective_loopback_binding(hub, ser
     {"Host": "Vitals.Example.TS.NET.:443"},
 ])
 def test_effective_local_only_hub_rejects_proxy_requests(hub, headers):
-    client, _, _ = hub({"host": "0.0.0.0"}, running=Settings(host="::1"))
+    client, _, _ = hub({"host": "0.0.0.0"}, running=Settings(host="::1", local_only=True))
     assert client.get(SETUP).status_code == 200
     response = client.get("/", headers=headers)
     assert response.status_code == 403

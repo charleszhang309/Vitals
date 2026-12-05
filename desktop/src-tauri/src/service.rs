@@ -98,7 +98,8 @@ impl HubJob {
         }
         let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            | windows_sys::Win32::System::JobObjects::JOB_OBJECT_LIMIT_BREAKAWAY_OK;
         let configured = unsafe {
             SetInformationJobObject(
                 handle.as_raw_handle(),
@@ -512,6 +513,7 @@ impl Hub {
             .arg(self.address.port().to_string())
             .arg("--desktop-stdio")
             .env("VITALS_HOST_SECRET", crate::host_session::sidecar_secret(self.address))
+            .env("VITALS_DESKTOP_JOB", if cfg!(windows) { "1" } else { "0" })
             .env("VITALS_DESKTOP_INSTANCE", instance)
             .spawn()?;
         #[cfg(windows)]
@@ -645,26 +647,46 @@ fn child_running(child: &mut Option<Child>) -> bool {
         .is_some_and(|child| matches!(child.try_wait(), Ok(None)))
 }
 
-fn stop_child(child: &mut Option<Child>) {
-    let Some(mut child) = child.take() else {
+fn stop_child(slot: &mut Option<Child>) {
+    let Some(mut child) = slot.take() else {
         return;
     };
     drop(child.stdin.take());
     let deadline = Instant::now() + Duration::from_secs(8);
     while Instant::now() < deadline {
         match child.try_wait() {
-            Ok(Some(_)) => return,
+            Ok(Some(_)) => {
+                #[cfg(target_os = "macos")]
+                if group_alive(child.id()) { break; }
+                return;
+            }
             Ok(None) => std::thread::sleep(Duration::from_millis(100)),
             Err(_) => break,
         }
     }
     #[cfg(target_os = "macos")]
-    // The unreaped bootloader PID is also the process group ID.
+    // The bootloader and its worker share this group even when the leader exits first.
     unsafe {
         libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
     }
     let _ = child.kill();
     let _ = child.wait();
+    #[cfg(target_os = "macos")]
+    {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while group_alive(child.id()) {
+            if Instant::now() >= deadline {
+                *slot = Some(child);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn group_alive(pid: u32) -> bool {
+    unsafe { libc::kill(-(pid as libc::pid_t), 0) == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) }
 }
 
 #[derive(Default)]
@@ -719,7 +741,19 @@ impl AgentRestart {
     }
 }
 
+struct PendingEnrollment {
+    receive: Receiver<Result<(String, IpAddr), crate::enrollment::EnrollmentError>>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for PendingEnrollment {
+    fn drop(&mut self) {
+        self.cancel.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
 pub struct Supervisor {
+    pending: Option<PendingEnrollment>,
     hub: Hub,
     role: Role,
     settings: SettingsStore,
@@ -740,6 +774,7 @@ impl Supervisor {
             hub,
             role,
             settings,
+            pending: None,
             enrollment_retry: EnrollmentRetry::default(),
             #[cfg(target_os = "macos")]
             agent_restart: AgentRestart::default(),
@@ -787,35 +822,64 @@ impl Supervisor {
         match &self.role {
             Role::Hub => self.hub.start(),
             Role::Remote(remote) => {
+                #[cfg(target_os = "macos")]
+                if self.agent.is_some() { stop_child(&mut self.agent); if self.agent.is_some() { return Status::Failed; } }
                 let kind = crate::enrollment::service_kind();
                 #[cfg(target_os = "macos")]
                 let rejected = self.agent_token.as_deref();
                 #[cfg(not(target_os = "macos"))]
                 let rejected = None;
-                let token = match crate::enrollment::enroll_device(&self.settings, remote, kind, rejected) {
-                    Ok(token) => token,
-                    Err(error) => return self.enrollment_retry.after_error(kind, error),
-                };
-                self.enrollment_retry = EnrollmentRetry::default();
                 #[cfg(target_os = "macos")]
-                match self.spawn_agent(remote, &token) {
-                    Ok(child) => {
-                        self.agent = Some(child);
-                        self.agent_token = Some(token);
-                        self.agent_restart.spawned(Instant::now());
-                    }
-                    Err(error) => {
-                        eprintln!("Could not start Vitals Mac agent: {error}");
-                        self.agent_token = None;
-                        return Status::Failed;
+                if let Some(ip) = remote.address().host_str().and_then(|h| h.trim_matches(['[', ']']).parse::<IpAddr>().ok()) {
+                    if let Ok(Some(token)) = self.settings.device_token(remote, kind) {
+                        if Some(token.as_str()) != rejected {
+                            *self.settings.browser_pin.lock().unwrap() = crate::enrollment::tailnet(ip).then(|| (remote.address(), ip));
+                            return self.remote_ready(token);
+                        }
                     }
                 }
-                #[cfg(not(target_os = "macos"))]
-                drop(token);
-                Status::Running
+                // Reject public literals before creating a worker or trusting a cached bearer.
+                if remote.address().host_str().and_then(|h| h.trim_matches(['[', ']']).parse::<IpAddr>().ok())
+                    .is_some_and(|ip| !crate::enrollment::tailnet(ip)) {
+                    return self.enrollment_retry.after_error(kind, crate::enrollment::EnrollmentError::Transient);
+                }
+                let remote = remote.clone();
+                let rejected: Option<String> = rejected.map(str::to_owned);
+                let store = self.settings.clone();
+                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let flag = cancel.clone();
+                let (send, receive) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let _ = send.send(crate::enrollment::prepare_remote(&store, &remote, rejected.as_deref(), &flag));
+                });
+                self.pending = Some(PendingEnrollment { receive, cancel });
+                self.enrollment_retry.deadline = None;
+                Status::Starting
             }
             Role::Unconfigured => Status::Unconfigured,
         }
+    }
+
+    fn remote_ready(&mut self, token: String) -> Status {
+        #[cfg(target_os = "macos")]
+        let Role::Remote(remote) = &self.role else { return Status::Failed };
+        self.enrollment_retry = EnrollmentRetry::default();
+        #[cfg(target_os = "macos")]
+        match self.spawn_agent(remote, &token) {
+            Ok(child) => {
+                self.agent = Some(child);
+                self.agent_token = Some(token);
+                self.agent_restart.spawned(Instant::now());
+            }
+            Err(error) => {
+                eprintln!("Could not start Vitals Mac agent: {error}");
+                self.agent_token = None;
+                return Status::Failed;
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        drop(token);
+        Status::Running
     }
 
     fn manual_start(&mut self) -> Status {
@@ -826,6 +890,7 @@ impl Supervisor {
 
     fn stop(&mut self) {
         self.enrollment_retry = EnrollmentRetry::default();
+        self.pending = None;
         self.hub.stop();
         #[cfg(target_os = "macos")]
         {
@@ -866,8 +931,18 @@ impl Supervisor {
                 Status::Running
             }
             exit => {
+                let stale = matches!(exit, Some(Ok(Some(code))) if code.code() == Some(79));
+                let revoked = matches!(exit, Some(Ok(Some(code))) if code.code() == Some(78));
                 let rejected = matches!(exit, Some(Ok(Some(code))) if code.code() == Some(77));
                 stop_child(&mut self.agent);
+                if self.agent.is_some() || revoked { return Status::Failed; }
+                if stale {
+                    let Role::Remote(remote) = &self.role else { return Status::Failed };
+                    return match self.settings.device_token(remote, "agent") {
+                        Ok(Some(saved)) if self.agent_token.as_ref() != Some(&saved) => self.remote_ready(saved),
+                        _ => Status::Failed,
+                    };
+                }
                 if rejected {
                     return self.start();
                 }
@@ -880,6 +955,21 @@ impl Supervisor {
     fn poll(&mut self, status: Status) -> Status {
         match self.role {
             Role::Hub => self.hub.poll(status),
+            Role::Remote(ref remote) if self.pending.is_some() => {
+                let result = match self.pending.as_ref().unwrap().receive.try_recv() {
+                    Ok(result) => result,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => return Status::Starting,
+                    Err(_) => Err(crate::enrollment::EnrollmentError::Transient),
+                };
+                self.pending = None;
+                match result {
+                    Ok((token, ip)) => {
+                        *self.settings.browser_pin.lock().unwrap() = Some((remote.address(), ip));
+                        self.remote_ready(token)
+                    }
+                    Err(error) => self.enrollment_retry.after_error(crate::enrollment::service_kind(), error),
+                }
+            }
             Role::Remote(_) if status == Status::Starting && self.enrollment_retry.deadline.is_some() => {
                 self.start()
             }
@@ -920,7 +1010,9 @@ impl Supervisor {
                     self.stop();
                     return;
                 }
-                Ok(Operation::Start) if status.can_start() => {
+                // A listener with an External service label can fail the UI's pairing proof.
+                // The bundled occupied page offers Start to retry after the operator fixes it.
+                Ok(Operation::Start) if status.can_start() || status == Status::External => {
                     report(&self.role, Status::Starting, &self.hub.url());
                     status = Status::Starting;
                     self.manual_start()

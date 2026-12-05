@@ -26,7 +26,7 @@ const actionCapabilities = { app: 'app_launch', brightness: 'brightness', appear
   app_volume: 'app_audio', app_mute: 'app_audio', window_topmost: 'window_topmost', open_folder: 'open_folder' };
 /** Frontend names for built-in actions whose catalog wording changed. */
 const actionNames = { app_volume: '应用音量', app_mute: '应用静音' };
-const builtinFolders = [['desktop', '桌面'], ['downloads', '下载'], ['documents', '文稿'], ['pictures', '图片'],
+const builtinFolders = [['desktop', '桌面'], ['downloads', '下载文件夹'], ['documents', '文稿'], ['pictures', '图片'],
   ['music', '音乐'], ['videos', '视频'], ['home', '个人文件夹']];
 const aiProviders = [['auto', '自动'], ['codex', 'Codex'], ['claude', 'Claude Code'], ['deepseek', 'DeepSeek'],
   ['openai', 'OpenAI'], ['anthropic', 'Anthropic'], ['vitals', 'Vitals']];
@@ -347,7 +347,7 @@ export function TileEditor({ tile, set, onClose, onPreview, onRemove, scenes, sc
   return <aside className="deck-editor surface" aria-label={t('配置按键')} onKeyDown={(event) => {
     if (event.key === 'Escape' && !event.nativeEvent.isComposing) { event.stopPropagation(); onClose(); }
   }}>
-    <div className="deck-editor-heading"><h2>{t('配置按键')}</h2><IconButton label={t('关闭窗口')} onClick={onClose}><X size={18} /></IconButton></div>
+    <div className="deck-editor-heading"><h2>{t('配置按键')}</h2><IconButton label={t('关闭编辑窗口')} onClick={onClose}><X size={18} /></IconButton></div>
     <label className="deck-field"><span>{t('按键类型')}</span><select value={tile.kind} onChange={(event) => changeKind(event.target.value)}>
       {Object.entries(typeLabels).map(([key, label]) => <option key={key} value={key}>{t(label)}</option>)}
     </select></label>
@@ -356,7 +356,7 @@ export function TileEditor({ tile, set, onClose, onPreview, onRemove, scenes, sc
     <div className="deck-field">
       <span>{t('宽度')}</span>
       <Segmented label={t('宽度')} value={tile.span ?? 1} onChange={(span) => set({ ...tile, span })}
-        options={[{ value: 1, label: t('标准 1×1') }, { value: 2, label: t('宽键 2×1'), disabled: !canExpand }]} />
+        options={[{ value: 1, label: t('标准键 1×1') }, { value: 2, label: t('宽键 2×1'), disabled: !canExpand }]} />
       {!canExpand && <small>{t('宽键需要同一行右侧有空位')}</small>}
     </div>
     <div className="deck-field">

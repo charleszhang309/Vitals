@@ -182,6 +182,29 @@ class PendingAction:
     deadline: float
 
 
+def requests_health(prompt):
+    intent = direct_intent(prompt, keep_spaces=True)
+    # Match a direct request, excluding quoted text and incidental topics such as
+    # health insurance, computer sleep settings, or the rest of a calendar week.
+    intent = intent.strip(" ?!.。！？")
+    intent = re.sub(r"^(?:please |(?:can|could|would) you (?:please )?)(?:tell me )?", "", intent)
+    period = (r"(?: today| last night| (?:this|last) week| yesterday| lately| recently"
+              r"| (?:over|for|to) (?:the )?(?:last|past) (?:week|month|[0-9]+ days))?")
+    metric = r"(?:health(?: data| records| summary)?|steps|step count|(?:resting )?heart rate|sleep(?: data| records)?|rest|nap|bedtime)"
+    if re.fullmatch(
+        rf"(?:(?:please )?(?:show|check|compare|summari[sz]e|review)(?: me)?|what (?:is|was|were)|what's|how (?:is|was|long was)|when was) "
+        rf"my (?:weekly |daily )?{metric}{period}"
+        rf"|(?:how (?:well |long )?(?:did|have) i (?:sleep|slept)|how much time was i sleeping"
+        rf"|how much sleep did i get|how i slept|what time did i wake up|when did i wake up|how many steps did i (?:take|walk)){period}",
+        intent,
+    ):
+        return True
+    return bool(re.fullmatch(
+        r"(?:请|帮我|请帮我)?(?:查看|看看|查询|比较|总结|分析)?(?:一下)?(?:我(?:的)?)?"
+        r"(?:今天|昨晚|昨夜|昨天|本周|这周|最近)?(?:的)?(?:步数|心率|睡眠(?:数据|记录)?|健康(?:数据|记录|状况)|睡得)"
+        r"(?:怎么样|如何|好不好|是多少|有多少|多久了|多久|好吗)?", intent))
+
+
 class AiTools:
     def __init__(self, life, health, calendar, rates, store, control, media, agents):
         self.life, self.health, self.calendar, self.rates = life, health, calendar, rates
@@ -189,10 +212,11 @@ class AiTools:
         self.pending: dict[UUID, PendingAction] = {}
         self.mac_shutdown_task: asyncio.Task | None = None
 
-    def definitions(self, allowed):
+    def definitions(self, allowed, prompt):
         return [{"type": "function", "function": {"name": name, "description": skill.description,
                  "parameters": skill.schema.model_json_schema()}}
-                for name, skill in SKILLS.items() if not skill.writes or name in allowed]
+                for name, skill in SKILLS.items() if (not skill.writes or name in allowed)
+                and (name != "get_health_comparison" or requests_health(prompt))]
 
     async def invoke(self, request, name, raw, prompt, allowed, used):
         skill = SKILLS.get(name)
@@ -200,15 +224,12 @@ class AiTools:
             return {"ok": False, "error": "该工具未获当前用户消息授权，或本次操作已提交"}, None
         private_reads = {
             "list_scratchpad": r"中转站|暂存箱|scratchpad",
-            "get_health_comparison": r"健康|步数|心率|睡眠|运动|状态|health",
             "get_calendar_events": r"日历|日程|行程|安排|会议|预约|calendar",
             "list_todos": r"待办|提醒事项|任务|todo",
         }
-        if name in private_reads and not re.search(private_reads[name], direct_intent(prompt)):
-            if name != "get_health_comparison" or not re.search(
-                r"\b(?:sleep|slept|sleeping|rest|nap|bedtime|woke|wake)\b", direct_intent(prompt, keep_spaces=True)
-            ):
-                return {"ok": False, "error": "请在聊天中明确请求读取这类资料"}, None
+        if ((name == "get_health_comparison" and not requests_health(prompt))
+                or (name in private_reads and not re.search(private_reads[name], direct_intent(prompt)))):
+            return {"ok": False, "error": "请在聊天中明确请求读取这类资料"}, None
         try:
             args = skill.schema.model_validate_json(raw)
             if getattr(args, "device", None) == "windows" and getattr(request.app.state, "host_platform", None) == "macos":
@@ -294,7 +315,8 @@ class AiTools:
     async def get_health_comparison(self, request, args):
         summary, comparison = await asyncio.gather(run_in_threadpool(self.health.summary),
                                                    run_in_threadpool(self.health.weekly_comparison))
-        return {"today": {key: summary.get(key) for key in ("date", "available", "totals", "latest", "sleep")},
+        return {"today": {**{key: summary.get(key) for key in ("date", "available", "totals", "latest", "sleep_minutes", "sleep_status")},
+                          "sleep": summary["sleep"] if summary.get("sleep_status") == "recorded" else None},
                 "comparison": comparison}
 
     async def get_exchange_rate(self, request, args):

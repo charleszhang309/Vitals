@@ -3,24 +3,73 @@
 from dataclasses import dataclass, field, replace
 from ipaddress import ip_address, ip_network
 import json
+import os
+import tempfile
+from uuid import uuid4
 from pathlib import Path
 import re
 import socket
 import ssl
-from threading import Lock
+from threading import BoundedSemaphore, Event, Lock, Thread
 from time import monotonic
 from urllib.parse import urlsplit
 
 import httpx
 import httpcore
 import truststore
-from .state import save_state
+from .state import load_state, save_state
+from .localization import t
 
 CONFIG_PATH = Path(__file__).with_name("config.json")
 DEVICE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 PLACEHOLDER_TOKEN = "replace-with-windows-agents-token"
 TAILNET = (ip_network("100.64.0.0/10"), ip_network("fd7a:115c:a1e0::/48"))
 ENROLL_LIMIT = 4096
+
+
+_resolvers = BoundedSemaphore(4)
+
+
+def resolve(host, port, deadline):
+    def lookup():
+        return socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    if deadline is None:
+        return lookup()
+    if not _resolvers.acquire(blocking=False):
+        raise httpcore.ConnectTimeout("Resolver busy")
+    done = Event()
+    result = []
+    def worker():
+        try:
+            result.append(lookup())
+        except OSError as exc:
+            result.append(exc)
+        finally:
+            _resolvers.release()
+            done.set()
+    Thread(target=worker, daemon=True).start()
+    if not done.wait(max(0, deadline - monotonic())):
+        raise httpcore.ConnectTimeout("Enrollment deadline exceeded")
+    if isinstance(result[0], OSError):
+        raise result[0]
+    return result[0]
+
+
+def installation_id(path):
+    identity = path.with_name(path.name + ".device-id")
+    try:
+        return identity.read_text(encoding="ascii")
+    except FileNotFoundError:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as staged:
+            staged.write(("mac-" + uuid4().hex).encode("ascii"))
+        try:
+            try:
+                os.link(staged.name, identity)
+            except FileExistsError:
+                pass
+        finally:
+            os.unlink(staged.name)
+        return identity.read_text(encoding="ascii")
 
 
 class DeadlineStream(httpcore.NetworkStream):
@@ -63,21 +112,28 @@ class TailnetBackend(httpcore.SyncBackend):
                 or not self.local and self.origin.scheme != "https"):
             raise httpcore.ConnectError("Device connections require the configured Tailscale HTTPS origin")
         try:
-            rows = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+            rows = resolve(host, port, self.deadline)
         except OSError as error:
             raise httpcore.ConnectError(str(error)) from error
-        for _, _, _, _, address in rows:
-            ip = ip_address(address[0])
-            if (ip.is_loopback if self.local else any(ip in net for net in TAILNET)):
-                # Only the socket destination changes. HTTP Host and TLS SNI
-                # and certificate verification retain the pool's original hostname.
-                if self.deadline is not None:
-                    remaining = self.deadline - monotonic()
-                    if remaining <= 0:
-                        raise httpcore.ConnectTimeout("Enrollment deadline exceeded")
-                    timeout = min(timeout, remaining) if timeout is not None else remaining
-                stream = super().connect_tcp(str(ip), port, timeout, local_address, socket_options)
-                return DeadlineStream(stream, self.deadline) if self.deadline is not None else stream
+        candidates = list(dict.fromkeys(ip_address(row[4][0]) for row in rows))
+        allowed = [ip for ip in candidates if (ip.is_loopback if self.local else any(ip in net for net in TAILNET))]
+        deadline = self.deadline or (monotonic() + timeout if timeout is not None else None)
+        for index, ip in enumerate(allowed):
+            attempt = timeout
+            if deadline is not None:
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise httpcore.ConnectTimeout("Connection deadline exceeded")
+                attempt = remaining / (len(allowed) - index)
+                if timeout is not None:
+                    attempt = min(timeout, attempt)
+            try:
+                stream = super().connect_tcp(str(ip), port, attempt, local_address, socket_options)
+            except (httpcore.ConnectError, httpcore.ConnectTimeout):
+                if index + 1 == len(allowed):
+                    raise
+                continue
+            return DeadlineStream(stream, self.deadline) if self.deadline is not None else stream
         raise httpcore.ConnectError("No Tailscale address for the configured hub")
 
 
@@ -106,6 +162,9 @@ class Config:
     def load(cls, path: Path, *, require_token: bool = True):
         with path.open(encoding="utf-8") as source:
             data = json.load(source)
+        if require_token and isinstance(data, dict) and "device_id" not in data:
+            legacy = data.get("device_token_scope")
+            data["device_id"] = "macbook" if isinstance(legacy, list) and legacy[1:] == ["macbook"] else installation_id(path)
         config = cls.from_data(data, require_token=require_token)
         if not require_token:
             return replace(config, token="")
@@ -159,16 +218,27 @@ class StandaloneAuth(httpx.Auth):
         self.path = path
         self.lock = Lock()
         self.scope = [config.server_url, config.device_id]
+        self.credentials = path.with_name(path.name + ".credential")
+        data = load_state(self.credentials, data)
+        self.pending = None
+        self.denied = False
+        self.on_revoked = None
         saved = data.get("device_token")
         self.token = (saved if data.get("device_token_scope") == self.scope and isinstance(saved, str)
                       and re.fullmatch(r"[A-Za-z0-9_-]{32,128}", saved) else None)
 
     def enroll(self, rejected):
         with self.lock:
+            if self.pending:
+                self.persist(self.pending)
+                return self.token
+            if self.denied:
+                raise ValueError(t("设备配对需要主机授权"))
             if self.token and self.token != rejected:
                 return self.token
             with self.path.open(encoding="utf-8") as source:
                 data = json.load(source)
+            data.setdefault("device_id", self.config.device_id)
             current = Config.from_data(data)
             if (current.server_url, current.device_id, current.token) != (
                     self.config.server_url, self.config.device_id, self.config.token):
@@ -177,6 +247,12 @@ class StandaloneAuth(httpx.Auth):
             with current.client(deadline=deadline) as client, client.stream(
                     "POST", f"/api/agents/{current.device_id}/enroll", headers={"Accept-Encoding": "identity"},
                     json={"kind": "agent", "name": current.device_name}) as reply:
+                if reply.status_code in (401, 403, 409):
+                    self.denied = True
+                    if self.on_revoked:
+                        self.on_revoked()
+                    if current.device_id == "macbook" and reply.status_code in (401, 409):
+                        raise ValueError(t("macbook 配对冲突，请检查每台 Mac 的设备 ID"))
                 reply.raise_for_status()
                 if reply.headers.get("Content-Encoding", "identity").lower() != "identity":
                     raise ValueError("Unsupported enrollment response encoding")
@@ -189,30 +265,59 @@ class StandaloneAuth(httpx.Auth):
                 token = document.get("device_token") if isinstance(document, dict) else None
             if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", token):
                 raise ValueError("Invalid device enrollment response")
-            data.update(device_token=token, device_token_scope=self.scope)
-            save_state(self.path, data)
-            self.token = token
+            self.pending = token
+            self.persist(token)
             return token
 
+    def persist(self, token):
+        save_state(self.credentials, {"device_token": token, "device_token_scope": self.scope})
+        self.token = token
+        self.pending = None
+
     def sync_auth_flow(self, request):
-        token = self.token or self.enroll(None)
+        token = self.enroll(None) if self.pending or not self.token else self.token
         request.headers["Authorization"] = f"Bearer {token}"
         response = yield request
-        if response.status_code == 401:
+        pairing = response.headers.get("X-Vitals-Pairing")
+        if response.status_code == 403 and pairing == "device_revoked":
+            self.denied = True
+            if self.on_revoked:
+                self.on_revoked()
+        if response.status_code == 401 and pairing != "device_not_enrolled":
+            saved = load_state(self.credentials, {})
+            current = saved.get("device_token")
+            if (saved.get("device_token_scope") == self.scope and isinstance(current, str)
+                    and current != token and re.fullmatch(r"[A-Za-z0-9_-]{32,128}", current)):
+                self.token = current
+                request.headers["Authorization"] = f"Bearer {current}"
+                yield request
+                return
+        if response.status_code == 401 and pairing != "device_not_enrolled" and self.config.device_id == "macbook":
+            if self.on_revoked:
+                self.on_revoked()
+            raise ValueError(t("macbook 配对冲突，请检查每台 Mac 的设备 ID"))
+        if response.status_code == 401 and pairing == "device_not_enrolled":
             request.headers["Authorization"] = f"Bearer {self.enroll(token)}"
             yield request
 
 
 class DesktopAuth(httpx.Auth):
-    def __init__(self, token, rejected):
+    def __init__(self, token, rejected, revoked=None, stale=None):
+        self.stale = stale
+        self.revoked = revoked
         self.token = token
         self.rejected = rejected
 
     def auth_flow(self, request):
         request.headers["Authorization"] = f"Bearer {self.token}"
         response = yield request
-        if response.status_code == 401:
+        pairing = response.headers.get("X-Vitals-Pairing")
+        if response.status_code == 401 and pairing == "device_not_enrolled":
             self.rejected()
+        elif response.status_code == 401 and self.stale:
+            self.stale()
+        elif self.revoked and response.status_code == 403 and pairing == "device_revoked":
+            self.revoked()
 
 
 def is_loopback(host: str) -> bool:

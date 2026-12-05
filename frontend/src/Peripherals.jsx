@@ -54,15 +54,15 @@ export function PeripheralsPanel({ target }) {
 }
 
 /** Overview Bento card: two lowest on a 1×1 card, up to four when wide. */
-export function PeripheralsPreview({ target, wide }) {
-  const { devices } = usePeripherals(target?.device_id, true);
+export function PeripheralsPreview({ deviceId, wide }) {
+  const { devices } = usePeripherals(deviceId, true);
   if (devices === null) return <p className="muted" role="status">{t('正在读取外设…')}</p>;
   if (!devices.length) return <p className="muted">{t('没有连接可读取电量的外设')}</p>;
   return <PeripheralList devices={devices} limit={wide ? 4 : 2} compact={!wide} />;
 }
 
-export function PeripheralsDetails({ target }) {
-  const { devices } = usePeripherals(target?.device_id, true);
+export function PeripheralsDetails({ deviceId }) {
+  const { devices } = usePeripherals(deviceId, true);
   if (devices === null) return <p className="muted" role="status">{t('正在读取外设…')}</p>;
   return devices.length ? <PeripheralList devices={devices} /> : <p className="muted">{t('没有连接可读取电量的外设')}</p>;
 }

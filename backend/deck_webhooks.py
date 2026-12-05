@@ -42,10 +42,9 @@ async def destinations(url, allow_local, listeners):
         ipaddress.ip_address(url.host)
     except ValueError:
         try:
-            async with asyncio.timeout(2):
-                answers = await asyncio.get_running_loop().getaddrinfo(url.raw_host.decode("ascii"), port,
-                                                                        type=socket.SOCK_STREAM)
-        except (OSError, TimeoutError):
+            answers = await asyncio.wait_for(
+                asyncio.get_running_loop().getaddrinfo(url.raw_host.decode("ascii"), port, type=socket.SOCK_STREAM), 2)
+        except (OSError, asyncio.TimeoutError):
             raise UnresolvedDestination from None
         addresses = tuple(dict.fromkeys(
             f"{addr[0]}%{addr[3]}" if family == socket.AF_INET6 and addr[3] and "%" not in addr[0] else addr[0]

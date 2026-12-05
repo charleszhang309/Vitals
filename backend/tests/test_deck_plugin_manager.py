@@ -36,7 +36,7 @@ def make_manager(store, legacy=None):
 
 def clients(manager):
     app = FastAPI()
-    app.add_middleware(PrivateNetwork)
+    app.add_middleware(PrivateNetwork, tailnet_listeners={"100.64.0.1"}, port=443)
     app.include_router(host_router())
     app.include_router(deck_plugin_router(manager, is_host))
     return (

@@ -21,7 +21,7 @@ from backend.agents import AgentRegistry, ButtonCommand, Heartbeat
 from backend.config import Settings
 from backend.deck import DeckStore
 from backend.life import LifeStore
-from backend.main import create_app
+from backend.tests.hostauth import legacy_agent_app as create_app
 from backend.monitor import Monitor
 from backend.scratchpad import Scratchpad
 from backend.streaming import EventStreamResponse, HubServer
@@ -67,8 +67,9 @@ def test_device_aliases_and_last_snapshot_survive_restart(tmp_path):
             assert (await api.patch(route, json={"device_id": "hub", "alias": " "})).status_code == 422
             assert (await api.patch(route, json={"device_id": "hub", "alias": "坏的请求"},
                                     headers={"Origin": "https://outside.example"})).status_code == 403
-            assert (await api.post("/api/agents/hub/heartbeat", json=SNAPSHOT, headers=AUTH)).status_code == 422
-            (await api.post(AGENT + "/heartbeat", json=SNAPSHOT, headers=AUTH)).raise_for_status()
+            assert (await api.post("/api/agents/hub/heartbeat", json=SNAPSHOT, headers=AUTH)).status_code == 401
+            token = (await api.post(AGENT + "/enroll", headers=AUTH, json={"kind": "agent", "name": "Mac"})).json()["device_token"]
+            (await api.post(AGENT + "/heartbeat", json=SNAPSHOT, headers={"Authorization": "Bearer " + token})).raise_for_status()
             before = (await api.get("/api/agents")).json()["devices"][0]
             assert before["name"] == "笔记本" and before["snapshot"]["name"] == "MacBook"
             assert before["online"]
@@ -118,7 +119,8 @@ def test_delete_only_offline_devices_and_clear_profile(tmp_path, monkeypatch):
         async with restarted.router.lifespan_context(restarted), client_for_app(restarted) as api:
             assert (await api.get("/api/agents")).json()["devices"] == []
             for rejected in (bearer, AUTH):
-                assert (await api.post(AGENT + "/heartbeat", json=SNAPSHOT, headers=rejected)).status_code == 401
+                assert (await api.post(AGENT + "/heartbeat", json=SNAPSHOT, headers=rejected)).status_code == 403
+            pair_client(restarted, api)
             renewed = await pair(api)
             assert renewed != bearer
             assert (await api.post(AGENT + "/heartbeat", json=SNAPSHOT, headers=renewed)).json() == {"commands": []}
@@ -171,7 +173,7 @@ def test_v2_2_1_mac_agent_can_report_and_complete_commands(tmp_path):
     async def verify():
         app = agent_app(tmp_path)
         transport = httpx.ASGITransport(app=app, client=("100.64.0.23", 42000))
-        async with httpx.AsyncClient(transport=transport, base_url="https://100.64.0.1") as client:
+        async with httpx.AsyncClient(transport=transport, base_url="http://100.64.0.1:3993") as client:
             async def heartbeat():
                 response = await client.post(AGENT + "/heartbeat", json=previous_snapshot, headers=AUTH)
                 response.raise_for_status()

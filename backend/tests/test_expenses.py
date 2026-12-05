@@ -50,6 +50,37 @@ def test_apple_pay_ingest_and_monthly_receipt_crud(ledger):
     assert client.get(path).status_code == 404
 
 
+@pytest.mark.parametrize("path,entry,field", [
+    ("expenses", {"merchant": "Cafe"}, "merchant"),
+    ("subscriptions", {"name": "Plan", "cycle": "month", "next_billing_date": "2026-03-01"}, "name"),
+])
+def test_conditional_ledger_patch(ledger, path, entry, field):
+    app = FastAPI()
+    app.include_router(expenses_router(ledger))
+    client = TestClient(app)
+    record = client.post(f"/api/{path}", json={**entry, "amount": "100"}).json()
+    url = f"/api/{path}/{record['id']}"
+    assert client.patch(url, json={"amount": "10"}).status_code == 200
+    patch = {field: "Corrected", "expected": {field: entry[field]}}
+    assert client.patch(url, json=patch).json()["amount"] == "10.00"
+    assert client.patch(url, json={**patch, field: "Stale"}).status_code == 409
+    assert client.get(url).json()[field] == "Corrected"
+
+
+def test_budget_currency_guard(ledger):
+    app = FastAPI()
+    app.include_router(expenses_router(ledger))
+    client = TestClient(app)
+    url = "/api/expenses/budget"
+    assert client.put(url, json={"currency": "CAD", "amount": "20"}).status_code == 200
+    assert client.put("/api/expenses/base-currency", json={"base_currency": "USD"}).status_code == 200
+    assert client.put(url, json={"currency": "USD", "amount": "30"}).status_code == 200
+    assert client.put(url, json={"currency": "CAD", "amount": None}).status_code == 409
+    assert client.get(url).json()["amount"] == "30.00"
+    client.put("/api/expenses/base-currency", json={"base_currency": "CAD"})
+    assert client.get(url).json()["amount"] == "20.00"
+
+
 def test_summary_converts_known_rates_and_keeps_unavailable_amounts(ledger):
     app = FastAPI()
     app.include_router(expenses_router(ledger))
@@ -156,8 +187,10 @@ def test_budget_persists_and_tracks_each_month_in_base_currency(ledger, monkeypa
     saved = client.put(path, json={"amount": "100"})
     assert saved.status_code == 200
     assert saved.json() == amount
-    for payload in ({}, {"amount": 0}, {"amount": -1}, {"amount": "12.345"}, {"amount": "10", "currency": "USD"}):
+    for payload in ({}, {"amount": 0}, {"amount": -1}, {"amount": "12.345"}):
         assert client.put(path, json=payload).status_code == 422
+    for stale_amount in ("10", None):
+        assert client.put(path, json={"amount": stale_amount, "currency": "USD"}).status_code == 409
     reopened = ExpenseStore(ledger.connect, ledger.zone, ledger.rates)
     reopened.initialize()
     assert reopened.budget() == amount

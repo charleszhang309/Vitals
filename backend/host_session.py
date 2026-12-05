@@ -9,7 +9,7 @@ import secrets
 import sys
 from pathlib import Path
 from threading import Lock
-from time import monotonic
+from time import monotonic, time
 
 from fastapi import APIRouter, HTTPException, Request
 from starlette.responses import JSONResponse, Response
@@ -67,6 +67,12 @@ class HostSessions:
             server_nonce = f"{secrets.token_hex(32)}@{channel}"
             self._challenges[client_nonce] = (now + CHALLENGE_TTL, server_nonce)
         return {"server_nonce": server_nonce, "hub_proof": self._proof("hub", client_nonce, server_nonce)}
+
+    def verifies_challenge(self, nonce, reply):
+        server, proof = reply.get("server_nonce"), reply.get("hub_proof")
+        return (isinstance(server, str) and server.isascii() and isinstance(proof, str)
+                and PROOF.fullmatch(proof) is not None
+                and hmac.compare_digest(self._proof("hub", nonce, server), proof))
 
     def finish(self, client_nonce, server_nonce, proof, channel):
         if not isinstance(client_nonce, str) or not isinstance(server_nonce, str) or not server_nonce.isascii():
@@ -144,8 +150,26 @@ def socket_channel(request):
     return f"{peer[0]},{peer[1]}/{local[0]},{local[1]}"
 
 
+def mac_private_volume(directory):
+    import psutil
+
+    # Match the volume by device number, including APFS firmlinks into the Data volume.
+    number = directory.stat().st_dev
+    for mount in psutil.disk_partitions(all=True):
+        if mount.fstype.lower() not in {"apfs", "hfs"}:
+            continue
+        try:
+            if os.stat(mount.mountpoint).st_dev == number:
+                return "ignore-ownership" not in mount.opts.split(",")
+        except OSError:
+            continue
+    return False
+
+
 def publish_secret(data_dir: Path, secret: str):
     data_dir.mkdir(parents=True, exist_ok=True)
+    if sys.platform == "darwin" and not mac_private_volume(data_dir):
+        raise PermissionError("volume cannot enforce private ownership")
     staging = data_dir / (".host-" + secrets.token_hex(16) + ".tmp")
     if os.name == "nt":
         from .host_secret_windows import create_private_file
@@ -154,6 +178,10 @@ def publish_secret(data_dir: Path, secret: str):
         fd = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
         with os.fdopen(fd, "wb") as output:
+            if sys.platform == "darwin":
+                metadata = os.fstat(fd)
+                if metadata.st_uid != os.geteuid() or metadata.st_mode & 0o077:
+                    raise PermissionError("secret file is not owner-private")
             output.write(secret.encode("utf-8"))
         os.replace(staging, data_dir / "host.secret")
     finally:
@@ -250,6 +278,14 @@ def host_only_route(path, method):
 
 def host_router():
     router = APIRouter(prefix="/api/host", tags=["system"])
+
+    @router.post("/restart-ticket")
+    async def restart_ticket(request: Request):
+        await require_host(request)
+        expires = int(time()) + 20
+        port = socket_port(request)
+        signature = request.app.state.host_sessions._proof("restart", str(port), str(expires))
+        return JSONResponse({"expires": expires, "signature": signature}, headers=PRIVATE)
 
     @router.post("/backup-ticket")
     async def backup_ticket(request: Request):

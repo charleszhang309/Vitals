@@ -42,7 +42,7 @@ const restoreLabels = {
   power: '电源模式', media: '媒体控制',
 };
 const enterDetails = { timeout: '执行超时', unknown: '未收到设备确认', stale: '场景已更改', expired: '动作已过期',
-  unconfirmed: '已发送播放控制，但播放器未确认' };
+  readback_mismatch: '设备状态与请求的设置不一致', unconfirmed: '已发送播放控制，但播放器未确认' };
 
 function selectedScene(layout, id) {
   return layout?.scenes.find((item) => item.id === id) ?? layout?.scenes.find((item) => !item.folder);
@@ -176,7 +176,7 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
   const editing = Boolean(draft);
   const audioTarget = target.device_id;
   const audioUpdating = useDeckAudioGuard(audioTarget, target);
-  const { activeScene, ready: sceneReady, failed: sceneFailed, activate, reconnect } = useDeckScene(
+  const { activeScene, generation: sceneGeneration, ready: sceneReady, failed: sceneFailed, activate, reconnect } = useDeckScene(
     audioTarget, layoutReady ? savedRevision : undefined,
     targetReady && !editing && savedRevision != null && savedRevision >= announcedRevision,
     completeScene, reportError, resetScene, saved?.layout.scenes);
@@ -218,7 +218,7 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
   const ambient = useDeckAmbient(ambientMinutes, Boolean(scene) && !editing && !profilesOpen && !pluginsOpen && !preview && !confirm && !busy, region);
   const hubBatteries = localTarget && reports(target, 'peripherals');
   const pollsPeripherals = hubBatteries && scene?.tiles.some((tile) => tile?.live === 'peripherals');
-  const { data: hubPeripherals } = useResource(ambient ? '/api/alerts/ambient' : '/api/peripherals?target=hub', pollsPeripherals ? 60_000 : null,
+  const { data: hubPeripherals } = useResource(ambient ? '/api/alerts/ambient' : '/api/peripherals?target=hub', !ambient && pollsPeripherals ? 60_000 : null,
     Boolean(pollsPeripherals || (hubBatteries && ambient)));
   const peripherals = localTarget ? sample?.peripherals ?? hubPeripherals?.devices : target.snapshot?.peripherals;
   const ambientPeripherals = localTarget ? hubPeripherals?.devices ?? peripherals : peripherals;
@@ -437,14 +437,14 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
     setScene(id);
     setTrail(trail.slice(0, -1));
     setEntry(null);
-    void activate(id);
+    void activate(id, true);
   }
   function changePage(id) {
     if (!editing && !canRun) return;
     manualFor.current = { device: audioTarget, app: foreground?.app };
     setChip('');
     navigate(id);
-    if (!draftRef.current) void activate(id);
+    if (!draftRef.current) void activate(id, true);
   }
   function handleKeys(event) {
     if (pluginsOpen || profilesOpen || event.defaultPrevented || event.target.closest('input, select, textarea, dialog, [role="dialog"]')) return;
@@ -545,7 +545,7 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
     } finally { setBusy(false); }
   }
   function exportLayout() {
-    const url = URL.createObjectURL(new Blob([JSON.stringify(layout, null, 2)], { type: 'application/json' }));
+    const url = URL.createObjectURL(new Blob([JSON.stringify(layout)], { type: 'application/json' }));
     const link = document.createElement('a');
     link.href = url;
     link.download = `vitals-deck-${fileSlug(target.name)}.json`;
@@ -648,13 +648,18 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
       }
       return;
     }
-    if (!tile || busy || !canRun || tileBlockReason(tile, eligibility)) return;
+    if (!tile || busy || !canRun) return;
+    const reason = tileBlockReason(tile, eligibility);
+    if (reason) {
+      reportError(t(reason));
+      return;
+    }
     if (tile.kind === 'folder') {
       setTrail([...trail.slice(-15), scene.id]);
       setScene(tile.page);
       manualFor.current = { device: audioTarget, app: foreground?.app };
       setChip('');
-      void activate(tile.page);
+      void activate(tile.page, true);
       return;
     }
     const action = { target: audioTarget, revision: savedRevision, scene: scene.id, slot: index };
@@ -662,6 +667,10 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
       setConfirm({ action, name: target.name, fromPreview });
       return;
     }
+    startRun(action, tile, fromPreview);
+  }
+
+  function startRun(action, tile, fromPreview) {
     if (tile.steps.some((step) => step.action.id === 'clipboard')) {
       // Read during the tap so iOS keeps the user-gesture permission.
       const pending = navigator.clipboard?.readText?.().catch(() => null) ?? Promise.resolve(null);
@@ -702,11 +711,12 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
       const { clipboard: clipboardRead, ...payload } = action;
       const clipboard = clipboardRead ? await clipboardRead : undefined;
       if (clipboardRead && typeof clipboard !== 'string') throw new Error(t('无法读取剪贴板，请允许访问后重试。'));
+      if (clipboardRead && (!clipboard || clipboard.length > 40000 || [...clipboard].length > 20000)) throw new Error(t('剪贴板内容为空或过长'));
       async function call(step) {
         checkEligibility();
         const result = await request(`${root}/run`, { method: 'POST', timeoutMs: 75_000, signal: controller.signal,
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ ...payload, step, generation, ...(clipboard !== undefined ? { clipboard } : {}) }) });
+          body: JSON.stringify({ ...payload, step, generation: generation ?? sceneGeneration, ...(clipboard !== undefined ? { clipboard } : {}) }) });
         generation = step + 1 < tile.steps.length ? result.generation : undefined;
         return applyEffects(result.results, checkEligibility);
       }
@@ -722,8 +732,13 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
         setMessage((current) => current ?? { text: t('动作已执行') });
       }
     } catch (error) {
+      if (error.status === 409 && error.detail === 'stale') {
+        resetScene();
+        reconnect();
+      }
       if (!controller.signal.aborted) setMessage({
-        text: error.status === 409 && error.detail === 'busy' ? t('该设备正在执行 Deck 动作') : error.message, error: true,
+        text: error.status === 409 && error.detail === 'busy' ? t('该设备正在执行 Deck 动作')
+          : error.detail === 'stale' ? t('场景已更改') : error.message, error: true,
       });
     } finally {
       if (generation) {
@@ -766,7 +781,7 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
 
   async function completeScene(result) {
     await applyEffects(result.results);
-    if (!alive.current || currentTarget.current !== audioTarget) return;
+    if (!alive.current || profileRef.current !== audioTarget) return;
     if (result.enter_error) reportError(t('进入场景时，第 {p1} 步失败：{p2}', {
       p1: result.enter_error.step + 1, p2: t(enterDetails[result.enter_error.detail] ?? result.enter_error.detail),
     }));
@@ -910,7 +925,7 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
                     data-selected={editing && entry === index}>
                     {isButton ? <button type="button" className={classes} title={title}
                       data-deck-color={tile?.color || 'slate'} data-kind={tile?.kind} data-active={Boolean(state.active)} data-selected={editing && entry === index}
-                      data-empty={!tile} data-has-cover={hasCover} data-rich={rich} data-warning={Boolean(warning) || undefined} disabled={!editing && (Boolean(reason) || busy || !canRun)} aria-pressed={tile?.kind === 'toggle' ? Boolean(state.active) : undefined}
+                      data-empty={!tile} data-has-cover={hasCover} data-rich={rich} data-warning={Boolean(warning) || undefined} disabled={!editing && ((reason && !blocked) || busy || !canRun)} aria-description={blocked ? message : undefined} aria-pressed={tile?.kind === 'toggle' ? Boolean(state.active) : undefined}
                       {...previewGesture(index, tile)} onClick={(event) => {
                         const held = suppressTap.current;
                         suppressTap.current = null;
@@ -989,11 +1004,11 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
           sources={otherDevices} status={profileStatus} supported={profilesSupported} busy={busy}
           onExport={exportLayout} onImport={() => fileInput.current?.click()} onClone={cloneFrom} onReset={resetProfile} />}
         {pluginsOpen && <DeckPlugins key="plugins" close={() => setPluginsOpen(false)} onChange={refreshCatalog} />}
-        {confirmedTile && <Modal key="lock" id={confirmationId} title={t('确认锁屏')} onClose={() => setConfirm(null)}>
+        {confirmedTile && <Modal key="lock" id={confirmationId} title={t('确认锁定屏幕')} onClose={() => setConfirm(null)}>
           <p>{t('要锁定 {p1} 吗？', { p1: confirm.name })}</p>
           <div className="deck-editor-actions">
             <Button onClick={() => setConfirm(null)}>{t('取消')}</Button>
-            <Button onClick={() => { setConfirm(null); run(confirm.action, confirm.fromPreview); }}>{t('确认锁屏')}</Button>
+            <Button onClick={() => { setConfirm(null); startRun(confirm.action, confirmedTile, confirm.fromPreview); }}>{t('确认锁定屏幕')}</Button>
           </div>
         </Modal>}
       </AnimatePresence>

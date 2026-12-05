@@ -119,7 +119,8 @@ def test_due_worker_completes_without_clients_and_sleeps_when_idle(store):
 
 
 def test_metrics_socket_pushes_winning_concurrent_write_without_a_metric_sample(store, tmp_path):
-    app = create_app(Settings(host="0.0.0.0"), data_dir=tmp_path, config_path=tmp_path / "settings.json")
+    app = create_app(Settings(host="0.0.0.0"), data_dir=tmp_path, config_path=tmp_path / "settings.json",
+                     tailnet_listeners={"100.64.1.1"})
     app.state.monitor = Monitor(Settings())
     endpoint = next(r.endpoint for r in app.routes if getattr(r, "path", "") == "/ws/metrics")
 

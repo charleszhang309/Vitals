@@ -38,7 +38,10 @@ def setup(native=None):
     inventory = NativeInventory("unknown", registry)
     inventory.native = native
     cfg = Mock(token=SecretStr("test-agent-key"))
-    app.include_router(inventory_router(inventory, require_agent_token(cfg)))
+    auth = require_agent_token(cfg)
+    auth.registry = registry
+    registry.legacy_ids.add("mac")
+    app.include_router(inventory_router(inventory, auth))
     return app, inventory, registry
 
 

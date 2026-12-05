@@ -161,3 +161,31 @@ def get_variables():
     with pytest.raises(DeckPluginError) as error:
         registry.get_variables("counter")
     assert error.value.code == "execution_failed"
+
+
+def test_catalog_remains_available_during_registration_and_removal(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from backend import deck_plugins
+
+    registry = DeckPluginRegistry(tmp_path)
+    directory = tmp_path / "counter"
+    write_plugin(directory, MANIFEST, "def execute_action(*args): return None")
+    started, release = Event(), Event()
+    def load(plugin):
+        started.set()
+        assert release.wait(3)
+    monkeypatch.setattr(deck_plugins, "_load_module", load)
+    with ThreadPoolExecutor(2) as pool:
+        adding = pool.submit(registry.register, directory, True, {})
+        try:
+            assert started.wait(2)
+            assert pool.submit(registry.catalog).result(1) == []
+        finally:
+            release.set()
+        plugin = adding.result()
+        with plugin.lock:
+            removing = pool.submit(registry.remove, "counter")
+            assert pool.submit(registry.catalog).result(1)[0]["id"] == "counter"
+        removing.result(1)
+        assert not registry.catalog()

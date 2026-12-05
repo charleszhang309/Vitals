@@ -91,17 +91,19 @@ function MediaUnavailable({ retry }) {
 function PlayerCard({ media, onOpen, onAction }) {
   const { track } = media;
   const [pending, setPending] = useState(false);
+  const [commandError, setCommandError] = useState('');
   const playing = track?.status === 'playing';
   const toggleAction = track?.actions?.toggle ? 'toggle' : playing ? 'pause' : 'play';
 
   async function send(operation) {
     if (pending || !track?.actions?.[operation]) return;
     setPending(true);
+    setCommandError('');
     try {
       if (onAction) await onAction(operation);
       else await postJson('/api/media/action', { action: operation, session_id: track.session_id });
-    } catch {
-      // 错误会在全局反馈中提示
+    } catch (error) {
+      setCommandError(error.message || t('执行失败'));
     } finally {
       media.reload();
       setPending(false);
@@ -127,6 +129,7 @@ function PlayerCard({ media, onOpen, onAction }) {
         onClick={() => send(toggleAction)}><PlaybackGlyph kind={playing ? 'pause' : 'play'} /></IconButton>
       <IconButton label={t('下一首')} disabled={pending || !track?.actions?.next} onClick={() => send('next')}><PlaybackGlyph kind="next" /></IconButton>
     </div>}
+    {commandError && <p className="feedback error" role="alert">{commandError}</p>}
     {onOpen && <button className="detail-link" type="button" aria-label={t('展开正在播放')} aria-haspopup="dialog" onClick={onOpen}>
       <Maximize2 size={17} aria-hidden="true" />
     </button>}
@@ -555,7 +558,7 @@ function TodayAgentPlayer({ device, deviceId, reload, ...props }) {
   const [feedback, setFeedback] = useState('');
   const [lastCommand, setLastCommand] = useState(null);
   const [toggle, setToggle] = useState(null);
-  const [lastToggleId, setLastToggleId] = useState(null);
+  const [lastToggle, setLastToggle] = useState(null);
   const snapshot = device?.snapshot;
   const available = Boolean(device?.online && !device.statusUnknown);
   const faders = useDeckFaders(available ? deviceId : null, snapshot?.volume, undefined, reload, setFeedback);
@@ -571,7 +574,8 @@ function TodayAgentPlayer({ device, deviceId, reload, ...props }) {
   const commands = device?.commands;
   const receiptFor = id => commands?.find(command => command.id === id);
   const receipt = receiptFor(lastCommand?.id) ?? lastCommand;
-  const toggleReceipt = receiptFor(lastToggleId);
+  const lastToggleId = lastToggle?.id;
+  const toggleReceipt = receiptFor(lastToggleId) ?? (lastToggle?.commands === commands ? lastToggle : null);
   const failed = command => command?.status === 'failed' || command?.status === 'expired';
   const pending = command => command?.status === 'queued' || command?.status === 'delivered';
   const media = snapshot?.media;
@@ -587,7 +591,7 @@ function TodayAgentPlayer({ device, deviceId, reload, ...props }) {
     const timer = window.setTimeout(() => setToggle(null), 8000);
     return () => window.clearTimeout(timer);
   }, [toggle, awaitingToggle]);
-  const toggleBlocked = awaitingToggle || commands?.some(command => command.id !== lastToggleId
+  const toggleBlocked = awaitingToggle || pending(toggleReceipt) || commands?.some(command => command.id !== lastToggleId
     && command.action === 'media_play_pause' && (pending(command) || (command.status === 'succeeded'
       && command.completed_at && Date.parse(device.last_seen) <= Date.parse(command.completed_at))));
   const predicted = awaitingToggle && toggle.trackId === media?.track_id ? toggle : null;
@@ -600,7 +604,7 @@ function TodayAgentPlayer({ device, deviceId, reload, ...props }) {
     if (!track?.actions[operation] || !action) return;
     const toggling = operation === 'toggle';
     if (toggling) {
-      setLastToggleId(null);
+      setLastToggle(null);
       const now = performance.now();
       const playing = track.status === 'playing';
       const elapsed = playing ? Math.max(0, (now - received) / 1000) : 0;
@@ -611,7 +615,7 @@ function TodayAgentPlayer({ device, deviceId, reload, ...props }) {
     try {
       const queued = await postJson(`/api/agents/${encodeURIComponent(deviceId)}/command`, { action, payload: {} });
       setLastCommand({ ...queued, action });
-      if (toggling) setLastToggleId(queued.id);
+      if (toggling) setLastToggle({ ...queued, commands });
     } catch (error) {
       if (toggling) setToggle(null);
       throw error;

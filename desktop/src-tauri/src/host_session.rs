@@ -79,10 +79,14 @@ pub fn sidecar_secret(address: SocketAddr) -> String {
     secret
 }
 
-pub fn attach_external(url: &Url, pairing_root: &Path) {
-    PAIRING.lock().unwrap().target = url.port_or_known_default().and_then(|port| {
+pub fn attach_external(url: &Url, pairing_root: &Path) -> bool {
+    let target = url.port_or_known_default().and_then(|port| {
         Target::external(url, &pairing_root.join(port.to_string()).join("host.secret"))
-    });
+    }).filter(|target| target.credential.clone().read()
+        .and_then(|secret| issue(target.address, secret)).is_ok());
+    let verified = target.is_some();
+    PAIRING.lock().unwrap().target = target;
+    verified
 }
 
 impl Pairing {
@@ -206,6 +210,25 @@ fn proof(secret: &str, role: &str, first: &str, second: &str) -> Result<String, 
         write!(hex, "{byte:02x}").unwrap();
     }
     Ok(hex)
+}
+
+#[derive(serde::Deserialize)]
+pub struct RestartTicket {
+    expires: u64,
+    signature: String,
+}
+
+pub fn allows_restart(page: &Url, ticket: &RestartTicket) -> bool {
+    let pairing = PAIRING.lock().unwrap();
+    let Some(Target { credential: Credential::Managed(secret), address, .. }) = &pairing.target else { return false };
+    let Ok(elapsed) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else { return false };
+    valid_restart(page, ticket, *address, secret, elapsed.as_secs())
+}
+
+fn valid_restart(page: &Url, ticket: &RestartTicket, address: SocketAddr, secret: &str, now: u64) -> bool {
+    page.port_or_known_default() == Some(address.port()) && ticket.expires >= now && ticket.expires <= now + 20
+        && proof(secret, "restart", &address.port().to_string(), &ticket.expires.to_string())
+            .is_ok_and(|expected| matches_proof(&expected, &ticket.signature))
 }
 
 fn matches_proof(expected: &str, supplied: &str) -> bool {
@@ -397,6 +420,13 @@ mod tests {
     }
 
     #[test]
+    fn external_dashboard_requires_a_readable_pairing_credential() {
+        let temp = tempfile::tempdir().unwrap();
+        let page = Url::parse("http://127.0.0.1:3993/").unwrap();
+        assert!(!attach_external(&page, temp.path()));
+    }
+
+    #[test]
     fn external_pairing_reads_current_file_only_for_its_loopback_origin() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("host.secret");
@@ -422,6 +452,21 @@ mod tests {
             std::fs::write(&path, invalid).unwrap();
             assert!(credential.clone().read().is_err());
         }
+    }
+
+    #[test]
+    fn restart_tickets_check_port_signature_and_expiration() {
+        let page = Url::parse("http://127.0.0.1:19874/").unwrap();
+        let address = "127.0.0.1:19874".parse().unwrap();
+        let secret = "fixture";
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        for (expires, valid) in [(now + 10, true), (now - 1, false), (now + 90, false)] {
+            let signature = proof(&secret, "restart", "19874", &expires.to_string()).unwrap();
+            let ticket = RestartTicket { expires, signature };
+            assert_eq!(valid_restart(&page, &ticket, address, secret, now), valid);
+            assert!(!valid_restart(&Url::parse("http://127.0.0.1:19875").unwrap(), &ticket, address, secret, now));
+        }
+        assert!(!valid_restart(&page, &RestartTicket { expires: now + 10, signature: String::new() }, address, secret, now));
     }
 
     #[test]

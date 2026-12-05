@@ -277,6 +277,10 @@ def test_tailscale_writes_only_the_vitals_https_rule(tmp_path, monkeypatch):
 
     monkeypatch.setattr("backend.setup_api.tailscale_candidates", lambda: ("unusable", "tailscale"))
     monkeypatch.setattr("backend.setup_api.run_tailscale", tailcli)
+    # Route the loopback challenge to this in-process hub.
+    async_client = httpx.AsyncClient
+    transport = httpx.ASGITransport(app=client.app, client=("127.0.0.1", 42000))
+    monkeypatch.setattr(setup_api.httpx, "AsyncClient", lambda **kwargs: async_client(transport=transport, **kwargs))
     assert client.get("/api/setup/tailscale").json()["dns_name"] == "vitals.example.ts.net"
     path = "/api/setup/tailscale/serve"
     assert client.post(path, json={"enabled": True}).json()["https_url"] == "https://vitals.example.ts.net/"

@@ -329,18 +329,16 @@ class Scratchpad:
             raise HTTPException(404, "中转站记录不存在")
 
     def clear_preview(self) -> dict:
-        """Count unpinned rows and their stored attachment bytes. Text counts as zero bytes."""
         with self.connect() as db:
-            count, size = db.execute("""
-                SELECT COUNT(*), COALESCE(SUM(CASE WHEN kind = 'file' THEN size_bytes END), 0)
-                FROM scratchpad WHERE pinned = 0
-            """).fetchone()
-        return {"count": count, "bytes": size}
+            rows = db.execute("SELECT id,kind,size_bytes FROM scratchpad WHERE pinned=0").fetchall()
+        return {"count": len(rows), "bytes": sum(row["size_bytes"] for row in rows if row["kind"] == "file"),
+                "ids": [str(row["id"]) for row in rows]}
 
-    def clear(self) -> dict:
+    def clear(self, ids: list[Annotated[int, Field(ge=1, le=2**63 - 1)]]) -> dict:
         freed = 0
         with self._deletion_transaction() as (db, tombstones):
-            rows = db.execute("SELECT id, kind, storage_key, size_bytes FROM scratchpad WHERE pinned = 0").fetchall()
+            rows = db.execute("""SELECT id,kind,storage_key,size_bytes FROM scratchpad WHERE pinned=0
+                                 AND id IN (SELECT value FROM json_each(?))""", (json.dumps(ids),)).fetchall()
             for row in rows:
                 self._delete_row(db, row, tombstones)
                 if row["kind"] == "file":

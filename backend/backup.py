@@ -11,7 +11,7 @@ import shutil
 import sqlite3
 import stat
 from tempfile import TemporaryDirectory, TemporaryFile
-from threading import Lock
+from threading import Lock, Timer
 from time import monotonic, sleep, time
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
@@ -35,17 +35,24 @@ ARCHIVE_LIMIT = 4 * GIB
 MEMBER_LIMIT = 2 * GIB
 WALLPAPER_LIMIT = 10 * MIB
 ENTRY_LIMIT = 50_000
+PREVIEW_TTL = 900
 ZIP_READ_LIMIT = 16 * MIB
 CHUNK = 128 * 1024
 UPLOAD = re.compile(r"uploads/[0-9a-f]{32}")
 PORTABLE_MARKER = ".vitals-portable-restore"
 
 
+def icon_archive_limit(name):
+    # Older uploads bounded the input only. XML escaping can expand canonical SVGs.
+    return MAX_ICON_BYTES * 8 if name.endswith(".svg") else MAX_ICON_BYTES
+
+
 def checked_icon(path):
     check_local_path(path)
     with path.open("rb") as source:
-        data = source.read(MAX_ICON_BYTES + 1)
-    if len(data) > MAX_ICON_BYTES:
+        limit = icon_archive_limit(path.name)
+        data = source.read(limit + 1)
+    if len(data) > limit:
         raise ValueError("备份 Deck 图标过大")
     try:
         canonical, extension = read_image(data, path.name)
@@ -122,6 +129,7 @@ class Backups:
         self.wallpaper_lock = wallpaper_lock
         self.health_zone = ZoneInfo(health_timezone)
         self.restore_lock = Lock()
+        self.preview_timer = None
         self.preview = None  # (token, monotonic deadline), protected by restore_lock
 
     @contextmanager
@@ -155,39 +163,72 @@ class Backups:
 
     @contextmanager
     def restore_on_startup(self):
-        if not self.pending.is_dir():
+        journal = self.work / "restore-phase"
+        if not journal.exists() and not self.pending.is_dir():
             yield
             return
-        restore_id = f"{date.today():%Y%m%d}-{uuid4().hex}"
-        previous = None
-        if self.data_dir.exists():
-            previous = self.work / f"previous-{restore_id}"
-            move_restore_directory(self.data_dir, previous)
-        try:
-            move_restore_directory(self.pending, self.data_dir)
-        except OSError:
-            if previous is not None:
+
+        def persist(phase):
+            temporary = journal.with_suffix(".tmp")
+            with temporary.open("w", encoding="ascii") as handle:
+                json.dump([restore_id, had_live, phase], handle)
+                handle.flush()
+                os.fsync(handle.fileno())
+            temporary.replace(journal)
+
+        if journal.exists():
+            restore_id, had_live, phase = json.loads(journal.read_text(encoding="ascii"))
+            if not re.fullmatch(r"[0-9]{8}-[0-9a-f]{32}", restore_id) or phase not in {"install", "rollback"}:
+                raise ValueError("Invalid restore journal")
+        else:
+            restore_id = f"{date.today():%Y%m%d}-{uuid4().hex}"
+            had_live, phase = self.data_dir.exists(), "install"
+            persist(phase)
+        previous = self.work / f"previous-{restore_id}"
+        failed = self.work / f"failed-{restore_id}"
+
+        def rollback():
+            if not failed.exists():
+                candidate = self.pending if self.pending.exists() else self.data_dir
+                move_restore_directory(candidate, failed)
+            if previous.exists():
                 move_restore_directory(previous, self.data_dir)
-            raise
+            journal.unlink()
+
+        if phase == "rollback":
+            rollback()
+            yield
+            return
+        if had_live and not self.pending.exists() and not previous.is_dir():
+            raise RuntimeError("Missing restore rollback directory")
+        if self.pending.exists():
+            if had_live and not previous.exists():
+                move_restore_directory(self.data_dir, previous)
+            try:
+                move_restore_directory(self.pending, self.data_dir)
+            except OSError:
+                # Keep the staged restore and its journal available for another launch.
+                if previous.exists() and not self.data_dir.exists():
+                    move_restore_directory(previous, self.data_dir)
+                raise
         try:
             marker = self.data_dir / PORTABLE_MARKER
-            if marker.exists():
-                marker.unlink()
-            else:
-                # A restore staged by an older version still contains its original SQLite schema.
+            if not marker.exists():
                 sanitize_restored_database(self.data_dir, self.work)
-            if previous is not None:
+                marker.touch()
+            if previous.exists():
                 if check_local_path(previous / "app.db", missing_ok=True):
                     retain_local_plugin_settings(previous / "app.db", self.data_dir / "app.db")
                 plugins = previous / "plugins"
                 if check_local_path(plugins, directory=True, missing_ok=True):
-                    shutil.copytree(plugins, self.data_dir / "plugins", ignore=check_plugin_members)
+                    shutil.copytree(plugins, self.data_dir / "plugins", dirs_exist_ok=True, ignore=check_plugin_members)
             yield
         except BaseException:
-            move_restore_directory(self.data_dir, self.work / f"failed-{restore_id}")
-            if previous is not None:
-                move_restore_directory(previous, self.data_dir)
+            persist("rollback")
+            rollback()
             raise
+        journal.unlink()
+        marker.unlink(missing_ok=True)
 
     def export(self):
         with self.restore_lock:
@@ -205,8 +246,11 @@ class Backups:
                 db.execute("PRAGMA busy_timeout = 100")
                 now = int(time())
                 db.execute("DELETE FROM media_lyrics WHERE expires_at <= ?", (now,))
-                removed = db.execute("DELETE FROM rate_snapshots WHERE hour < ?", (now // 3600 * 3600 - 48 * 3600,)).rowcount
-                if removed and db.execute("SELECT 1 FROM sqlite_schema WHERE name='expense_revision'").fetchone():
+                cutoff = now // 3600 * 3600 - 48 * 3600
+                lost_quote = db.execute("""SELECT 1 FROM rate_snapshots GROUP BY base,target
+                                           HAVING MAX(hour) < ? LIMIT 1""", (cutoff,)).fetchone()
+                db.execute("DELETE FROM rate_snapshots WHERE hour < ?", (cutoff,))
+                if lost_quote and db.execute("SELECT 1 FROM sqlite_schema WHERE name='expense_revision'").fetchone():
                     db.execute("UPDATE expense_revision SET token=lower(hex(randomblob(16))) WHERE id=1")
                 db.commit()
                 db.execute("PRAGMA optimize")
@@ -251,7 +295,7 @@ class Backups:
                 uploads = copy_portable_database(self.store.database, root, exporting=True)
                 with ZipFile(archive, "w", ZIP_DEFLATED, compresslevel=1) as output:
                     output.comment = json.dumps({"created_at": datetime.now(timezone.utc).isoformat(),
-                                                 "version": APP_VERSION}).encode()
+                                                 "archive_format": 1, "version": APP_VERSION}).encode()
                     total = 0
 
                     def add(path, name, limit, expected=None):
@@ -298,6 +342,9 @@ class Backups:
     def _sweep_previews(self):
         if self.preview and monotonic() >= self.preview[1]:
             self.preview = None
+        if not self.preview and self.preview_timer:
+            self.preview_timer.cancel()
+            self.preview_timer = None
         active = f"preview-{self.preview[0].hex}" if self.preview else None
         clean = True
         try:
@@ -319,9 +366,9 @@ class Backups:
     def finish_preview(self, token, *, restore=False, expiry=False):
         with self.restore_lock:
             if not self.preview or token != self.preview[0]:
-                self._sweep_previews()
                 if expiry:
                     return
+                self._sweep_previews()
                 raise HTTPException(404, "备份预览已失效")
             _, deadline = self.preview
             if restore and monotonic() < deadline:
@@ -332,6 +379,7 @@ class Backups:
                 except OSError as error:
                     raise HTTPException(409, "备份暂存目录正在使用，请稍后重试") from error
                 self.preview = None
+                self._sweep_previews()
                 return
             self.preview = None
             self._sweep_previews()
@@ -375,21 +423,27 @@ class Backups:
                 contents = inspect_contents(staged, manifest, total_bytes, self.health_zone)
                 token = uuid4()
                 staged.rename(self.work / f"preview-{token.hex}")
-                self.preview = (token, monotonic() + 900)
+                self.preview = (token, monotonic() + PREVIEW_TTL)
+                self.preview_timer = Timer(PREVIEW_TTL, self.finish_preview, (token,), {"expiry": True})
+                self.preview_timer.daemon = True
+                self.preview_timer.start()
                 return {"stage_id": str(token), **contents}
             staged.rename(self.pending)
 
 
 def inspect_contents(staged, manifest, total_bytes, health_zone):
     created = version = None
+    archive_format = None
     newer = False
     try:
         meta = json.loads(manifest) if manifest else {}
         if isinstance(meta, dict):
+            archive_format = meta.get("archive_format")
+            newer = type(archive_format) is int and archive_format > 1
             if isinstance(meta.get("created_at"), str):
                 created = datetime.fromisoformat(meta["created_at"]).isoformat()
             if meta.get("version"):
-                newer = semver_key(meta["version"]) > semver_key(APP_VERSION)
+                newer = newer or semver_key(meta["version"]) > semver_key(APP_VERSION)
                 version = meta["version"]
     except (ValueError, TypeError, RecursionError):
         pass
@@ -416,7 +470,7 @@ def inspect_contents(staged, manifest, total_bytes, health_zone):
             except sqlite3.Error:
                 continue
     return {"created_at": created, "version": version, "newer": newer, "total_bytes": total_bytes,
-            "counts": counts, "partial": not queries.keys() <= counts.keys()}
+            "legacy_format": type(archive_format) is not int or archive_format < 1, "counts": counts, "partial": not queries.keys() <= counts.keys()}
 
 
 def extract_backup(archive, target):
@@ -436,7 +490,7 @@ def extract_backup(archive, target):
                 or entry.flag_bits & 1 or entry.compress_type not in (ZIP_STORED, ZIP_DEFLATED)):
             raise ValueError("备份包包含不允许的路径、重复项或文件类型")
         seen.add(name)
-        limit = MAX_ICON_BYTES if icon else WALLPAPER_LIMIT if name == "wallpaper.webp" else MEMBER_LIMIT
+        limit = icon_archive_limit(name) if icon else WALLPAPER_LIMIT if name == "wallpaper.webp" else MEMBER_LIMIT
         if name == OVERRIDE_NAME:
             limit = MAX_INSTRUCTIONS_BYTES
         total += entry.file_size

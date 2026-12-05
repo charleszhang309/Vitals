@@ -1,5 +1,6 @@
 """Build the Windows source dashboard when its Vite inputs change."""
 
+from desktop.scripts.check_frontend import verify_assets
 from hashlib import sha256
 from pathlib import Path
 import shutil
@@ -23,12 +24,18 @@ def ensure_dashboard(root):
     stamp = output / ".source-digest"
     current = input_digest(frontend)
     if (output / "index.html").is_file() and stamp.is_file() and stamp.read_text() == current:
-        return
+        try:
+            verify_assets(output)
+        except (OSError, ValueError):
+            pass
+        else:
+            return
     npm = shutil.which("npm.cmd")
     if not npm:
         raise SystemExit("Node.js with npm is required to rebuild the dashboard.")
     subprocess.run([npm, "ci"], cwd=frontend, check=True)
     subprocess.run([npm, "run", "build"], cwd=frontend, check=True)
+    verify_assets(output)
     stamp.write_text(current, encoding="ascii")
 
 

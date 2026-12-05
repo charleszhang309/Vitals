@@ -61,7 +61,7 @@ fn remote_role(store: &SettingsStore) -> Role {
     store
         .apply(
             Selection::Remote,
-            "https://vitals.example.test/",
+            "https://100.64.0.7/",
             "test-only-token",
             |role| send.send(role).map_err(|_| "Supervisor stopped"),
         )
@@ -73,7 +73,7 @@ fn remote_role(store: &SettingsStore) -> Role {
     let Role::Remote(remote) = &active else {
         panic!("configured remote role")
     };
-    assert_eq!(remote.address().host_str(), Some("vitals.example.test"));
+    assert_eq!(remote.address().host_str(), Some("100.64.0.7"));
     store
         .save_device_token(remote, "viewer", "issued-viewer-token".to_owned())
         .unwrap();
@@ -207,13 +207,15 @@ fn remote_start_never_creates_hub_home() {
     assert!(default == Role::Hub);
     let remote = remote_role(&settings);
     let (send, receive) = std::sync::mpsc::channel();
-    send.send(Operation::Quit).unwrap();
     let mut running = false;
     Supervisor::new(hub, remote.clone(), directory.path().to_owned(), settings).run(
         receive,
         |role, status, _| {
             assert!(role == &remote);
-            running |= status == Status::Running;
+            if status != Status::Starting {
+                running = status == Status::Running;
+                send.send(Operation::Quit).unwrap();
+            }
         },
     );
     assert!(running);

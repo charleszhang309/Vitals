@@ -65,8 +65,10 @@ def prepare(store, item_id, target, platform):
         payload = {"kind": "text", "text": text}
         args = {"text": text}
     else:
-        png, dib, _ = read_image(store, item_id, platform if target == "hub" else None)
         payload = {"kind": "image", "item_id": item_id}
+        if target != "hub":
+            return payload  # Only an eligible device can fetch and convert the attachment.
+        png, dib, _ = read_image(store, item_id, platform)
         if target == "hub" and platform == "macos":
             return payload  # Conversion and delivery already ran under the same pasteboard lock.
         args = {"png": png}

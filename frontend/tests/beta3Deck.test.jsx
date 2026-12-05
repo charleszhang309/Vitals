@@ -3,6 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import DeckPage from '../src/DeckPage.jsx';
 import { PeripheralList } from '../src/Peripherals.jsx';
 import { setLocale } from '../src/i18n/messages.js';
+import { KeyIcon } from '../src/deckTiles.jsx';
 import { SceneEditor } from '../src/DeckEditor.jsx';
 import { AppPickerList, useApps } from '../src/deckApps.jsx';
 import { useState } from 'react';
@@ -54,7 +55,7 @@ beforeEach(() => {
   vi.stubGlobal('fetch', vi.fn(async (url, options) => {
     const path = url.pathname;
     const body = options.body ? JSON.parse(options.body) : null;
-    calls.push({ path, body });
+    calls.push({ path, body, manual: url.searchParams.has('manual') });
     if (path === '/api/deck') {
       if (options.method === 'PUT') {
         layoutRevision += 1;
@@ -84,6 +85,19 @@ beforeEach(() => {
 });
 
 afterEach(() => vi.useRealTimers());
+
+it('replaces a failed keycap with the launch glyph and retries on a new revision', () => {
+  const tile = { icon: 'app:abcdefgh', steps: [] };
+  const checkIconRevision = vi.fn();
+  const icon = revision => <KeyIcon tile={tile} deviceId="mac" appIcons={{ revision, iconStatus: 'ready', checkIconRevision }} />;
+  const { container, rerender } = render(icon('first'));
+  fireEvent.error(container.querySelector('img'));
+  expect(container.querySelector('img')).toBeNull();
+  expect(container.querySelector('svg')).toBeTruthy();
+  expect(checkIconRevision).toHaveBeenCalledOnce();
+  rerender(icon('next'));
+  expect(new URL(container.querySelector('img').src).searchParams.get('revision')).toBe('next');
+});
 
 it('loads icons once the current catalog revision is ready, including after a rescan', async () => {
   const apps = [
@@ -368,7 +382,7 @@ it('continues a Screen Peek → mute macro with the previous step generation', a
   await screen.findByText('Action complete');
   expect(peek).toHaveBeenCalledTimes(1);
   expect(actions('run')).toEqual([
-    { scene: 'home', slot: 0, target: 'hub', revision: 1, step: 0 },
+    { scene: 'home', slot: 0, target: 'hub', revision: 1, step: 0, generation: 'initial' },
     { scene: 'home', slot: 0, target: 'hub', revision: 1, step: 1, generation: 'tile-grant' },
   ]);
 });
@@ -388,6 +402,7 @@ it('reads on load and reconnect and activates on folder navigation and real fore
     { scene: 'home', target: 'hub', revision: 1, expected_generation: 'after-folder' },
     { scene: 'work', target: 'hub', revision: 1, expected_generation: 'after-home' },
   ]);
+  expect(calls.filter(({ path }) => path.endsWith('/activate')).map(call => call.manual)).toEqual([true, true, false]);
   await act(async () => { stream.onopen(); foreground('shell.exe'); });
   expect(actions('scene/activate')).toHaveLength(3);
 });
@@ -399,6 +414,60 @@ it('keeps a sleeping peripheral battery visible and suppresses alert styling', (
   expect(within(row).getByText('Sleeping · 12 minutes ago')).toBeTruthy();
   expect(within(row).getByText('8%')).toBeTruthy();
   expect(row.hasAttribute('data-tone')).toBe(false);
+});
+
+it('reconciles the latest tap after a delayed scene entry', async () => {
+  active.scene = 'home';
+  const complete = activate;
+  let finish;
+  activate = body => new Promise(resolve => {
+    finish = () => { activate = complete; resolve(complete(body)); };
+  });
+  renderDeck();
+  fireEvent.click(await screen.findByRole('button', { name: 'Work' }));
+  await waitFor(() => expect(finish).toBeTypeOf('function'));
+  fireEvent.click(screen.getByRole('button', { name: 'Home' }));
+  await act(async () => finish());
+  expect(actions('scene/activate').map(body => [body.scene, body.expected_generation])).toEqual([
+    ['work', 'initial'], ['home', 'after-work'],
+  ]);
+});
+
+it('waits for a pending scene observed on the first read before enabling keys', async () => {
+  active = { scene: 'home', generation: 'initial', pending: { scene: 'work' } };
+  vi.useFakeTimers();
+  await act(async () => renderDeck());
+  expect(screen.queryByRole('button', { name: 'Peek then mute' })).toBeNull();
+  active = { scene: 'work', generation: 'settled', pending: null };
+  await act(async () => vi.advanceTimersByTimeAsync(510));
+  expect(screen.getByRole('button', { name: 'Work', pressed: true })).toBeTruthy();
+  expect(actions('run')).toHaveLength(0);
+});
+
+it.each([['en-US', /did not match/], ['zh-CN', /设备状态与请求的设置不一致/]])(
+  'localizes scene readback errors in %s', async (locale, expected) => {
+    setLocale(locale);
+    activate = body => Response.json({ ...active, scene: body.scene, generation: 'done',
+      results: [], enter_error: { step: 0, detail: 'readback_mismatch' } });
+    renderDeck();
+    fireEvent.click(await screen.findByRole('button', { name: 'Work' }));
+    expect((await screen.findByRole('alert')).textContent).toMatch(expected);
+  });
+
+it('exports the same compact UTF-8 layout the importer measures', async () => {
+  let blob;
+  const create = URL.createObjectURL;
+  URL.createObjectURL = value => { blob = value; return 'blob:deck'; };
+  const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+  try {
+    renderDeck();
+    fireEvent.click(await screen.findByRole('button', { name: 'Device Layouts' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Export JSON' }));
+    expect(blob.size).toBe(new TextEncoder().encode(JSON.stringify({ scenes: layout })).length);
+  } finally {
+    URL.createObjectURL = create;
+    click.mockRestore();
+  }
 });
 
 it('refreshes stale generation without retry and uses the refreshed token on the next navigation', async () => {
@@ -559,11 +628,12 @@ it('keeps ambient open across a foreground switch and swallows the waking pointe
 
 it.each(['hub', 'studio'])('uses at most a one-time peripheral read in ambient mode on %s', async (target) => {
   vi.useFakeTimers();
+  layout = [{ ...scenes[0], tiles: [{ kind: 'live', live: 'peripherals', steps: [] }] }];
   const local = { ...hub, capabilities: ['peripherals'] };
   const remote = { device_id: 'studio', name: 'Studio', os: 'macos', online: true,
     snapshot: { capabilities: ['peripherals'], peripherals: [battery('Studio mouse'), battery('Disconnected', 0, false), battery('Stale', 9 * 60_000)] } };
   await act(async () => renderDeck({ hub: local, defaultDevice: target, devices: [remote], ambientMinutes: 2 }));
-  expect(calls.filter(({ path }) => path === '/api/peripherals')).toHaveLength(0);
+  expect(calls.filter(({ path }) => path === '/api/peripherals')).toHaveLength(target === 'hub' ? 1 : 0);
   await act(async () => vi.advanceTimersByTimeAsync(120_000));
   const ambient = screen.getByRole('region', { name: 'Ambient mode' });
   expect(within(ambient).getByText(target === 'hub' ? /Hub mouse/ : /Studio mouse/)).toBeTruthy();

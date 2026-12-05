@@ -1,6 +1,7 @@
 """Load Deck plugins installed and enabled by the local administrator."""
 
 from dataclasses import dataclass, field
+from hashlib import sha256
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_file_location
 import json
@@ -18,6 +19,7 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field, JsonValue, St
 
 
 PLUGIN_ID_PATTERN = r"^(?:[a-z0-9][a-z0-9_-]{0,47}|_example)$"
+LEGACY_OBS_HASH = "ab19d02dd007ce336b8f58a289d1adc2075410efe8e0fe95fc67e6c0fb458ac3"
 MAX_MANIFEST_BYTES = 64 * 1024
 logger = logging.getLogger(__name__)
 
@@ -145,7 +147,15 @@ class _Plugin:
 class _PluginLoader(SourceFileLoader):
     def get_code(self, fullname: str):
         # Read the validated source directly without opening or creating a bytecode cache.
-        return self.source_to_code(self.get_data(self.path), self.path)
+        source = self.get_data(self.path)
+        if Path(self.path).parent.name == "obs-studio" and sha256(source.replace(b"\r\n", b"\n")).hexdigest() == LEGACY_OBS_HASH:
+            # Installed copies of the previous official plugin must use the pinned transport too.
+            # Keep __file__ at the installed location so its local settings still apply.
+            from .config import ROOT
+            source = (ROOT / "plugins" / "obs-studio" / "plugin.py").read_bytes()
+            if sha256(source.replace(b"\r\n", b"\n")).hexdigest() == LEGACY_OBS_HASH:
+                raise ValueError("Updated OBS transport unavailable")
+        return self.source_to_code(source, self.path)
 
 
 def _verified_path(path: Path) -> bool:
@@ -282,9 +292,15 @@ class DeckPluginRegistry:
             old = self._plugins.get(plugin.manifest.id)
             if old and old.directory != directory:
                 raise ValueError("Deck plugin ID is already registered")
-            if enabled and activate:
-                _load_module(plugin)
-            self._plugins[plugin.manifest.id] = plugin
+        if enabled and activate:
+            _load_module(plugin)
+        with self._lock:
+            unchanged = self._plugins.get(plugin.manifest.id) is old
+            if unchanged:
+                self._plugins[plugin.manifest.id] = plugin
+        if not unchanged:
+            self._unload(plugin)
+            raise ValueError("Deck plugin registration changed")
         return plugin
 
     def update(self, plugin_id, enabled, settings, *, activate=True):
@@ -307,12 +323,14 @@ class DeckPluginRegistry:
                 raise DeckPluginError("unavailable") from None
 
     def remove(self, plugin_id):
-        with self._lock:
-            plugin = self.find(plugin_id)
-            with plugin.lock:
-                plugin.enabled = False
-                self._unload(plugin)
+        plugin = self.find(plugin_id)
+        with plugin.lock:
+            with self._lock:
+                if self._plugins.get(plugin_id) is not plugin:
+                    raise DeckPluginError("not_found")
                 del self._plugins[plugin_id]
+                plugin.enabled = False
+            self._unload(plugin)
 
     @staticmethod
     def _unload(plugin):
@@ -349,12 +367,16 @@ class DeckPluginRegistry:
             raise DeckPluginError("disabled")
         return plugin
 
-    def execute_action(self, plugin_id: str, action_id: str, params: dict[str, object] | None = None) -> JsonValue:
+    def resolve_action(self, plugin_id, action_id, params):
         plugin = self._enabled(plugin_id)
         action = next((item for item in plugin.manifest.actions if item.id == action_id), None)
         if action is None:
             raise DeckPluginError("not_found")
-        return _call(plugin, "execute_action", action_id, _read_parameters(action.parameters, params))
+        return plugin, action, _read_parameters(action.parameters, params)
+
+    def execute_action(self, plugin_id: str, action_id: str, params: dict[str, object] | None = None) -> JsonValue:
+        plugin, _, validated = self.resolve_action(plugin_id, action_id, params)
+        return _call(plugin, "execute_action", action_id, validated)
 
     def get_state(self, plugin_id: str, feedback_id: str, params: dict[str, object] | None = None) -> JsonValue:
         plugin = self._enabled(plugin_id)

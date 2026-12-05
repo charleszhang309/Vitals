@@ -4,18 +4,10 @@ import { createRoot } from 'react-dom/client';
 import App from './App.jsx';
 import ErrorBoundary, { CrashNotice } from './ErrorBoundary.jsx';
 import { I18nProvider } from './i18n/index.jsx';
-import { reloadOnce } from './lazyWithRetry.js';
+import { rememberHostProof } from './api.js';
 import './styles.css';
 import './views.css';
 
-// Optional chunks fall back on their own (refractive glass → classic glass); never reload the app for them.
-const OPTIONAL_CHUNKS = /GlisseGlass/;
-
-window.addEventListener('vite:preloadError', (event) => {
-  event.preventDefault();
-  if (OPTIONAL_CHUNKS.test(String(event.payload?.message ?? event.payload ?? ''))) return;
-  reloadOnce();
-});
 window.addEventListener('error', logWindowError);
 window.addEventListener('unhandledrejection', (event) => console.error('[Vitals] Unhandled rejection', event.reason));
 
@@ -46,7 +38,7 @@ async function redeemHostFragment() {
       signal: controller.signal,
     });
     const proof = response.ok && response.headers.get('X-Vitals-Host-Proof');
-    if (proof) localStorage.setItem('vitals.hostProof', proof);
+    if (proof) rememberHostProof(url.origin, proof);
     if (response.ok || (response.status >= 400 && response.status < 500 &&
         ![408, 425, 429].includes(response.status))) clearCode();
   } catch { /* Keep the link available for a reload after a transport failure. */ }

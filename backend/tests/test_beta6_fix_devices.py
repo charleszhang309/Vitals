@@ -34,7 +34,7 @@ def test_restore_uses_live_credentials_at_restart(tmp_path):
     backups.stage(archive)
 
     # These changes postdate the archive and its staging.
-    current = agents.enroll("studio", agent)
+    current = agents.enroll("studio", agent, host=True)
     agents.revoke("retired")
     agents.enroll("removed-later", agent)
     agents.revoke("removed-later")
@@ -53,11 +53,13 @@ def test_restore_uses_live_credentials_at_restart(tmp_path):
                 return api.post(f"/api/agents/{device}/heartbeat", json=snapshot,
                                 headers={"Authorization": f"Bearer {token}"})
 
-            for device in ("studio", "retired", "removed-later", "office"):
+            for device in ("studio", "office"):
                 denied = heartbeat(device, "shared")
                 assert denied.status_code == 401 and denied.json()["code"] == "device_token_required"
             assert heartbeat("studio", old_token).status_code == 401
-            assert heartbeat("retired", revoked).status_code == 401
+            for device in ("retired", "removed-later"):
+                assert heartbeat(device, "shared").json()["code"] == "device_revoked"
+            assert heartbeat("retired", revoked).status_code == 403
             assert heartbeat("studio", current).status_code == 200
             assert heartbeat("office", viewer).status_code == 403
             assert api.post("/api/agents/office/receipt-code",
@@ -89,7 +91,7 @@ def test_stream_reconnects_after_token_save_error(tmp_path, monkeypatch):
         if request.url.path.endswith("/enroll"):
             return httpx.Response(200, json={"device_token": fresh})
         if request.headers["Authorization"] == "Bearer " + stale:
-            return httpx.Response(401)
+            return httpx.Response(401, headers={"X-Vitals-Pairing": "device_not_enrolled"})
         assert request.headers["Authorization"] == "Bearer " + fresh
         return httpx.Response(200, headers={"Content-Type": "text/event-stream"},
                               text='event: command\ndata: {"id":"next"}\n\n')
@@ -119,5 +121,5 @@ def test_stream_reconnects_after_token_save_error(tmp_path, monkeypatch):
     inbox = Queue()
     agent.listen_commands(api.Config.load(path), StopAfterThreeConnections(), inbox)
     assert waits == [agent.STREAM_BACKOFF[0], agent.STREAM_BACKOFF[1], agent.STREAM_BACKOFF[0]]
-    assert json.loads(path.read_text(encoding="utf-8"))["device_token"] == fresh
+    assert json.loads(path.with_name(path.name + ".credential").read_text(encoding="utf-8"))["device_token"] == fresh
     assert inbox.get_nowait() == [{"id": "next"}]

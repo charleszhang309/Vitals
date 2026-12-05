@@ -14,7 +14,7 @@ const profileExample = () => t('例如 C:\\Program Files\\FanControl\\Profiles\\
 export function NetworkSettings({ config, saveConfig }) {
   const [confirming, setConfirming] = useState(false);
   const warning = useId();
-  const form = useSettingsDraft({ host: config.host, port: String(config.port) }, async (changes) => {
+  const form = useSettingsDraft({ host: config.host, local_only: config.local_only ?? localOnly(config.host), port: String(config.port) }, async (changes) => {
     await saveConfig('port' in changes ? { ...changes, port: Number(changes.port) } : changes);
   }, {
     toPatch: (changes, values) => config.config_error ? { ...changes, port: values.port } : changes,
@@ -28,7 +28,7 @@ export function NetworkSettings({ config, saveConfig }) {
     },
   });
   const host = form.values.host;
-  const scope = localOnly(host) ? 'local' : ['0.0.0.0', '::'].includes(host) ? 'all' : 'custom';
+  const scope = form.values.local_only ? 'local' : ['0.0.0.0', '::'].includes(host) ? 'all' : 'custom';
   const ipv6 = host.includes(':');
   const effectivePort = config.effective_port;
   const pendingPort = form.values.port || config.port;
@@ -38,10 +38,10 @@ export function NetworkSettings({ config, saveConfig }) {
       <div className="settings-row host-listen-scope"><span>{t('监听范围')}</span>
         <Segmented label={t('监听范围')} value={scope} options={[
           ...(scope === 'custom' ? [{ value: 'custom', label: t('自定义：{p1}', { p1: host }), disabled: true }] : []),
-          { value: 'all', label: t('所有网卡（推荐）') }, { value: 'local', label: t('仅限本机') },
+          { value: 'all', label: t('本机与 Tailscale（推荐）') }, { value: 'local', label: t('仅限本机') },
         ]} onChange={(value) => {
           if (value === 'local') setConfirming(true);
-          else form.change({ host: ipv6 ? '::' : '0.0.0.0' });
+          else form.change({ host: ipv6 ? '::' : '0.0.0.0', local_only: false });
         }} />
       </div>
       <SettingsError>{form.errors.host}</SettingsError>
@@ -56,7 +56,7 @@ export function NetworkSettings({ config, saveConfig }) {
       <div className="host-setup-actions">
         <Button onClick={() => setConfirming(false)}>{t('取消')}</Button>
         <Button onClick={() => {
-          form.change({ host: ipv6 ? '::1' : '127.0.0.1' });
+          form.change({ host: ipv6 ? '::1' : '127.0.0.1', local_only: true });
           setConfirming(false);
         }}>{t('确定')}</Button>
       </div>

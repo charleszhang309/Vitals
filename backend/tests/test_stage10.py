@@ -10,7 +10,7 @@ from backend.ai_tools import AiTools, SKILLS, allowed_writes
 from backend.config import HealthConfig, Settings
 from backend.health import HealthStore
 from backend.life import LifeStore
-from backend.main import create_app
+from backend.tests.hostauth import legacy_agent_app as create_app
 from backend.scratchpad import Scratchpad
 from backend.tests.test_stage9 import AGENT, AUTH, SNAPSHOT
 
@@ -89,13 +89,19 @@ def test_registered_skills_reject_out_of_contract_arguments(tool, args):
     ("How long was my nap?", True),
     ("When was my bedtime?", True),
     ("What time did I wake up?", True),
-    ("When did I say I woke up?", True),
+    ("When did I say I woke up?", False),
     ("我昨晚睡眠怎么样？", True),
     ('Translate "sleep" to French.', False),
     ("Tell me something interesting.", False),
+    ("What is on my calendar for the rest of the week?", False),
+    ("Check the health of the server", False),
+    ("查看设备状态", False),
+    ("Can you show my health data over the last 7 days?", True),
+    ("Put my sleep appointment on my calendar", False),
 ])
 def test_health_tool_intent_accepts_english_sleep_questions(prompt, allowed):
     tools = AiTools(None, None, None, None, None, None, None, None)
+    assert ("get_health_comparison" in {entry["function"]["name"] for entry in tools.definitions(set(), prompt)}) is allowed
     tools.get_health_comparison = AsyncMock(return_value={"today": {}})
     result, confirmation = asyncio.run(tools.invoke(None, "get_health_comparison", "{}", prompt, set(), set()))
     assert result["ok"] is allowed
@@ -123,15 +129,17 @@ def test_chat_executes_fragmented_tools_and_persists_final_answer(tmp_path):
     async def verify():
         app = app_for(tmp_path, provider)
         async with app.state.external_client, client_for(app) as client:
-            await client.post(AGENT + "/heartbeat", headers=AUTH, json=SNAPSHOT)
+            enrolled = await client.post(AGENT + "/enroll", headers=AUTH, json={"kind": "agent", "name": "MacBook"})
+            device = {"Authorization": "Bearer " + enrolled.raise_for_status().json()["device_token"]}
+            (await client.post(AGENT + "/heartbeat", headers=device, json=SNAPSHOT)).raise_for_status()
             response = await client.post("/api/ai/chat", json={"message": "帮我加一条测试待办，然后把 MacBook 音量调到 25%"})
             assert [item["name"] for item in sse_events(response, "tool")] == ["create_todo", "set_volume"]
             assert all(item["ok"] for item in sse_events(response, "tool"))
             assert sse_events(response, "done")[0]["message_id"]
             assert (await client.get("/api/todos")).json()["items"][0]["title"] == "测试待办"
-            sync = await client.post("/api/todos/sync/reminders", headers=AUTH, json={})
+            sync = await client.post("/api/todos/sync/reminders", headers=device, json={})
             assert sync.json()["changes"][0]["title"] == "测试待办"
-            commands = (await client.post(AGENT + "/heartbeat", headers=AUTH, json=SNAPSHOT)).json()["commands"]
+            commands = (await client.post(AGENT + "/heartbeat", headers=device, json=SNAPSHOT)).json()["commands"]
             assert [(item["action"], item["payload"]) for item in commands] == [("volume_set", {"percent": 25})]
             assert (await client.get("/api/ai/messages")).json()[-1]["content"] == "处理完了。"
 

@@ -265,8 +265,10 @@ def test_caldav_edit_delete_and_recurring_occurrence(monkeypatch):
             del items[self.uid]
 
     class RemoteCalendar:
-        def save_event(self, data):
+        def save_event(self, data, **options):
             uid = str(Calendar.from_ical(data).get("UID") or Calendar.from_ical(data).walk("VEVENT")[0]["UID"])
+            if options.get("no_overwrite") and uid in items:
+                raise dav_error.ConsistencyError("already exists")
             items[uid] = RemoteEvent(uid, f"BEGIN:VCALENDAR\r\nVERSION:2.0\r\n{data}END:VCALENDAR\r\n")
 
         def search(self, **params):
@@ -276,7 +278,7 @@ def test_caldav_edit_delete_and_recurring_occurrence(monkeypatch):
         def event_by_uid(self, uid):
             return items[uid]
 
-    monkeypatch.setattr(CalDAVSource, "calendars", lambda self, scan_remaining=None: nullcontext([
+    monkeypatch.setattr(CalDAVSource, "calendars", lambda self, scan_remaining=None, failed_children=None: nullcontext([
         EventCalendar(RemoteCalendar(), "fixture", True, True),
     ]))
     sources = CalendarConfig(sources=[CalendarSource(id="apple", name="测试 iCloud", type="icloud")])
@@ -284,8 +286,11 @@ def test_caldav_edit_delete_and_recurring_occurrence(monkeypatch):
 
     async def verify():
         service = CalendarService(sources, zone)
-        one = await service.write(None, "apple", NewEvent(source_id="apple", title="Standalone", start=instant.isoformat(),
-                                                          end=(instant + timedelta(hours=1)).isoformat()))
+        draft = NewEvent(source_id="apple", operation_id=uuid4(), title="Standalone", start=instant.isoformat(),
+                         end=(instant + timedelta(hours=1)).isoformat())
+        one = await service.write(None, "apple", draft)
+        assert await service.write(None, "apple", draft) == one
+        assert len(items) == 2
         assert any(event["id"] == one["id"] for event in (await service.summary(None))["events"])
         two = await service.write(None, "apple", EventEdit(title="Changed"), one["id"])
         assert two["title"] == "Changed"
@@ -347,7 +352,7 @@ def test_icloud_scans_all_event_calendars_and_writes_to_owner(monkeypatch):
 
             return RemoteEvent()
 
-        def save_event(self, data):
+        def save_event(self, data, **options):
             assert Calendar.from_ical(data.decode() if isinstance(data, bytes) else data).get("SUMMARY") == "New"
             self.calls.append("create")
 
@@ -383,6 +388,20 @@ def test_icloud_scans_all_event_calendars_and_writes_to_owner(monkeypatch):
     assert public.calls == ["search"]
     assert home.calls == ["search", "create"]
     assert work.calls == ["search", "lookup", "edit", "lookup", "delete"]
+    # Partial refresh retains only the failed child's old events.
+    async def check_partial(local):
+        service = CalendarService(CalendarConfig(sources=[config]), zone)
+        state = service.sources[config.id]
+        await service.refresh_state(None, state, start, end)
+        local.setattr(work, "search", Mock(side_effect=OSError("offline")))
+        local.setattr(home, "search", lambda **kw: [])
+        await service.refresh_state(None, state, start, end)
+        assert state.status == "stale"
+        assert sorted(row["title"] for row in state.events) == ["Public", "Work"]
+        await service.close()
+    with monkeypatch.context() as local:
+        asyncio.run(check_partial(local))
+
     single = CalDAVSource(config.model_copy(update={"calendar_id": "Work"}), zone)
     assert [event["id"] for event in single.scan(start, end)] == [identifier]
 
@@ -517,12 +536,19 @@ def test_caldav_cancelled_scan_keeps_worker_slot_until_request_returns(monkeypat
                 patch.setattr("backend.calendar_sources.CALDAV_SCAN_TIMEOUT", 0.05)
                 with pytest.raises(TimeoutError):
                     await fetch(windows[4])
+            with monkeypatch.context() as patch:
+                patch.setattr("backend.calendar_sources.CALDAV_SCAN_TIMEOUT", 0.03)
+                dispatch = Mock()
+                patch.setattr(source, "create_sync", dispatch)
+                with pytest.raises(TimeoutError):
+                    await source.create(None, {})
             assert started.empty()
 
             release.set()
             assert await asyncio.wait_for(fetch(windows[5]), 1) == [windows[5]]
             assert started.get_nowait()[0] == windows[5]
             assert started.empty() and scans[0].cancelled()
+            dispatch.assert_not_called()
         finally:
             release.set()
             await asyncio.gather(*scans, return_exceptions=True)
@@ -876,3 +902,23 @@ def test_pinned_rates_order_limit_and_persistence(tmp_path):
             assert not reloaded.list()
 
     asyncio.run(verify())
+
+
+def test_expired_caldav_create_never_runs_after_source_lock_is_released(monkeypatch):
+    config = CalendarConfig(sources=[CalendarSource(id="apple", name="iCloud", type="icloud")])
+    service = CalendarService(config, ZoneInfo("UTC"))
+    state = service.sources["apple"]
+    create = AsyncMock()
+    monkeypatch.setattr(state.adapter, "create", create)
+    monkeypatch.setattr("backend.calendar_sources.CALDAV_SCAN_TIMEOUT", 0.02)
+    draft = NewEvent(source_id="apple", operation_id=uuid4(), title="Test", all_day=True,
+                     start="2026-12-01", end="2026-12-02")
+    async def exercise():
+        from fastapi import HTTPException
+        async with state.lock:
+            with pytest.raises(HTTPException) as failure:
+                await service.write(None, "apple", draft)
+            assert failure.value.status_code == 502
+        create.assert_not_called()
+        await service.close()
+    asyncio.run(exercise())

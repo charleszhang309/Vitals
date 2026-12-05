@@ -57,6 +57,7 @@ mkdir -p "$build" "$binaries"
 
 npm --prefix "$project/frontend" ci
 npm --prefix "$project/frontend" run build -- --outDir "$static"
+cp "$project/frontend/node_modules/glisse/LICENSE" "$static/glisse-LICENSE.txt"
 "$python" "$scripts/check_frontend.py" "$static"
 "$python" -m pip install pyinstaller==6.22.3 -r "$project/backend/requirements.txt" -r "$project/mac_agent/requirements.txt"
 
@@ -68,13 +69,14 @@ pyinstaller=(
     --add-data "$project/plugins/obs-studio/plugin.py:plugins/obs-studio"
     --add-data "$project/plugins/davinci-resolve/manifest.json:plugins/davinci-resolve"
     --add-data "$project/plugins/davinci-resolve/plugin.py:plugins/davinci-resolve"
-    --collect-submodules uvicorn --hidden-import mac_agent.agent
+    --hidden-import caldav.davclient --collect-submodules uvicorn --hidden-import mac_agent.agent
     --osx-entitlements-file "$desktop/src-tauri/Entitlements.plist"
 )
 if [[ "$APPLE_SIGNING_IDENTITY" != "-" && "$local_signing" == false ]]; then
     pyinstaller+=(--codesign-identity "$APPLE_SIGNING_IDENTITY")
 fi
 "$python" -m PyInstaller "${pyinstaller[@]}" "$scripts/sidecar_entry.py"
+"$build/frozen/vitals-hub" --check-caldav
 /usr/bin/install -m 755 "$build/frozen/vitals-hub" "$binaries/vitals-hub-$target"
 
 npm --prefix "$desktop" ci

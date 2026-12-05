@@ -660,6 +660,7 @@ class HealthStore:
         self.export_dir_real = config.export_dir_real
         self._imports = deque(maxlen=20)
         self._last_import = None
+        self.revision = 0
         self._import_lock = Lock()
 
     def import_status(self):
@@ -730,7 +731,7 @@ class HealthStore:
         return root
 
     def ingest(self, document, priority: int, file_signature=None) -> int:
-        return self.write_samples(parse_export(document, self.zone), priority, file_signature)
+        return self.write_samples(parse_export(document, self.zone), priority, file_signature) or 0
 
     def write_samples(self, samples, priority, file_signature=None):
         with self.connect() as db:
@@ -740,7 +741,7 @@ class HealthStore:
                 path, modified_ns, size = file_signature
                 existing = db.execute("SELECT modified_ns, size FROM health_file_imports WHERE path = ?", (path,)).fetchone()
                 if existing is not None and (tuple(existing) == (modified_ns, size) or existing[0] > modified_ns):
-                    return 0
+                    return None
             now = utc_now()
             cursor = db.executemany("""
                 INSERT INTO health_samples(metric, at, payload, priority, updated_at) VALUES (?, ?, ?, ?, ?)
@@ -758,7 +759,9 @@ class HealthStore:
                     ON CONFLICT(id) DO UPDATE SET received_at = excluded.received_at""", (now,))
             if file_signature is not None:
                 db.execute("INSERT OR REPLACE INTO health_file_imports VALUES (?, ?, ?)", file_signature)
-            return cursor.rowcount
+        if samples:
+            self.revision += 1
+        return cursor.rowcount
 
     def scan(self):
         if self.export_dir is None:
@@ -795,7 +798,7 @@ class HealthStore:
                 path_key = str(path.resolve())
                 with self.connect() as db:
                     known = db.execute("SELECT modified_ns, size FROM health_file_imports WHERE path = ?", (path_key,)).fetchone()
-                if known is not None and tuple(known) == signature:
+                if known is not None and (tuple(known) == signature or known[0] > modified):
                     continue
                 with path.open("rb") as file:
                     content = file.read(MAX_EXPORT + 1)
@@ -808,7 +811,8 @@ class HealthStore:
                     samples = parse_android(android.csv_records(content, hint), self.zone)
                 else:
                     samples = parse_export(json.loads(content), self.zone, hint)
-                self.write_samples(samples, priority=1, file_signature=(path_key, *signature))
+                if self.write_samples(samples, priority=1, file_signature=(path_key, *signature)) is None:
+                    continue
                 self._record_import(path, signature, "imported" if samples else "skipped", None if samples else "empty")
                 remaining -= 1
             except (OSError, ValueError, RecursionError, csv.Error) as error:
@@ -859,7 +863,7 @@ class HealthStore:
             "heart_rate": {"current": latest["heart_rate"]["avg"] if latest["heart_rate"] else None,
                            "today": heart_summary(beats) if beats else None,
                            "hourly": [{"time": at, **heart_summary(values)} for at, values in sorted(hours.items())]},
-            "sleep": sleep, "sleep_minutes": last_night["total_minutes"] if last_night else None,
+            "sleep": sleep, "sleep_is_last_night": last_night is not None, "sleep_minutes": last_night["total_minutes"] if last_night else None,
             "sleep_status": sleep_status, "last_health_sync": sync_today.isoformat() if sync_today else None,
             "no_data_today": today and sync_today is None,
         }

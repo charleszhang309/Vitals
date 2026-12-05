@@ -44,7 +44,7 @@ it.each([375, 768, 1280])('keeps both listen presets on one line in both languag
       const view = render(<NetworkSettings config={{ host: '::', port: 3993, effective_port: 3993 }} />);
       const group = screen.getByRole('group', { name: t('监听范围') });
       expect(getComputedStyle(group).flexWrap).toBe('nowrap');
-      for (const key of ['所有网卡（推荐）', '仅限本机']) {
+      for (const key of ['本机与 Tailscale（推荐）', '仅限本机']) {
         const button = within(group).getByRole('button', { name: t(key) });
         expect(getComputedStyle(button).whiteSpace).toBe('nowrap');
         if (width === 375) expect(getComputedStyle(button).paddingInline).toBe('8px');

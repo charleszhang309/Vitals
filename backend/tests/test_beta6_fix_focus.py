@@ -128,3 +128,12 @@ def test_locked_startup_recovers_deadline_and_completes_without_a_request(store)
 
     asyncio.run(scenario())
     assert len(store.focus()["items"]) == 1
+
+
+def test_paused_legacy_session_resumes_once(api, clock):
+    saved = {**legacy(clock[0] - 10), "deadline": None, "remaining_s": 82.125, "label": "Reading"}
+    imported = api.put(PATH + "/migration", json=saved).json()
+    assert (imported["state"], imported["remaining_s"], imported["label"]) == ("paused", 82.125, "Reading")
+    assert api.put(PATH + "/migration", json=saved).json()["detail"]["imported_session_id"] == saved["session_id"]
+    resumed = api.put(PATH, json={"action": "resume", "revision": imported["revision"]}).json()
+    assert resumed["state"] == "running" and resumed["remaining_s"] == 82.125

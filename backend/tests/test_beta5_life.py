@@ -48,6 +48,10 @@ def test_alert_context_index_exists_after_init_and_request_issues_no_ddl(store, 
 
 
 def test_dense_context_fetches_only_sampled_messages_and_preserves_gap_edges(store, monkeypatch):
+    import backend.alert_context as context_module
+    from unittest.mock import Mock
+    decode = Mock(wraps=context_module.target_readings)
+    monkeypatch.setattr(context_module, "target_readings", decode)
     at = datetime(2026, 12, 4, 12, tzinfo=timezone.utc)
 
     def stamp(ms):
@@ -55,7 +59,7 @@ def test_dense_context_fetches_only_sampled_messages_and_preserves_gap_edges(sto
 
     with store.connect() as db:
         db.executemany("""INSERT INTO alert_history(kind,title,message,target,device_id,created_at,sample_interval)
-            VALUES ('gpu_temperature','GPU','gpu 94 °C','gpu','hub',?,0.001)""",
+            VALUES ('gpu_temperature','GPU','gpu 94 °C，aux 90 °C','gpu, aux','hub',?,0.001)""",
                        ((stamp(ms),) for ms in range(-3000, 2001) if not 100 <= ms < 150))
         alert_id = db.execute("SELECT id FROM alert_history WHERE created_at=?", (stamp(0),)).fetchone()[0]
 
@@ -81,6 +85,7 @@ def test_dense_context_fetches_only_sampled_messages_and_preserves_gap_edges(sto
             "gpus": [{"id": "gpu", "temperature_c": 97}]}
     points = alert_context(store, alert_id, Settings(), lambda _: live)["points"]
     assert len(points) == 240 and bodies == 239
+    assert decode.call_count == 4951 + 239 + 1  # One membership pass, selected readings, alert itself.
     by_time = {p["at"]: p for p in points}
     assert by_time[stamp(99)]["segment"] == 0 and by_time[stamp(150)]["segment"] == 1
     assert by_time[stamp(0)]["value"] == 94 and by_time[stamp(160)]["value"] == 97

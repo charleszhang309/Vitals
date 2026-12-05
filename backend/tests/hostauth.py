@@ -8,6 +8,19 @@ from backend.host_session import HostSessions, PROOF_HEADER
 HOST_DENIAL = {"detail": "只能在主机上更改", "code": "host_only"}
 
 
+def legacy_agent_app(settings, data_dir, **kwargs):
+    """An in-process hub with the two pre-upgrade fixture identities."""
+    from unittest.mock import patch
+    from backend.agents import AgentRegistry
+    from backend.main import create_app
+    from backend.scratchpad import Scratchpad
+
+    registry = AgentRegistry(Scratchpad(data_dir).connect)
+    registry.legacy_ids.update({"macbook", "other"})
+    with patch("backend.main.AgentRegistry", return_value=registry):
+        return create_app(settings, data_dir, tailnet_listeners={"100.64.0.1"}, **kwargs)
+
+
 def host_client(app, *, base_url="http://127.0.0.1:3993", peer="127.0.0.1"):
     """Provision the test hub's startup secret and redeem a code as the desktop."""
     secret = "test-desktop-host-secret"

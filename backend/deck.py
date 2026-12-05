@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints
 
 from .agents import DEVICE_PATTERN, SceneDispatch
 
+from .control import power_host_request
 from .command_limits import BurstLimit
 from .deck_actions import DeckActions, PluginCallError, execute_macro, on_enter_allowed, parameters
 from .deck_icons import MAX_ICON_VALUE_LENGTH, validate_icon_value
@@ -45,14 +46,14 @@ class RunReservation:
     expires_at: float
 
 
-class PreviewRoute(APIRoute):
+class LayoutBodyRoute(APIRoute):
     """Limit draft bytes before FastAPI reads JSON and keep validation errors private."""
 
     def get_route_handler(self):
         handle = super().get_route_handler()
 
         async def preview_request(request: Request):
-            if request.method == "POST":
+            if request.method in {"POST", "PUT"}:
                 length = request.headers.get("content-length", "").lstrip("0")
                 if length.isascii() and length.isdecimal() and (len(length) > 10 or int(length) > MAX_LAYOUT_BYTES):
                     raise HTTPException(413, "Deck 布局超过大小限制")
@@ -419,10 +420,10 @@ def deck_router(store: DeckStore, actions: DeckActions):
             for key in list(active):
                 if affected(device, *key):
                     previous = active.pop(key)
-                    if key[0] == device == result["source"] and any(
-                        scene.id == previous.scene for scene in result["layout"].scenes
-                    ):
-                        active[key] = ActiveScene(previous.scene)
+                    if key[0] == device == result["source"]:
+                        scene = next((s for s in result["layout"].scenes if s.id == previous.scene), None)
+                        if scene:
+                            active[key] = previous if scene == previous.definition else ActiveScene(scene.id, definition=scene)
             await store.publish(result["revision"])
             return result
     # All mutations happen on the router's event loop, without intervening awaits.
@@ -439,7 +440,7 @@ def deck_router(store: DeckStore, actions: DeckActions):
 
     def reservation_for(target):
         reservation = reservations.get(target)
-        if reservation and reservation.expires_at <= monotonic():
+        if target not in executing and reservation and reservation.expires_at <= monotonic():
             del reservations[target]
             return None
         return reservation
@@ -452,7 +453,7 @@ def deck_router(store: DeckStore, actions: DeckActions):
                 if not rate.timestamps or rate.timestamps[-1] <= now - 1:
                     del run_rates[key]
             for target, reservation in list(reservations.items()):
-                if reservation.expires_at <= now:
+                if target not in executing and reservation.expires_at <= now:
                     del reservations[target]
             next_sweep = now + 1
         if client not in run_rates:
@@ -467,9 +468,8 @@ def deck_router(store: DeckStore, actions: DeckActions):
                 raise HTTPException(422, "场景进入动作不能打开客户端链接")
 
     async def load_profile(device, target):
-        selected = device or target
-        loaded = await asyncio.to_thread(store.read, selected)
-        if selected != target and selected != loaded["source"]:
+        loaded = await asyncio.to_thread(store.read, target)
+        if device is not None and device not in {target, loaded["source"]}:
             raise HTTPException(404, "找不到该 Deck 配置")
         return loaded
 
@@ -487,16 +487,22 @@ def deck_router(store: DeckStore, actions: DeckActions):
         response.headers["Cache-Control"] = "no-store"
         return store.read(device)
 
+    router.route_class = LayoutBodyRoute
+
     @router.put("")
     async def save(payload: WriteLayout, device: DeviceKey = "hub"):
         await check_launchers(payload.layout.scenes)
         return await edit(device, store.write, payload, device)
 
+    router.route_class = APIRoute
+
     @router.delete("/profiles/{device}")
     async def remove_profile(device: DeviceKey, revision: Annotated[int, Field(ge=0)]):
         return await edit(device, store.delete, device, revision)
 
-    @router.post("/validate")
+    previews = APIRouter(route_class=LayoutBodyRoute)
+
+    @previews.post("/validate")
     async def validate(document: Layout):
         if len(document.model_dump_json().encode()) > MAX_LAYOUT_BYTES:
             raise HTTPException(413, "Deck 布局超过大小限制")
@@ -538,7 +544,7 @@ def deck_router(store: DeckStore, actions: DeckActions):
                     "restore": previous.restore if previous else [], "enter_error": previous.enter_error if previous else None}
 
     @router.post("/scene/activate")
-    async def activate(payload: Activate, request: Request, response: Response):
+    async def activate(payload: Activate, request: Request, response: Response, manual: bool = False):
         nonlocal scene_sequence
         target = payload.target
         platform, _ = actions.target(target)
@@ -546,7 +552,11 @@ def deck_router(store: DeckStore, actions: DeckActions):
             raise HTTPException(409, "场景激活仅支持主机和 Mac Agent")
 
         async def switch():
-            current = ActiveScene(scene.id)
+            # Only an explicit navigation may keep the initiating request's host authority.
+            # Older clients do not distinguish foreground activation, so default to remote control.
+            if not manual:
+                power_host_request.set(False)
+            current = ActiveScene(scene.id, definition=scene)
 
             def still_active(candidate):
                 pending = entering.get(target)
@@ -626,8 +636,6 @@ def deck_router(store: DeckStore, actions: DeckActions):
     def selected_tile(target, revision, scene, slot):
         return current(revision, target).tile(scene, slot)
 
-    previews = APIRouter(route_class=PreviewRoute)
-
     @previews.get("/preview")
     async def preview(response: Response, target: DeviceKey, revision: Annotated[int, Field(ge=0)],
                       scene: Key, slot: Annotated[int, Field(ge=0, lt=18)]):
@@ -663,8 +671,9 @@ def deck_router(store: DeckStore, actions: DeckActions):
             if not reservation or (payload.revision, payload.scene, payload.slot, payload.step) != (
                     reservation.revision, reservation.scene, reservation.slot, reservation.next_step):
                 raise HTTPException(409, "stale")
-            # Transfer ownership to the in-flight lock before the first await.
-            del reservations[target]
+            # Keep the grant cancellable until the step settles.
+        elif payload.step == 0 and payload.generation is None:
+            raise HTTPException(409, "请重新加载 Deck 后再执行宏")
         elif payload.generation is not None and payload.generation != generation(target):
             raise HTTPException(409, "stale")
         executing.add(target)
@@ -692,11 +701,13 @@ def deck_router(store: DeckStore, actions: DeckActions):
             if payload.step is None:
                 return {"results": result}
             run_generation = reservation.generation if continuation else uuid4().hex
-            if payload.step + 1 < len(tile.steps):
+            if payload.step + 1 < len(tile.steps) and (not continuation or reservations.get(target) is reservation):
                 reservations[target] = RunReservation(run_generation, client[0], payload.revision, payload.scene,
                                                       payload.slot, payload.step + 1, monotonic() + RUN_RESERVATION_SECONDS)
             return {"results": result, "generation": run_generation}
         finally:
+            if continuation and reservations.get(target) is reservation:
+                reservations.pop(target, None)
             executing.discard(payload.target)
 
     @router.post("/feedback")

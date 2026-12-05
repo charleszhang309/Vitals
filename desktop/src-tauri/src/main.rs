@@ -411,6 +411,7 @@ fn app_info(
     Ok(serde_json::json!({
         "version": window.app_handle().package_info().version.to_string(),
         "platform": std::env::consts::OS,
+        "architecture": std::env::consts::ARCH,
         "desktop": true,
         "direct_host": direct_host,
         "managed_hub": direct_host && session == HubSession::Managed,
@@ -442,6 +443,7 @@ fn get_desktop_mode(
 
 #[tauri::command]
 async fn request_receipt_code(
+    new_episode: Option<bool>,
     window: WebviewWindow,
     active: tauri::State<'_, DashboardOrigin>,
     scope: CommandScope<String>,
@@ -449,7 +451,7 @@ async fn request_receipt_code(
     pairing: tauri::State<'_, Arc<Mutex<receipt_pairing::Pairing>>>,
 ) -> Result<receipt_pairing::Grant, ()> {
     let attempt =
-        receipt_pairing::Attempt::try_begin(&pairing, std::time::Instant::now()).ok_or(())?;
+        receipt_pairing::Attempt::begin_episode(&pairing, std::time::Instant::now(), new_episode.unwrap_or(false)).ok_or(())?;
     let page = window.url().map_err(|_| ())?;
     if !permits_dashboard_page(window.label(), &page, &active, scope.allows())
         || store.remote_for(&page).as_ref() != Some(&attempt.remote)
@@ -490,6 +492,7 @@ fn is_local_hub_page(page: &Url) -> bool {
 
 #[tauri::command]
 fn restart_desktop_hub(
+    ticket: host_session::RestartTicket,
     window: WebviewWindow,
     active: tauri::State<'_, DashboardOrigin>,
     scope: CommandScope<String>,
@@ -499,7 +502,7 @@ fn restart_desktop_hub(
     require_dashboard(&window, &active, &scope)?;
     let language = desktop_language(window.app_handle());
     let session = *hub.lock().unwrap();
-    if !window.url().is_ok_and(|page| session.is_direct(&page)) {
+    if !window.url().is_ok_and(|page| session.is_direct(&page) && (session != HubSession::Managed || host_session::allows_restart(&page, &ticket))) {
         return Err(language.choose(
             "Restart the service from the local hub.",
             "请在本机主中心重启服务。",
@@ -978,7 +981,7 @@ impl MainPage {
 fn navigation_target(role: &Role, status: Status, hub_url: &Url, language: Language) -> MainPage {
     let target = match (role, status) {
         (Role::Hub, Status::Running | Status::External) => Some(hub_url.clone()),
-        (Role::Remote(remote), Status::Running | Status::AgentRestarting | Status::Failed) => Some(remote.address()),
+        (Role::Remote(remote), Status::Running | Status::AgentRestarting) => Some(remote.address()),
         _ => None,
     };
     if let Some(url) = target {
@@ -1084,7 +1087,27 @@ impl DashboardNavigation {
         if self.current == target {
             return;
         }
+        #[cfg(windows)]
+        let rebuild = self.current.url().scheme() == "https" && self.current.origin().is_some()
+            || target.url().scheme() == "https" && target.origin().is_some();
         self.current = target;
+        #[cfg(windows)]
+        if rebuild {
+            // WebView2 resolver rules belong to its browser environment. Drop the old
+            // window before granting a new origin access to dashboard commands.
+            *app.state::<DashboardOrigin>().lock().unwrap() = None;
+            if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
+                let visible = window.is_visible().unwrap_or(false);
+                if let Err(error) = window.destroy().and_then(|_| self.build_window(app)).and_then(|w| {
+                    if visible { w.show()?; }
+                    Ok(())
+                }) {
+                    *app.state::<DashboardOrigin>().lock().unwrap() = None;
+                    eprintln!("Could not switch the Vitals dashboard: {error}");
+                }
+            }
+            return;
+        }
         self.authorize(app);
         if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
             if let Err(error) = window.navigate(self.current.url().clone()) {
@@ -1094,11 +1117,34 @@ impl DashboardNavigation {
     }
 }
 
+#[cfg(windows)]
+fn browser_environment(url: &Url, pinned: Option<&(Url, std::net::IpAddr)>) -> Option<(String, String)> {
+    use std::hash::{Hash, Hasher};
+    let (origin, ip) = pinned?;
+    if url.scheme() != "https" || origin.origin() != url.origin() || !enrollment::tailnet(*ip) { return None; }
+    let host = url.host_str()?;
+    let dest = match ip { std::net::IpAddr::V4(v) => v.to_string(), std::net::IpAddr::V6(v) => format!("[{v}]") };
+    let args = format!("--no-proxy-server --disable-quic --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --host-resolver-rules=\"MAP {host} {dest}, MAP * ~NOTFOUND\"");
+    let mut key = std::collections::hash_map::DefaultHasher::new();
+    (origin.as_str(), ip).hash(&mut key);
+    Some((args, format!("{:016x}", key.finish())))
+}
+
 fn build_main_window(app: &AppHandle, url: WebviewUrl) -> tauri::Result<WebviewWindow> {
     let navigation_origin = app.state::<DashboardOrigin>().inner().clone();
     let popup_origin = navigation_origin.clone();
     let download_origin = navigation_origin.clone();
     let downloads = downloads::Downloads::default();
+    #[cfg(windows)]
+    let browser = match &url {
+        WebviewUrl::External(page) if page.scheme() == "https" => {
+            let pinned = app.state::<SettingsStore>().browser_pin.lock().unwrap().clone();
+            let (args, profile) = browser_environment(page, pinned.as_ref())
+                .ok_or_else(|| std::io::Error::other("Missing validated Tailscale destination"))?;
+            Some((args, app.path().app_local_data_dir()?.join("webview-tailnet").join(profile)))
+        }
+        _ => None,
+    };
     let builder = WebviewWindowBuilder::new(app, MAIN_WINDOW, url)
         .title("Vitals")
         .inner_size(1280.0, 820.0)
@@ -1130,6 +1176,11 @@ fn build_main_window(app: &AppHandle, url: WebviewUrl) -> tauri::Result<WebviewW
             }
             tauri::webview::NewWindowResponse::Deny
         });
+    #[cfg(windows)]
+    let builder = match browser {
+        Some((args, path)) => builder.additional_browser_args(&args).data_directory(path),
+        None => builder,
+    };
     #[cfg(windows)]
     let builder = builder
         .decorations(false)
@@ -1187,6 +1238,7 @@ fn build_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let pairing_root = app.path().app_local_data_dir()?.join("host-pairing");
     let (store, role) = SettingsStore::load(&home);
     app.manage(store);
+    app.manage(downloads::Completed::default());
     app.manage(Arc::new(Mutex::new(receipt_pairing::Pairing::default())));
     app.manage(LanguageStore::load(&home));
     #[cfg(target_os = "macos")]
@@ -1311,11 +1363,14 @@ fn build_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         let hub_session = app.state::<Mutex<HubSession>>();
         let pairing = app.state::<Arc<Mutex<receipt_pairing::Pairing>>>();
         Supervisor::new(hub, role, home, app.state::<SettingsStore>().inner().clone()).run(receive, |role, state, hub_url| {
+            let state = if HubSession::from_status(role, state) == HubSession::External
+                && !host_session::attach_external(hub_url, &pairing_root) {
+                Status::Occupied
+            } else {
+                state
+            };
             pairing.lock().unwrap().service_changed(role, state);
             let session = HubSession::from_status(role, state);
-            if session == HubSession::External {
-                host_session::attach_external(hub_url, &pairing_root);
-            }
             *hub_session.lock().unwrap() = session;
             let menu_app = app.clone();
             let menu_role = role.clone();
@@ -1325,9 +1380,15 @@ fn build_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                     .state::<NativeMenus>()
                     .update(language, menu_role, state);
             });
+            let page_state = match role {
+                Role::Remote(remote) if matches!(state, Status::Running | Status::AgentRestarting)
+                    && !app.state::<SettingsStore>().browser_pin.lock().unwrap().as_ref()
+                        .is_some_and(|(origin, ip)| origin == &remote.address() && enrollment::tailnet(*ip)) => Status::Failed,
+                _ => state,
+            };
             navigation.lock().unwrap().report(
                 &app,
-                navigation_target(role, state, hub_url, desktop_language(&app)),
+                navigation_target(role, page_state, hub_url, desktop_language(&app)),
             );
         });
         app.exit(0);
@@ -1593,6 +1654,19 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
+    fn webview_requires_a_pin_for_the_exact_https_origin() {
+        let url = Url::parse("https://example.ts.net").unwrap();
+        let pin = (url.clone(), "100.66.4.1".parse().unwrap());
+        assert!(browser_environment(&url, None).is_none());
+        assert!(browser_environment(&Url::parse("https://other.ts.net").unwrap(), Some(&pin)).is_none());
+        let (args, _) = browser_environment(&url, Some(&pin)).unwrap();
+        assert!(args.contains("MAP example.ts.net 100.66.4.1"));
+        assert!(args.contains("--no-proxy-server"));
+        assert!(browser_environment(&url, Some(&(url.clone(), "192.0.2.1".parse().unwrap()))).is_none());
+    }
+
+    #[test]
     fn remote_navigation_excludes_the_hub_and_other_origins() {
         let remote = Role::Remote(settings::Remote {
             url: "https://vitals.example.test/".into(),
@@ -1641,7 +1715,6 @@ mod tests {
             (&Role::Hub, Status::External, &hub, &remote_url),
             (&remote, Status::Running, &remote_url, &hub),
             (&remote, Status::AgentRestarting, &remote_url, &hub),
-            (&remote, Status::Failed, &remote_url, &hub),
         ] {
             let page = navigation_target(role, status, &hub, Language::English);
             let WebviewUrl::External(initial) = page.initial_url() else {
@@ -1676,6 +1749,7 @@ mod tests {
         for (role, status, mode, status_name) in [
             (&Role::Hub, Status::Starting, "hub", "starting"),
             (&remote, Status::Stopped, "remote", "stopped"),
+            (&remote, Status::Failed, "remote", "failed"),
             (
                 &Role::Unconfigured,
                 Status::Unconfigured,

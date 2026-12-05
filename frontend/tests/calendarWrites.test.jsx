@@ -35,6 +35,7 @@ it.each(['POST', 'PATCH'])('shows a %s result in the returned date’s week befo
   fireEvent.click(button('Save event'));
   expect((await screen.findByRole('status')).textContent).toBe('Event saved');
   expect(fetchEvent.mock.calls[0][1].method).toBe(method);
+  if (method === 'POST') expect(JSON.parse(fetchEvent.mock.calls[0][1].body).operation_id).toMatch(/^[a-f0-9-]{36}$/);
   expect(retry).toHaveBeenCalledOnce();
 
   const week = within(screen.getByRole('group', { name: 'Visible week' }));
@@ -50,6 +51,23 @@ it.each(['POST', 'PATCH'])('shows a %s result in the returned date’s week befo
   expect(screen.getByText('Planning')).toBeTruthy();
   view.rerender(<CalendarDetails resource={{ data: { ...data, date: '2026-12-20', events: [saved], sources: [freshSource] }, retry }} />);
   expect(button(/Edit event.*Planning/)).toBeTruthy();
+});
+
+it('preserves a missing row’s draft and sends only its title for a subminute event', async () => {
+  const event = { ...example, all_day: false, start: '2026-12-03T10:00:05Z', end: '2026-12-03T10:00:55Z' };
+  const data = { date: example.date, timezone: 'UTC', events: [event], sources: [source] };
+  const send = vi.fn(async () => Response.json({ detail: 'Removed' }, { status: 404 }));
+  vi.stubGlobal('fetch', send);
+  const view = render(<CalendarDetails resource={{ data }} />);
+  fireEvent.click(screen.getByRole('button', { name: /Edit event.*Planning/ }));
+  fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Updated' } });
+  view.rerender(<CalendarDetails resource={{ data: { ...data, events: [] } }} />);
+  expect(screen.getByLabelText('Title').value).toBe('Updated');
+  fireEvent.click(screen.getByRole('button', { name: 'Save event' }));
+  expect(await screen.findByText('Removed')).toBeTruthy();
+  expect(JSON.parse(send.mock.calls[0][1].body)).toEqual({ title: 'Updated' });
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+  expect(screen.getByRole('button', { name: 'Next week' }).disabled).toBe(false);
 });
 
 it.each(['changed', 'deleted'])('retires an in-range save when a fresh source snapshot shows the event was %s', async (change) => {
@@ -98,4 +116,33 @@ it('waits for the calendar timezone before anchoring week navigation', () => {
   fireEvent.click(next);
   const week = within(screen.getByRole('group', { name: 'Visible week' }));
   expect(week.getByRole('button', { pressed: true }).getAttribute('aria-label')).toMatch(/December 9/);
+});
+
+it('localizes a missing event title in the event list and edit button', () => {
+  const data = { date: example.date, timezone: 'UTC', events: [{ ...example, title: '' }], sources: [source] };
+  render(<CalendarDetails resource={{ data }} />);
+  expect(screen.getByText('Untitled event')).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Edit event Untitled event' })).toBeTruthy();
+});
+
+it('reuses a create operation ID after an ambiguous response and changes it for an edited draft', async () => {
+  const ids = [];
+  vi.stubGlobal('fetch', vi.fn(async (_url, options) => {
+    ids.push(JSON.parse(options.body).operation_id);
+    return Response.json({ detail: 'Try again' }, { status: 502 });
+  }));
+  const data = { date: example.date, timezone: 'UTC', events: [], sources: [source] };
+  render(<CalendarDetails resource={{ data }} />);
+  fireEvent.click(screen.getByRole('button', { name: 'New event' }));
+  const title = screen.getByLabelText('Title');
+  fireEvent.change(title, { target: { value: 'First' } });
+  const save = screen.getByRole('button', { name: 'Save event' });
+  for (const name of ['First', 'First', 'Second']) {
+    fireEvent.change(title, { target: { value: name } });
+    fireEvent.click(save);
+    await screen.findByText('Try again');
+  }
+  expect(ids).toHaveLength(3);
+  expect(ids[1]).toBe(ids[0]);
+  expect(ids[2]).not.toBe(ids[0]);
 });

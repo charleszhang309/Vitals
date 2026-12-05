@@ -2,6 +2,7 @@
 
 import asyncio
 from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
@@ -29,6 +30,7 @@ RECURRENCE_SEPARATOR = "\x1e"
 CALENDAR_SEPARATOR = "\x1f"
 CALDAV_REQUEST_TIMEOUT = 8
 CALDAV_SCAN_TIMEOUT = 30
+write_deadline = ContextVar("caldav_write_deadline", default=None)
 logger = logging.getLogger(__name__)
 
 # CalDAV can include response bodies and account URLs in its own diagnostic logs.
@@ -43,17 +45,19 @@ class _CalDAVWorkers:
         self.pending = {}
         self.running = 0
 
-    async def run(self, action, *args):
+    async def run(self, action, *args, deadline=None):
+        if deadline is None:
+            deadline = write_deadline.get() or monotonic() + CALDAV_SCAN_TIMEOUT
         loop = asyncio.get_running_loop()
         future = loop.create_future()
         try:
             with self.lock:
-                self.pending[future] = (loop, action, args)
+                self.pending[future] = (loop, action, args, deadline)
                 if self.running < self.limit:
                     # Synchronous requests can outlive the asyncio deadline or even shutdown.
                     Thread(target=self.work, name="caldav", daemon=True).start()
                     self.running += 1
-            return await future
+            return await asyncio.wait_for(future, max(0, deadline - monotonic()))
         finally:
             with self.lock:
                 self.pending.pop(future, None)
@@ -65,9 +69,11 @@ class _CalDAVWorkers:
                     self.running -= 1
                     return
                 future = next(iter(self.pending))
-                loop, action, args = self.pending.pop(future)
+                loop, action, args, deadline = self.pending.pop(future)
             result, failure = None, None
             try:
+                if monotonic() >= deadline:
+                    raise TimeoutError("CalDAV worker deadline exceeded")
                 result = action(*args)
             except StopIteration as error:
                 failure = RuntimeError("CalDAV operation stopped unexpectedly")
@@ -121,7 +127,7 @@ def event_record(identifier, title, start, end, all_day, location, notes, **deta
         raise ValueError("invalid event id")
     if all_day != (not isinstance(start, datetime) and not isinstance(end, datetime)) or end < start:
         raise ValueError("invalid calendar interval")
-    return {"id": identifier, "title": text(title, 300).strip() or "未命名日程", "start": start, "end": end,
+    return {"id": identifier, "title": text(title, 300).strip(), "start": start, "end": end,
             "all_day": all_day, "location": text(location, 500), "notes": text(notes, 8000), **details}
 
 
@@ -335,6 +341,12 @@ class EventCalendar:
     can_edit: bool
 
 
+class PartialCalendarScan(Exception):
+    def __init__(self, events, failed):
+        self.events = events
+        self.failed = failed
+
+
 class CalDAVSource:
     def __init__(self, config, zone):
         self.config = config
@@ -349,7 +361,7 @@ class CalDAVSource:
             raise
 
     @contextmanager
-    def calendars(self, scan_remaining=None):
+    def calendars(self, scan_remaining=None, failed_children=None):
         apple_id, password = secret(self.config.apple_id), secret(self.config.app_password)
         if not apple_id or not password:
             with self.diagnose("检查凭据"):
@@ -379,15 +391,17 @@ class CalDAVSource:
             for item in remote_calendars:
                 if target and target not in {item.name, str(item.id), str(item.url)}:
                     continue
+                identifier = sha256(str(item.url).rstrip("/").encode()).hexdigest()[:32]
                 try:
                     if "VEVENT" not in item.get_supported_components():
                         continue
                     create, edit = self.permissions(item)
                 except (dav_error.DAVError, OSError) as error:
                     failed = error
+                    if failed_children is not None:
+                        failed_children.add(identifier)
                     log_calendar_failure(logger, self.config, "读取子日历类型与权限", error)
                     continue
-                identifier = sha256(str(item.url).rstrip("/").encode()).hexdigest()[:32]
                 calendars.append(EventCalendar(item, identifier, create, edit))
             if failed and not calendars:
                 raise failed
@@ -438,25 +452,31 @@ class CalDAVSource:
         failed = None
         succeeded = False
         remaining()
-        with self.calendars(remaining) as calendars:
+        failed_children = set()
+        with self.calendars(remaining, failed_children) as calendars:
             for source in calendars:
                 remaining()
                 try:
+                    child_events = []
                     events = source.calendar.search(start=start, end=end, expand=False, event=True)
                     for event in events:
                         remaining()
                         try:
                             found = occurrences(Calendar.from_ical(event.data), start, end, self.zone)
-                            result.extend(self.scoped(entry, source) for entry in found)
+                            child_events.extend(self.scoped(entry, source) for entry in found)
                         except (ValueError, TypeError):
                             continue
+                    result.extend(child_events)
                     succeeded = True
                 except (dav_error.DAVError, OSError) as error:
                     failed = error
+                    failed_children.add(source.identifier)
                     log_calendar_failure(logger, self.config, "读取子日历日程", error)
         remaining()
         if failed and not succeeded:
             raise failed
+        if failed_children:
+            raise PartialCalendarScan(result, failed_children)
         return result
 
     @staticmethod
@@ -477,13 +497,21 @@ class CalDAVSource:
     def create_sync(self, fields):
         with self.calendars() as calendars:
             component = Event()
-            component.add("UID", str(uuid4()))
+            component.add("UID", str(fields.get("operation_id") or uuid4()))
             self.fill(component, fields, fields.keys())
             for source in calendars:
                 if source.can_create:
                     try:
-                        source.calendar.save_event(component.to_ical().decode())
+                        options = {"no_overwrite": True} if fields.get("operation_id") else {}
+                        source.calendar.save_event(component.to_ical().decode(), **options)
                         return self.scoped(ical_event(component, self.zone), source)
+                    except dav_error.ConsistencyError:
+                        if not fields.get("operation_id"):
+                            raise
+                        # A retry after an ambiguous PUT returns the original event.
+                        resource = source.calendar.event_by_uid(str(component["UID"]))
+                        existing = Calendar.from_ical(resource.data).walk("VEVENT")[0]
+                        return self.scoped(ical_event(existing, self.zone), source)
                     except dav_error.AuthorizationError:
                         continue
             raise dav_error.AuthorizationError("no writable iCloud event calendar")

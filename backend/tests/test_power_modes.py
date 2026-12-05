@@ -191,7 +191,14 @@ def test_fan_only_mode_tracks_successful_dispatch_until_the_plan_changes(tmp_pat
     monkeypatch.setattr(control, "powercfg", powercfg)
     monkeypatch.setattr(control, "overlay_state", lambda: (UNSUPPORTED, None))
     power = control.PowerControl(settings)
-    assert power.set_power("quiet")["fan_control"]["status"] == "failed"
+    from backend.deck_actions import DeckActions
+    from backend.deck_plugins import DeckPluginRegistry
+    import asyncio
+    engine = DeckActions(settings, None, "windows", None, power, None, DeckPluginRegistry(tmp_path))
+    assert "quiet" in asyncio.run(engine.catalog())["power_modes"]
+    with pytest.raises(control.SceneFanError) as failure:
+        power.scene_power((BALANCED, "balanced", None), "quiet")
+    assert failure.value.observed == (BALANCED, "balanced", None)
     assert power.latest["mode"] == "balanced"
     assert power.set_power("quiet")["fan_control"]["status"] == "dispatched"
     assert power.active_power()["mode"] == "quiet"

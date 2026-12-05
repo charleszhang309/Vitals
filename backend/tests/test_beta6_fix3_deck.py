@@ -27,6 +27,8 @@ def setup(monkeypatch):
 
 
 def run(client, **fields):
+    if fields.get("step") == 0:
+        fields.setdefault("generation", client.get("/api/deck/scene/active").json()["generation"])
     return client.post("/api/deck/run", json={"scene": "work", "revision": 1, "slot": 0, **fields})
 
 
@@ -58,6 +60,39 @@ def test_only_the_owner_can_continue_and_final_step_releases_target(setup):
     for index in (1, 2):
         assert run(owner, step=index, generation=grant).json() == {"results": [{}], "generation": grant}
     assert run(other, slot=1).json() == {"results": [{}]}
+
+
+def test_legacy_indexed_start_is_rejected_before_dispatch(setup):
+    owner, other, actions, _ = setup
+    response = run(owner, step=0, generation=None)
+    assert response.status_code == 409 and "重新加载" in response.json()["detail"]
+    actions.invoke.assert_not_awaited()
+    assert run(other, slot=1).is_success
+
+
+def test_cancellation_during_continuation_cannot_renew_grant(setup):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    owner, other, actions, _ = setup
+    grant = run(owner, step=0).json()["generation"]
+    started, release = Event(), Event()
+    async def delayed(*args):
+        started.set()
+        import asyncio
+        assert await asyncio.to_thread(release.wait, 3)
+        return {}
+    actions.invoke.side_effect = delayed
+    with ThreadPoolExecutor(1) as pool:
+        step = pool.submit(run, owner, step=1, generation=grant)
+        try:
+            assert started.wait(3)
+            assert cancel(owner, grant).status_code == 204
+        finally:
+            release.set()
+        assert step.result().is_success
+    assert run(owner, step=2, generation=grant).status_code == 409
+    assert run(other, slot=1).is_success
 
 
 def test_screenshot_continuations_get_a_fresh_idle_timeout_from_each_response(setup):

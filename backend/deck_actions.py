@@ -347,10 +347,11 @@ class DeckActions:
                 if platform not in PRESETS[args.preset]:
                     status = "unavailable"
             elif action == "plugin":
-                plugin = next((p for p in self.plugins.catalog() if p["id"] == args.plugin_id), None)
-                declared = next((a for a in plugin["actions"] if a["id"] == args.action_id), None) if plugin else None
-                detail = declared["name"] if declared else None
-                if not declared or not plugin["enabled"]:
+                try:
+                    _, declared, _ = await asyncio.to_thread(
+                        self.plugins.resolve_action, args.plugin_id, args.action_id, args.args)
+                    detail = declared.name
+                except DeckPluginError:
                     status = "unconfigured"
             elif action in AUDIO_ACTIONS:
                 if audio is None or snapshot.get("audio_refresh_pending"):
@@ -374,7 +375,7 @@ class DeckActions:
 
     async def catalog(self):
         settings = await asyncio.to_thread(self.settings_now)
-        plugins = self.plugins.catalog()
+        plugins = await asyncio.to_thread(self.plugins.catalog)
         for plugin in plugins:
             for action in plugin.get("actions", []):
                 action["restorable"] = False
@@ -395,7 +396,7 @@ class DeckActions:
             "launchers": [{**entry.model_dump(exclude={"target"}), "on_enter_allowed": entry.kind == "app"}
                           for entry in settings.launchers],
             "folders": [{"id": folder.id, "name": folder.name} for folder in settings.deck.folders],
-            "power_modes": [name for name, mode in settings.power_modes.items() if mode.guid is not None],
+            "power_modes": self.power.available_modes(settings.power_modes) if self.power else [],
             "live_sources": ["cpu", "gpu", "system", "focus", "ai", "peripherals", "memory", "network"],
         }
 
@@ -591,7 +592,9 @@ class DeckActions:
         elif action_id == "power":
             if target != "hub" or platform != "windows":
                 raise HTTPException(409, "电源模式仅支持 Windows 主机")
-            await asyncio.to_thread(self.power.set_power, args.mode)
+            result = await asyncio.to_thread(self.power.set_power, args.mode)
+            if on_enter and result["fan_control"]["status"] == "failed":
+                raise HTTPException(503, "FanControl 配置派发失败")
         elif action_id == "launcher":
             if entry is None:
                 raise HTTPException(404, "找不到该启动项")
@@ -613,5 +616,7 @@ class DeckActions:
             return {"effect": "screenshot"}
         elif action_id == "plugin":
             value = await self.plugin_call(self.plugins.execute_action, args.plugin_id, args.action_id, args.args)
+            if args.plugin_id in {"obs-studio", "davinci-resolve"} and isinstance(value, dict) and value.get("ok") is False:
+                raise PluginCallError("execution_failed")
             return {"value": value}
         return {}

@@ -83,7 +83,7 @@ it('waits for Start and Pause confirmations and uses the revision confirmed by S
   await act(async () => pause.resolve(Response.json(timer('paused', 8))));
   await screen.findByText('Action complete');
   expect(api.run.mock.calls.map(([body]) => [body.step, body.generation])).toEqual([
-    [0, undefined], [1, 'grant'], [2, 'grant'],
+    [0, 'initial'], [1, 'grant'], [2, 'grant'],
   ]);
 });
 
@@ -160,7 +160,7 @@ it.each([
   const button = await key();
   const run = await openPreview();
   expect(run.disabled).toBe(true);
-  expect(button.disabled).toBe(true);
+  expect(button.disabled).toBe(!['hotkey', 'text'].includes(action.action.id));
   view.rerender(<Deck />);
   await waitFor(() => expect(run.disabled).toBe(false));
   expect(button.disabled).toBe(false);
@@ -168,7 +168,7 @@ it.each([
   expect(api.preview).toHaveBeenCalledTimes(2);
   view.rerender(<Deck device={denied} />);
   expect(run.disabled).toBe(true);
-  expect(button.disabled).toBe(true);
+  expect(button.disabled).toBe(!['hotkey', 'text'].includes(action.action.id));
   fireEvent.click(run);
   expect(api.run).not.toHaveBeenCalled();
 });
@@ -184,6 +184,24 @@ it('rechecks permission after a native step before dispatching the next one', as
   await act(async () => first.resolve({ generation: 'grant', results: [] }));
   expect((await screen.findByRole('alert')).textContent).toMatch(/send keystrokes/);
   expect(api.run).toHaveBeenCalledTimes(1);
+});
+
+it.each(['', 'x'.repeat(20001), 'copied'])('validates clipboard on the lock confirmation gesture', async (text) => {
+  const api = serve([step('desktop', { action: 'lock' }), step('clipboard')]);
+  const readText = vi.fn(async () => text);
+  vi.stubGlobal('navigator', { clipboard: { readText } });
+  render(<Deck />);
+  fireEvent.click(await key());
+  expect(readText).not.toHaveBeenCalled();
+  fireEvent.click(await screen.findByRole('button', { name: 'Confirm Lock' }));
+  expect(readText).toHaveBeenCalledOnce();
+  if (text === 'copied') {
+    await screen.findByText('Action complete');
+    expect(api.run.mock.calls.map(([body]) => [body.step, body.clipboard])).toEqual([[0, text], [1, text]]);
+  } else {
+    await screen.findByRole('alert');
+    expect(api.run).not.toHaveBeenCalled();
+  }
 });
 
 it('checks the whole macro again after an asynchronous clipboard read before dispatching step zero', async () => {

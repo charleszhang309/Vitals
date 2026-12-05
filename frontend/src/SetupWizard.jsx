@@ -395,7 +395,7 @@ export default function SetupWizard({ desktop, canRestart, onClose, onRemember, 
     setError('');
     const restoreSeen = onRemember();
     try {
-      await window.__TAURI__.core.invoke('restart_desktop_hub');
+      await window.__TAURI__.core.invoke('restart_desktop_hub', { ticket: await request('/api/host/restart-ticket', { method: 'POST' }) });
       onClose();
     } catch (failure) {
       restoreSeen();

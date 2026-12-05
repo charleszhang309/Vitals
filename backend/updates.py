@@ -169,6 +169,7 @@ def updates_router(host_platform, index_path):
         except OSError:
             build_id = None
         return {"version": APP_VERSION, "build_id": build_id,
+                "architecture": architecture(platform.machine().lower()),
                 "platform": host_platform, "desktop": bool(getattr(sys, "frozen", False))}
 
     @router.get("/update/check")

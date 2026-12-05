@@ -59,6 +59,23 @@ fn remote_url_requires_an_https_origin_and_keeps_token_private() {
 }
 
 #[test]
+#[cfg(windows)]
+fn shared_home_migrates_and_seals_legacy_tokens() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("desktop-settings.json");
+    let legacy = serde_json::json!({"role":"remote", "remote":{
+        "url":"https://host.test", "token":"private-test-token", "device_id":"mac-12345678-1234-1234-1234-123456789012"
+    }, "device_credential":{"kind":"viewer","device_token":"private-device-bearer"}});
+    std::fs::write(&path, legacy.to_string()).unwrap();
+    let (settings, Role::Remote(remote)) = SettingsStore::load(home.path()) else { panic!("migration failed") };
+    assert_eq!(settings.device_token(&remote, "viewer").unwrap().as_deref(), Some("private-device-bearer"));
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(!saved.contains("private-"));
+    assert!(saved.contains("dpapi"));
+    assert!(matches!(SettingsStore::load(home.path()).1, Role::Remote(_)));
+}
+
+#[test]
 fn corrupted_settings_require_reconfiguration() {
     let home = tempfile::tempdir().unwrap();
     std::fs::write(home.path().join("desktop-settings.json"), "invalid").unwrap();

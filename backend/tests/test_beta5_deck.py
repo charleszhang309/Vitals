@@ -48,13 +48,25 @@ def test_draft_preview_counts_body_bytes_before_decoding(deck):
             pytest.fail("continued consuming oversized draft")
 
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api.app), base_url="http://test") as client:
-            for length in ({}, {"Content-Length": "1"}):
-                reply = await client.post(PREVIEW, content=chunks(), headers={"Content-Type": "application/json", **length})
-                assert reply.status_code == 413
+            for method, path in (("POST", PREVIEW), ("PUT", "/api/deck"), ("POST", "/api/deck/validate")):
+                for length in ({}, {"Content-Length": "1"}):
+                    reply = await client.request(method, path, content=chunks(), headers={"Content-Type": "application/json", **length})
+                    assert reply.status_code == 413
             reply = await client.post(PREVIEW, content=b"x", headers={"Content-Length": str(MAX_LAYOUT_BYTES + 1)})
             assert reply.status_code == 413
 
     asyncio.run(check())
+
+
+def test_plugin_preview_and_execution_use_the_same_parameter_contract(deck):
+    from pathlib import Path
+    from backend.deck_plugins import DeckPluginRegistry
+    api, engine = deck
+    engine.plugins = DeckPluginRegistry(Path(__file__).resolve().parents[2] / "plugins", enabled=["obs-studio"])
+    params = {"plugin_id": "obs-studio", "action_id": "switch-scene"}
+    for args, status in [({}, "unconfigured"), ({"scene_name": "Studio"}, "available")]:
+        assert api.post(PREVIEW, json=tile(("plugin", {**params, "args": args}))).json()["steps"][0]["status"] == status
+    assert engine.plugins.find("obs-studio").module is None
 
 
 def test_invalid_preview_never_echoes_submitted_values(deck):

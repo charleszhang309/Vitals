@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { Plus } from 'lucide-react';
 import { CUSTOM_ICON_RE, DECK_ICONS, PRESET_ICONS } from './deckIcons.js';
 import { appIconUrl, APP_ICON_RE } from './deckApps.jsx';
@@ -12,7 +13,7 @@ const liveTitles = { cpu: 'CPU', gpu: 'GPU', memory: '内存', network: '网络'
   focus: '专注计时', ai: 'AI 余量' };
 /** 「截图」 already means Screen Peek in the UI, so the keystroke screenshot preset gets its own name. */
 export const presetLabels = { region_screenshot: '区域截图' };
-const folderNames = { desktop: '桌面', downloads: '下载', documents: '文稿', pictures: '图片', music: '音乐', videos: '视频', home: '个人文件夹' };
+const folderNames = { desktop: '桌面', downloads: '下载文件夹', documents: '文稿', pictures: '图片', music: '音乐', videos: '视频', home: '个人文件夹' };
 const peripheralIcons = { mouse: 'mouse', keyboard: 'keyboard', headset: 'headphones', earbuds: 'headphones', controller: 'gamepad' };
 
 /* Glyphs that older layouts (and the default layout) stored as text. They are
@@ -112,10 +113,15 @@ function autoIcon(tile, state) {
 }
 
 export function KeyIcon({ tile, state, deviceId, appIcons }) {
+  const [failedUrl, setFailedUrl] = useState(null);
   if (!tile) return <span className="deck-key-empty-plus"><Plus strokeWidth={1.8} /></span>;
   if (APP_ICON_RE.test(tile.icon ?? '') && deviceId && (!appIcons || appIcons.iconStatus === 'ready')) {
-    return <span className="deck-key-glyph deck-key-app" aria-hidden="true">
-      <img src={appIconUrl(deviceId, tile.icon.slice(4), appIcons?.revision)} alt="" decoding="async" draggable={false} /></span>;
+    const url = appIconUrl(deviceId, tile.icon.slice(4), appIcons?.revision);
+    if (url !== failedUrl) return <span className="deck-key-glyph deck-key-app" aria-hidden="true">
+      <img src={url} alt="" decoding="async" draggable={false} onError={() => {
+        setFailedUrl(url);
+        appIcons?.checkIconRevision?.();
+      }} /></span>;
   }
   if (CUSTOM_ICON_RE.test(tile.icon)) {
     return <img className="deck-key-cover" src={httpUrl(tile.icon).href} alt="" decoding="async" draggable={false} />;
@@ -125,7 +131,7 @@ export function KeyIcon({ tile, state, deviceId, appIcons }) {
     return <span className="deck-key-glyph deck-key-emoji" aria-hidden="true">{custom}</span>;
   }
   const chosen = custom?.startsWith('lucide:') ? custom.slice(7) : null;
-  const key = chosen && Object.hasOwn(DECK_ICONS, chosen) ? chosen : autoIcon(tile, state);
+  const key = APP_ICON_RE.test(custom ?? '') ? 'launch-app' : chosen && Object.hasOwn(DECK_ICONS, chosen) ? chosen : autoIcon(tile, state);
   const Icon = DECK_ICONS[key] ?? DECK_ICONS.zap;
   return <span className="deck-key-glyph" aria-hidden="true"><Icon strokeWidth={2.1} /></span>;
 }

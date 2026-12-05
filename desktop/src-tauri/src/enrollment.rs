@@ -2,7 +2,11 @@ use crate::settings::{Remote, SettingsStore};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::{IpAddr, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 use std::process::{Command, Stdio};
+
+pub const DEVICE_NOT_ENROLLED: u16 = 1001;
 
 pub fn service_kind() -> &'static str {
     if cfg!(target_os = "macos") {
@@ -38,41 +42,100 @@ pub fn endpoint(remote: &Remote, action: &str) -> tauri::Url {
     url
 }
 
-fn tailnet(ip: IpAddr) -> bool {
+pub fn tailnet(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => u32::from(ip) >> 22 == u32::from_be_bytes([100, 64, 0, 0]) >> 22,
         IpAddr::V6(ip) => ip.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
     }
 }
 
-pub fn pin_destination(command: &mut Command, url: &tauri::Url, allow_local: bool) -> Result<(), u16> {
+const TIMEOUT: Duration = Duration::from_secs(5);
+
+fn destinations(url: &tauri::Url, deadline: Instant) -> Result<Vec<IpAddr>, u16> {
     let host = url.host_str().ok_or(0u16)?.trim_matches(['[', ']']);
     let port = url.port_or_known_default().ok_or(0u16)?;
-    command.args(["--disable", "--noproxy", "*"]);
-    if allow_local && url.scheme() == "http" && host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback()) {
-        return Ok(());
+    if url.scheme() != "https" { return Err(0); }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return if tailnet(ip) { Ok(vec![ip]) } else { Err(0) };
     }
-    if url.scheme() != "https" {
+    // Bound outstanding system resolvers, even when the OS doesn't return.
+    static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+    if ACTIVE.fetch_add(1, Ordering::AcqRel) >= 4 {
+        ACTIVE.fetch_sub(1, Ordering::Release);
         return Err(0);
     }
-    let destination = (host, port)
-        .to_socket_addrs()
-        .map_err(|_| 0u16)?
-        .find(|addr| tailnet(addr.ip()))
-        .ok_or(0u16)?;
-    if host.parse::<IpAddr>().is_err() {
-        let ip = match destination.ip() {
-            IpAddr::V4(ip) => ip.to_string(),
-            IpAddr::V6(ip) => format!("[{ip}]"),
-        };
-        command.arg("--resolve").arg(format!("{host}:{port}:{ip}"));
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let name = host.to_owned();
+    std::thread::spawn(move || {
+        let result = (name.as_str(), port).to_socket_addrs().map(|rows| {
+            let mut ips = Vec::new();
+            for ip in rows.map(|a| a.ip()).filter(|ip| tailnet(*ip)) {
+                if !ips.contains(&ip) { ips.push(ip); }
+            }
+            ips
+        });
+        ACTIVE.fetch_sub(1, Ordering::Release);
+        let _ = tx.send(result);
+    });
+    rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).ok()
+        .and_then(Result::ok).filter(|ips| !ips.is_empty()).ok_or(0)
+}
+
+fn pin(command: &mut Command, url: &tauri::Url, ips: &[IpAddr]) {
+    let host = url.host_str().unwrap();
+    let port = url.port_or_known_default().unwrap();
+    command.args(["--disable", "--noproxy", "*"]);
+    if host.trim_matches(['[', ']']).parse::<IpAddr>().is_err() {
+        let addrs = ips.iter().map(|ip| match ip {
+            IpAddr::V4(v) => v.to_string(), IpAddr::V6(v) => format!("[{v}]"),
+        }).collect::<Vec<_>>().join(",");
+        command.arg("--resolve").arg(format!("{host}:{port}:{addrs}"));
     }
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn pin_destination(command: &mut Command, url: &tauri::Url, allow_local: bool) -> Result<(), u16> {
+    if allow_local && url.scheme() == "http" && url.host_str().is_some_and(|s| s.trim_matches(['[', ']']).parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())) {
+        command.args(["--disable", "--noproxy", "*"]);
+        return Ok(());
+    }
+    pin(command, url, &destinations(url, Instant::now() + TIMEOUT)?);
     Ok(())
 }
 
 // The bearer enters the OS curl process over stdin. No redirects, proxies or curlrc.
 pub fn post(remote: &Remote, action: &str, token: &str, body: Option<Value>) -> Result<Value, u16> {
     let url = endpoint(remote, action);
+    let deadline = Instant::now() + TIMEOUT;
+    let ips = destinations(&url, deadline)?;
+    post_addresses(&url, action, token, body, &ips, deadline, &AtomicBool::new(false)).map(|(body, _)| body)
+}
+
+fn post_addresses(url: &tauri::Url, action: &str, token: &str, body: Option<Value>, ips: &[IpAddr], deadline: Instant, cancelled: &AtomicBool) -> Result<(Value, IpAddr), u16> {
+    try_destinations(ips, deadline, cancelled, |ip, left, connect| {
+        post_address(url, action, token, body.as_ref(), ip, left, connect)
+    })
+}
+
+fn try_destinations<T>(
+    ips: &[IpAddr], deadline: Instant, cancelled: &AtomicBool,
+    mut attempt: impl FnMut(IpAddr, Duration, Duration) -> Result<T, u16>,
+) -> Result<(T, IpAddr), u16> {
+    for (index, ip) in ips.iter().enumerate() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left < Duration::from_millis(1) || cancelled.load(Ordering::Acquire) { return Err(0); }
+        let connect = left / (ips.len() - index) as u32;
+        match attempt(*ip, left, connect) {
+            Err(CONNECT_FAILED) => continue,
+            result => return result.map(|v| (v, *ip)),
+        }
+    }
+    Err(0)
+}
+
+const CONNECT_FAILED: u16 = 1002;
+
+fn post_address(url: &tauri::Url, action: &str, token: &str, body: Option<&Value>, ip: IpAddr, left: Duration, connect: Duration) -> Result<Value, u16> {
     #[cfg(windows)]
     let mut command = {
         use std::os::windows::process::CommandExt;
@@ -83,14 +146,15 @@ pub fn post(remote: &Remote, action: &str, token: &str, body: Option<Value>) -> 
     };
     #[cfg(not(windows))]
     let mut command = Command::new("/usr/bin/curl");
-    pin_destination(&mut command, &url, false)?;
+    pin(&mut command, url, &[ip]);
+    command.arg("--connect-timeout").arg(format!("{:.3}", connect.as_secs_f64().max(0.001)));
     let mut child = command
         .args([
             "--silent",
             "--proto",
             "=https",
             "--max-time",
-            "5",
+            &format!("{:.3}", left.as_secs_f64()),
             "--max-filesize",
             "4096",
             "--header",
@@ -98,7 +162,7 @@ pub fn post(remote: &Remote, action: &str, token: &str, body: Option<Value>) -> 
             "--header",
             "Content-Type: application/json",
             "--write-out",
-            "\n%{http_code}",
+            "\n%{time_appconnect} %{http_code}",
             "--data-binary",
         ])
         .arg(body.map(|value| value.to_string()).unwrap_or_default())
@@ -118,24 +182,34 @@ pub fn post(remote: &Remote, action: &str, token: &str, body: Option<Value>) -> 
     if output.is_err() || sent.is_err() {
         let _ = child.kill();
     }
-    if !child.wait().map_err(|_| 0u16)?.success() || sent.is_err() {
-        return Err(0);
-    }
+    let exit = child.wait().map_err(|_| 0u16)?;
+    if sent.is_err() { return Err(0); }
     let output = output?;
     let reply = std::str::from_utf8(&output).map_err(|_| 0u16)?;
     let (body, status) = reply.rsplit_once('\n').ok_or(0u16)?;
+    let (connected, status) = status.split_once(' ').ok_or(0u16)?;
+    if !exit.success() {
+        return Err(if exit.code() == Some(7) || (exit.code() == Some(28) && connected.parse::<f64>() == Ok(0.0)) { CONNECT_FAILED } else { 0 });
+    }
+    if body.len() > 4096 { return Err(0); }
     let status = status.parse::<u16>().map_err(|_| 0u16)?;
     if status != 200 {
+        // Only a missing identity on a stable Hub permits automatic recovery.
+        // Ordinary 401s from older Hubs cannot distinguish rotation from revocation.
+        if status == 401 && action == "receipt-code"
+            && serde_json::from_str::<Value>(body).ok().is_some_and(|v| v["code"] == "device_not_enrolled") {
+            return Err(DEVICE_NOT_ENROLLED);
+        }
         return Err(status);
     }
     serde_json::from_str(body).map_err(|_| 0)
 }
 
 fn bounded_reply(reader: impl Read) -> Result<Vec<u8>, u16> {
-    // Includes curl's newline and three-digit status trailer.
+    // Allow a bounded curl timing/status trailer. post_address also checks the body limit.
     let mut output = Vec::new();
-    reader.take(4101).read_to_end(&mut output).map_err(|_| 0u16)?;
-    if output.len() > 4100 { Err(0) } else { Ok(output) }
+    reader.take(4161).read_to_end(&mut output).map_err(|_| 0u16)?;
+    if output.len() > 4160 { Err(0) } else { Ok(output) }
 }
 
 pub fn device_token(
@@ -156,7 +230,7 @@ pub enum EnrollmentError {
 impl From<u16> for EnrollmentError {
     fn from(status: u16) -> Self {
         match status {
-            0 | 408 | 425 | 429 | 500..=599 => Self::Transient,
+            0 | 404 | 405 | 408 | 425 | 429 | 500..=599 => Self::Transient,
             _ => Self::Permanent,
         }
     }
@@ -176,6 +250,34 @@ pub fn enroll_device(
         ENROLL_REQUESTS.set(ENROLL_REQUESTS.get() + 1);
         post(remote, "enroll", &remote.token, Some(body))
     })
+}
+
+pub fn prepare_remote(store: &SettingsStore, remote: &Remote, rejected: Option<&str>, cancelled: &AtomicBool) -> Result<(String, IpAddr), EnrollmentError> {
+    let deadline = Instant::now() + TIMEOUT;
+    let url = endpoint(remote, "enroll");
+    let ips = destinations(&url, deadline)?;
+    let mut selected = None;
+    let token = device_token_with(store, remote, service_kind(), rejected, |body| {
+        let (reply, ip) = post_addresses(&url, "enroll", &remote.token, Some(body), &ips, deadline, cancelled)?;
+        selected = Some(ip);
+        Ok(reply)
+    })?;
+    // A cached credential skips enrollment. When DNS returns several candidates,
+    // pick a reachable socket before binding the browser to one numeric address.
+    let selected = match selected {
+        Some(ip) => ip,
+        None if ips.len() == 1 => ips[0],
+        None => {
+            let port = url.port_or_known_default().ok_or(EnrollmentError::Permanent)?;
+            ips.iter().enumerate().find_map(|(index, ip)| {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if cancelled.load(Ordering::Acquire) || left.is_zero() { return None; }
+                std::net::TcpStream::connect_timeout(&(*ip, port).into(), left / (ips.len() - index) as u32)
+                    .is_ok().then_some(*ip)
+            }).ok_or(EnrollmentError::Transient)?
+        }
+    };
+    Ok((token, selected))
 }
 
 fn device_token_with(
@@ -224,8 +326,27 @@ mod tests {
     }
 
     #[test]
+    fn retries_only_pre_tls_failures_inside_one_deadline() {
+        let ips = ["100.64.0.1".parse().unwrap(), "100.64.0.2".parse().unwrap()];
+        let deadline = Instant::now() + TIMEOUT;
+        let cancel = AtomicBool::new(false);
+        let result = try_destinations(&ips, deadline, &cancel, |ip, left, connect| {
+            if ip == ips[0] { assert!(connect < left); Err(CONNECT_FAILED) } else { Ok(()) }
+        });
+        assert_eq!(result, Ok(((), ips[1])));
+        let failed: Result<((), _), _> = try_destinations(&ips, deadline, &cancel, |ip, _, _| {
+            assert_eq!(ip, ips[0]);
+            Err(403)
+        });
+        assert_eq!(failed, Err(403));
+        cancel.store(true, Ordering::Release);
+        let stopped: Result<((), _), _> = try_destinations(&ips, deadline, &cancel, |_, _, _| panic!("cancelled"));
+        assert_eq!(stopped, Err(0));
+    }
+
+    #[test]
     fn bounds_unknown_length_responses_before_buffering() {
-        assert!(bounded_reply(&[0u8; 4100][..]).is_ok());
+        assert!(bounded_reply(&[0u8; 4160][..]).is_ok());
         assert_eq!(bounded_reply(std::io::repeat(0)), Err(0));
     }
 

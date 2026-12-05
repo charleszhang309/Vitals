@@ -27,21 +27,29 @@ function valid(value) {
 }
 
 function legacyPayload(saved) {
-  if (!validFocusMinutes(saved?.minutes) || !Number.isFinite(saved.deadline)
+  const paused = saved?.deadline === null && Number.isFinite(saved.remaining) && saved.remaining >= 0;
+  if (!validFocusMinutes(saved?.minutes) || (!paused && !Number.isFinite(saved.deadline))
       || !/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(saved.id)) return null;
   const duration = saved.minutes * 60;
-  const start = new Date(saved.started ?? (saved.deadline - duration * 1000));
+  if (paused && saved.remaining > duration * 1000) return null;
+  const start = new Date(saved.started ?? (paused ? Date.now() - (duration * 1000 - saved.remaining) : saved.deadline - duration * 1000));
   const end = new Date(saved.deadline);
   if (!Number.isFinite(start.getTime()) || !Number.isFinite(end.getTime())) return null;
-  return { session_id: saved.id, started_at: start.toISOString(), deadline: end.toISOString(),
+  return { session_id: saved.id, started_at: start.toISOString(), deadline: paused ? null : end.toISOString(),
+    ...(paused && { remaining_s: saved.remaining / 1000 }),
     duration_s: duration, label: saved.label ?? null };
+}
+
+function anchor(snapshot) {
+  return { ...snapshot, monotonicDeadline: snapshot.deadline == null ? null
+    : performance.now() + snapshot.deadline - Date.now() };
 }
 
 function restore() {
   const cached = read(cacheKey);
-  if (valid(cached) && (cached.state !== 'running' || Number.isFinite(cached.deadline))) return cached;
+  if (valid(cached) && (cached.state !== 'running' || Number.isFinite(cached.deadline))) return anchor(cached);
   const saved = legacyPayload(read(legacyKey));
-  return saved ? { ...empty, ...saved, state: 'running', deadline: Date.parse(saved.deadline) } : empty;
+  return saved ? anchor({ ...empty, ...saved, state: saved.deadline ? 'running' : 'paused', deadline: saved.deadline && Date.parse(saved.deadline) }) : empty;
 }
 
 export function focusClock(milliseconds) {
@@ -50,15 +58,17 @@ export function focusClock(milliseconds) {
 }
 
 function localSnapshot(value) {
-  return { ...value, deadline: value.state === 'running' ? Date.now() + value.remaining_s * 1000 : null };
+  const running = value.state === 'running';
+  return { ...value, deadline: running ? Date.now() + value.remaining_s * 1000 : null,
+    monotonicDeadline: running ? performance.now() + value.remaining_s * 1000 : null };
 }
 
 function preview(current, action, seconds, label) {
   if (action === 'start') return localSnapshot({ ...current, state: 'running', duration_s: seconds, remaining_s: seconds, label });
   if (action === 'resume') return localSnapshot({ ...current, state: 'running' });
-  if (action === 'pause') return localSnapshot({ ...current, state: 'paused', remaining_s: Math.max(0, current.deadline - Date.now()) / 1000 });
+  if (action === 'pause') return localSnapshot({ ...current, state: 'paused', remaining_s: Math.max(0, current.monotonicDeadline - performance.now()) / 1000 });
   if (action === 'extend') return { ...current, duration_s: current.duration_s + seconds,
-    remaining_s: current.remaining_s + seconds, deadline: current.deadline && current.deadline + seconds * 1000 };
+    remaining_s: current.remaining_s + seconds, monotonicDeadline: current.monotonicDeadline == null ? null : current.monotonicDeadline + seconds * 1000, deadline: current.deadline && current.deadline + seconds * 1000 };
   return localSnapshot({ ...current, state: 'idle', label: null, remaining_s: current.duration_s });
 }
 
@@ -66,10 +76,17 @@ export function useFocusTimer(connection) {
   const [timer, setTimer] = useState(restore);
   const [ready, setReady] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [now, setNow] = useState(Date.now);
+  const [now, setNow] = useState(() => performance.now());
   const [choice, setChoice] = useState(() => {
     const saved = read(choiceKey);
-    return validFocusMinutes(saved) ? saved : null;
+    if (validFocusMinutes(saved)) return saved;
+    const legacy = read(legacyKey);
+    if (!validFocusMinutes(legacy?.minutes) || legacy.id || legacy.deadline != null) return null;
+    try {
+      localStorage.setItem(choiceKey, JSON.stringify(legacy.minutes));
+      localStorage.removeItem(legacyKey);
+    } catch { /* Keep the selection in memory. */ }
+    return legacy.minutes;
   });
   const [notice, setNotice] = useState('');
   const [completion, setCompletion] = useState(null);
@@ -112,7 +129,7 @@ export function useFocusTimer(connection) {
       }
     }
 
-    function accept(value) {
+    function accept(value, authoritative = false) {
       if (controller.signal.aborted || !valid(value)) return;
       if (channel.current && value.revision < channel.current.revision) return;
       channel.confirmed = value;
@@ -127,9 +144,12 @@ export function useFocusTimer(connection) {
         }
         channel.current = localSnapshot(value);
         try { localStorage.setItem(cacheKey, JSON.stringify(channel.current)); } catch { /* Memory still works. */ }
+      } else if (authoritative && value.state === 'running') {
+        channel.current = localSnapshot(value);
+        try { localStorage.setItem(cacheKey, JSON.stringify(channel.current)); } catch { /* Memory still works. */ }
       }
       setTimer(channel.current);
-      setNow(Date.now());
+      setNow(performance.now());
       retryWhenIdle();
     }
     channel.accept = accept;
@@ -178,9 +198,13 @@ export function useFocusTimer(connection) {
     let loading = false;
     let initialized = false;
     let advertisedRevision = -1;
+    let repairAfter = 0;
     function revisionChanged(event) {
       advertisedRevision = event.detail;
-      if (advertisedRevision > (channel.confirmed?.revision ?? -1)) void load();
+      if (!channel.ready || advertisedRevision > (channel.confirmed?.revision ?? -1)) {
+        event.preventDefault();
+        if (performance.now() >= repairAfter) void load();
+      }
     }
     async function load() {
       if (loading) return;
@@ -189,7 +213,8 @@ export function useFocusTimer(connection) {
       try {
         const value = await request(path, options);
         if (controller.signal.aborted || !valid(value)) return;
-        accept(value);
+        accept(value, true);
+        repairAfter = 0;
         if (!initialized) {
           initialized = true;
           pendingLegacy = legacyPayload(read(legacyKey));
@@ -202,6 +227,7 @@ export function useFocusTimer(connection) {
         markReady();
       } catch {
         if (!controller.signal.aborted) {
+          repairAfter = performance.now() + 1000;
           channel.ready = false;
           setReady(false);
         }
@@ -228,27 +254,27 @@ export function useFocusTimer(connection) {
   }, [connection, attempt]);
 
   useEffect(() => {
-    if (!timer.deadline) return undefined;
+    if (timer.monotonicDeadline == null) return undefined;
     let timeout;
     function tick() {
       clearTimeout(timeout);
       if (document.hidden) return;
-      const current = Date.now();
+      const current = performance.now();
       setNow(current);
-      const left = timer.deadline - current;
+      const left = timer.monotonicDeadline - current;
       if (left > 0) timeout = setTimeout(tick, left % 1000 || 1000);
     }
     tick();
     document.addEventListener('visibilitychange', tick);
     return () => { clearTimeout(timeout); document.removeEventListener('visibilitychange', tick); };
-  }, [timer.deadline]);
+  }, [timer.monotonicDeadline]);
 
   async function change(channel, action, seconds, label) {
     channel.pending = true;
     setBusy(true);
     setNotice('');
     const current = channel.current;
-    setNow(Date.now());
+    setNow(performance.now());
     setTimer(preview(current, action, seconds, label));
     try {
       const value = await sendJson('PUT', path, { action, revision: current.revision, duration_s: seconds, label }, channel.options);
@@ -273,7 +299,7 @@ export function useFocusTimer(connection) {
 
   const minutes = timer.state === 'idle' && choice !== null ? choice : timer.duration_s / 60;
   const remaining = timer.state === 'idle' ? minutes * 60000
-    : timer.state === 'running' ? Math.max(0, timer.deadline - now) : timer.remaining_s * 1000;
+    : timer.state === 'running' ? Math.max(0, timer.monotonicDeadline - now) : timer.remaining_s * 1000;
   const finishing = timer.state === 'running' && remaining === 0;
   async function mutate(channel, action, duration, label) {
     if (!channel?.ready || channel.pending) throw new Error(t('暂不可用'));

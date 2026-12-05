@@ -3,6 +3,7 @@ import useResource from './useOverviewResource.js';
 import { localizedDate, t } from './i18n/messages.js';
 import { Modal } from './ui.jsx';
 
+const sampleTime = localizedDate({ hour: '2-digit', minute: '2-digit', second: '2-digit' });
 const clock = localizedDate({ hour: '2-digit', minute: '2-digit' });
 
 export function timelineSegments(data, history) {
@@ -43,21 +44,24 @@ export function timelineSegments(data, history) {
 
 export default function AlertContext({ item, history, onClose }) {
   const { data, error } = useResource('/api/alerts/' + item.id + '/context', null);
+  const [showReadings, setShowReadings] = useState(false);
   const [recent] = useState(() => history);
   const groups = data ? timelineSegments(data, recent) : [];
   const points = groups.flat();
   let chart;
   if (points.length) {
     const start = Date.parse(data.start), end = Date.parse(data.end);
-    const high = Math.max(data.threshold, ...points.map((p) => p.value));
-    const low = Math.min(data.threshold, ...points.map((p) => p.value));
+    const values = points.map((p) => p.value);
+    if (data.threshold != null) values.push(data.threshold);
+    const high = Math.max(...values);
+    const low = Math.min(...values);
     const x = (at) => 7 + 306 * (at - start) / (end - start);
     const y = (value) => high === low ? 52 : 94 - 84 * (value - low) / (high - low);
     const missing = groups.length > 1 || points[0].at - start > 2000 * (points[0].interval ?? 0)
       || end - points.at(-1).at > 2000 * (points.at(-1).interval ?? 0);
     chart = <figure className="alert-context">
       <svg viewBox="0 0 320 104" role="img" aria-label={t(item.title)}>
-        <path d={`M7 ${y(data.threshold)} H313`} stroke="var(--orange)" strokeDasharray="4 3" />
+        {data.threshold != null && <path d={`M7 ${y(data.threshold)} H313`} stroke="var(--orange)" strokeDasharray="4 3" />}
         <path d={`M${x(Date.parse(data.alert_at))} 3 V101`} stroke="var(--muted)" strokeDasharray="2 2" />
         {groups.map((group) => <g key={group[0].at} fill="var(--blue)">
           <polyline fill="none" stroke="var(--blue)" points={group.map((p) => x(p.at) + ',' + y(p.value)).join(' ')} />
@@ -65,9 +69,21 @@ export default function AlertContext({ item, history, onClose }) {
         </g>)}
       </svg>
       <figcaption><div className="settings-row numeric"><time>{clock.format(start)}</time><time>{clock.format(end)}</time></div>
-        {t('告警时间')} {clock.format(Date.parse(data.alert_at))} · {t(data.historical_threshold ? '告警阈值' : '当前阈值')} {data.threshold} {data.unit}
+        {t('告警时间')} {clock.format(Date.parse(data.alert_at))} · {t('告警阈值')} {data.threshold == null ? '—' : `${data.threshold} ${data.unit}`}
+        {data.current_threshold != null && <> · {t('当前阈值')} {data.current_threshold} {data.unit}</>}
         {missing && <p className="muted">{t('部分时段无数据')}</p>}
-      </figcaption></figure>;
+      </figcaption>
+      <details onToggle={event => setShowReadings(event.currentTarget.open)}><summary>{t('采样记录')}</summary>
+        {showReadings && <table><caption>{t('采样记录')}</caption><thead><tr><th>{t('采样时间')}</th><th>{t('测量值')}</th></tr></thead>
+          {groups.map((group, index) => <tbody key={group[0].at}>
+            {(index > 0 || group[0].at - start > 2000 * (group[0].interval ?? 0)) &&
+              <tr><td>{sampleTime.format(index ? groups[index - 1].at(-1).at : start)} – {sampleTime.format(group[0].at)}</td><td>{t('部分时段无数据')}</td></tr>}
+            {group.map(point => <tr key={point.at}><td>{sampleTime.format(point.at)}</td><td>{point.value} {data.unit}</td></tr>)}
+          </tbody>)}
+          {end - points.at(-1).at > 2000 * (points.at(-1).interval ?? 0) &&
+            <tbody><tr><td>{sampleTime.format(points.at(-1).at)} – {sampleTime.format(end)}</td><td>{t('部分时段无数据')}</td></tr></tbody>}
+        </table>}
+      </details></figure>;
   }
   return <Modal id="alert-context" title={t('查看前后')} onClose={onClose}>
     <strong>{t(item.title)} · {item.target}</strong>

@@ -75,7 +75,7 @@ def test_portable_round_trip(tmp_path, state):
     health.initialize()
     with store.connect() as db:
         for stamp in ("2026-11-25T23:58:00+00:00", "2026-11-26T00:01:00+00:00"):
-            db.execute("INSERT INTO health_samples VALUES('step_count',?,'{}',1,?)", (stamp, stamp))
+            db.execute("INSERT INTO health_samples VALUES('step_count',?,'{\"qty\":3}',1,?)", (stamp, stamp))
         db.execute("""INSERT INTO alert_history(kind,title,message,target,device_id,created_at)
                       VALUES('disk_space','Disk','C: 剩余 3 GiB','C:','hub',?)""", (now.isoformat(timespec="milliseconds"),))
     saved = Backups(store, store.database.parent, Lock()).export()
@@ -84,11 +84,13 @@ def test_portable_round_trip(tmp_path, state):
     try:
         with Path(saved.path).open("rb") as stream:
             preview = backup.stage(stream, inspect=True)
-        assert preview["counts"]["health_days"] == 1
+        assert not preview["legacy_format"] and preview["counts"]["health_days"] == 1
         backup.finish_preview(UUID(preview["stage_id"]), restore=True)
     finally:
         saved.directory.cleanup()
     with backup.restore_on_startup():
+        restored_health = HealthStore(target.connect, HealthConfig(timezone=zone.key))
+        assert restored_health.summary(datetime.fromisoformat(stamp))["totals"]["step_count"] == 6
         timer = LifeStore(target.connect, zone).timer
         row, status, _ = timer.transact(None, None)
         assert status == 200 and row["state"] == ("idle" if state == "expired" else state)
@@ -178,6 +180,11 @@ def test_forecast_summary_revision_and_bounded_preview(tmp_path):
     history.initialize()
     history.store(7200, [dict(status="live", base="CAD", target="USD", rate=2, date="2026-11-27")])
     changes.append(summary()["forecast_revision"])
+    quote = dict(status="live", base="CAD", target="USD", rate=2, date="2026-11-27")
+    history.store(10800, [quote])
+    assert summary()["forecast_revision"] == changes[-1]
+    history.store(14400, [{**quote, "date": "2026-11-28"}])
+    changes.append(summary()["forecast_revision"])
     store.initialize()
     Backups(store, tmp_path, Lock()).maintenance(idle=False)
     changes.append(summary()["forecast_revision"])
@@ -244,3 +251,21 @@ def test_existing_alert_database_migrates_once_and_keeps_unverified_history_sepa
     newer = alert_context(store, 2, Settings())
     assert not older["live_allowed"] and [p["value"] for p in older["points"]] == [2]
     assert newer["live_allowed"] and [p["value"] for p in newer["points"]] == [8]
+
+
+@pytest.mark.parametrize("metric,payload,at", [
+    ("step_count", "{}", "2026-12-01T12:00:00Z"),
+    ("heart_rate", '{"min":60,"max":60,"avg":60,"count":0}', "2026-12-01T12:00:00Z"),
+    ("sleep_segment", '{"rem":"broken"}', "2026-12-01T12:00:00Z"),
+    ("sleep_analysis", '{"stages":{}}', "2026-12-01T12:00:00Z"),
+    ("step_count", '{"qty":5}', "missing date"),
+])
+def test_staging_rejects_invalid_health_samples(tmp_path, metric, payload, at):
+    from backend.tests.test_backup_portability import fixture_hub, archive_bytes
+    source = fixture_hub(tmp_path / "source")
+    HealthStore(source.store.connect, HealthConfig()).initialize()
+    with source.store.connect() as db:
+        db.execute("INSERT INTO health_samples VALUES(?,?,?,1,'2026-12-01T12:00:00Z')", (metric, at, payload))
+    with pytest.raises(ValueError):
+        source.stage(archive_bytes(source.store.database))
+    assert not source.pending.exists()

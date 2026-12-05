@@ -56,14 +56,17 @@ def sample_history(db, event, bounds, live, unit, targets):
     db.create_function("matches_group", 3, lambda *args: not targets.isdisjoint(
         target_readings(event["kind"], *args)), deterministic=True)
     params = (event["device_id"], event["kind"], *bounds, event["origin"])
-    count = db.execute("SELECT COUNT(*) " + window, params).fetchone()[0]
-    positions = set(evenly_spaced(count, POINT_LIMIT))
-    rows = db.execute("SELECT id,created_at,sample_interval " + window + " ORDER BY created_at,id", params)
+    # The window count and sample share one scan of grouped target membership.
+    rows = db.execute("SELECT id,created_at,sample_interval,COUNT(*) OVER () " + window
+                      + " ORDER BY created_at,id", params)
     live_at = datetime.fromisoformat(live["at"]) if live else None
 
     def observations():
         pending = live is not None
-        for i, (row_id, stamp, interval) in enumerate(rows):
+        positions = set()
+        for i, (row_id, stamp, interval, count) in enumerate(rows):
+            if i == 0:
+                positions = set(evenly_spaced(count, POINT_LIMIT))
             at = datetime.fromisoformat(stamp)
             if pending and at >= live_at:
                 yield None, live["at"], live["interval"], live_at, False
@@ -156,7 +159,7 @@ def alert_context(store, alert_id, settings, latest=None):
             raise HTTPException(404, "找不到该告警")
         at = datetime.fromisoformat(event["created_at"]).astimezone(timezone.utc)
         start, end = at - timedelta(minutes=30), at + timedelta(minutes=10)
-        config_key, unit = METRICS[event["kind"]]
+        _, unit = METRICS[event["kind"]]
         targets = set(target_readings(event["kind"], event["target"], event["body"], event["readings"])) or {event["target"]}
         live = snapshot_reading(latest(event["device_id"]), event["kind"], targets) if latest and not event["origin"] else None
         if live and not start <= datetime.fromisoformat(live["at"]) <= end:
@@ -166,5 +169,5 @@ def alert_context(store, alert_id, settings, latest=None):
     return {"alert_at": event["created_at"], "device": event["device_id"], "metric": event["kind"],
             "target": event["target"], "targets": sorted(targets), "live_allowed": not event["origin"],
             "unit": unit, "start": start.isoformat(), "end": end.isoformat(),
-            "threshold": event["threshold"] if event["threshold"] is not None else getattr(settings.alerts, config_key),
+            "threshold": event["threshold"],
             "historical_threshold": event["threshold"] is not None, "points": points}

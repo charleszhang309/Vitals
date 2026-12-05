@@ -60,6 +60,22 @@ def test_upload_stores_and_serves_content_addressed_raster(icons, image_format, 
     assert get.headers["X-Content-Type-Options"] == "nosniff"
 
 
+def test_svg_size_after_normalization_and_legacy_backup_recovery(icons):
+    from backend.backup import checked_icon
+    from backend.deck_icons import MAX_ICON_BYTES, normalize_svg
+
+    client, storage = icons
+    raw = b"<svg><text>" + b"x" * (MAX_ICON_BYTES - 28) + b"</text></svg>"
+    normalized = normalize_svg(raw)
+    assert len(raw) <= MAX_ICON_BYTES < len(normalized)
+    assert client.post("/api/deck/icons", files={"file": ("large.svg", raw)}).status_code == 413
+    assert not storage.exists()
+    storage.mkdir()
+    path = storage / (sha256(normalized).hexdigest() + ".svg")
+    path.write_bytes(normalized)
+    assert checked_icon(path) == normalized
+
+
 def test_upload_safely_persists_svg(icons):
     client, storage = icons
     upload = client.post("/api/deck/icons", files={"file": ("icon.svg", b"<!--comment-->" + SVG)})

@@ -34,7 +34,7 @@ function reason(err, fallback) {
 }
 function run(args) {
     const sceneWrite = args[0] === "scene";
-    const expired = expiry(args.slice(sceneWrite ? 5 : 3));
+    const expired = expiry(args[0] === "seek" ? [] : args.slice(sceneWrite ? 5 : 3));
     if (expired()) return "expired";
     ObjC.import("AppKit");
     let failure = null;
@@ -101,6 +101,8 @@ function run(args) {
             case "seek": {
                 const position = Number(args[2]);
                 if (!Number.isFinite(position) || position < 0) throw new Error("Invalid position");
+                const id = read(() => target.source === "music" ? target.app.currentTrack.persistentID() : target.app.currentTrack.id(), "");
+                if (!args[3] || id !== args[3]) return "track_changed";
                 target.app.playerPosition = position;
                 break;
             }

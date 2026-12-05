@@ -51,6 +51,33 @@ it('aborts a stalled standalone attempt and keeps the link usable on reload', as
   expect(render).toHaveBeenCalledOnce();
 });
 
+it('uses the redeemed proof and clears the code when storage is disabled', async () => {
+  const replace = standalone();
+  vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('storage disabled'); });
+  const send = vi.fn().mockResolvedValueOnce(new Response(null, {
+    status: 204, headers: { 'X-Vitals-Host-Proof': 'memory-proof' },
+  })).mockImplementation(async () => Response.json({}));
+  vi.stubGlobal('fetch', send);
+  await import('../src/main.jsx');
+  await vi.waitFor(() => expect(replace).toHaveBeenCalledOnce());
+  const { request } = await import('../src/api.js');
+  await request('/api/system/info');
+  await request('http://127.0.0.1:3994/api/system/info');
+  expect(send.mock.calls[1][1].headers.get('X-Vitals-Host-Proof')).toBe('memory-proof');
+  expect(send.mock.calls[2][1].headers.has('X-Vitals-Host-Proof')).toBe(false);
+});
+
+it('uses a newer proof after another tab successfully pairs', async () => {
+  standalone();
+  const { request, rememberHostProof } = await import('../src/api.js');
+  rememberHostProof(location.origin, 'first');
+  localStorage.setItem('vitals.hostProof', 'renewed');
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({})));
+  await request('/api/system/info');
+  expect(fetch.mock.calls[0][1].headers.get('X-Vitals-Host-Proof')).toBe('renewed');
+  localStorage.removeItem('vitals.hostProof');
+});
+
 it('persists the paired origin proof and sends it only to that origin', async () => {
   standalone();
   const send = vi.fn().mockResolvedValueOnce(new Response(null, {

@@ -136,3 +136,23 @@ def test_replayed_reminders_require_hub_acknowledgment(tmp_path):
     assert sync_once(client, config, tmp_path, reminders) == 1
     assert client.post.call_args.kwargs["json"] == {"items": [], "acknowledgements": [ack]}
     assert json.loads(path.read_text(encoding="utf-8"))["acks"] == {}
+
+
+def test_conflicted_ack_reconciles_only_affected_list_mapping(tmp_path):
+    config = SimpleNamespace(server_url="https://hub.example.test")
+    scope = sha256(f"{config.server_url}\nwork".encode()).hexdigest()[:20]
+    path = tmp_path / f"reminders-{scope}.json"
+    stamp = "2026-11-25T10:00:00+00:00"
+    items = {key: {"title": key, "done": False, "updated_at": stamp} for key in ("first", "other")}
+    ack = {"local_id": 1, "external_id": "first", "updated_at": stamp}
+    path.write_text(json.dumps({"seen": items, "items": {}, "acks": {"1": ack}, "pending": []}))
+    reminders, client = Mock(), Mock()
+    reminders.snapshot.return_value = "work", items
+    client.post.return_value.json.return_value = {
+        "changes": [], "has_more": False, "conflicts": [{**ack, "reason": "mapping_changed"}]}
+    sync_once(client, config, tmp_path, reminders)
+    state = json.loads(path.read_text())
+    assert state["acks"] == {} and set(state["seen"]) == {"other"}
+    client.post.return_value.json.return_value = {"changes": [], "has_more": False}
+    sync_once(client, config, tmp_path, reminders)
+    assert [row["external_id"] for row in client.post.call_args.kwargs["json"]["items"]] == ["first"]

@@ -278,6 +278,8 @@ def dispatch_fan_profile(exe: Path | None, profile: Path | None) -> dict[str, st
         # On a personal PC, we trust the owner to control writes to these local paths between validation and launch.
         # FanControl 可能会启动一个长期运行的实例，API 只等待命令派发。
         flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS if os.name == "nt" else 0
+        if os.name == "nt" and os.getenv("VITALS_DESKTOP_JOB") == "1":
+            flags |= subprocess.CREATE_BREAKAWAY_FROM_JOB
         process = subprocess.Popen(
             [str(exe), "-c", str(profile)], cwd=exe.parent, creationflags=flags,
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True,
@@ -322,6 +324,12 @@ def update_fan_mode_sensor(path: Path, mode: str | None) -> dict[str, str]:
     return {"status": "sensor_updated"}
 
 
+class SceneFanError(HTTPException):
+    def __init__(self, observed):
+        super().__init__(503, "FanControl 配置派发失败")
+        self.observed = observed
+
+
 class PowerControl:
     def __init__(self, settings: Settings, sensor_file: Path | None = None, config_path: Path | None = None):
         self.settings = settings
@@ -330,6 +338,8 @@ class PowerControl:
         self.lock = RLock()
         self.desktop_lock = Lock()
         self.latest: dict | None = None
+        self.plan_cache = []
+        self.sampled_plan = None
         self.dispatched_fan_mode: tuple[str, str, Path, Path] | None = None
         self.shutdown_at: datetime | None = None
         self.shutdown_task: asyncio.Task | None = None
@@ -349,9 +359,11 @@ class PowerControl:
 
     def _power_status(self, guid, name, mode, overlay):
         return {"guid": str(guid), "name": name, "mode": mode, "overlay": overlay,
-                "modes": [key for key, preset in self.settings.power_modes.items()
-                          if preset.guid is not None or self._fan_only(key, preset)],
+                "modes": self.available_modes(self.settings.power_modes),
                 "vendor_managed_hint": mode is None and not overlay["supported"]}
+
+    def available_modes(self, modes):
+        return [key for key, preset in modes.items() if preset.guid is not None or self._fan_only(key, preset)]
 
     def _fan_only(self, name, preset):
         return (name not in OVERLAY_MODES and preset is not None and preset.guid is None
@@ -374,9 +386,15 @@ class PowerControl:
             return next(key for key, value in OVERLAY_MODES.items() if value == overlay["active"])
         return next((key for key, preset in self.settings.power_modes.items() if preset.guid == guid), None)
 
+    def _refresh_plans(self):
+        plans = power_plans()
+        self.plan_cache = plans
+        self.sampled_plan = None
+        return plans
+
     def list_power_plans(self, response: Response):
         with self.lock:
-            plans = power_plans()
+            plans = self._refresh_plans()
             overlay, _ = overlay_state()
             modes, revision = self._saved_modes()
             response.headers["Cache-Control"] = "no-store"
@@ -409,7 +427,7 @@ class PowerControl:
                 self.settings.power_modes, revision = save_power_slots(self.config_path, slots, validate, revision=request.revision)
             except OSError as error:
                 raise HTTPException(503, "无法保存电源档位，请检查配置文件") from error
-            self.latest = None
+            self.latest = self.sampled_plan = None
             return {"slots": self._slots(self.settings.power_modes), "revision": revision}
 
     def set_power_modes(self, payload: dict):
@@ -452,7 +470,7 @@ class PowerControl:
                 raise HTTPException(409, "无法保存电源模式，请检查配置文件后重试") from None
             self.settings.power_modes = modes
             if not isinstance(self, MacPowerControl):
-                self.latest = None
+                self.latest = self.sampled_plan = None
             return {"power_modes": {name: mode.model_dump(mode="json") for name, mode in modes.items()},
                     "restart_required": False, "revision": revision}
 
@@ -464,10 +482,17 @@ class PowerControl:
             except ValueError as error:
                 raise HTTPException(502, "无法解析 Windows 电源计划") from error
             overlay, _ = overlay_state()
-            plans = power_plans() if name is None or overlay["supported"] and overlay["active"] is not None else []
+            plans = []
+            if name is None or overlay["active"] is not None:
+                key = (guid, name, overlay["active"])
+                if self.sampled_plan != key:
+                    self._refresh_plans()
+                    self.sampled_plan = key
+                plans = self.plan_cache
             if name is None:
                 name = next((plan["name"] for plan in plans if plan["guid"] == str(guid)), None)
                 if name is None:
+                    self.sampled_plan = None
                     raise HTTPException(502, "无法读取当前 Windows 电源计划名称")
             matching = self._active_fan_mode(guid) or self._plan_mode(guid, overlay, plans)
             self.latest = self._power_status(guid, name, matching, overlay)
@@ -484,8 +509,11 @@ class PowerControl:
             if snapshot() != expected:
                 return None
             if isinstance(wanted, str):
-                self.set_power(wanted)
-                return snapshot()
+                result = self.set_power(wanted)
+                observed = snapshot()
+                if result["fan_control"]["status"] == "failed":
+                    raise SceneFanError(observed)
+                return observed
 
             guid, mode, overlay = wanted
             if overlay is not None and overlay != expected[2]:
@@ -520,7 +548,7 @@ class PowerControl:
 
     def set_power(self, mode: str):
         with self.lock:
-            plans = power_plans()
+            plans = self._refresh_plans()
             overlay, set_overlay = overlay_state()
             preset = self.settings.power_modes.get(mode)
             if len(plans) == 1 and set_overlay is not None and mode in OVERLAY_MODES:

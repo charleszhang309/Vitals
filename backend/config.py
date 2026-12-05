@@ -9,7 +9,7 @@ import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 from string import Formatter
-from tempfile import NamedTemporaryFile
+from secrets import token_hex
 from threading import Lock
 from time import monotonic, sleep
 from typing import Literal
@@ -315,6 +315,7 @@ def default_modes() -> dict[str, PowerMode]:
 class Settings(ConfigModel):
     # 仅绑定 Tailscale 接口时，将 host 改为本机的 Tailscale IP。
     host: str = "0.0.0.0"
+    local_only: StrictBool = False
     port: int = Field(default=3993, strict=True, ge=1, le=65535)
     upload_limit_mib: int = Field(default=50, strict=True, gt=0)
     sampling_mode: SamplingMode = "smart"
@@ -493,8 +494,14 @@ def _update_settings_file(path: Path, update, fallback_port: int | None, revisio
         return result, current_revision
     pending = None
     try:
-        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, prefix=".config-", suffix=".tmp", delete=False) as stream:
-            pending = Path(stream.name)
+        staging = path.parent / (".config-" + token_hex(16) + ".tmp")
+        if os.name == "nt":
+            from .host_secret_windows import create_private_file
+            descriptor = create_private_file(staging)
+        else:
+            descriptor = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        pending = staging
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
             json.dump(document, stream, ensure_ascii=False, indent=2)
             stream.write("\n")
         saved_revision = config_revision(pending.read_bytes())

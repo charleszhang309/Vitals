@@ -102,3 +102,54 @@ it('checks a stale socket immediately on focus and fetches once on replacement',
   expect(result.current.paused).toBe(true);
   expect(get).toHaveBeenCalledTimes(2);
 });
+
+it('retries an unconfirmed revision on existing frames after a failed repair', async () => {
+  const { result, get, sockets } = await client();
+  get.mockRejectedValueOnce(new Error('temporarily offline'));
+  await act(async () => sockets[0].frame(metric(2)));
+  expect(result.current.unsynced).toBe(true);
+  act(() => sockets[0].frame(metric(2)));
+  expect(get).toHaveBeenCalledTimes(2);
+  act(() => vi.advanceTimersByTime(1100));
+  await act(async () => sockets[0].frame(metric(2)));
+  expect(result.current.paused).toBe(true);
+  expect(result.current.unsynced).toBe(false);
+});
+
+it('reanchors an unchanged running revision after a viewer clock correction', async () => {
+  const { result, get } = await client();
+  vi.setSystemTime(Date.now() + 15000);
+  get.mockResolvedValueOnce(Response.json({ ...running, remaining_s: 1188 }));
+  await act(async () => focus());
+  expect(result.current.remaining).toBe(1188000);
+});
+
+it('uses elapsed time between reconciliations despite a wall clock jump', async () => {
+  const { result } = await client();
+  const start = result.current.remaining;
+  vi.setSystemTime(Date.now() - 600000);
+  act(() => vi.advanceTimersByTime(1000));
+  expect(result.current.remaining).toBe(start - 1000);
+});
+
+it('migrates an idle local preset without starting a hub session', () => {
+  localStorage.setItem('vitals-focus-timer', JSON.stringify({ minutes: 45, deadline: null, id: null }));
+  const { result } = renderHook(() => useFocusTimer('offline'));
+  expect(result.current.minutes).toBe(45);
+  expect(localStorage.getItem('vitals-focus-idle-minutes')).toBe('45');
+});
+
+it('imports a paused legacy session with millisecond precision', async () => {
+  const id = 'cccec3ed-07e5-417b-8f08-dcc3b74ae4d6';
+  localStorage.setItem('vitals-focus-timer', JSON.stringify({ id, minutes: 30, remaining: 82345, deadline: null, label: 'Read' }));
+  const get = vi.fn(async (_url, options) => {
+    if (options.method !== 'PUT') return Response.json({ ...running, state: 'idle' });
+    expect(JSON.parse(options.body)).toMatchObject({ session_id: id, deadline: null, remaining_s: 82.345, label: 'Read' });
+    return Response.json({ ...paused, remaining_s: 82.345 });
+  });
+  vi.stubGlobal('fetch', get);
+  const { result } = renderHook(() => useFocusTimer('online'));
+  await act(async () => {});
+  expect(result.current.paused).toBe(true);
+  expect(localStorage.getItem('vitals-focus-timer')).toBeNull();
+});

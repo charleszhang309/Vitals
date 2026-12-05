@@ -21,24 +21,36 @@ export default function useDeckScene(target, revision, enabled, onComplete, onEr
   const current = useRef(null);
   current.current = { target, revision, enabled, onComplete, onError, onStale, scenes };
 
-  const refresh = useCallback(async (state = session.current) => {
+  const refresh = useCallback(async (state = session.current, followPending = true) => {
     if (!state || state.revision == null || state.controller.signal.aborted) return null;
     const { signal } = state.controller;
     const read = ++state.read;
     const { revision, version } = state;
     const target = state.target;
     if (!state.active) setFailedRead(null);
-    const value = await request(`${root}/active?target=${encodeURIComponent(target)}`, { signal, timeoutMs: 4000 })
-      .catch(() => null);
+    const deadline = Date.now() + 20_000;
+    let value;
+    do {
+      value = await request(`${root}/active?target=${encodeURIComponent(target)}`, { signal, timeoutMs: 4000 })
+        .catch(() => null);
+      if (signal.aborted || read !== state.read || version !== state.version) return null;
+      if (!value?.pending) break;
+      if (!followPending && state.flight) return value;
+      state.active = null;
+      setActive(null);
+      await wait(500, signal);
+    } while (!signal.aborted && Date.now() < deadline && read === state.read && version === state.version);
     if (signal.aborted || read !== state.read || version !== state.version) return null;
-    if (value?.revision !== revision || value.target !== target ||
+    if (value?.pending || value?.revision !== revision || value.target !== target ||
         typeof value.generation !== 'string' || !value.generation ||
         (value.scene !== null && !current.current.scenes?.some((scene) => scene.id === value.scene))) {
       if (!state.active) setFailedRead({ target, revision });
       return null;
     }
+    if (state.lastGeneration && state.lastGeneration !== value.generation && !state.flight) current.current.onStale();
     state.active = value;
-    setActive({ target: state.target, revision, scene: value.scene });
+    state.lastGeneration = value.generation;
+    setActive({ target, revision, scene: value.scene, generation: value.generation });
     return value;
   }, []);
 
@@ -55,17 +67,16 @@ export default function useDeckScene(target, revision, enabled, onComplete, onEr
     state.version += 1;
     state.active = null;
     setActive(null);
-    state.initial = refresh(state);
+    state.initial = refresh(state, !state.flight);
   }, [target, revision, refresh]);
 
   const reconnect = useCallback(() => { void refresh(); }, [refresh]);
 
-  const activate = useCallback(async (scene) => {
+  const transition = useCallback(async (scene, intent, manual) => {
     const state = session.current;
     const { target, revision, enabled } = current.current;
     if (!enabled || !scene || !state || state.target !== target || state.revision !== revision) return;
     const { signal } = state.controller;
-    const intent = ++state.intent;
     const sameIntent = () => !signal.aborted && state.intent === intent &&
       current.current.enabled && current.current.target === target;
     const stillEligible = () => sameIntent() && current.current.revision === revision;
@@ -77,7 +88,7 @@ export default function useDeckScene(target, revision, enabled, onComplete, onEr
     if (!stillEligible() || scene === state.active.scene) return;
     const expected = state.active.generation;
     const body = { target, revision, scene, expected_generation: expected };
-    const send = () => sendJson('POST', `${root}/activate`, body, { signal });
+    const send = () => sendJson('POST', `${root}/activate${manual ? '?manual=true' : ''}`, body, { signal });
     try {
       let result;
       try {
@@ -93,7 +104,7 @@ export default function useDeckScene(target, revision, enabled, onComplete, onEr
         const deadline = Date.now() + 20_000;
         while (!signal.aborted && Date.now() < deadline) {
           await wait(500, signal);
-          const value = await refresh(state).catch(() => null);
+          const value = await refresh(state, false).catch(() => null);
           if (!value || value.pending) continue;
           const completed = result.status === 'pending' ? value.generation !== expected : value.generation === result.generation;
           if (!result.noop && completed && value.scene === scene && value.device === result.device &&
@@ -106,7 +117,8 @@ export default function useDeckScene(target, revision, enabled, onComplete, onEr
       } else if (state.active?.generation === expected || state.active?.generation === result.generation) {
         state.version += 1;
         state.active = result;
-        setActive({ target, revision, scene: result.scene });
+        state.lastGeneration = result.generation;
+        setActive({ target, revision, scene: result.scene, generation: result.generation });
         if (!result.noop && state.reported !== result.generation) {
           state.reported = result.generation;
           if (current.current.enabled) await current.current.onComplete(result);
@@ -123,7 +135,21 @@ export default function useDeckScene(target, revision, enabled, onComplete, onEr
     }
   }, [refresh]);
 
+  const activate = useCallback(async (scene, manual = false) => {
+    const state = session.current;
+    const intent = ++state.intent;
+    if (state.flight) await state.flight;
+    if (state.controller.signal.aborted || intent !== state.intent) return;
+    const flight = transition(scene, intent, manual);
+    state.flight = flight;
+    try {
+      await flight;
+    } finally {
+      if (state.flight === flight) state.flight = null;
+    }
+  }, [transition]);
+
   const confirmed = active?.target === target && active.revision === revision;
   const failed = !confirmed && failedRead?.target === target && failedRead.revision === revision;
-  return { activeScene: confirmed ? active.scene : null, ready: confirmed, failed, activate, reconnect };
+  return { activeScene: confirmed ? active.scene : null, generation: confirmed ? active.generation : null, ready: confirmed, failed, activate, reconnect };
 }

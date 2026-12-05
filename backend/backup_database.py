@@ -2,6 +2,8 @@
 
 from contextlib import closing
 from datetime import date, datetime, timezone
+import json
+from math import isfinite
 import re
 import sqlite3
 from time import monotonic
@@ -12,10 +14,10 @@ from fastapi import HTTPException
 from .agents import AgentRegistry, DEVICE_PATTERN
 from .ai_usage import UsageLedger
 from .config import FinanceConfig, HealthConfig
-from .deck import DeckStore, MAX_LAYOUT_BYTES, MAX_PROFILES, seed_deck_profiles
+from .deck import DeckStore, Layout, MAX_LAYOUT_BYTES, MAX_PROFILES, seed_deck_profiles
 from .deck_plugin_manager import initialize_plugin_tables
 from .expenses import ExpenseStore
-from .health import HealthStore
+from .health import HealthStore, SLEEP_PHASES
 from .life import LifeStore
 from .dated_rate_history import DatedRateHistory
 from .rates import RatePins
@@ -59,9 +61,10 @@ REQUIRED_COLUMNS = {
     "habits": {"id", "title"},
 }
 AUTOINCREMENT_TABLES = {"scratchpad", "scratchpad_deliveries", "ai_messages", "todos", "habits", "countdowns", "expenses", "subscriptions"}
-LOCAL_PLUGIN_COLUMNS = {
+LOCAL_SETTING_COLUMNS = {
     "deck_plugin_settings": "id,enabled,settings",
     "deck_plugin_management": "id,key",
+    "health_export_targets": "configured_path,real_path",
 }
 
 
@@ -91,6 +94,41 @@ def validate_portable_state(db):
     def session_id(value):
         if not isinstance(value, str) or str(UUID(value)) != value:
             raise ValueError(invalid)
+
+    def number(value):
+        return type(value) in (int, float) and 0 <= value <= 1e16 and isfinite(value)
+
+    for metric, at, raw, updated in db.execute("SELECT metric,at,payload,updated_at FROM health_samples"):
+        timestamp(at)
+        timestamp(updated)
+        payload = json.loads(raw)
+        if not isinstance(payload, dict):
+            raise ValueError(invalid)
+        if metric == "sleep_segment":
+            if not payload or any(key not in (*SLEEP_PHASES, "in_bed") or timestamp(end) <= timestamp(at)
+                                  for key, end in payload.items()):
+                raise ValueError(invalid)
+        elif metric == "sleep_analysis":
+            for key in ("start", "end", "in_bed_start", "in_bed_end"):
+                if key not in payload:
+                    raise ValueError(invalid)
+                if payload[key] is not None:
+                    timestamp(payload[key])
+            stages = payload.get("stages")
+            if not isinstance(stages, dict) or type(payload.get("adjusted")) is not bool:
+                raise ValueError(invalid)
+            if any(key not in payload for key in ("total_minutes", "in_bed_minutes")) or any(
+                value is not None and not number(value)
+                for value in (payload["total_minutes"], payload["in_bed_minutes"], *stages.values())
+            ):
+                raise ValueError(invalid)
+        elif metric == "heart_rate":
+            if not all(number(payload.get(key)) for key in ("avg", "min", "max", "count")) or not payload["count"]:
+                raise ValueError(invalid)
+        elif not number(payload.get("qty")):
+            raise ValueError(invalid)
+    for (received,) in db.execute("SELECT received_at FROM health_sync"):
+        timestamp(received)
 
     for (session,) in db.execute("SELECT session_id FROM focus_timer_imports"):
         session_id(session)
@@ -146,6 +184,7 @@ def copy_portable_database(source, directory, *, exporting=False):
 
     with closing(sqlite3.connect(store.database.resolve().as_uri(), uri=True)) as db, db:
         db.execute("PRAGMA journal_mode=DELETE")
+        AgentRegistry.migrate_enrollment(db, adopt_legacy=False)
         db.execute("PRAGMA trusted_schema=OFF")
         db.execute("ATTACH DATABASE ? AS incoming", (source.resolve().as_uri() + "?mode=ro",))
         db.execute("BEGIN")
@@ -185,6 +224,16 @@ def copy_portable_database(source, directory, *, exporting=False):
             count, largest = db.execute("SELECT count(*), max(length(CAST(document AS BLOB))) FROM deck_profiles").fetchone()
             if count > MAX_PROFILES or largest > MAX_LAYOUT_BYTES:
                 raise ValueError("Deck 布局超过大小限制")
+            for (document,) in db.execute("SELECT document FROM deck_profiles"):
+                try:
+                    Layout.model_validate_json(document, context={"stored": True})
+                except ValueError:
+                    raise ValueError("Deck 场景配置无效") from None
+            revision, = db.execute("SELECT revision FROM deck_layout WHERE id=1").fetchone()
+            if type(revision) is not int or not 0 <= revision < 2**53 - 2:
+                raise ValueError("Deck 布局版本无效")
+            if not exporting:
+                db.execute("UPDATE deck_layout SET revision=revision+1 WHERE id=1")
             db.execute("UPDATE deck_layout SET document=(SELECT document FROM deck_profiles WHERE device_id='hub') WHERE id=1")
             if "sqlite_sequence" in tables:
                 for table in AUTOINCREMENT_TABLES:
@@ -207,12 +256,25 @@ def retain_local_plugin_settings(live_path, restored_path):
         db.execute("PRAGMA trusted_schema=OFF")
         db.execute("ATTACH DATABASE ? AS local", (live_path.resolve().as_uri() + "?mode=ro",))
         db.execute("BEGIN")
+        if db.execute("SELECT 1 FROM local.sqlite_schema WHERE type='table' AND name='deck_layout'").fetchone():
+            db.execute("""UPDATE main.deck_layout SET revision=max(revision, coalesce(
+                          (SELECT revision FROM local.deck_layout WHERE id=1), 0)+1) WHERE id=1""")
         initialize_plugin_tables(db)
-        for table, columns in LOCAL_PLUGIN_COLUMNS.items():
+        for table, columns in LOCAL_SETTING_COLUMNS.items():
             if db.execute("SELECT 1 FROM local.sqlite_schema WHERE type='table' AND name=?", (table,)).fetchone():
-                db.execute(f"INSERT INTO main.{table} ({columns}) SELECT {columns} FROM local.{table}")
-        if "device_kind" in {row[1] for row in db.execute("PRAGMA local.table_info(agent_profiles)")}:
-            AgentRegistry.migrate_enrollment(db)
+                db.execute(f"INSERT OR REPLACE INTO main.{table} ({columns}) SELECT {columns} FROM local.{table}")
+        columns = {row[1] for row in db.execute("PRAGMA local.table_info(agent_profiles)")}
+        AgentRegistry.migrate_enrollment(db, adopt_legacy=False)
+        if "snapshot" in columns:
+            legacy = "snapshot IS NOT NULL"
+            if "device_kind" in columns:
+                legacy += " AND device_kind IS NULL"
+            if "legacy_agent" in columns:
+                legacy += " AND legacy_agent=1"
+            db.execute(f"INSERT INTO main.agent_profiles(device_id,legacy_agent) "
+                       f"SELECT device_id,1 FROM local.agent_profiles WHERE {legacy} "
+                       "ON CONFLICT(device_id) DO UPDATE SET legacy_agent=1")
+        if "device_kind" in columns:
             # A NULL hash with a kind is a revocation, including for IDs absent from the backup.
             db.execute("""INSERT INTO main.agent_profiles(device_id,device_kind,device_name,device_token_hash)
                           SELECT device_id,device_kind,device_name,device_token_hash FROM local.agent_profiles

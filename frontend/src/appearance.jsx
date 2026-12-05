@@ -545,6 +545,7 @@ export function BackupContents({ preview }) {
         return [t(label), value == null ? '—' : key === 'settings' ? t(value ? '是' : '否') : key === 'file_bytes' ? bytes(value) : value];
       })].map(([label, value]) => <div className="settings-row" key={label}><dt>{label}</dt><dd className="numeric">{value}</dd></div>)}</dl>
     {preview.newer && <p role="alert">{t('此备份来自更新版本的 Vitals')}</p>}
+    {preview.legacy_format && <p role="alert">{t('旧版备份可能缺少告警、投递回执或专注计时数据。如能访问原数据库，请先原地升级，再重新导出。')}</p>}
     {preview.partial && <p role="status">{t('部分内容无法统计')}</p>}
   </>;
 }
@@ -641,7 +642,7 @@ function SettingsRestartBanner({ canRestart }) {
     setRestarting(true);
     setError('');
     try {
-      await invoke('restart_desktop_hub');
+      await invoke('restart_desktop_hub', { ticket: await request('/api/host/restart-ticket', { method: 'POST' }) });
     } catch (failure) {
       setError(typeof failure === 'string' ? t(failure) : t('暂时无法重启服务，可通过托盘重启。'));
       setRestarting(false);

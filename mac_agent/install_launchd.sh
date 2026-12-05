@@ -46,7 +46,7 @@ with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as output:
             "WorkingDirectory": directory,
             "LimitLoadToSessionType": "Aqua",
             "RunAtLoad": True,
-            "KeepAlive": True,
+            "KeepAlive": {"SuccessfulExit": False},
             "ThrottleInterval": 10,
         }, output)
         output.flush()

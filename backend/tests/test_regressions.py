@@ -238,13 +238,13 @@ class NetworkTests(unittest.IsolatedAsyncioTestCase):
         for host in ("127.0.0.1:abc", "127.0.0.1:65536", "[::1]junk", "localhost:"):
             self.assertFalse(trusted_host(host))
         app = AsyncMock()
-        guard = PrivateNetwork(app)
+        guard = PrivateNetwork(app, port=80, tailnet_listeners={"100.64.0.1"})
         for protocol in ("http", "websocket"):
             for origin, accepted in (("http://100.64.0.1", True), ("https://100.64.0.1", False),
                                      ("http://100.64.0.1:81", False), ("http://foreign.test", False)):
                 app.reset_mock()
                 send = AsyncMock()
-                scope = {"type": protocol, "method": "POST", "client": ("100.64.0.2", 1234),
+                scope = {"type": protocol, "method": "POST", "client": ("100.64.0.2", 1234), "server": ("100.64.0.1", 80),
                          "headers": [(b"host", b"100.64.0.1:80"), (b"origin", origin.encode())]}
                 await guard(scope, AsyncMock(), send)
                 self.assertEqual(app.await_count, int(accepted))
@@ -271,7 +271,8 @@ class NetworkTests(unittest.IsolatedAsyncioTestCase):
                     headers = [(b"host", host.encode()), (b"origin", origin.encode()), (b"x-forwarded-proto", b"https")]
                     if fetch_site is not None:
                         headers.append((b"sec-fetch-site", fetch_site.encode()))
-                    scope = {"type": protocol, "client": (client_ip, 1234), "headers": headers}
+                    headers.append((b"x-forwarded-for", b"100.64.0.2"))
+                    scope = {"type": protocol, "client": (client_ip, 1234), "server": ("127.0.0.1", 3993), "headers": headers}
                     if protocol == "http":
                         scope.update(method="POST", scheme="http")
                     else:
@@ -279,6 +280,8 @@ class NetworkTests(unittest.IsolatedAsyncioTestCase):
                     with patch("backend.main.tailnet_dnsname", return_value=host):
                         guard = PrivateNetwork(app)
                         await guard.refresh_dns()
+                        guard.ingress = {"logged_in": True, "serve_enabled": True, "dns_name": host}
+                        guard.ingress_expires = float("inf")
                         await guard(scope, AsyncMock(), send)
                     if allowed:
                         app.assert_awaited_once()
@@ -292,10 +295,12 @@ class NetworkTests(unittest.IsolatedAsyncioTestCase):
                             self.assertEqual(response, {"type": "websocket.close", "code": 1008})
 
     @unittest.skipUnless(sys.platform == "win32", "Windows SO_EXCLUSIVEADDRUSE")
-    def test_wildcard_listener_excludes_another_instance(self):
-        with bound_sockets("0.0.0.0", 0) as listeners:
+    @patch("backend.main.running_tailnet", return_value={"TailscaleIPs": []})
+    def test_wildcard_listener_excludes_another_instance(self, _tailnet):
+        with bound_sockets("0.0.0.0", 0, desktop=True) as listeners:
             port = listeners[0].getsockname()[1]
-            for host in ("0.0.0.0", "127.0.0.1"):
+            self.assertEqual({sock.getsockname()[1] for sock in listeners}, {port})
+            for host in ("0.0.0.0", "127.0.0.1", "::1"):
                 with self.subTest(host=host), self.assertRaises(OSError):
                     with bound_sockets(host, port):
                         pass
@@ -453,11 +458,12 @@ class ControlTests(unittest.TestCase):
             exe, profile = directory / "FanControl.exe", directory / "profile.json"
             exe.touch()
             profile.write_text("{}", encoding="utf-8")
-            with patch("backend.control.subprocess.Popen") as popen, patch("backend.control.Thread") as thread:
+            with patch.dict(os.environ, {"VITALS_DESKTOP_JOB": "1"}), patch("backend.control.subprocess.Popen") as popen, patch("backend.control.Thread") as thread:
                 process = popen.return_value
                 process.poll.return_value = None
                 self.assertEqual(dispatch_fan_profile(exe, profile)["status"], "dispatched")
-                flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS if os.name == "nt" else 0
+                flags = (subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS | subprocess.CREATE_BREAKAWAY_FROM_JOB
+                         if os.name == "nt" else 0)
                 popen.assert_called_once_with(
                     [str(exe.resolve()), "-c", str(profile.resolve())], cwd=exe.parent.resolve(), creationflags=flags,
                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True,

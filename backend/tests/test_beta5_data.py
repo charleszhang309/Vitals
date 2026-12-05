@@ -34,11 +34,9 @@ def store(tmp_path):
 
 @pytest.fixture
 def paired_remote(store):
-    app = create_app(Settings(agents={"token": "paired-agent"}), data_dir=store.database.parent)
-    peer = ("127.0.0.1", 1234)
-    forwarded = {"X-Forwarded-For": "100.100.0.7", "X-Forwarded-Proto": "https"}
-    # Use an accepted private Host so the test does not depend on live MagicDNS discovery.
-    remote = TestClient(app, base_url="https://100.100.0.1", client=peer, headers=forwarded)
+    app = create_app(Settings(agents={"token": "paired-agent"}), data_dir=store.database.parent,
+                     tailnet_listeners={"100.100.0.1"})
+    remote = TestClient(app, base_url="http://100.100.0.1:3993", client=("100.100.0.7", 1234))
     bearers = {}
     for device in ("studio", "laptop"):
         enrolled = remote.post(f"/api/agents/{device}/enroll", headers=ENROLLMENT_AUTH,
@@ -80,12 +78,24 @@ def test_receipt_code_per_device_limit_and_expiry(paired_remote, monkeypatch):
     assert expired.status_code == 403
 
 
-def test_device_sessions_through_serve_and_same_address_isolation(store, paired_remote):
+def test_device_sessions_through_serve_and_same_address_isolation(store, paired_remote, monkeypatch):
     remote, bearers = paired_remote
     peer = ("127.0.0.1", 1234)
     local = host_client(remote.app)
     local.headers["X-Vitals-Device-Id"] = "hub"
-    stranger = TestClient(remote.app, base_url=str(remote.base_url), client=peer, headers=remote.headers)
+    dns = "vitals.example.ts.net"
+    origin = f"https://{dns}"
+    state = {"logged_in": True, "dns_name": dns, "serve_enabled": True}
+    monkeypatch.setattr("backend.main.tailscale_candidates", lambda: ())
+    monkeypatch.setattr("backend.main.tailscale_status", lambda *_: (None, state))
+
+    async def serve(scope, receive, send):
+        # The browser sees HTTPS. Serve forwards HTTP to the hub's loopback socket.
+        await remote.app({**scope, "scheme": "http", "server": ("127.0.0.1", 3993)}, receive, send)
+
+    headers = {"Origin": origin, "X-Forwarded-Proto": "https", "X-Forwarded-For": "100.100.0.7"}
+    viewer = TestClient(serve, base_url=origin, client=peer, headers=headers)
+    stranger = TestClient(serve, base_url=origin, client=peer, headers=headers)
     scratch = "/api/scratchpad"
     mac = {"X-Vitals-Device-Id": "studio"}
     item = store.add_text("hello")["id"]
@@ -101,22 +111,20 @@ def test_device_sessions_through_serve_and_same_address_isolation(store, paired_
     assert re.fullmatch(r"[0-9a-f]{16}", code)
     redeem = scratch + "/device-session"
     assert remote.post(redeem, json={"target": "laptop", "code": code}).status_code == 403
-    # Serve terminates HTTPS and forwards the request to the hub over HTTP.
-    login = remote.post("http://100.100.0.1" + redeem, headers={"Origin": "https://100.100.0.1"},
-                        json={"target": "studio", "code": code})
+    login = viewer.post(redeem, json={"target": "studio", "code": code})
     assert login.status_code == 204 and "HttpOnly" in login.headers["set-cookie"] and "Secure" in login.headers["set-cookie"]
     assert stranger.post(redeem, json={"target": "studio", "code": code}).status_code == 403
-    listed = remote.get(scratch, headers=mac)
+    listed = viewer.get(scratch, headers=mac)
     assert listed.headers["X-Vitals-Device-Id"] == "studio"
     assert listed.json()[0]["incoming"][0]["delivered_at"]
     assert {row["sender"] for row in listed.json()[0]["incoming"]} == {"hub", ""}
-    assert remote.post(send + "/open", headers=mac, json={"ids": [inbox["id"]]}).status_code == 204
+    assert viewer.post(send + "/open", headers=mac, json={"ids": [inbox["id"]]}).status_code == 204
     assert local.get(scratch).json()[0]["sent"][0]["opened_at"]
-    outbox = remote.post(send, headers=mac, json={"target": "hub"}).json()
+    outbox = viewer.post(send, headers=mac, json={"target": "hub"}).json()
     cancel = f"{scratch}/deliveries/{outbox['id']}"
-    assert remote.delete(cancel, headers={"X-Vitals-Device-Id": "laptop"}).status_code == 403
+    assert viewer.delete(cancel, headers={"X-Vitals-Device-Id": "laptop"}).status_code == 403
     assert stranger.delete(cancel, headers=mac).status_code == 403
-    assert remote.delete(cancel, headers=mac).status_code == 204
+    assert viewer.delete(cancel, headers=mac).status_code == 204
     restored = AgentRegistry(store.connect)
     restored.restore_profiles()
     assert restored.receipt_identity("studio", login.cookies["vitals_scratchpad_session"]) == "studio"
@@ -288,3 +296,18 @@ global.fetch = async (url) => {
   process.exit(process.exitCode || 0);
 });
 """
+
+
+def test_preview_deadline_cleans_abandoned_directory_without_maintenance(backups, monkeypatch):
+    from unittest.mock import Mock
+    timer = Mock()
+    schedule = Mock(return_value=timer)
+    monkeypatch.setattr(backup, "Timer", schedule)
+    preview = backups.stage(archive(backups), inspect=True)
+    assert preview["legacy_format"]
+    seconds, expire, args, kwargs = schedule.call_args.args
+    assert seconds == 900
+    timer.start.assert_called_once()
+    expire(*args, **kwargs)
+    assert backups.preview is None and not list(backups.work.glob("preview-*"))
+    timer.cancel.assert_called_once()

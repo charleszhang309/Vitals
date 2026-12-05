@@ -243,7 +243,7 @@ def test_unconfirmed_receipt_requires_hub_support(tmp_path, monkeypatch, adverti
 
 
 @pytest.mark.parametrize("status,retry", [(400, False), (404, False), (409, False), (422, False),
-                                         (408, True), (429, True), (503, True)])
+                                         (401, True), (408, True), (429, True), (503, True)])
 def test_command_receipts_only_retry_transient_failures(tmp_path, monkeypatch, caplog, status, retry):
     clock = [1000]
     monkeypatch.setattr(agent, "time", lambda: clock[0])
@@ -861,3 +861,17 @@ def test_mac_pasteboard_serializes_clear_and_set_in_autorelease_pool(monkeypatch
         first.result(timeout=2)
         other.result(timeout=2)
     assert calls == ["pool open", "clear", "first", "pool close", "pool open", "clear", "second", "pool close"]
+
+
+@pytest.mark.parametrize("action,key,observed", [("volume_set", "percent", 49), ("volume_mute", "muted", True)])
+def test_relative_audio_publishes_readback_before_success_receipt(tmp_path, monkeypatch, action, key, observed):
+    events = []
+    monkeypatch.setattr(agent, "execute_command", lambda *a, **kw: {"volume": {key: observed}})
+    def report(request):
+        events.append(("receipt", json.loads(request.content)["ok"]))
+        return httpx.Response(204)
+    publisher = SimpleNamespace(control=lambda reading: events.append(("observed", reading["volume"][key])))
+    with httpx.Client(base_url="http://hub", transport=httpx.MockTransport(report)) as client:
+        agent.process_commands(client, SimpleNamespace(device_id="mac"), [{"id": "change", "action": action}],
+                               tmp_path, None, None, publisher, None)
+    assert events == [("observed", observed), ("receipt", True)]

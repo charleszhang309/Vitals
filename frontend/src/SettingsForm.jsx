@@ -154,6 +154,7 @@ export function useSettingsDraft(saved, submit, {
   const [errors, setErrors] = useState({});
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
+  const [conflict, setConflict] = useState(null);
   const rawChanges = Object.fromEntries(Object.entries(draft.edits).filter(([key, value]) => !sameValue(value, saved[key])));
   const values = { ...saved, ...rawChanges };
   const changes = toPatch(rawChanges, values);
@@ -183,7 +184,7 @@ export function useSettingsDraft(saved, submit, {
 
   async function save(event) {
     event.preventDefault();
-    if (busy || !dirty) return;
+    if (busy || !dirty || conflict) return;
     const problems = validate(values, changes);
     setErrors(problems);
     if (Object.keys(problems).length) return;
@@ -197,6 +198,8 @@ export function useSettingsDraft(saved, submit, {
       if (conflicted) accept(discardOnConflict);
       const fresh = (conflicted || failure.code === 'config_changed') && reload ? await reload() : null;
       if (fresh) {
+        const fields = replacement.filter(key => key in changes && ['fan_mapping', 'target_currencies'].includes(key));
+        if (fields.length) setConflict({ fields, revision: fresh.revision });
         setDraft((previous) => ({
           ...previous,
           revision: replacement.some((key) => key in previous.edits) ? fresh.revision : undefined,
@@ -210,7 +213,11 @@ export function useSettingsDraft(saved, submit, {
     }
   }
 
-  return { values, change, errors, notice, busy, dirty, save };
+  function resolveConflict(keepDraft) {
+    if (!keepDraft) accept(conflict.fields, conflict.revision);
+    setConflict(null);
+  }
+  return { values, saved, change, errors, notice, busy, dirty, save, conflict, resolveConflict };
 }
 
 export function SettingsError({ children, id }) {
@@ -224,8 +231,20 @@ export function SettingsForm({ title, form, children, actions }) {
     <h3 id={titleId}>{title}</h3>
     <fieldset className="config-settings-fields" disabled={form.busy}>
       {children}
+      {form.conflict && <div className="widget-detail-stack">
+        <p>{t('请比较两个版本，选择要保留的列表。')}</p>
+        {form.conflict.fields.map(key => {
+          const describe = list => list.map(item => typeof item === 'string' ? item : [item.sensor, item.role].join(' · ')).join(', ') || '—';
+          return <dl key={key}><dt>{t('其他设备的列表')}</dt><dd>{describe(form.saved[key])}</dd>
+            <dt>{t('我的列表')}</dt><dd>{describe(form.values[key])}</dd></dl>;
+        })}
+        <div className="host-setup-actions">
+          <Button onClick={() => form.resolveConflict(false)}>{t('采用其他设备的列表')}</Button>
+          <Button onClick={() => form.resolveConflict(true)}>{t('保留我的列表')}</Button>
+        </div>
+      </div>}
       <div className="host-setup-actions">
-        <Button type="submit" disabled={!form.dirty || form.busy}>{form.busy ? t('正在保存…') : t('保存')}</Button>
+        <Button type="submit" disabled={!form.dirty || form.busy || Boolean(form.conflict)}>{form.busy ? t('正在保存…') : t('保存')}</Button>
         {actions}
         {form.notice && <p className="feedback" role="status">{t(form.notice)}</p>}
       </div>

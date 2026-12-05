@@ -8,6 +8,7 @@ import logging
 import re
 from time import monotonic
 from typing import Annotated
+from uuid import UUID
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, HTTPException, Request, Response
@@ -36,6 +37,7 @@ class EventInput(BaseModel):
 
 
 class NewEvent(EventInput):
+    operation_id: UUID | None = None
     source_id: str = Field(pattern=r"^[a-z][a-z0-9_-]{0,31}$")
 
 
@@ -59,7 +61,7 @@ def event_time(value, all_day):
 
 
 def event_values(payload):
-    fields = payload.model_dump(exclude={"source_id"})
+    fields = payload.model_dump(exclude={"source_id", "operation_id"})
     try:
         start, end = (event_time(fields[key], payload.all_day) for key in ("start", "end"))
         if end <= start:
@@ -139,9 +141,14 @@ class CalendarService:
                 "date": start.astimezone(self.zone).date().isoformat()}
 
     async def refresh_state(self, client, state, start, end):
+        from .calendar_sources import CALENDAR_SEPARATOR, PartialCalendarScan
+
         generation = state.write_generation
+        failed_children = set()
         try:
             events = await state.adapter.list(client, start, end)
+        except PartialCalendarScan as partial:
+            events, failed_children = partial.events, partial.failed
         except Exception as error:
             from .calendar_sources import log_calendar_failure
 
@@ -150,7 +157,11 @@ class CalendarService:
         async with state.lock:
             if generation != state.write_generation:
                 return False
-            if events is None:
+            if failed_children:
+                state.events = events + [event for event in state.events
+                                         if event["id"].partition(CALENDAR_SEPARATOR)[0] in failed_children]
+                state.status = "stale"
+            elif events is None:
                 state.status = "stale" if state.updated_at or state.events else "unavailable"
             else:
                 state.events = events
@@ -273,6 +284,21 @@ class CalendarService:
         await asyncio.gather(*tasks, return_exceptions=True)
 
     async def write(self, client, source_id, payload=None, event_id=None):
+        from .calendar_sources import CALDAV_SCAN_TIMEOUT, write_deadline
+
+        state = self.sources.get(source_id)
+        if state is None or state.config.type != "icloud":
+            return await self._write(client, source_id, payload, event_id)
+        timeout = CALDAV_SCAN_TIMEOUT
+        token = write_deadline.set(monotonic() + timeout)
+        try:
+            return await asyncio.wait_for(self._write(client, source_id, payload, event_id), timeout)
+        except TimeoutError as error:
+            raise HTTPException(502, "日历更新未确认，请检查来源权限或连接") from error
+        finally:
+            write_deadline.reset(token)
+
+    async def _write(self, client, source_id, payload, event_id):
         from caldav.lib import error as dav_error
         from .calendar_sources import log_calendar_failure
 
@@ -320,9 +346,12 @@ class CalendarService:
                     result = self.public_event(state, updated)
                     state.events = [updated if item["id"] == existing["id"] else item for item in state.events]
                 else:
-                    created = await state.adapter.create(client, event_values(payload))
+                    fields = event_values(payload)
+                    if state.config.type == "icloud" and payload.operation_id:
+                        fields["operation_id"] = payload.operation_id
+                    created = await state.adapter.create(client, fields)
                     result = self.public_event(state, created)
-                    state.events = [*state.events, created]
+                    state.events = [item for item in state.events if item["id"] != created["id"]] + [created]
             except HTTPException:
                 raise
             except dav_error.NotFoundError as error:

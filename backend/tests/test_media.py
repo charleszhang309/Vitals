@@ -103,8 +103,14 @@ async def test_scene_media_rechecks_track_and_paused_state_at_play_time():
     assert not await media.scene_media(change)
     native.try_play_async.assert_not_awaited()
     native.get_playback_info().playback_status = 5
+    with pytest.raises(HTTPException, match="unconfirmed"):
+        await media.scene_media(change)
+    def play():
+        native.get_playback_info().playback_status = 4
+        return True
+    native.try_play_async.side_effect = play
     assert await media.scene_media(change)
-    native.try_play_async.assert_awaited_once()
+    assert native.try_play_async.await_count == 2
 
 
 def test_scene_audio_guards_native_endpoint_and_value():
@@ -153,7 +159,10 @@ async def test_interactive_bridge_uses_native_scene_audio_and_media(monkeypatch)
     assert await bridge.scene_audio(None, SceneAudioChange(field="muted", expected=reading, value=True)) is True
 
     native = session("Chrome.exe", "Song", 4)
-    native.try_pause_async = AsyncMock(return_value=True)
+    def pause():
+        native.get_playback_info().playback_status = 5
+        return True
+    native.try_pause_async = AsyncMock(side_effect=pause)
     bridge.player.manager = SimpleNamespace(get_sessions=lambda: [native], get_current_session=lambda: native)
     track, = (await bridge.state(None))["sessions"]
     assert await bridge.scene_media(None, SceneMediaChange(session_id=track["session_id"], track_id=track["track_id"],
@@ -813,7 +822,10 @@ async def test_smtc_metadata_and_scene_identity_use_the_same_player_mapping(app_
     import json
 
     native = session(app_id, "Song", 5)
-    native.try_play_async = AsyncMock(return_value=True)
+    def play():
+        native.get_playback_info().playback_status = 4
+        return True
+    native.try_play_async = AsyncMock(side_effect=play)
     props = native.try_get_media_properties_async.return_value
     props.artist, props.album_title = artist, album
     media = WindowsMedia()

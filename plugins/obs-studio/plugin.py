@@ -3,7 +3,10 @@
 from base64 import b64encode
 from hashlib import sha256
 from inspect import signature
-from ipaddress import IPv6Address
+from ipaddress import IPv6Address, ip_address, ip_network
+from socket import create_connection
+from subprocess import TimeoutExpired
+from urllib.parse import urlsplit
 import json
 from pathlib import Path
 import re
@@ -81,6 +84,35 @@ def _connection_settings(overrides=None):
     return f"ws://{host}:{port}", password
 
 
+def _peer_address(host):
+    if host == "localhost":
+        return "127.0.0.1"
+    try:
+        if ip_address(host).is_loopback and "%" not in host:
+            return host
+    except ValueError:
+        pass
+    from backend.setup_api import tailscale_candidates, tailscale_json
+
+    for exe in tailscale_candidates():
+        try:
+            status = tailscale_json(exe, "status", "--json", timeout=1)
+        except (OSError, ValueError, TimeoutExpired):
+            continue
+        if status.get("BackendState") != "Running":
+            continue
+        for peer in (status.get("Peer") or {}).values():
+            addresses = peer.get("TailscaleIPs") or []
+            dns = (peer.get("DNSName") or "").rstrip(".").lower()
+            if host not in addresses and host.rstrip(".").lower() not in {dns, dns.partition(".")[0]}:
+                continue
+            for address in ([host] if host in addresses else addresses):
+                ip = ip_address(address)
+                if ip in ip_network("100.64.0.0/10") or ip in ip_network("fd7a:115c:a1e0::/48"):
+                    return str(ip)
+    raise InvalidConfig
+
+
 def _authentication(password, salt, challenge):
     secret = b64encode(sha256((password + salt).encode("utf-8")).digest())
     return b64encode(sha256(secret + challenge.encode("utf-8")).digest()).decode("ascii")
@@ -142,8 +174,16 @@ class OBSClient:
             raise OSError("WebSocket client unavailable")
 
         uri, password = _connection_settings()
-        self.socket = connect(uri, open_timeout=max(0, deadline - monotonic()), close_timeout=0.2,
-                              max_size=256 * 1024, compression=None, **CONNECT_OPTIONS)
+        endpoint = urlsplit(uri)
+        address = _peer_address(endpoint.hostname)
+        sock = create_connection((address, endpoint.port), timeout=max(0.001, deadline - monotonic()))
+        try:
+            # A preconnected socket pins the destination and prevents redirect following.
+            self.socket = connect(uri, sock=sock, open_timeout=max(0.001, deadline - monotonic()), close_timeout=0.2,
+                                  max_size=256 * 1024, compression=None, **CONNECT_OPTIONS)
+        except BaseException:
+            sock.close()
+            raise
         hello = self._receive(0, deadline)
         if type(hello.get("rpcVersion")) is not int or hello["rpcVersion"] < 1:
             raise ValueError("Unsupported OBS RPC version")

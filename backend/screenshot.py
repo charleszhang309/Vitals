@@ -120,13 +120,13 @@ def screenshot_router(registry, authenticate, platform):
         finally:
             local_capture_lock.release()
 
-    def active_request(device_id, cmd_id):
+    def active_request(device_id, cmd_id, *, publish=None):
         transfer = pending
         if (transfer is None or transfer.device_id != device_id or transfer.command_id != cmd_id
                 or transfer.ready.is_set()):
             raise screenshot_error(404, "截图请求已失效")
         try:
-            registry.require_screenshot_delivery(device_id, cmd_id)
+            registry.require_screenshot_delivery(device_id, cmd_id, publish=publish)
         except HTTPException as error:
             raise screenshot_error(error.status_code, error.detail) from None
         return transfer
@@ -187,9 +187,10 @@ def screenshot_router(registry, authenticate, platform):
         transfer.uploading = True
         try:
             contents = await wait_for_capture(read_upload(request, format_name), transfer.cancelled.wait(), UPLOAD_TIMEOUT)
-            active_request(device_id, cmd_id)
-            transfer.image = media_type, contents
-            transfer.ready.set()
+            def publish():
+                transfer.image = media_type, contents
+                transfer.ready.set()
+            active_request(device_id, cmd_id, publish=publish)
         finally:
             transfer.uploading = False
         return Response(status_code=204, headers=HEADERS)

@@ -54,10 +54,11 @@ function BudgetEditor({ amount, currency, refresh }) {
     setBusy(true);
     setError('');
     try {
-      await sendJson('PUT', '/api/expenses/budget', { amount: value });
+      await sendJson('PUT', '/api/expenses/budget', { amount: value, currency });
       setDraft(null);
       refresh();
     } catch (failure) {
+      if (failure.status === 409) refresh();
       setError(failure.message);
     } finally {
       setBusy(false);
@@ -246,7 +247,9 @@ function BillingList({ resource, summary, subscription }) {
   const emptyMessage = subscription ? (data ? t('暂无订阅') : t('正在读取订阅…'))
     : (data ? t('本月暂无账单') : t('正在读取账单…'));
 
+  const original = useRef(null);
   function edit(item) {
+    original.current = item;
     setError('');
     setConfirm(null);
     const payment = { amount: '', currency: data.base_currency };
@@ -268,6 +271,7 @@ function BillingList({ resource, summary, subscription }) {
       retry();
       summary.retry();
     } catch (failure) {
+      if (failure.status === 409) retry();
       setError(failure.message);
     } finally {
       setBusy(false);
@@ -282,7 +286,13 @@ function BillingList({ resource, summary, subscription }) {
       {!error && <button className="text-link" type="button" onClick={retry}>{t('重试')}</button>}
     </p>}
     {draft && <BillingEditor draft={draft} setDraft={setDraft} subscription={subscription} busy={busy}
-      onSave={(payload) => change(() => sendJson(draft.id ? 'PATCH' : 'POST', draft.id ? `${path}/${draft.id}` : path, payload))} />}
+      onSave={(payload) => change(() => {
+        if (!draft.id) return sendJson('POST', path, payload);
+        const changes = Object.fromEntries(Object.entries(payload).filter(([key, value]) => value !== original.current[key]));
+        if (!Object.keys(changes).length) return;
+        const expected = Object.fromEntries(Object.keys(changes).map(key => [key, original.current[key]]));
+        return sendJson('PATCH', `${path}/${draft.id}`, { ...changes, expected });
+      })} />}
     {data?.items.length > 0 ? <ul className="widget-detail-stack" aria-label={subscription ? t('订阅列表') : t('本月账单列表')}>
       {data.items.map((item) => {
         const name = subscription ? item.name : item.merchant;

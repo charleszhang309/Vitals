@@ -18,7 +18,7 @@ pub struct Pairing {
 impl Pairing {
     pub fn service_changed(&mut self, role: &Role, status: Status) {
         self.agent = match role {
-            Role::Remote(remote) if matches!(status, Status::Running | Status::AgentRestarting | Status::Failed) => {
+            Role::Remote(remote) if matches!(status, Status::Running | Status::AgentRestarting) => {
                 self.viewer = enrollment::service_kind() == "viewer";
                 Some(remote.clone())
             }
@@ -46,11 +46,17 @@ pub struct Attempt {
 }
 
 impl Attempt {
+    #[cfg(test)]
     pub fn try_begin(pairing: &Arc<Mutex<Pairing>>, now: Instant) -> Option<Self> {
+        Self::begin_episode(pairing, now, false)
+    }
+
+    pub fn begin_episode(pairing: &Arc<Mutex<Pairing>>, now: Instant, fresh: bool) -> Option<Self> {
         let mut state = pairing.try_lock().ok()?;
-        if state.in_flight || state.attempts >= 3 || state.retry_at.is_some_and(|at| now < at) {
+        if state.in_flight || state.retry_at.is_some_and(|at| now < at) {
             return None;
         }
+        if fresh || state.attempts >= 3 { state.attempts = 0; }
         let remote = state.agent.clone()?;
         state.attempts += 1;
         state.in_flight = true;
@@ -67,7 +73,7 @@ impl Attempt {
         let token = enrollment::device_token(store, remote, kind, None)?;
         let issue = |token: &str| enrollment::post(remote, "receipt-code", token, None);
         let reply = match issue(&token) {
-            Err(401) => issue(&enrollment::device_token(
+            Err(enrollment::DEVICE_NOT_ENROLLED) => issue(&enrollment::device_token(
                 store,
                 remote,
                 kind,
@@ -94,6 +100,7 @@ impl Drop for Attempt {
         state.retry_at = match state.attempts {
             1 => Some(Instant::now() + Duration::from_secs(1)),
             2 => Some(Instant::now() + Duration::from_secs(2)),
+            3 => Some(Instant::now() + Duration::from_secs(3)),
             _ => None,
         };
     }
@@ -152,7 +159,7 @@ mod tests {
             now = deadline;
         }
         drop(Attempt::try_begin(&pairing, now).unwrap());
-        assert!(Attempt::try_begin(&pairing, now + Duration::from_secs(60)).is_none());
+        assert!(Attempt::try_begin(&pairing, now + Duration::from_secs(60)).is_some());
         pairing.lock().unwrap().new_load();
         assert!(Attempt::try_begin(&pairing, now).is_some());
     }
@@ -163,7 +170,7 @@ mod tests {
         let role = Role::Remote(remote());
         for status in [Status::Starting, Status::Running, Status::AgentRestarting, Status::Failed] {
             let pairing = Arc::new(Mutex::new(Pairing::default()));
-            let eligible = status != Status::Starting;
+            let eligible = matches!(status, Status::Running | Status::AgentRestarting);
             pairing.lock().unwrap().service_changed(&role, status);
             assert_eq!(pairing.lock().unwrap().has_agent_for(&page), eligible);
             let attempt = Attempt::try_begin(&pairing, Instant::now());

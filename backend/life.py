@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from starlette.concurrency import run_in_threadpool
 
 from .focus_timer import FocusTimer, LegacyTimer, TimerAction, initialize_timer
+from .scratchpad import ItemID
 from .reminders import APPLE_REMINDERS, RemindersSync, migrate_reminders, sync_reminders, todo_revision
 
 Title = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
@@ -205,15 +206,15 @@ def life_router(store, authenticate, agents=None):
             return store.add_task(kind, payload.title)
 
         @router.patch(f"/{kind}/{{item_id}}", status_code=204, name=f"rename_{kind}")
-        def rename_task(item_id: int, payload: TaskInput):
+        def rename_task(item_id: ItemID, payload: TaskInput):
             store.change_task(kind, item_id, title=payload.title)
 
         @router.put(f"/{kind}/{{item_id}}/check", status_code=204, name=f"check_{kind}")
-        def check_task(item_id: int, payload: CheckInput):
+        def check_task(item_id: ItemID, payload: CheckInput):
             store.change_task(kind, item_id, done=payload.done)
 
         @router.delete(f"/{kind}/{{item_id}}", status_code=204, name=f"delete_{kind}")
-        def delete_task(item_id: int):
+        def delete_task(item_id: ItemID):
             store.change_task(kind, item_id, delete=True)
 
     mount_tasks("todos")
@@ -233,11 +234,11 @@ def life_router(store, authenticate, agents=None):
         return store.change_countdown(payload=payload)
 
     @router.patch("/countdowns/{item_id}", status_code=204)
-    def edit_countdown(item_id: int, payload: CountdownInput):
+    def edit_countdown(item_id: ItemID, payload: CountdownInput):
         store.change_countdown(item_id, payload)
 
     @router.delete("/countdowns/{item_id}", status_code=204)
-    def remove_countdown(item_id: int):
+    def remove_countdown(item_id: ItemID):
         store.change_countdown(item_id)
 
     @router.get("/focus/timer")

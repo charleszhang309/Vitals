@@ -191,6 +191,7 @@ class MacMediaBridge(MediaBridge):
         if fresh:
             from mac_agent.playback import ActiveTrack, read_playback
             observed = read_playback()
+            self.seek_identity = observed.raw.get("identity") if isinstance(observed, ActiveTrack) else None
             media = observed.track if isinstance(observed, ActiveTrack) else None
         else:
             media = read_optional("desktop media", self.playback.sample)
@@ -228,7 +229,7 @@ class MacMediaBridge(MediaBridge):
         verbs = {"play": "play", "pause": "pause", "toggle": "playpause", "next": "nextTrack",
                  "previous": "previousTrack", "seek": "seek"}
         with self.lock:
-            track = next(iter(self._state()["sessions"]), None)
+            track = next(iter((self._state(fresh=True) if change.action == "seek" else self._state())["sessions"]), None)
             if not track or track["session_id"] != change.session_id:
                 raise HTTPException(404, "找不到播放器会话")
             if change.track_id and change.track_id != track["track_id"]:
@@ -239,7 +240,12 @@ class MacMediaBridge(MediaBridge):
             args = [verbs[change.action], player]
             if change.position_seconds is not None:
                 args.append(str(min(change.position_seconds, track["duration_seconds"])))
-            javascript(MEDIA_SCRIPT, *args)
+            if change.action == "seek":
+                if not change.track_id or not self.seek_identity:
+                    raise HTTPException(409, "当前曲目已变化")
+                args.append(self.seek_identity)
+            if javascript(MEDIA_SCRIPT, *args) == "track_changed":
+                raise HTTPException(409, "当前曲目已变化")
             self.last_state = None
             return {"accepted": True}
 

@@ -9,8 +9,9 @@ from pydantic import Field
 from starlette.concurrency import run_in_threadpool
 
 from .config import AlertConfig, ConfigModel, Settings, TaskConfig, load_settings_snapshot, save_alert_settings, update_settings_snapshot
-from .scratchpad import Scratchpad
-from .alert_context import alert_context
+from .scratchpad import ItemID, Scratchpad
+from .alert_context import METRICS, alert_context
+from .host_session import is_host
 
 
 class AlertSettingsPatch(AlertConfig):
@@ -108,9 +109,12 @@ def alerts_router(store: Scratchpad, settings: Settings, config_path: Path | Non
         return {"items": store.alert_history(days, limit)}
 
     @router.get("/{alert_id}/context")
-    def context(alert_id: int, response: Response):
+    def context(alert_id: ItemID, response: Response, request: Request):
         response.headers["Cache-Control"] = "no-store"
-        return alert_context(store, alert_id, settings, latest)
+        result = alert_context(store, alert_id, settings, latest)
+        if result["threshold"] is None and is_host(request):
+            result["current_threshold"] = getattr(settings.alerts, METRICS[result["metric"]][0])
+        return result
 
     @router.delete("", status_code=204)
     def clear():

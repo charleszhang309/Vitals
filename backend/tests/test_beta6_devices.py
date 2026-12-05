@@ -44,26 +44,36 @@ def store(tmp_path):
     return store
 
 
-def enroll(client, device, kind="agent", name="Laptop"):
-    result = client.post(f"/api/agents/{device}/enroll", headers=SHARED, json={"kind": kind, "name": name})
+def enroll(client, device, kind="agent", name="Laptop", headers=SHARED):
+    result = client.post(f"/api/agents/{device}/enroll", headers=headers, json={"kind": kind, "name": name})
     assert result.status_code == 200 and result.headers["cache-control"] == "no-store"
     return result.json()["device_token"]
 
 
 def test_migration_legacy_binding_rotation_and_restart(store):
+    # Only a persisted pre-upgrade snapshot qualifies for legacy authentication.
+    import json
+    with store.connect() as db:
+        db.execute("INSERT INTO agent_profiles(device_id,snapshot,last_seen,receipt_session_hash) VALUES(?,?,?,?)",
+                   ("a", json.dumps(SNAPSHOT), SNAPSHOT["timestamp"], sha256(b"old-cookie").hexdigest()))
     api = hub(store)
+    migrated = AgentRegistry(store.connect)
+    migrated.restore_profiles()
+    assert migrated.receipt_identity("a", "old-cookie") is None
+    with store.connect() as db:
+        assert db.execute("SELECT receipt_session_hash FROM agent_profiles WHERE device_id='a'").fetchone()[0] is None
     path = "/api/agents/a"
     assert api.post(path + "/heartbeat", headers=SHARED, json=SNAPSHOT).status_code == 200
     assert api.post(path + "/receipt-code", headers=SHARED).status_code == 401
     first = enroll(api, "a")
     assert api.post(path + "/heartbeat", headers=bearer(first), json=SNAPSHOT).status_code == 200
-    for device in ("a", "b"):
-        reply = api.post(f"/api/agents/{device}/enroll", headers=bearer(first), json={"kind": "agent", "name": "A"})
-        assert reply.status_code == 401
+    payload = {"kind": "agent", "name": "A"}
+    assert api.post(path + "/enroll", headers=SHARED, json=payload).status_code == 401
+    assert api.post("/api/agents/b/enroll", headers=bearer(first), json=payload).status_code == 401
     assert api.post("/api/agents/b/heartbeat", headers=bearer(first), json=SNAPSHOT).status_code == 401
-    assert api.post("/api/agents/b/heartbeat", headers=SHARED, json=SNAPSHOT).status_code == 200
+    assert api.post("/api/agents/b/heartbeat", headers=SHARED, json=SNAPSHOT).status_code == 401
     assert api.post(path + "/heartbeat", headers=SHARED, json=SNAPSHOT).json()["code"] == "device_token_required"
-    second = enroll(api, "a")
+    second = enroll(api, "a", headers=bearer(first))
     assert first != second
     with store.connect() as db:
         row = db.execute("SELECT * FROM agent_profiles WHERE device_id='a'").fetchone()
@@ -108,8 +118,10 @@ def test_viewer_deliveries_without_metrics_and_host_revocation(store):
     assert api.post(redeem, json={"target": "win", "code": unused}).status_code == 403
     assert "X-Vitals-Device-Id" not in api.get("/api/scratchpad", headers=claimed).headers
     for headers in (SHARED, bearer(token)):
-        assert api.post(path + "/receipt-code", headers=headers).status_code == 401
-        assert api.post(path + "/heartbeat", headers=headers, json=SNAPSHOT).status_code == 401
+        assert api.post(path + "/receipt-code", headers=headers).status_code == 403
+        assert api.post(path + "/heartbeat", headers=headers, json=SNAPSHOT).json()["code"] == "device_revoked"
+    unpaired = hub(store)
+    assert unpaired.post(path + "/enroll", headers=SHARED, json={"kind": "viewer", "name": "A"}).status_code == 403
     assert all(row["device_id"] != "win" for row in api.get("/api/scratchpad/recipients").json())
     assert enroll(api, "win", "viewer") != token
 
@@ -128,7 +140,7 @@ def test_rotation_disconnects_existing_command_stream_and_discards_old_codes(sto
         assert await anext(listener) == b": connected\n\n"
         waiting = asyncio.create_task(anext(listener))
         await asyncio.sleep(0)
-        await asyncio.to_thread(registry.enroll, "studio", payload)
+        await asyncio.to_thread(registry.enroll, "studio", payload, digest)
         with pytest.raises(StopAsyncIteration):
             await asyncio.wait_for(waiting, 1)
 

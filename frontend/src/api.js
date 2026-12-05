@@ -9,9 +9,24 @@ export function metricsUrl() {
   return `${protocol}//${window.location.host}/ws/metrics`;
 }
 
+let pairedProof;
+export function rememberHostProof(origin, proof) {
+  pairedProof = { origin, proof, persisted: false };
+  try {
+    localStorage.setItem('vitals.hostProof', proof);
+    pairedProof.persisted = true;
+  } catch { /* Use memory for this page. */ }
+}
+
+export function requestTimeout(body) {
+  if (!(body instanceof Blob || body instanceof FormData)) return 30_000;
+  const bytes = body instanceof Blob ? body.size : Array.from(body.values()).reduce((sum, part) => sum + (part.size ?? 0), 0);
+  // Allow a 1 Mbit/s transfer plus processing time, within the browser timer range.
+  return Math.min(2 ** 31 - 1, 180_000 + Math.ceil(bytes / 125));
+}
+
 export async function request(path, options = {}, read = (response) => response.status === 204 ? null : response.json()) {
-  const isUpload = options.body instanceof FormData || options.body instanceof Blob;
-  const { signal, timeoutMs = isUpload ? 180_000 : 30_000, ...init } = options;
+  const { signal, timeoutMs = requestTimeout(options.body), ...init } = options;
   const headers = new Headers(init.headers);
   if (!headers.has('Accept-Language')) headers.set('Accept-Language', getLocale());
   const controller = new AbortController();
@@ -25,7 +40,11 @@ export async function request(path, options = {}, read = (response) => response.
       const url = httpUrl(path);
       let proof;
       if (url.origin === window.location.origin && ['127.0.0.1', '[::1]'].includes(url.hostname)) {
-        try { proof = localStorage.getItem('vitals.hostProof'); } catch { /* Storage can be disabled. */ }
+        const paired = pairedProof?.origin === url.origin ? pairedProof : null;
+        proof = paired?.proof;
+        if (!paired || paired.persisted) {
+          try { proof = localStorage.getItem('vitals.hostProof'); } catch { /* Keep the in-memory proof. */ }
+        }
       }
       if (proof) headers.set('X-Vitals-Host-Proof', proof);
       response = await fetch(url, { cache: 'no-store', ...init, ...(proof && { mode: 'same-origin', redirect: 'error' }), headers, signal: controller.signal });

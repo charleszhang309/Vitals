@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { request } from './api.js';
 
 /**
@@ -63,5 +63,5 @@ export default function useOverviewResource(path, interval, enabled = true, fore
     refresh((current) => current + 1);
   }, []);
   const retry = useCallback(() => refresh((value) => value + 1), []);
-  return { data, setData, error, replace, retry, read };
+  return useMemo(() => ({ data, setData, error, replace, retry, read }), [data, error, replace, retry, read]);
 }

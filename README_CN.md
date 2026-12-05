@@ -150,7 +150,7 @@ tailscale serve status
   - **系统桌面预设**：切换虚拟桌面（`Ctrl+Win+←/→` / `Ctrl+←/→`）、分屏、`Win+Tab`、调度中心、新建/关闭虚拟桌面等。
   - **一键多动作宏（Multi-Action）**、**HTTP Webhook**（需先在主机 `config.json` 注册白名单 URL）及全部 Vitals 原生控制动作。
 - **跨端插件商店与开放底座（`plugins/`）**：
-  - 支持在 iPad / 网页端凭主机管理密钥（`GET /api/setup/deck/plugins/key`）直接**一键安装官方或 GitHub ZIP 插件、即时启停、修改并保存配置（如 OBS 地址端口密码）**，无需远程手动改文件。
+  - 在运行主中心的电脑上，通过已配对的主机会话安装官方或 GitHub ZIP 插件、启停插件并保存 OBS 连接等配置。
   - 首发内置两款跨平台官方插件：**OBS Studio**（9 个动作 + 录屏红点/推流/场景实时反馈）与 **DaVinci Resolve**（14 个剪辑/调色/页面切换动作，自动适配 `Ctrl` / `Cmd`）。
   - 开发者可参考 [Deck Plugin SDK](plugins/README.md) 快速编写自定义插件。
 

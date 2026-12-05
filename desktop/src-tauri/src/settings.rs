@@ -136,6 +136,7 @@ pub struct DesktopModeView {
 
 #[derive(Clone)]
 pub struct SettingsStore {
+    pub browser_pin: Arc<Mutex<Option<(Url, std::net::IpAddr)>>>,
     path: PathBuf,
     settings: Arc<Mutex<Option<Settings>>>,
     pub enrollment_lock: Arc<Mutex<()>>,
@@ -170,7 +171,7 @@ impl SettingsStore {
             device_credential: Some(DeviceCredential { kind: kind.to_owned(), device_token: token }),
             ..settings.clone()
         };
-        save_json(&self.path, &next).map_err(|_| ())?;
+        save_settings(&self.path, &next).map_err(|_| ())?;
         *current = Some(next);
         Ok(())
     }
@@ -178,7 +179,7 @@ impl SettingsStore {
     pub fn load(home: &Path) -> (Self, Role) {
         let path = home.join(SETTINGS_FILE);
         let settings = match File::open(&path) {
-            Ok(file) => match read_settings(file) {
+            Ok(file) => match read_settings(file, &path) {
                 Ok(settings) => Some(settings),
                 Err(error) => {
                     eprintln!("Could not read Vitals desktop settings: {error}");
@@ -197,6 +198,7 @@ impl SettingsStore {
                 path,
                 settings: Arc::new(Mutex::new(settings)),
                 enrollment_lock: Arc::default(),
+                browser_pin: Arc::default(),
             },
             role,
         )
@@ -288,7 +290,7 @@ impl SettingsStore {
             remote,
             mac_agent,
         };
-        save_json(&self.path, &settings).map_err(|error| {
+        save_settings(&self.path, &settings).map_err(|error| {
             eprintln!("Could not save Vitals desktop settings: {error}");
             SAVE_FAILED
         })?;
@@ -313,7 +315,7 @@ impl SettingsStore {
                 device_credential: settings.device_credential.clone(),
                 mac_agent: preferences.clone(),
             };
-            save_json(&self.path, &next).map_err(|_| SAVE_FAILED)?;
+            save_settings(&self.path, &next).map_err(|_| SAVE_FAILED)?;
             *settings = next;
             activate(settings.role())?;
         }
@@ -352,8 +354,44 @@ fn valid_token(token: &str) -> bool {
         && token != "replace-with-windows-agents-token"
 }
 
-fn read_settings(file: File) -> Result<Settings, &'static str> {
-    let mut settings: Settings = serde_json::from_reader(file).map_err(|_| "invalid JSON")?;
+#[cfg(windows)]
+fn protect(bytes: &[u8], encrypt: bool) -> io::Result<Vec<u8>> {
+    use windows_sys::Win32::{Foundation::LocalFree, Security::Cryptography::*};
+    let input = CRYPT_INTEGER_BLOB { cbData: bytes.len().try_into().map_err(io::Error::other)?, pbData: bytes.as_ptr() as *mut u8 };
+    let mut output = CRYPT_INTEGER_BLOB::default();
+    let null = std::ptr::null();
+    unsafe {
+        let ok = if encrypt {
+            CryptProtectData(&input, null, std::ptr::null(), std::ptr::null(), std::ptr::null(), CRYPTPROTECT_UI_FORBIDDEN, &mut output)
+        } else {
+            CryptUnprotectData(&input, std::ptr::null_mut(), std::ptr::null(), std::ptr::null(), std::ptr::null(), CRYPTPROTECT_UI_FORBIDDEN, &mut output)
+        };
+        if ok == 0 { return Err(io::Error::last_os_error()); }
+        let bytes = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
+        LocalFree(output.pbData.cast());
+        Ok(bytes)
+    }
+}
+
+fn save_settings(path: &Path, settings: &Settings) -> io::Result<()> {
+    #[cfg(windows)]
+    if settings.remote.is_some() {
+        let sealed = protect(&serde_json::to_vec(settings)?, true)?;
+        return save_json(path, &serde_json::json!({"dpapi": sealed}));
+    }
+    save_json(path, settings)
+}
+
+fn read_settings(file: File, _path: &Path) -> Result<Settings, &'static str> {
+    let doc: serde_json::Value = serde_json::from_reader(file).map_err(|_| "invalid JSON")?;
+    #[cfg(windows)]
+    let legacy = doc.get("dpapi").is_none();
+    #[cfg(windows)]
+    let doc = if let Some(sealed) = doc.get("dpapi") {
+        let bytes: Vec<u8> = serde_json::from_value(sealed.clone()).map_err(|_| "invalid DPAPI data")?;
+        serde_json::from_slice(&protect(&bytes, false).map_err(|_| "DPAPI unavailable")?).map_err(|_| "invalid settings")?
+    } else { doc };
+    let mut settings: Settings = serde_json::from_value(doc).map_err(|_| "invalid JSON")?;
     settings.mac_agent = settings.mac_agent.normalized()?;
     if let Some(remote) = &mut settings.remote {
         if settings.device_credential.as_ref().is_some_and(|cred| !valid_token(&cred.device_token)) {
@@ -369,6 +407,8 @@ fn read_settings(file: File) -> Result<Settings, &'static str> {
             return Err("invalid pairing settings");
         }
     }
+    #[cfg(windows)]
+    if legacy && settings.remote.is_some() { save_settings(_path, &settings).map_err(|_| "DPAPI migration failed")?; }
     Ok(settings)
 }
 
@@ -383,7 +423,7 @@ pub fn save_json_checked(
 ) -> io::Result<()> {
     let directory = path.parent().expect("settings directory");
     fs::create_dir_all(directory)?;
-    // NamedTempFile is created owner-only on Unix and inherits the user's profile ACL on Windows.
+    // NamedTempFile is owner-only on Unix. On Windows save_settings seals credentials before this write.
     let mut pending = tempfile::NamedTempFile::new_in(directory)?;
     serde_json::to_writer(&mut pending, settings)?;
     pending.write_all(b"\n")?;

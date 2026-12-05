@@ -772,18 +772,17 @@ class Monitor:
 
     async def record_and_notify(self, events: list[Snapshot], device_id: str):
         alerts = [event for event in events if isinstance(event, AlertEvent)]
-        if alerts and self.alert_store is not None:
-            try:
-                await asyncio.to_thread(self.alert_store.record_alerts, alerts, device_id)
-            except sqlite3.Error:
-                logger.exception("无法写入告警历史")
-                events = [event for event in events if not isinstance(event, AlertEvent)]
         if self.settings.webhook.kind != "disabled":
             for event in events:
                 try:
                     self.notifications.put_nowait(event)
                 except asyncio.QueueFull:
                     logger.warning("通知队列已满，跳过事件 %s", event["type"])
+        if alerts and self.alert_store is not None:
+            try:
+                await asyncio.to_thread(self.alert_store.record_alerts, alerts, device_id)
+            except sqlite3.Error:
+                logger.exception("无法写入告警历史")
 
     async def send_notifications(self, client: httpx.AsyncClient):
         config = self.settings.webhook

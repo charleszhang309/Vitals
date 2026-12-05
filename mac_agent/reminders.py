@@ -69,7 +69,7 @@ def fields(item):
 def revision(value=None):
     if value is None:
         return datetime.now(timezone.utc)
-    timestamp = datetime.fromisoformat(value)
+    timestamp = datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith("Z") else value)
     if timestamp.utcoffset() is None:
         raise ValueError("提醒事项时间缺少时区")
     return timestamp.astimezone(timezone.utc)
@@ -217,7 +217,11 @@ def sync_once(client, config, directory, reminders=None):
         acks = list(state["acks"].values())[:500]
         response = client.post(SYNC_PATH, json={"items": upload, "acknowledgements": acks})
         response.raise_for_status()
-        pending = validate_response(response.json())
+        reply = response.json()
+        pending = validate_response(reply)
+        for conflict in reply.get("conflicts", []):
+            if conflict["reason"] in {"mapping_changed", "missing"}:
+                state["seen"].pop(conflict["external_id"], None)
         for item in upload:
             del state["items"][item["external_id"]]
         for ack in acks:

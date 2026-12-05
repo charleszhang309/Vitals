@@ -77,20 +77,25 @@ def test_source_launcher_detects_old_index_changes_deletions_and_failed_build(tm
     output.mkdir(parents=True)
     for name in ("index.html", "package.json", "package-lock.json", "vite.config.js", "src/page.js"):
         (frontend / name).write_text(name)
-    (output / "index.html").write_text("previous release")
+    (output / "index.html").write_text('<script src="/assets.js"></script>')
+    (output / "assets.js").touch()
     monkeypatch.setattr(launcher.shutil, "which", lambda _: "npm.cmd")
     run = Mock()
     monkeypatch.setattr(launcher.subprocess, "run", run)
     launcher.ensure_dashboard(tmp_path)
     launcher.ensure_dashboard(tmp_path)
     assert [call.args[0] for call in run.call_args_list] == [["npm.cmd", "ci"], ["npm.cmd", "run", "build"]]
+    (output / "assets.js").unlink()
+    with pytest.raises(ValueError, match="Missing frontend entry asset"):
+        launcher.ensure_dashboard(tmp_path)
+    (output / "assets.js").touch()
     (frontend / "src/page.js").unlink()
     run.side_effect = OSError("build failed")
     with pytest.raises(OSError):
         launcher.ensure_dashboard(tmp_path)
     run.side_effect = None
     launcher.ensure_dashboard(tmp_path)
-    assert run.call_count == 5
+    assert run.call_count == 7
 
 
 def test_shared_overlay_checks_the_initiating_session_and_configured_plan(tmp_path, monkeypatch):
@@ -210,5 +215,8 @@ def test_agent_battery_labels_travel_with_the_existing_device_list(tmp_path):
     client = TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 51000))
     snapshot = {"name": "Studio", "os": "macos", "timestamp": "2026-12-04T00:00:00Z",
                 "battery": {"percent": 39, "charging": False}}
-    client.post("/api/agents/studio/heartbeat", json=snapshot, headers={"Authorization": "Bearer legacy"}).raise_for_status()
+    Scratchpad(tmp_path).initialize()
+    token = client.post("/api/agents/studio/enroll", json={"kind": "agent", "name": "Studio"},
+                        headers={"Authorization": "Bearer legacy"}).raise_for_status().json()["device_token"]
+    client.post("/api/agents/studio/heartbeat", json=snapshot, headers={"Authorization": "Bearer " + token}).raise_for_status()
     assert client.get("/api/agents").json()["devices"][0]["snapshot"]["low_batteries"] == ["host"]
