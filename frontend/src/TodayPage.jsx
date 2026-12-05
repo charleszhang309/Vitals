@@ -531,7 +531,7 @@ function TodayPage({ telemetry, media, hub, primaryDevice, peripheralDeviceId = 
     {visible('host') && <HostSummary telemetry={telemetry} hub={hub} device={primaryDevice} waiting={waitingForPrimary} onOpen={openMonitor} />}
     {visible('media') && (track?.status === 'playing' || track?.status === 'paused') &&
       <MediaSummary track={track} deviceName={primaryDevice?.name ?? hub.name} onOpen={openPlayer} openControl={openControl} />}
-    {visible('briefing') && briefingEnabled && <DailyBriefing />}
+    {visible('briefing') && briefingEnabled && <DailyBriefing key={locale} />}
     {shown.length > 0 && <div className="overview-grid">
       {shown.map(({ id, title, Icon, tone }) => (
         <section key={id} className={`surface detail-tile overview-widget tone-${tone}`} data-widget={id}

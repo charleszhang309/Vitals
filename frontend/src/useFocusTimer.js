@@ -79,7 +79,7 @@ function preview(current, action, seconds, label) {
   return localSnapshot({ ...current, state: 'idle', label: null, remaining_s: current.duration_s });
 }
 
-export function useFocusTimer(connection) {
+export function useFocusTimer(connection, httpInfo = null) {
   const [timer, setTimer] = useState(restore);
   const [ready, setReady] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -101,12 +101,14 @@ export function useFocusTimer(connection) {
   const [migrationPending, setMigrationPending] = useState(false);
   const session = useRef(null);
   const lastConfirmedTimer = useRef(timer);
-  const synced = connection === 'online' && ready;
+  const socketOnline = connection === 'online';
+  const reachable = socketOnline || Number.isInteger(httpInfo?.focus_revision);
+  const synced = reachable && ready;
 
   useEffect(() => {
     setReady(false);
     setBusy(false);
-    if (connection !== 'online') return undefined;
+    if (!reachable) return undefined;
     const controller = new AbortController();
     const options = { signal: controller.signal };
     const channel = { current: null, confirmed: null, ready: false, pending: false };
@@ -165,7 +167,6 @@ export function useFocusTimer(connection) {
     }
     channel.accept = accept;
     channel.options = options;
-    function pushed(event) { accept(event.detail); }
 
     async function migrate() {
       if (migrating || !pendingLegacy) return;
@@ -210,35 +211,47 @@ export function useFocusTimer(connection) {
     let initialized = false;
     let advertisedRevision = -1;
     let repairAfter = 0;
-    function revisionChanged(event) {
-      advertisedRevision = event.detail;
+    function needsRepair(revision) {
+      advertisedRevision = revision;
       if (loading || !channel.ready || advertisedRevision > (channel.confirmed?.revision ?? -1)) {
-        event.preventDefault();
         if (performance.now() >= repairAfter) void load();
+        return true;
       }
+      return false;
     }
+    channel.needsRepair = needsRepair;
+    channel.load = load;
+    function revisionChanged(event) {
+      if (needsRepair(event.detail)) event.preventDefault();
+    }
+    async function confirm(value, readStartedAt) {
+      if (controller.signal.aborted || !valid(value) || value.revision < (channel.confirmed?.revision ?? -1)) return;
+      accept(value, readStartedAt);
+      if (!initialized) {
+        initialized = true;
+        pendingLegacy = legacyPayload(read(legacyKey));
+        setMigrationPending(Boolean(pendingLegacy));
+        if (pendingLegacy) {
+          await migrate();
+          return;
+        }
+      }
+      markReady();
+    }
+    function pushed(event) { void confirm(event.detail); }
     async function load() {
       if (loading) return;
       loading = true;
       const revisionAtStart = advertisedRevision;
+      const confirmedAtStart = channel.confirmed;
       const readStartedAt = performance.now();
       try {
         const value = await request(path, options);
-        if (controller.signal.aborted || !valid(value)) return;
-        accept(value, readStartedAt);
+        await confirm(value, readStartedAt);
         repairAfter = 0;
-        if (!initialized) {
-          initialized = true;
-          pendingLegacy = legacyPayload(read(legacyKey));
-          setMigrationPending(Boolean(pendingLegacy));
-          if (pendingLegacy) {
-            await migrate();
-            return;
-          }
-        }
-        markReady();
       } catch {
-        if (!controller.signal.aborted) {
+        if (!controller.signal.aborted && (channel.confirmed === confirmedAtStart ||
+            !channel.ready || channel.confirmed.revision < advertisedRevision)) {
           repairAfter = performance.now() + 1000;
           channel.ready = false;
           setReady(false);
@@ -263,7 +276,17 @@ export function useFocusTimer(connection) {
       window.removeEventListener('vitals-focus-reconcile', load);
       window.removeEventListener('vitals-focus-revision', revisionChanged);
     };
-  }, [connection, attempt]);
+  }, [reachable, attempt]);
+
+  // An existing system-info response also advertises changes when Serve HTTPS
+  // works but the browser's metrics socket hasn't opened.
+  useEffect(() => {
+    if (socketOnline || !Number.isInteger(httpInfo?.focus_revision)) return;
+    const channel = session.current;
+    channel.needsRepair(httpInfo.focus_revision);
+    window.addEventListener('vitals-focus-http-return', channel.load);
+    return () => window.removeEventListener('vitals-focus-http-return', channel.load);
+  }, [httpInfo, socketOnline, attempt]);
 
   useEffect(() => {
     if (timer.monotonicDeadline == null) return undefined;

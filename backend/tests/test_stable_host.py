@@ -103,6 +103,7 @@ def test_shared_overlay_checks_the_initiating_session_and_configured_plan(tmp_pa
     from backend.deck_actions import DeckActions
 
     settings = Settings(power_modes={}, ai={"enabled": True, "api_key": "fixture", "model": "fixture"})
+    monkeypatch.setattr("backend.main.host_identity", lambda: {"platform": "windows", "name": "fixture"})
     app = create_app(settings, tmp_path)
     guid = "381b4222-f694-41f0-9685-ff5bb260df2e"
     monkeypatch.setattr(control, "power_plans", lambda: [{"guid": guid, "name": "Balanced", "active": True}])
@@ -124,6 +125,18 @@ def test_shared_overlay_checks_the_initiating_session_and_configured_plan(tmp_pa
     assert remote.post("/api/control/power", json=payload).json()["via"] == "overlay"
     assert remote.post("/api/control/power", json={"mode": "silent"}).status_code == 403
     assert apply.call_count == 2
+
+
+@pytest.mark.parametrize("platform", ["macos", "windows"])
+def test_unconfigured_overlay_requires_host_before_capability(tmp_path, monkeypatch, platform):
+    monkeypatch.setattr("backend.main.host_identity", lambda: {"platform": platform, "name": "fixture"})
+    monkeypatch.setattr(control, "power_plans", Mock(side_effect=AssertionError("unexpected plan lookup")))
+    app = create_app(Settings(power_modes={}), tmp_path)
+    remote = TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 51000))
+    response = remote.post("/api/control/power", json={"mode": "balanced"})
+    assert response.status_code == 403 and response.json() == host.HOST_ONLY
+    if platform == "macos":
+        assert host_client(app).post("/api/control/power", json={"mode": "balanced"}).status_code == 409
 
 
 def test_ambient_and_history_expose_only_everyday_data(tmp_path, monkeypatch):

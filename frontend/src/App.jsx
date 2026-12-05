@@ -153,7 +153,7 @@ export default function App() {
   const ai = useAiSettings();
   const media = useMedia(!deckOpen && ((view === 'control' && !device) ||
     (view === 'today' && !primaryDevice && !waitingForPrimary && widgets.media !== false)));
-  const focusTimer = useFocusTimer(telemetry.connection);
+  const focusTimer = useFocusTimer(telemetry.connection, telemetry.socketUnavailable && !info.error ? info.data : null);
   const [chat, setChat] = useState(false);
   const reduced = useReducedMotion();
   const dark = appearance.theme === 'dark';

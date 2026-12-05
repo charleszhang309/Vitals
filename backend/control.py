@@ -566,6 +566,12 @@ class PowerControl:
                 raise HTTPException(503, "Windows 未确认恢复电源计划")
             return observed
 
+    def require_configured_overlay(self, mode):
+        preset = self.settings.power_modes.get(mode)
+        if mode in OVERLAY_MODES and not power_host_request.get() and not (preset and preset.guid):
+            from .host_session import HostOnly
+            raise HostOnly()
+
     def require_overlay_permission(self, mode, guid):
         preset = self.settings.power_modes.get(mode)
         if not power_host_request.get() and (not preset or not preset.guid or str(preset.guid) != str(guid)):
@@ -574,6 +580,7 @@ class PowerControl:
 
     def set_power(self, mode: str):
         with self.lock:
+            self.require_configured_overlay(mode)
             plans = self._refresh_plans()
             overlay, set_overlay = overlay_state()
             preset = self.settings.power_modes.get(mode)
@@ -686,6 +693,7 @@ class MacPowerControl(PowerControl):
         return self.latest
 
     def set_power(self, mode):
+        self.require_configured_overlay(mode)
         raise HTTPException(409, "macOS 不提供 Windows 电源模式")
 
     def confirmed_host_action(self, action):

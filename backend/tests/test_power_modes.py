@@ -75,6 +75,7 @@ def test_parse_power_plans_with_localized_names(output, names):
 
 
 def test_power_slots_validate_and_persist_without_losing_fan_profiles(tmp_path, monkeypatch):
+    monkeypatch.setattr(control, "power_host_request", SimpleNamespace(get=lambda: True))
     path = tmp_path / "settings.json"
 
     def seed(document, defaults):
@@ -134,6 +135,7 @@ def test_set_power_uses_overlay_only_for_one_plan_with_native_support(monkeypatc
     if supported:
         dll.PowerSetActiveOverlayScheme = setter
     monkeypatch.setattr(control, "os", SimpleNamespace(name="nt"))
+    monkeypatch.setattr(control, "power_scheme_revision", lambda: None)
     monkeypatch.setattr(control.ctypes, "WinDLL", Mock(return_value=dll), raising=False)
     plans = BALANCED_PLAN if single_plan else f"{BALANCED_PLAN}\n{CUSTOM_PLAN}"
     powercfg = Mock(side_effect=lambda command, *args: plans if command == "/list" else BALANCED_PLAN)

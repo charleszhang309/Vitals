@@ -532,6 +532,7 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
         if monitor is not None:
             monitor.note_local_request()
         return {**await features.info(), "foreground_app": deck.foreground.get("hub"),
+                "focus_revision": life.timer.revision,
                 "host_session": is_host(request), "direct_host": config_path is not None and direct(request)}
 
     app.include_router(inventory_router(inventory, agent_auth))

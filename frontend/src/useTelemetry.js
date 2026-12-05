@@ -79,7 +79,7 @@ export function useTelemetry(enabled = true, { activeTelemetry = false } = {}) {
       lastClientState = undefined;
       advertisedRevision = undefined;
       staleAfter = STALE_MS;
-      setConnection('connecting');
+      setConnection(previous => previous === 'offline' || previous === 'reconnecting' ? 'reconnecting' : 'connecting');
       let current;
       try { current = new WebSocket(metricsUrl()); } catch {
         retrySocket(current);
@@ -92,6 +92,7 @@ export function useTelemetry(enabled = true, { activeTelemetry = false } = {}) {
         startedAt = Date.now();
         staleAfter = IDLE_INTERVAL_SECONDS * 1000 + FRAME_GRACE_MS;
         setConnection('online');
+        window.dispatchEvent(new Event('vitals-focus-reconcile'));
         publishClientState();
       };
       current.onmessage = (event) => {
@@ -162,11 +163,12 @@ export function useTelemetry(enabled = true, { activeTelemetry = false } = {}) {
         window.clearTimeout(retry);
         attempts = 0;
         connect();
-      } else if (!handledReturn && socket.readyState === WebSocket.OPEN) {
-        advertisedRevision = undefined;
-        window.dispatchEvent(new Event('vitals-focus-reconcile'));
       }
-      // A connecting socket's open GET also covers this return.
+      if (!handledReturn) {
+        advertisedRevision = undefined;
+        window.dispatchEvent(new Event(socket?.readyState === WebSocket.OPEN
+          ? 'vitals-focus-reconcile' : 'vitals-focus-http-return'));
+      }
       handledReturn = true;
     }
 
@@ -177,12 +179,16 @@ export function useTelemetry(enabled = true, { activeTelemetry = false } = {}) {
         idleTimer = undefined;
         publishClientState();
         disconnect();
-        setConnection('offline');
+        setConnection('hidden');
         leftWindow();
       } else {
         recordInteraction();
         returned();
       }
+    }
+
+    function pageShown(event) {
+      if (event.persisted) { leftWindow(); returned(); }
     }
 
     clientState.current.publish = publishClientState;
@@ -191,6 +197,7 @@ export function useTelemetry(enabled = true, { activeTelemetry = false } = {}) {
     const heartbeat = window.setInterval(checkFreshness, 2500);
     document.addEventListener('visibilitychange', visibilityChanged);
     window.addEventListener('focus', returned);
+    window.addEventListener('pageshow', pageShown);
     window.addEventListener('blur', leftWindow);
     for (const event of INTERACTION_EVENTS) {
       window.addEventListener(event, recordInteraction, { capture: true, passive: true });
@@ -202,11 +209,14 @@ export function useTelemetry(enabled = true, { activeTelemetry = false } = {}) {
       window.clearInterval(heartbeat);
       document.removeEventListener('visibilitychange', visibilityChanged);
       window.removeEventListener('focus', returned);
+      window.removeEventListener('pageshow', pageShown);
       window.removeEventListener('blur', leftWindow);
       for (const event of INTERACTION_EVENTS) window.removeEventListener(event, recordInteraction, true);
       disconnect();
     };
   }, [enabled]);
 
-  return useMemo(() => ({ connection, sample: history.at(-1), history, fanPeaks }), [connection, history, fanPeaks]);
+  return useMemo(() => ({ connection: connection === 'hidden' ? 'offline' : connection === 'reconnecting' ? 'connecting' : connection,
+    socketUnavailable: connection === 'offline' || connection === 'reconnecting',
+    sample: history.at(-1), history, fanPeaks }), [connection, history, fanPeaks]);
 }

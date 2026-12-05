@@ -9,6 +9,52 @@ const focus = () => window.dispatchEvent(new Event('focus'));
 const metric = (revision) => ({ cpu: {}, memory: {}, gpus: [], timestamp: new Date().toISOString(),
   focus_revision: revision });
 
+it('controls a running timer over Serve HTTPS while WSS is unavailable', async () => {
+  const origin = 'https://hub.example.ts.net';
+  vi.stubGlobal('location', new URL(origin));
+  const socket = vi.fn(function () { throw new Error('upgrade unavailable'); });
+  vi.stubGlobal('WebSocket', socket);
+  let snapshot = { ...running, duration_s: 1500 };
+  const reads = vi.fn();
+  const writes = [];
+  vi.stubGlobal('fetch', vi.fn(async (url, init) => {
+    expect(url.href).toBe(origin + '/api/focus/timer');
+    expect(init.headers.has('X-Vitals-Host-Proof')).toBe(false);
+    expect(init.headers.has('Authorization')).toBe(false);
+    if (init.method === 'PUT') {
+      const { action, revision } = JSON.parse(init.body);
+      expect(revision).toBe(snapshot.revision);
+      writes.push(action);
+      snapshot = { ...snapshot, revision: revision + 1,
+        state: { start: 'running', pause: 'paused', resume: 'running', stop: 'idle' }[action] };
+    } else reads();
+    return Response.json(snapshot);
+  }));
+  const { result, rerender } = renderHook(info => {
+    const { connection, socketUnavailable } = useTelemetry();
+    return useFocusTimer(connection, socketUnavailable ? info : null);
+  }, { initialProps: null });
+  expect(socket).toHaveBeenCalledWith('wss://hub.example.ts.net/ws/metrics');
+  expect(result.current.unsynced).toBe(true);
+  const info = { host_session: false, focus_revision: 1 };
+  await act(async () => rerender(info));
+  expect(result.current.available && result.current.running).toBe(true);
+  for (const action of ['pause', 'toggle', 'reset', 'start']) {
+    await act(async () => result.current.control(action, 25));
+  }
+  expect(writes).toEqual(['pause', 'resume', 'stop', 'start']);
+  await act(async () => { vi.advanceTimersByTime(20000); rerender({ ...info }); });
+  expect(reads).toHaveBeenCalledTimes(1);
+  snapshot = { ...snapshot, state: 'paused', revision: snapshot.revision + 1 };
+  await act(async () => rerender({ ...info, focus_revision: snapshot.revision }));
+  expect(result.current.paused).toBe(true);
+  expect(reads).toHaveBeenCalledTimes(2);
+  snapshot = { ...snapshot, state: 'idle', revision: snapshot.revision + 1 };
+  await act(async () => window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })));
+  expect(result.current.paused).toBe(false);
+  expect(reads).toHaveBeenCalledTimes(3);
+});
+
 beforeEach(() => {
   localStorage.clear();
   vi.useFakeTimers();
@@ -46,6 +92,18 @@ it('repairs a missed pause on focus while ordinary metrics keep the socket fresh
   expect(result.current.paused).toBe(true);
   expect(get).toHaveBeenCalledTimes(2);
   expect(sockets).toHaveLength(1);
+});
+
+it('keeps a confirmed push usable when the initial timer GET fails late', async () => {
+  let reject;
+  vi.stubGlobal('fetch', vi.fn(() => new Promise((_resolve, fail) => { reject = fail; })));
+  const { result } = renderHook(() => useFocusTimer('online'));
+  await act(async () => window.dispatchEvent(new CustomEvent('vitals-focus-timer', {
+    detail: { type: 'focus_timer', ...running },
+  })));
+  expect(result.current.available).toBe(true);
+  await act(async () => reject(new Error('connection interrupted')));
+  expect(result.current.running && result.current.available).toBe(true);
 });
 
 it('marks the hidden window unsynced and shares one GET for visibility, open and focus', async () => {

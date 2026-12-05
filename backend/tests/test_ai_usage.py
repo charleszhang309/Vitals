@@ -136,14 +136,14 @@ def test_daily_briefing_empty_completion_retry(tmp_path, monkeypatch, caplog, co
                 saved = briefing.cached(day)
                 assert saved["content"] == result["content"] and saved["created_at"] == result["created_at"]
                 assert json.loads(saved["health_fingerprint"])["sleep_minutes"] is None
-                assert briefing.retry is None
+                assert not briefing.retry
             else:
                 expected = {"available": True, "date": day, **previous, "refresh_failed": True} if cached else {
                     "available": False,
                 }
                 assert result == expected
                 assert briefing.cached(day) == ({**previous, "health_fingerprint": None} if cached else None)
-                assert briefing.retry == (day, 160)
+                assert briefing.retry[False] == (day, 160)
                 follow_up = await briefing.get(client, state, now=now)
                 assert follow_up == {key: value for key, value in expected.items() if key != "refresh_failed"}
                 error = "HTTPStatusError" if contents[-1] is None else "ValueError"
@@ -155,6 +155,32 @@ def test_daily_briefing_empty_completion_retry(tmp_path, monkeypatch, caplog, co
         assert [tuple(row) for row in db.execute("SELECT kind, tokens FROM ai_token_usage ORDER BY tokens")] == (
             [("briefing", 1200), ("briefing", 1500)] if len(contents) == 2 else []
         )
+
+
+def test_briefing_reuses_each_languages_daily_cache(tmp_path):
+    store = Scratchpad(tmp_path)
+    store.initialize()
+    settings = Settings(ai={"enabled": True, "api_key": "fixture"})
+    HealthStore(store.connect, settings.health).initialize()
+    UsageLedger(store.connect).initialize()
+    calls = []
+
+    def upstream(request):
+        system = json.loads(request.content)["messages"][0]["content"]
+        content = "English briefing" if "Write the briefing in English" in system else "中文简报"
+        calls.append(content)
+        return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+
+    async def scenario():
+        app = create_app(settings, tmp_path)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as external, client_for(app) as viewer:
+            app.state.external_client = external
+            for locale, expected in [("zh-CN", "中文简报"), ("en-US", "English briefing")] * 2:
+                result = await viewer.get("/api/ai/briefing", headers={"Accept-Language": locale})
+                assert result.raise_for_status().json()["content"] == expected
+        assert calls == ["中文简报", "English briefing"]
+
+    asyncio.run(scenario())
 
 
 def test_cloud_usage_paginates_caches_and_distinguishes_balance(tmp_path):
