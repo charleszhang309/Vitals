@@ -16,7 +16,7 @@ import uvicorn
 from uvicorn.protocols.http.flow_control import FlowControl
 from uvicorn.protocols.http.h11_impl import RequestResponseCycle
 
-from backend.tests.hostauth import HOST_DENIAL, host_client
+from backend.tests.hostauth import HOST_DENIAL, pair_client
 from backend.agents import AgentRegistry, ButtonCommand, Heartbeat
 from backend.config import Settings
 from backend.deck import DeckStore
@@ -103,7 +103,7 @@ def test_delete_only_offline_devices_and_clear_profile(tmp_path, monkeypatch):
             assert (await api.post(AGENT + "/command", json={"action": "media_next"})).status_code == 202
             denied = await api.delete(AGENT)
             assert denied.status_code == 403 and denied.json() == HOST_DENIAL
-            api.cookies.update(host_client(app).cookies)
+            pair_client(app, api)
             assert (await api.delete("/api/agents/hub")).status_code == 409
             assert (await api.delete(AGENT)).status_code == 409
             now += 16

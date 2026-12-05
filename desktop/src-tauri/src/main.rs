@@ -835,14 +835,8 @@ impl<R: Runtime> TrayMenu<R> {
 
     fn update(&self, language: Language, role: &Role, state: Status) {
         let _ = self.status.set_text(language.status(role, state));
-        let _ = self.start.set_enabled(matches!(
-            state,
-            Status::Stopped | Status::Failed | Status::Occupied
-        ));
-        let _ = self.stop.set_enabled(
-            matches!(state, Status::Starting | Status::Running)
-                || (state == Status::Failed && matches!(role, Role::Remote(_))),
-        );
+        let _ = self.start.set_enabled(state.can_start());
+        let _ = self.stop.set_enabled(state.can_stop(role));
         let _ = self.restart.set_enabled(state == Status::Running);
     }
 }
@@ -984,7 +978,7 @@ impl MainPage {
 fn navigation_target(role: &Role, status: Status, hub_url: &Url, language: Language) -> MainPage {
     let target = match (role, status) {
         (Role::Hub, Status::Running | Status::External) => Some(hub_url.clone()),
-        (Role::Remote(remote), Status::Running | Status::Failed) => Some(remote.address()),
+        (Role::Remote(remote), Status::Running | Status::AgentRestarting | Status::Failed) => Some(remote.address()),
         _ => None,
     };
     if let Some(url) = target {
@@ -1190,7 +1184,7 @@ fn build_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let hub = Hub::new(app.handle())?;
     let hub_url = hub.url();
     let home = desktop_home(app.path().app_local_data_dir()?)?;
-    let external_host_secret = host_session::external_secret_path(&home)?;
+    let pairing_root = app.path().app_local_data_dir()?.join("host-pairing");
     let (store, role) = SettingsStore::load(&home);
     app.manage(store);
     app.manage(Arc::new(Mutex::new(receipt_pairing::Pairing::default())));
@@ -1320,7 +1314,7 @@ fn build_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             pairing.lock().unwrap().service_changed(role, state);
             let session = HubSession::from_status(role, state);
             if session == HubSession::External {
-                host_session::attach_external(hub_url, &external_host_secret);
+                host_session::attach_external(hub_url, &pairing_root);
             }
             *hub_session.lock().unwrap() = session;
             let menu_app = app.clone();
@@ -1646,6 +1640,7 @@ mod tests {
         for (role, status, expected, previous) in [
             (&Role::Hub, Status::External, &hub, &remote_url),
             (&remote, Status::Running, &remote_url, &hub),
+            (&remote, Status::AgentRestarting, &remote_url, &hub),
             (&remote, Status::Failed, &remote_url, &hub),
         ] {
             let page = navigation_target(role, status, &hub, Language::English);

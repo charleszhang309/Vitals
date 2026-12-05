@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { beforeEach, expect, it, vi } from 'vitest';
 import { AppearanceDialog } from '../src/appearance.jsx';
 import { I18nProvider } from '../src/i18n/index.jsx';
-import { setLocale } from '../src/i18n/messages.js';
+import { setLocale, t } from '../src/i18n/messages.js';
 import { defaultCardOrder, readOverviewWidgets } from '../src/overviewCards.js';
 
 const setup = '/api/setup/config';
@@ -69,6 +69,19 @@ beforeEach(() => {
   vi.stubGlobal('location', new URL('http://127.0.0.1:3993/'));
 });
 
+it.each([
+  ['zh-CN', '重启后，仍使用共享令牌的设备需要更新令牌。已使用独立设备令牌配对的设备可继续连接。'],
+  ['en-US', 'After restart, update devices that still use the shared token. Devices enrolled with their own token will stay connected.'],
+])('explains which devices need the rotated token in %s before any write', async (locale, copy) => {
+  setLocale(locale);
+  mockHub(undefined, { config: { ...hostConfig, agents: { has_token: true } } });
+  openSettings('host');
+  fireEvent.click(await screen.findByRole('button', { name: t('重新生成令牌') }));
+  expect(screen.getByText(copy)).toBeTruthy();
+  expect(screen.getByRole('button', { name: t('确认重新生成') })).toBeTruthy();
+  expect(writes).toEqual([]);
+});
+
 it('keeps an in-flight token generation result in Settings across categories', async () => {
   let respond;
   const health = { ...hostConfig.health, has_ingest_token: false, export_dir: null };
@@ -99,7 +112,7 @@ it('confirms local-only access, saves IPv6 scope alone, and keeps the restart ba
   openSettings('host', { canRestart: true });
   const network = await form('Network');
   expect(save(network).disabled).toBe(true);
-  fireEvent.click(network.getByRole('button', { name: 'This computer only' }));
+  fireEvent.click(network.getByRole('button', { name: 'Local only' }));
   let modal = within(screen.getByRole('dialog', { name: 'Allow local access only?' }));
   expect(modal.getByText(/Mac agents will lose access/)).toBeTruthy();
   const dialog = screen.getByRole('dialog', { name: 'Allow local access only?' });
@@ -107,7 +120,7 @@ it('confirms local-only access, saves IPv6 scope alone, and keeps the restart ba
   fireEvent.click(modal.getByRole('button', { name: 'Cancel' }));
   expect(save(network).disabled).toBe(true);
 
-  fireEvent.click(network.getByRole('button', { name: 'This computer only' }));
+  fireEvent.click(network.getByRole('button', { name: 'Local only' }));
   modal = within(screen.getByRole('dialog', { name: 'Allow local access only?' }));
   fireEvent.click(modal.getByRole('button', { name: 'Confirm' }));
   expect(writes).toEqual([]);
@@ -321,7 +334,7 @@ it('shows a custom binding with both presets available and allows saving the dis
   const network = await form('Network');
   expect(network.getByRole('button', { name: 'Custom: 192.168.1.5', pressed: true }).disabled).toBe(true);
   expect(network.getByRole('button', { name: 'All interfaces (recommended)', pressed: false }).disabled).toBe(false);
-  expect(network.getByRole('button', { name: 'This computer only', pressed: false }).disabled).toBe(false);
+  expect(network.getByRole('button', { name: 'Local only', pressed: false }).disabled).toBe(false);
   expect(save(network).disabled).toBe(false);
   fireEvent.click(save(network));
   expect(await network.findByText('Saved')).toBeTruthy();

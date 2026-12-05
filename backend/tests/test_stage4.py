@@ -11,7 +11,7 @@ from unittest.mock import patch
 import httpx
 import pytest
 
-from backend.tests.hostauth import HOST_DENIAL, host_client
+from backend.tests.hostauth import HOST_DENIAL, pair_client
 from backend.ai import ChatHistory
 from backend.config import HealthConfig, Settings
 from backend.health import HealthStore
@@ -21,8 +21,8 @@ from backend.scratchpad import PREVIEW_LIMIT, Scratchpad
 
 def local_client(app, *, host=False):
     url = "http://127.0.0.1" if host else "http://localhost"
-    cookies = host_client(app, base_url=url).cookies if host else None
-    return httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url=url, cookies=cookies)
+    client = httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url=url)
+    return pair_client(app, client) if host else client
 
 
 class PreviewTests(unittest.IsolatedAsyncioTestCase):
@@ -373,7 +373,11 @@ def test_sleep_overlap_does_not_double_count_legacy_summaries_or_merge_separate_
     now = datetime(2026, 1, 3, 16, tzinfo=timezone.utc)
     assert health.summary(now)["sleep"]["total_minutes"] == 370
     health.ingest(sleep_export(nap), 2)
-    detail = health.detail("sleep", datetime(2026, 1, 3, 21, tzinfo=timezone.utc))
+    afternoon = datetime(2026, 1, 3, 21, tzinfo=timezone.utc)
+    summary = health.summary(afternoon)
+    assert summary["sleep"]["total_minutes"] == summary["sleep_minutes"] == 370
+    assert datetime.fromisoformat(summary["sleep"]["end"]).hour == 13  # 08:30 Toronto
+    detail = health.detail("sleep", afternoon)
     assert detail["sleep"]["total_minutes"] == 30
     assert detail["weekly"][-1]["total_minutes"] == 370
 

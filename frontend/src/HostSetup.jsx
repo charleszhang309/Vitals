@@ -189,7 +189,7 @@ function AgentSetup({ config, onChange }) {
     <p className="muted">{config.has_token ? t('已配置 Agent Token') : t('生成 Agent Token 后可配对远程设备。')}</p>
     {token && <SetupField label="Agent Token" ref={input} readOnly value={token} />}
     {confirming ? <div className="host-setup-actions">
-      <span>{t('重启后，已配对设备须更新为新令牌。')}</span>
+      <span>{t('重启后，仍使用共享令牌的设备需要更新令牌。已使用独立设备令牌配对的设备可继续连接。')}</span>
       <Button disabled={action.busy} onClick={() => tokenRequest(true)}>{t('确认重新生成')}</Button>
       <Button disabled={action.busy} onClick={() => setConfirming(false)}>{t('取消')}</Button>
     </div> : <div className="host-setup-actions">

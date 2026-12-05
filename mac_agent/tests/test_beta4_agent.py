@@ -52,7 +52,7 @@ def test_scene_restore_wakes_an_idle_heartbeat_without_waiting_for_the_interval(
     volume = {"input_muted": True}
     sampler = Mock()
     sampler.sample_idle.side_effect = dict
-    sampler.sample_volume_reading.return_value = (volume, frozenset())
+    sampler.sample_volume_update.return_value = ({"volume": volume}, frozenset())
     publisher = Mock(live=False, interval=25)
     samples = []
 
@@ -72,7 +72,7 @@ def test_scene_restore_wakes_an_idle_heartbeat_without_waiting_for_the_interval(
     monkeypatch.setattr(wake, "wait", idle_wait)
     agent.hardware_heartbeats(publisher, sampler, SimpleNamespace(ident=1), stopped, wake, refresh)
     assert samples == [{}, {"volume": volume}]
-    sampler.sample_volume_reading.assert_called_once_with(force=True)
+    sampler.sample_volume_update.assert_called_once_with(force=True)
     assert refresh.pending() is None
 
 

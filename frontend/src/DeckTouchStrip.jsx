@@ -92,8 +92,8 @@ export function useDeckFaders(target, snapshot, setHostAudio, refreshDevices, re
 function Fader({ audio, input = false, updating, disabled, onMixer, Glass }) {
   const volumeField = input ? 'input_percent' : 'percent';
   const muteField = input ? 'input_muted' : 'muted';
-  const percent = audio.values?.[volumeField];
-  const muted = audio.values?.[muteField];
+  const percent = updating ? null : audio.values?.[volumeField];
+  const muted = updating ? null : audio.values?.[muteField];
   const canAdjust = Number.isFinite(percent) && (input || audio.values?.available !== false);
   const canMute = typeof muted === 'boolean' && (input || audio.values?.available !== false);
   const level = canAdjust ? Math.round(percent) : 0;
@@ -154,7 +154,8 @@ export function useDeckAudioGuard(deviceId, target) {
   const mac = deviceId !== 'hub' && target?.os === 'macos';
   const stamp = Date.parse(target?.snapshot?.volume_checked_at);
   const now = Date.now();
-  const fresh = mac && target.snapshot?.volume && stamp >= now - 25000;
+  const idleReading = mac && target.snapshot?.audio_refresh_pending;
+  const fresh = mac && !idleReading && target.snapshot?.volume && stamp >= now - 25000;
   const deadline = watch.opened + 3000;
   const updating = mac && !watch.done && !fresh && now < deadline;
   useEffect(() => {
@@ -164,7 +165,7 @@ export function useDeckAudioGuard(deviceId, target) {
     const timer = setTimeout(finish, Math.max(0, deadline - Date.now()));
     return () => clearTimeout(timer);
   }, [watch, mac, updating, deadline]);
-  return Boolean(updating);
+  return Boolean(idleReading || updating);
 }
 
 export function usesCachedAudio(tile) {

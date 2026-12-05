@@ -76,6 +76,15 @@ def test_official_index_and_remote_admin_authorization(store):
     assert next(item for item in listing["catalog"] if item["id"] == "obs-studio")["installed"]
 
 
+def test_plugin_router_denial_names_the_host_instead_of_requesting_a_key(store):
+    app = FastAPI()
+    app.include_router(deck_plugin_router(make_manager(store), lambda _: False))
+    client = TestClient(app)
+    for response in [client.get(KEY), client.post(BASE + "/install", json={"plugin_id": "obs-studio"})]:
+        assert response.status_code == 403
+        assert response.json()["detail"] == HOST_DENIAL["detail"]
+
+
 def test_obs_configuration_is_live_persistent_and_redacted(store):
     manager = make_manager(store)
     local, remote = clients(manager)

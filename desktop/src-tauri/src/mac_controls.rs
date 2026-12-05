@@ -205,9 +205,12 @@ pub fn hub_folders(url: &tauri::Url) -> Vec<FolderChoice> {
         return Vec::new();
     };
     // Use the saved Hub origin and the system TLS store. The public catalog contains IDs and names.
-    let Ok(mut child) = Command::new("/usr/bin/curl")
+    let mut command = Command::new("/usr/bin/curl");
+    if crate::enrollment::pin_destination(&mut command, &endpoint, true).is_err() {
+        return Vec::new();
+    }
+    let Ok(mut child) = command
         .args([
-            "--disable",
             "--fail",
             "--silent",
             "--proto",

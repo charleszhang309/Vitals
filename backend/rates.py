@@ -7,6 +7,7 @@ import json
 import math
 from time import monotonic
 from typing import Literal
+from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Request, Response
 import httpx
@@ -89,6 +90,7 @@ class Rates:
         self.currencies = tuple(dict.fromkeys((*CURRENCIES, self.base, *self.targets)))
         self.locks = defaultdict(asyncio.Lock)
         self.cache = {}
+        self.forecast_revision = uuid4().hex
         self.expires = {}
         self.currency_catalog = frozenset()
         self.currency_catalog_expiry = 0.0
@@ -151,6 +153,8 @@ class Rates:
             previous = self.cache.get(key, {})
             self.cache[key] = fresh.get(code) or {"rate": previous.get("rate"), "date": previous.get("date"),
                                                  "status": "stale" if previous.get("rate") is not None else "unavailable"}
+            if any(previous.get(field) != self.cache[key].get(field) for field in ("rate", "date")):
+                self.forecast_revision = uuid4().hex
             self.expires[key] = monotonic() + (3600 if code in fresh else 60)
 
     async def read(self, client):

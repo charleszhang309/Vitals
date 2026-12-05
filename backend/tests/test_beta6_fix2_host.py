@@ -51,7 +51,7 @@ def test_direct_handshake_binds_socket_and_rejects_old_header():
     assert api.post("/api/host/code", json=payload).status_code == 403
     assert api.post("/api/host/challenge", json={"client_nonce": client}).status_code == 403
     assert api.post("/api/host/session", json=result.json()).status_code == 204
-    assert app.state.host_sessions.valid(api.cookies["vitals_host"])
+    assert app.state.host_sessions.valid(api.cookies["vitals_host_3993"])
 
 
 def test_challenge_expiry_capacity_and_single_use(monkeypatch):
@@ -95,7 +95,7 @@ def test_full_challenge_table_admits_desktop(monkeypatch):
         code = request_code(desktop, SECRET)
         assert code.status_code == 200
         assert desktop.post("/api/host/session", json=code.json()).status_code == 204
-        assert sessions.valid(desktop.cookies["vitals_host"])
+        assert sessions.valid(desktop.cookies["vitals_host_3993"])
 
 
 def test_full_table_of_consumed_nonces_admits_fresh_challenge():

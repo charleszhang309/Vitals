@@ -75,7 +75,7 @@ class LifeStore:
             if "started_at" not in {row[1] for row in db.execute("PRAGMA table_info(focus_sessions)")}:
                 db.execute("ALTER TABLE focus_sessions ADD COLUMN started_at TEXT")
             migrate_reminders(db, self.day())
-            initialize_timer(db)
+            self.timer.revision = initialize_timer(db)
 
     def tasks(self, kind):
         today = self.day()

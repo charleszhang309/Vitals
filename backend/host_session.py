@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import secrets
+import sys
 from pathlib import Path
 from threading import Lock
 from time import monotonic
@@ -17,6 +18,7 @@ from .setup_api import PRIVATE, direct_setup_request, http_origin, json_object
 
 
 COOKIE = "vitals_host"
+PROOF_HEADER = "X-Vitals-Host-Proof"
 HOST_ONLY = {"detail": "只能在主机上更改", "code": "host_only"}
 CODE_TTL = 600
 MAX_SESSIONS = 16
@@ -108,6 +110,27 @@ class HostSessions:
         with self._lock:
             return digest(cookie) in self._sessions
 
+    def origin_proof(self, cookie, port):
+        return self._proof("browser", str(port), cookie)
+
+    def backup_ticket(self, cookie):
+        ticket = secrets.token_urlsafe(32)
+        with self._lock:
+            key = digest(cookie)
+            if key not in self._sessions:
+                raise HostOnly()
+            self._sessions[key] = (digest(ticket), monotonic() + 30)
+        return ticket
+
+    def consume_backup_ticket(self, cookie, ticket):
+        with self._lock:
+            key = digest(cookie)
+            grant = self._sessions.get(key)
+            if grant and grant[1] > monotonic() and secrets.compare_digest(grant[0], digest(ticket)):
+                self._sessions[key] = None
+                return True
+            return False
+
 
 def direct(request):
     return direct_setup_request(request.scope, request.headers, http_origin)
@@ -137,11 +160,30 @@ def publish_secret(data_dir: Path, secret: str):
         staging.unlink(missing_ok=True)
 
 
-def startup_sessions(host, port, data_dir=None):
+def pairing_directory(port):
+    if sys.platform == "win32":
+        base = os.environ.get("LOCALAPPDATA")
+        if not base:
+            return None
+        root = Path(base)
+    elif sys.platform == "darwin":
+        root = Path.home() / "Library/Application Support"
+    else:
+        return None
+    return root / "org.vitals.desktop" / "host-pairing" / str(port)
+
+
+def startup_sessions(host, port, data_dir=None, discovery_dir=None):
     managed_secret = os.environ.pop("VITALS_HOST_SECRET", None)
     secret = managed_secret or secrets.token_urlsafe(32)
-    if data_dir is not None:
-        publish_secret(data_dir, secret)
+    for directory in dict.fromkeys((data_dir, discovery_dir)):
+        if directory is not None:
+            try:
+                publish_secret(directory, secret)
+            except OSError as error:
+                logging.getLogger("uvicorn.error").warning(
+                    "Could not publish private host.secret in %s: %s. Host pairing continues in memory.",
+                    directory, error)
     sessions = HostSessions(secret)
     if not managed_secret:
         loopback = "[::1]" if ":" in host else "127.0.0.1"
@@ -150,11 +192,29 @@ def startup_sessions(host, port, data_dir=None):
     return sessions
 
 
+def socket_port(request):
+    return request.scope["server"][1] or (443 if request.scope["scheme"] == "https" else 80)
+
+
+def cookie_name(request):
+    return f"{COOKIE}_{socket_port(request)}"
+
+
 def is_host(request):
-    if not direct(request) or not (cookie := request.cookies.get(COOKIE)):
+    if not direct(request) or not (cookie := request.cookies.get(cookie_name(request))):
         return False
     sessions = getattr(request.app.state, "host_sessions", None)
-    return sessions is not None and sessions.valid(cookie)
+    supplied = request.headers.get(PROOF_HEADER, "")
+    return (sessions is not None and PROOF.fullmatch(supplied) is not None and sessions.valid(cookie)
+            and secrets.compare_digest(sessions.origin_proof(cookie, socket_port(request)), supplied))
+
+
+def permits_backup_download(request):
+    if request.method != "GET" or not direct(request):
+        return False
+    ticket = request.query_params.get("ticket")
+    cookie = request.cookies.get(cookie_name(request))
+    return bool(ticket and cookie and request.app.state.host_sessions.consume_backup_ticket(cookie, ticket))
 
 
 class HostOnly(HTTPException):
@@ -174,12 +234,11 @@ def host_only_route(path, method):
     if path.startswith(("/api/setup/", "/api/system/backup/")) or path in {
         "/api/setup", "/api/system/backup", "/api/control/webhook/test",
         "/api/control/power/plans", "/api/control/power/slots", "/api/control/power/modes",
-        "/api/ai/instructions", "/api/alerts/task", "/api/rates/settings",
+        "/api/ai/instructions", "/api/alerts/settings", "/api/alerts/task", "/api/rates/settings",
         "/api/scratchpad/settings", "/api/system/sampling",
     }:
         return True
-    # Deck ambient alerts and the chat entry point read these public status flags.
-    if path in {"/api/alerts/settings", "/api/ai/settings"}:
+    if path == "/api/ai/settings":
         return method == "PATCH"
     if path.startswith("/api/deck/plugins/"):
         return method in {"POST", "PUT", "DELETE"}
@@ -191,6 +250,12 @@ def host_only_route(path, method):
 
 def host_router():
     router = APIRouter(prefix="/api/host", tags=["system"])
+
+    @router.post("/backup-ticket")
+    async def backup_ticket(request: Request):
+        await require_host(request)
+        cookie = request.cookies[cookie_name(request)]
+        return JSONResponse({"ticket": request.app.state.host_sessions.backup_ticket(cookie)}, headers=PRIVATE)
 
     @router.post("/challenge")
     async def challenge(request: Request):
@@ -216,17 +281,20 @@ def host_router():
         if not direct(request):
             return denied()
         payload = await json_object(request, max_bytes=256)
-        current = request.cookies.get(COOKIE)
-        session = request.app.state.host_sessions.redeem(payload.get("code"), current)
+        name = cookie_name(request)
+        current = request.cookies.get(name)
+        sessions = request.app.state.host_sessions
+        session = sessions.redeem(payload.get("code"), current)
         if session is None:
             return denied()
         response = Response(status_code=204, headers=PRIVATE)
         # Keep standalone browsers paired across browser exits. Only this hub process
         # knows the hash, so even a persistent browser cookie dies at hub restart.
-        response.set_cookie(COOKIE, session, max_age=400 * 86400, httponly=True,
+        response.set_cookie(name, session, max_age=400 * 86400, httponly=True,
                             samesite="strict", path="/", secure=request.url.scheme == "https")
         if current != session:
             response.headers["X-Vitals-New-Session"] = "1"
+        response.headers[PROOF_HEADER] = sessions.origin_proof(session, socket_port(request))
         return response
 
     return router

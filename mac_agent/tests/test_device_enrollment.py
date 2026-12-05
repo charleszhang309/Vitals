@@ -19,7 +19,7 @@ def test_standalone_enrolls_reuses_and_refreshes_on_rejection(tmp_path, monkeypa
         auth = request.headers["Authorization"]
         if request.url.path.endswith("/enroll"):
             assert auth == "Bearer shared"
-            assert request.url.host == "100.64.0.7" and request.extensions["sni_hostname"] == "hub.test"
+            assert request.url.host == "hub.test"
             assert request.headers["Host"] == "hub.test"
             assert json.loads(request.content) == {"kind": "agent", "name": "Studio"}
             issued.append(str(len(issued)) * 43)
@@ -27,7 +27,7 @@ def test_standalone_enrolls_reuses_and_refreshes_on_rejection(tmp_path, monkeypa
         used.append(auth)
         return httpx.Response(401 if len(used) == 3 else 200)
 
-    def client(config, timeout=5):
+    def client(config, timeout=5, **kwargs):
         return httpx.Client(base_url=config.server_url, auth=config.auth, transport=httpx.MockTransport(respond),
                             headers={"Authorization": f"Bearer {config.token}"})
 
@@ -59,6 +59,6 @@ def test_standalone_enrollment_rejects_non_tailnet_host(tmp_path, monkeypatch):
     path.write_text(json.dumps({"server_url": "https://outside.test", "token": "shared"}), encoding="utf-8")
     monkeypatch.setattr("mac_agent.api.socket.getaddrinfo",
                         lambda *args, **kwargs: [(None, None, None, None, ("192.0.2.1", 443))])
-    with pytest.raises(ValueError, match="Tailscale"):
+    with pytest.raises(httpx.ConnectError, match="Tailscale"):
         Config.load(path).auth.enroll(None)
     assert "device_token" not in json.loads(path.read_text(encoding="utf-8"))

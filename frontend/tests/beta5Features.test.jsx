@@ -37,7 +37,7 @@ it('renders localized plugin names in the preview', async () => {
 it('joins only same-metric samples inside the alert window and breaks at missing intervals', () => {
   const start = Date.UTC(2026, 11, 4, 12);
   const iso = (seconds) => new Date(start + seconds * 1000).toISOString();
-  const data = { start: iso(0), end: iso(2400), device: 'hub', metric: 'disk_space', target: 'D:', unit: 'GiB', points: [] };
+  const data = { start: iso(0), end: iso(2400), device: 'hub', live_allowed: true, metric: 'disk_space', target: 'D:', unit: 'GiB', points: [] };
   const history = [-1, 10, 12, 17, 2500].map((s) => ({ timestamp: iso(s), sampling_interval_seconds: 2,
     disks: [{ mountpoint: 'D:', free_bytes: 2 ** 30 }, { mountpoint: 'C:', free_bytes: 0 }] }));
   expect(timelineSegments(data, history).map((g) => g.map((p) => p.value))).toEqual([[1, 1], [1]]);

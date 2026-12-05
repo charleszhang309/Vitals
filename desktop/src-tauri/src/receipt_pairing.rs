@@ -18,7 +18,7 @@ pub struct Pairing {
 impl Pairing {
     pub fn service_changed(&mut self, role: &Role, status: Status) {
         self.agent = match role {
-            Role::Remote(remote) if matches!(status, Status::Running | Status::Failed) => {
+            Role::Remote(remote) if matches!(status, Status::Running | Status::AgentRestarting | Status::Failed) => {
                 self.viewer = enrollment::service_kind() == "viewer";
                 Some(remote.clone())
             }
@@ -161,15 +161,16 @@ mod tests {
     fn remote_pairing_includes_receipt_only_desktops() {
         let page = remote().address();
         let role = Role::Remote(remote());
-        for status in [Status::Starting, Status::Running, Status::Failed] {
+        for status in [Status::Starting, Status::Running, Status::AgentRestarting, Status::Failed] {
             let pairing = Arc::new(Mutex::new(Pairing::default()));
-            let eligible = matches!(status, Status::Running | Status::Failed);
+            let eligible = status != Status::Starting;
             pairing.lock().unwrap().service_changed(&role, status);
             assert_eq!(pairing.lock().unwrap().has_agent_for(&page), eligible);
-            assert_eq!(
-                Attempt::try_begin(&pairing, Instant::now()).is_some(),
-                eligible
-            );
+            let attempt = Attempt::try_begin(&pairing, Instant::now());
+            assert_eq!(attempt.is_some(), eligible);
+            if let Some(attempt) = attempt {
+                assert_eq!(attempt.viewer, !cfg!(target_os = "macos"));
+            }
         }
     }
 

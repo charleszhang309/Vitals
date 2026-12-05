@@ -144,11 +144,16 @@ def test_audio_cache_and_registration_failure(monkeypatch):
     sampler.output_listener.snapshot.side_effect = [{"percent": 70, "muted": False}, AudioPropertyError()]
     script = Mock(return_value="output volume:35, output muted:true")
     monkeypatch.setattr(macos, "apple", script)
-    assert sampler.sample_volume()["percent"] == 70
-    assert sampler.sample_volume()["input_percent"] == 40
+    update, _ = sampler.sample_volume_update()
+    assert update["volume"]["percent"] == 70
+    assert update["volume_checked_at"]
+    clock.return_value += 27
+    cached, _ = sampler.sample_volume_update()
+    assert cached["volume"]["input_percent"] == 40
+    assert cached["volume_checked_at"] == update["volume_checked_at"]
     input_level.assert_called_once_with(2)
     script.assert_not_called()
-    clock.return_value += 30
+    clock.return_value += 3
     assert sampler.sample_volume()["percent"] == 35
     script.assert_called_once_with("get volume settings")
 

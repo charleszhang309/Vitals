@@ -1,0 +1,104 @@
+import { act, renderHook } from '@testing-library/react';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { useFocusTimer } from '../src/useFocusTimer.js';
+import { useTelemetry } from '../src/useTelemetry.js';
+
+const running = { state: 'running', revision: 1, duration_s: 1800, remaining_s: 1200 };
+const paused = { ...running, state: 'paused', revision: 2 };
+const focus = () => window.dispatchEvent(new Event('focus'));
+const metric = (revision) => ({ cpu: {}, memory: {}, gpus: [], timestamp: new Date().toISOString(),
+  focus_revision: revision });
+
+beforeEach(() => {
+  localStorage.clear();
+  vi.useFakeTimers();
+});
+afterEach(() => vi.useRealTimers());
+
+async function client() {
+  const sockets = [];
+  class Socket {
+    static OPEN = 1;
+    static CLOSING = 2;
+    readyState = 0;
+    constructor() { sockets.push(this); }
+    open() { this.readyState = 1; this.onopen(); }
+    frame(value) { this.onmessage({ data: JSON.stringify(value) }); }
+    send() {}
+    close() { this.readyState = 3; }
+  }
+  vi.stubGlobal('WebSocket', Socket);
+  const get = vi.fn(async () => Response.json(paused))
+    .mockResolvedValueOnce(Response.json(running));
+  vi.stubGlobal('fetch', get);
+  const { result } = renderHook(() => useFocusTimer(useTelemetry().connection));
+  await act(async () => sockets[0].open());
+  expect(result.current.running).toBe(true);
+  expect(get).toHaveBeenCalledTimes(1);
+  return { result, get, sockets };
+}
+
+it('repairs a missed pause on focus while ordinary metrics keep the socket fresh', async () => {
+  const { result, get, sockets } = await client();
+  act(() => sockets[0].frame(metric()));
+  expect(get).toHaveBeenCalledTimes(1);
+  await act(async () => focus());
+  expect(result.current.paused).toBe(true);
+  expect(get).toHaveBeenCalledTimes(2);
+  expect(sockets).toHaveLength(1);
+});
+
+it('marks the hidden window unsynced and shares one GET for visibility, open and focus', async () => {
+  const { result, get, sockets } = await client();
+  const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+  act(() => document.dispatchEvent(new Event('visibilitychange')));
+  expect(result.current.unsynced).toBe(true);
+  expect(sockets[0].readyState).toBe(3);
+  hidden.mockReturnValue(false);
+  act(() => document.dispatchEvent(new Event('visibilitychange')));
+  act(focus);
+  await act(async () => sockets[1].open());
+  await act(async () => focus());
+  expect(result.current.unsynced).toBe(false);
+  expect(result.current.paused).toBe(true);
+  expect(get).toHaveBeenCalledTimes(2);
+});
+
+it('keeps a newer push when a slow return GET resolves and does no idle fetching', async () => {
+  const { result, get, sockets } = await client();
+  let resolve;
+  get.mockImplementationOnce(() => new Promise(done => { resolve = done; }));
+  act(focus);
+  act(() => sockets[0].frame({ type: 'focus_timer', ...running, revision: 3, label: 'Resumed' }));
+  await act(async () => resolve(Response.json(paused)));
+  expect(result.current.label).toBe('Resumed');
+  expect(result.current.running).toBe(true);
+  // Keep the watchdog satisfied while advancing past multiple sampling intervals.
+  for (let i = 0; i < 6; i++) {
+    act(() => { vi.advanceTimersByTime(10_000); sockets[0].frame(metric(3)); });
+  }
+  expect(sockets).toHaveLength(1);
+  expect(get).toHaveBeenCalledTimes(2);
+});
+
+it('repairs a continuously visible window once for repeated newer metrics revisions', async () => {
+  const { result, get, sockets } = await client();
+  const frame = rev => sockets[0].frame(metric(rev));
+  act(() => frame(1));
+  expect(get).toHaveBeenCalledTimes(1);
+  await act(async () => { frame(2); frame(2); });
+  act(() => frame(2));
+  expect(result.current.paused).toBe(true);
+  expect(get).toHaveBeenCalledTimes(2);
+});
+
+it('checks a stale socket immediately on focus and fetches once on replacement', async () => {
+  const { result, get, sockets } = await client();
+  vi.setSystemTime(Date.now() + 30_000);
+  act(focus);
+  expect(sockets[0].readyState).toBe(3);
+  expect(result.current.unsynced).toBe(true);
+  await act(async () => sockets[1].open());
+  expect(result.current.paused).toBe(true);
+  expect(get).toHaveBeenCalledTimes(2);
+});

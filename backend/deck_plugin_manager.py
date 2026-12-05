@@ -13,6 +13,7 @@ from fastapi import APIRouter, HTTPException, Path as RoutePath, Request, Respon
 
 from .deck_plugin_archive import PluginArchiveError, PluginPackage, download_github_archive, extract_package
 from .deck_plugins import DeckPluginError, PLUGIN_ID_PATTERN, _read_manifest, _verified_path
+from .host_session import HostOnly
 
 
 OFFICIAL = ("obs-studio", "davinci-resolve")
@@ -263,12 +264,12 @@ def deck_plugin_router(manager, local_request):
 
     async def require_management(request):
         if not await asyncio.to_thread(can_manage, request):
-            raise HTTPException(403, "需要 Deck 插件管理密钥")
+            raise HostOnly()
 
     @router.get("/api/setup/deck/plugins/key")
     def key(request: Request, response: Response):
         if not local_request(request):
-            raise HTTPException(403, "仅可在主机本机查看管理密钥")
+            raise HostOnly()
         response.headers["Cache-Control"] = "no-store"
         return {"key": manager.key(issue=True)}
 

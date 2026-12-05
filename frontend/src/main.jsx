@@ -45,6 +45,8 @@ async function redeemHostFragment() {
       headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code }),
       signal: controller.signal,
     });
+    const proof = response.ok && response.headers.get('X-Vitals-Host-Proof');
+    if (proof) localStorage.setItem('vitals.hostProof', proof);
     if (response.ok || (response.status >= 400 && response.status < 500 &&
         ![408, 425, 429].includes(response.status))) clearCode();
   } catch { /* Keep the link available for a reload after a transport failure. */ }

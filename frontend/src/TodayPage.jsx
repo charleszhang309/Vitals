@@ -495,7 +495,7 @@ function TodayPage({ telemetry, media, hub, primaryDevice, waitingForPrimary, da
   const countdowns = useResource('/api/countdowns', 30_000, visible('countdowns'));
   const rates = useResource('/api/rates', 60_000, visible('rates'));
   const aiUsage = useResource('/api/ai/usage', 300_000, visible('ai-usage'));
-  const expenses = useResource('/api/expenses/summary', 30_000, visible('expenses'));
+  const expenses = useResource('/api/expenses/summary?preview=true', 30_000, visible('expenses'));
   useEffect(() => {
     if (aiUsage.data) setUsageReadAt(Date.now());
   }, [aiUsage.data]);

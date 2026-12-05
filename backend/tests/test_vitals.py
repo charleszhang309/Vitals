@@ -14,7 +14,7 @@ from unittest.mock import Mock, patch
 from fastapi import HTTPException
 import httpx
 
-from backend.tests.hostauth import host_client
+from backend.tests.hostauth import pair_client
 from backend.ai import execute_command
 from backend.config import HealthConfig, Settings, WeatherConfig
 from backend.control import PowerControl
@@ -26,8 +26,8 @@ from backend.weather import FRESH_SECONDS, RETRY_SECONDS, Weather
 
 def api_client(app, *, host=False):
     url = "http://127.0.0.1" if host else "http://localhost"
-    cookies = host_client(app, base_url=url).cookies if host else None
-    return httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url=url, cookies=cookies)
+    client = httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url=url)
+    return pair_client(app, client) if host else client
 
 
 class TransitTests(unittest.IsolatedAsyncioTestCase):

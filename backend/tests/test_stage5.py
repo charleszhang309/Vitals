@@ -12,7 +12,7 @@ import httpx
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from backend.tests.hostauth import host_client
+from backend.tests.hostauth import pair_client
 from backend.ai import AiState, DailyBriefing
 from backend.config import HealthConfig, Settings, WebhookConfig
 from backend.health import HealthStore, health_router
@@ -23,8 +23,8 @@ from backend.scratchpad import Scratchpad
 
 def client_for(app, *, host=False):
     base_url = "http://127.0.0.1" if host else "http://localhost"
-    cookies = host_client(app, base_url=base_url).cookies if host else None
-    return httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url=base_url, cookies=cookies)
+    client = httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url=base_url)
+    return pair_client(app, client) if host else client
 
 
 def data(metric, units, *samples):

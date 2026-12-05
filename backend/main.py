@@ -37,7 +37,8 @@ from .calendar_service import CalendarService, calendar_router
 from .config import ConfigChanged, ConfigModel, MIB, ROOT, SamplingMode, Settings, load_settings, update_settings_file
 from .deck import DeckStore, deck_router
 from .host_features import HostFeatures
-from .host_session import HostOnly, HostSessions, denied, direct, host_only_route, host_router, is_host, startup_sessions
+from .host_session import (HostOnly, HostSessions, denied, direct, host_only_route, host_router, is_host,
+                           pairing_directory, permits_backup_download, startup_sessions)
 from .native_inventory import NativeInventory, inventory_router
 from .native_control import native_control_router
 from .deck_actions import DeckActions
@@ -204,7 +205,8 @@ class PrivateNetwork:
         if host_only or path in {"/api/setup/status", "/api/host/challenge", "/api/host/code", "/api/host/session"}:
             if scope_type == "websocket":
                 await send({"type": "websocket.close", "code": 1008})
-            elif (is_host(Request(scope)) if host_only else direct_setup_request(scope, headers, http_origin)):
+            elif ((is_host(Request(scope)) or (path == "/api/system/backup" and permits_backup_download(Request(scope))))
+                  if host_only else direct_setup_request(scope, headers, http_origin)):
                 await self.app(scope, receive, send)
             else:
                 await denied()(scope, receive, send)
@@ -238,7 +240,16 @@ class PrivateNetwork:
                 not origins or (len(origins) == 1 and http_origin(origins[0]) == http_origin(f"{scheme}://{host}"))
             )
         if allowed:
-            await self.app(scope, receive, send)
+            # Carry the initiating request through Control, Deck scenes and AI worker threads.
+            if scope_type == "http" and scope.get("method") == "POST" and path.startswith(("/api/control/", "/api/deck/", "/api/ai/")):
+                from .control import power_host_request
+                token = power_host_request.set(is_host(Request(scope)))
+                try:
+                    await self.app(scope, receive, send)
+                finally:
+                    power_host_request.reset(token)
+            else:
+                await self.app(scope, receive, send)
         elif scope_type == "websocket":
             await send({"type": "websocket.close", "code": 1008})
         else:
@@ -258,7 +269,7 @@ async def periodic(label, interval, action, *, initial_delay=0):
 
 
 def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data", static_dir: Path = ROOT / "backend" / "static",
-               config_path: Path | None = None, interactive_media: bool = False) -> FastAPI:
+               config_path: Path | None = None, interactive_media: bool = False, publish_desktop_pairing=False) -> FastAPI:
     if settings is None:
         config_path = config_path or ROOT / "config.json"
         settings = load_settings(config_path)
@@ -266,7 +277,7 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
     macos = identity["platform"] == "macos"
     store = Scratchpad(data_dir)
     wallpaper_lock = Lock()
-    backups = Backups(store, data_dir, wallpaper_lock)
+    backups = Backups(store, data_dir, wallpaper_lock, settings.health.timezone)
     health = HealthStore(store.connect, settings.health)
     calendar = CalendarService(settings.calendar, health.zone)
     life = LifeStore(store.connect, health.zone)
@@ -328,7 +339,8 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
             app.state.stop_audio = stop_audio
         with backups.session(), media_session(), native_audio_session():
             await asyncio.to_thread(initialize_data)
-            app.state.host_sessions = startup_sessions(settings.host, settings.port, data_dir)
+            discovery = pairing_directory(settings.port) if publish_desktop_pairing else None
+            app.state.host_sessions = startup_sessions(settings.host, settings.port, data_dir, discovery)
             monitor = Monitor(settings, identity, alert_store=store)
             app.state.monitor = monitor
             async with (httpx.AsyncClient(trust_env=False) as lhm_client, httpx.AsyncClient() as external_client,
@@ -434,6 +446,29 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
             return agent.snapshot if agent else {}
 
     app.include_router(alerts_router(store, settings, config_path, latest_alert_sample))
+
+    def low_batteries(snapshot):
+        levels = {"host": (snapshot.get("battery") or {}).get("percent")}
+        for device in snapshot.get("peripherals", []):
+            level = device.get("battery")
+            if level is None:
+                level = min((part["battery"] for key, part in (device.get("parts") or {}).items()
+                             if key != "case" and part.get("battery") is not None), default=None)
+            levels[device["id"]] = level
+        return [key for key, level in levels.items()
+                if level is not None and level <= settings.alerts.peripheral_battery_percent]
+
+    @app.get("/api/alerts/ambient")
+    async def ambient_batteries(response: Response):
+        response.headers["Cache-Control"] = "no-store"
+        # Replace Deck's existing hub inventory read with the same cached inventory
+        # plus its status. Agent classifications ride on the existing device list.
+        inventory_view = (await inventory.peripherals("hub")).model_dump(mode="json")
+        monitor = getattr(app.state, "monitor", None)
+        snapshot = (monitor.latest if monitor else None) or {}
+        return {**inventory_view, "low": low_batteries({"battery": snapshot.get("battery"),
+                                                       "peripherals": inventory_view["devices"]})}
+
     app.include_router(wallpaper_router(data_dir, wallpaper_lock))
     app.include_router(backup_router(backups))
 
@@ -452,7 +487,7 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
     app.include_router(health_router(health))
     app.include_router(weather_router(weather))
     app.include_router(calendar_router(calendar))
-    app.include_router(agents_router(agents, agent_auth, on_peripherals, deck.set_foreground))
+    app.include_router(agents_router(agents, agent_auth, on_peripherals, deck.set_foreground, low_batteries))
     app.include_router(life_router(life, agent_auth, agents))
     app.include_router(rates_router(rates, rate_pins, rate_history, config_path))
     app.include_router(expenses_router(expenses))
@@ -502,7 +537,8 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
                     revision = app.state.scratchpad_revision
                     await asyncio.wait_for(websocket.send_json({"type": "scratchpad_changed"}), timeout=5)
                 if snapshot is not None:
-                    await asyncio.wait_for(websocket.send_json(snapshot), timeout=5)
+                    frame = {**snapshot, "focus_revision": life.timer.revision}
+                    await asyncio.wait_for(websocket.send_json(frame), timeout=5)
 
         async def receive_client_states():
             while True:
@@ -625,7 +661,7 @@ def run_hub(args):
             logger.error("Vitals 无法绑定 %s:%s（%s）", settings.host, settings.port, error)
             raise SystemExit(1) from None
         app = create_app(settings, data_dir=args.data_dir.resolve(), config_path=args.config.resolve(),
-                         interactive_media=args.desktop_stdio)
+                         interactive_media=args.desktop_stdio, publish_desktop_pairing=True)
         log_config = deepcopy(uvicorn.config.LOGGING_CONFIG)
         log_config["formatters"] = {name: {"()": HubLogFormatter} for name in log_config["formatters"]}
         config = uvicorn.Config(
@@ -656,4 +692,4 @@ def run_hub(args):
 if __name__ == "__main__":
     main()
 elif not getattr(sys, "frozen", False):
-    app = create_app()
+    app = create_app(publish_desktop_pairing=True)

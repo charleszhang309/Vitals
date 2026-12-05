@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+import json
 import logging
 import os
 from pathlib import Path, PureWindowsPath
@@ -129,7 +130,8 @@ class Scratchpad:
                     message TEXT NOT NULL,
                     target TEXT NOT NULL,
                     device_id TEXT NOT NULL,
-                    created_at TEXT NOT NULL
+                    created_at TEXT NOT NULL,
+                    origin TEXT NOT NULL DEFAULT ''
                 )
             """)
             scratchpad_receipts.initialize(db)
@@ -137,9 +139,15 @@ class Scratchpad:
             for column in ("threshold", "sample_interval"):
                 if column not in alert_columns:
                     db.execute(f"ALTER TABLE alert_history ADD COLUMN {column} REAL")
+            if "readings" not in alert_columns:
+                db.execute("ALTER TABLE alert_history ADD COLUMN readings TEXT")
+            if "origin" not in alert_columns:
+                # Older hubs could already contain restored rows with no machine identity.
+                db.execute("ALTER TABLE alert_history ADD COLUMN origin TEXT NOT NULL DEFAULT 'legacy'")
             db.execute("CREATE INDEX IF NOT EXISTS alert_history_created_at ON alert_history(created_at)")
-            db.execute("""CREATE INDEX IF NOT EXISTS alert_context_series ON alert_history
-                          (device_id,kind,target,created_at,id,sample_interval)""")
+            db.execute("""CREATE INDEX IF NOT EXISTS alert_device_time ON alert_history
+                          (device_id,kind,created_at,id,origin,target,sample_interval)""")
+            db.execute("DROP INDEX IF EXISTS alert_context_series")
             db.execute("""
                 CREATE TABLE IF NOT EXISTS scratchpad (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -341,10 +349,12 @@ class Scratchpad:
 
     def record_alerts(self, alerts: list[AlertEvent], device_id: str):
         with self.connect() as db:
-            db.executemany("""INSERT INTO alert_history (kind, title, message, target, device_id, created_at, threshold, sample_interval)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            db.executemany("""INSERT INTO alert_history (kind, title, message, target, device_id, created_at, threshold, sample_interval, readings, origin)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '')""",
                            [(event["type"], event["title"], event["message"], event.target,
-                             device_id, event["timestamp"], event.threshold, event.interval) for event in alerts])
+                             device_id, event["timestamp"], event.threshold, event.interval,
+                             json.dumps(event.readings, ensure_ascii=False) if hasattr(event, "readings") else None)
+                            for event in alerts])
 
     def alert_history(self, days: int, limit: int):
         cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="milliseconds")

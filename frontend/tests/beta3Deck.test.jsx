@@ -31,7 +31,6 @@ let active;
 let activate;
 let layout;
 let layoutRevision;
-let rules;
 let peripherals;
 
 beforeEach(() => {
@@ -40,7 +39,6 @@ beforeEach(() => {
   calls = [];
   layout = scenes;
   layoutRevision = 1;
-  rules = { enabled: { cpu_temperature: true }, cpu_temperature_c: 90, temperature_seconds: 15, peripheral_battery_percent: 20 };
   peripherals = () => [battery('Hub mouse')];
   active = { scene: null, generation: 'initial', pending: null };
   activate = (body) => {
@@ -74,7 +72,7 @@ beforeEach(() => {
       return Response.json({ revision: layoutRevision, target: url.searchParams.get('target'), ...active });
     }
     if (path === '/api/deck/scene/activate') return activate(body);
-    if (path === '/api/alerts/settings') return Response.json(rules);
+    if (path === '/api/alerts/ambient') return Response.json({ devices: peripherals(), low: ['Hub mouse'] });
     if (path === '/api/peripherals') return Response.json({ devices: peripherals() });
     if (path === '/api/deck/run') {
       if (body.step === 0) return Response.json({ generation: 'tile-grant', results: [{ effect: 'screenshot' }] });
@@ -571,104 +569,25 @@ it.each(['hub', 'studio'])('uses at most a one-time peripheral read in ambient m
   expect(within(ambient).getByText(target === 'hub' ? /Hub mouse/ : /Studio mouse/)).toBeTruthy();
   expect(within(ambient).queryByText(/Disconnected|Stale/)).toBeNull();
   await act(async () => vi.advanceTimersByTimeAsync(180_000));
-  expect(calls.filter(({ path }) => path === '/api/peripherals')).toHaveLength(target === 'hub' ? 1 : 0);
+  expect(calls.filter(({ path }) => path === '/api/alerts/ambient')).toHaveLength(target === 'hub' ? 1 : 0);
 });
 
-it('refreshes peripherals and alert settings once on each ambient entry', async () => {
+it('uses computed ambient status and updates active alerts on the existing metrics stream', async () => {
   vi.useFakeTimers();
-  const point = (seconds) => ({ epoch: seconds * 1000, cpu_temperatures: { package0: 95 } });
-  const history = [point(0), point(5), point(10), point(15)];
-  await act(async () => renderDeck({ hub: { ...hub, capabilities: ['peripherals'] }, ambientMinutes: 2, sample: history.at(-1), history }));
-  expect(reads('/api/alerts/settings')).toBe(0);
+  const props = { hub: { ...hub, capabilities: ['peripherals'] }, ambientMinutes: 2 };
+  let view;
+  await act(async () => { view = renderDeck({ ...props, sample: { active_alerts: [{ type: 'cpu_temperature', title: 'CPU 温度告警' }] } }); });
+  expect(reads('/api/alerts/ambient')).toBe(0);
   await act(async () => vi.advanceTimersByTimeAsync(120_000));
   expect(screen.getByText(/Hub mouse/)).toBeTruthy();
   expect(screen.getByText('CPU temperature alert')).toBeTruthy();
+  view.rerender(<DeckPage {...props} devices={[]} defaultDevice="hub" focus={{}} close={() => {}}
+    sample={{ active_alerts: [] }} />);
+  expect(screen.queryByText('CPU temperature alert')).toBeNull();
   await act(async () => vi.advanceTimersByTimeAsync(7 * 60_000));
-  expect(reads('/api/peripherals')).toBe(1);
-  expect(reads('/api/alerts/settings')).toBe(1);
-  fireEvent.keyDown(screen.getByRole('region', { name: 'Ambient mode' }), { key: 'Escape' });
-  fireEvent.keyUp(document, { key: 'Escape' });
-  peripherals = () => [battery('Disconnected mouse', 0, false)];
-  rules = { ...rules, enabled: { cpu_temperature: false } };
-  await act(async () => vi.advanceTimersByTimeAsync(120_000));
-  expect(reads('/api/peripherals')).toBe(2);
-  expect(reads('/api/alerts/settings')).toBe(2);
-  expect(screen.queryByText(/Hub mouse|Disconnected mouse|CPU temperature alert/)).toBeNull();
-});
-
-it('carries a five-minute temperature episode across ambient entries with equal rules', async () => {
-  vi.useFakeTimers();
-  rules = { ...rules, temperature_seconds: 300 };
-  const deck = (start) => {
-    const history = Array.from({ length: 24 }, (_, index) => ({
-      epoch: (start + index * 5) * 1000, sampling_interval_seconds: 5, cpu_temperatures: { package0: 95 },
-    }));
-    return <DeckPage hub={hub} devices={[]} defaultDevice="hub" focus={{}} close={() => {}} ambientMinutes={2}
-      history={history} sample={history.at(-1)} />;
-  };
-  const leaveAmbient = () => {
-    fireEvent.keyDown(screen.getByRole('region', { name: 'Ambient mode' }), { key: 'Escape' });
-    fireEvent.keyUp(document, { key: 'Escape' });
-  };
-  let view;
-  await act(async () => { view = render(deck(0)); });
-  await act(async () => vi.advanceTimersByTimeAsync(120_000));
-  expect(screen.queryByText('CPU temperature alert')).toBeNull();
-  leaveAmbient();
-  view.rerender(deck(120));
-  view.rerender(deck(185));
-
-  rules = Object.fromEntries(Object.entries(rules).reverse());
-  await act(async () => vi.advanceTimersByTimeAsync(120_000));
-  expect(screen.getByText('CPU temperature alert')).toBeTruthy();
-
-  leaveAmbient();
-  rules = { ...rules, cpu_temperature_c: 91 };
-  await act(async () => vi.advanceTimersByTimeAsync(120_000));
-  expect(reads('/api/alerts/settings')).toBe(3);
-  expect(screen.queryByText('CPU temperature alert')).toBeNull();
-});
-
-it('times each CPU package independently and drops a missing package’s episode', async () => {
-  vi.useFakeTimers();
-  const point = (seconds, cpu_temperatures) => ({ epoch: seconds * 1000, cpu_temperatures, cpu: { temperature_c: 95 } });
-  const history = [point(0, { a: 95 }), point(5, { b: 95 }), point(10, { a: 95 }), point(15, { b: 95 })];
-  const deck = () => <DeckPage hub={hub} devices={[]} defaultDevice="hub" focus={{}} close={() => {}} ambientMinutes={2}
-    history={[...history]} sample={history.at(-1)} />;
-  let view;
-  await act(async () => { view = render(deck()); });
-  await act(async () => vi.advanceTimersByTimeAsync(120_000));
-  expect(screen.queryByText('CPU temperature alert')).toBeNull();
-  for (const seconds of [20, 25, 30]) {
-    history.push(point(seconds, { a: 85, b: 95 }));
-    view.rerender(deck());
-  }
-  expect(screen.getByText('CPU temperature alert')).toBeTruthy();
-  history.push(point(35, { a: 95 }));
-  view.rerender(deck());
-  expect(screen.queryByText('CPU temperature alert')).toBeNull();
-});
-
-it('resets a temperature alert on recovery and waits for a full new excursion', async () => {
-  vi.useFakeTimers();
-  const props = { hub, devices: [], defaultDevice: 'hub', focus: {}, refreshDevices: vi.fn(), close: vi.fn(), ambientMinutes: 2 };
-  const report = (seconds, temperature_c) => ({ timestamp: new Date(seconds * 1000).toISOString(), sampling_interval_seconds: 5,
-    cpu_temperatures: { package0: temperature_c }, last_alerts: [{ type: 'cpu_temperature', title: 'CPU 温度告警' }] });
-  const history = [report(0, 95), report(5, 95), report(10, 95), report(15, 95)];
-  const frame = (sample) => <DeckPage {...props} sample={sample} />;
-  let view;
-  await act(async () => { view = render(<DeckPage {...props} sample={history.at(-1)} history={history} />); });
-  await act(async () => vi.advanceTimersByTimeAsync(120_000));
-  expect(screen.getByText('CPU temperature alert')).toBeTruthy();
-  view.rerender(frame(report(20, 85)));
-  expect(screen.queryByText('CPU temperature alert')).toBeNull();
-  view.rerender(frame(report(25, 95)));
-  expect(screen.queryByText('CPU temperature alert')).toBeNull();
-  view.rerender(frame(report(30, 95)));
-  view.rerender(frame(report(35, 95)));
-  expect(screen.queryByText('CPU temperature alert')).toBeNull();
-  view.rerender(frame(report(40, 95)));
-  expect(screen.getByText('CPU temperature alert')).toBeTruthy();
+  expect(reads('/api/alerts/settings')).toBe(0);
+  expect(reads('/api/alerts/ambient')).toBe(1);
+  expect(reads('/api/peripherals')).toBe(0);
 });
 
 it('edits scene steps, excludes client effects and marks non-restorable actions', () => {

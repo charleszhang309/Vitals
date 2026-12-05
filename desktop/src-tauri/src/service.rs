@@ -14,6 +14,7 @@ use tauri::{AppHandle, Manager, Url};
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Status {
     Starting,
+    AgentRestarting,
     Running,
     External,
     Stopped,
@@ -22,6 +23,17 @@ pub enum Status {
     #[cfg(windows)]
     VersionMismatch,
     Unconfigured,
+}
+
+impl Status {
+    pub fn can_start(self) -> bool {
+        matches!(self, Self::Stopped | Self::Failed | Self::Occupied)
+    }
+
+    pub fn can_stop(self, role: &Role) -> bool {
+        matches!(self, Self::Starting | Self::Running | Self::AgentRestarting)
+            || (self == Self::Failed && matches!(role, Role::Remote(_)))
+    }
 }
 
 pub enum Operation {
@@ -674,11 +686,46 @@ impl EnrollmentRetry {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+#[derive(Default)]
+struct AgentRestart {
+    attempts: usize,
+    deadline: Option<Instant>,
+    stable_at: Option<Instant>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl AgentRestart {
+    fn schedule(&mut self, now: Instant) -> Status {
+        self.stable_at = None;
+        let Some(&seconds) = [1, 2, 4, 8, 16].get(self.attempts) else {
+            self.deadline = None;
+            return Status::Failed;
+        };
+        self.attempts += 1;
+        self.deadline = Some(now + Duration::from_secs(seconds));
+        Status::AgentRestarting
+    }
+
+    fn spawned(&mut self, now: Instant) {
+        self.deadline = None;
+        self.stable_at = (self.attempts > 0).then(|| now + Duration::from_secs(60));
+    }
+
+    fn observe_running(&mut self, now: Instant) {
+        if self.stable_at.is_some_and(|at| now >= at) {
+            *self = Self::default();
+        }
+    }
+}
+
 pub struct Supervisor {
     hub: Hub,
     role: Role,
     settings: SettingsStore,
     enrollment_retry: EnrollmentRetry,
+    #[cfg(target_os = "macos")]
+    agent_restart: AgentRestart,
     #[cfg(target_os = "macos")]
     agent_token: Option<String>,
     #[cfg(target_os = "macos")]
@@ -694,6 +741,8 @@ impl Supervisor {
             role,
             settings,
             enrollment_retry: EnrollmentRetry::default(),
+            #[cfg(target_os = "macos")]
+            agent_restart: AgentRestart::default(),
             #[cfg(target_os = "macos")]
             agent_token: None,
             #[cfg(target_os = "macos")]
@@ -753,6 +802,7 @@ impl Supervisor {
                     Ok(child) => {
                         self.agent = Some(child);
                         self.agent_token = Some(token);
+                        self.agent_restart.spawned(Instant::now());
                     }
                     Err(error) => {
                         eprintln!("Could not start Vitals Mac agent: {error}");
@@ -768,6 +818,12 @@ impl Supervisor {
         }
     }
 
+    fn manual_start(&mut self) -> Status {
+        #[cfg(target_os = "macos")]
+        { self.agent_restart = AgentRestart::default(); }
+        self.start()
+    }
+
     fn stop(&mut self) {
         self.enrollment_retry = EnrollmentRetry::default();
         self.hub.stop();
@@ -775,6 +831,49 @@ impl Supervisor {
         {
             stop_child(&mut self.agent);
             self.agent_token = None;
+            self.agent_restart = AgentRestart::default();
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn poll_agent(&mut self, status: Status, now: impl Fn() -> Instant) -> Status {
+        if status == Status::AgentRestarting {
+            if !self.agent_restart.deadline.is_some_and(|at| now() >= at) {
+                return status;
+            }
+            let Role::Remote(remote) = &self.role else { unreachable!() };
+            // Receipt pairing may have rotated the bearer during backoff.
+            // A process exit alone never authorizes enrollment or a token write.
+            if let Ok(Some(token)) = self.settings.device_token(remote, "agent") {
+                match self.spawn_agent(remote, &token) {
+                    Ok(child) => {
+                        self.agent = Some(child);
+                        self.agent_token = Some(token);
+                        self.agent_restart.spawned(now());
+                        return Status::Running;
+                    }
+                    Err(error) => eprintln!("Could not restart Vitals Mac agent: {error}"),
+                }
+            }
+            return self.agent_restart.schedule(now());
+        }
+
+        match self.agent.as_mut().map(Child::try_wait) {
+            Some(Ok(None)) => {
+                if self.agent_restart.stable_at.is_some() {
+                    self.agent_restart.observe_running(now());
+                }
+                Status::Running
+            }
+            exit => {
+                let rejected = matches!(exit, Some(Ok(Some(code))) if code.code() == Some(77));
+                stop_child(&mut self.agent);
+                if rejected {
+                    return self.start();
+                }
+                self.agent_token = None;
+                self.agent_restart.schedule(now())
+            }
         }
     }
 
@@ -785,16 +884,8 @@ impl Supervisor {
                 self.start()
             }
             #[cfg(target_os = "macos")]
-            Role::Remote(_) if status == Status::Running && !child_running(&mut self.agent) => {
-                let rejected = self.agent.as_mut().and_then(|child| child.try_wait().ok().flatten())
-                    .and_then(|exit| exit.code()) == Some(77);
-                stop_child(&mut self.agent);
-                if rejected {
-                    return self.start();
-                }
-                // An ordinary exit does not invalidate the saved agent credential.
-                self.agent_token = None;
-                Status::Failed
+            Role::Remote(_) if matches!(status, Status::Running | Status::AgentRestarting) => {
+                self.poll_agent(status, Instant::now)
             }
             _ => status,
         }
@@ -820,20 +911,22 @@ impl Supervisor {
             } else {
                 Duration::from_secs(2)
             };
+            #[cfg(target_os = "macos")]
+            let refresh = self.agent_restart.deadline.map_or(refresh, |at| {
+                at.saturating_duration_since(Instant::now())
+            });
             let next = match operations.recv_timeout(refresh) {
                 Ok(Operation::Quit) | Err(RecvTimeoutError::Disconnected) => {
                     self.stop();
                     return;
                 }
-                Ok(Operation::Start)
-                    if matches!(status, Status::Stopped | Status::Failed | Status::Occupied) =>
-                {
+                Ok(Operation::Start) if status.can_start() => {
                     report(&self.role, Status::Starting, &self.hub.url());
                     status = Status::Starting;
-                    self.start()
+                    self.manual_start()
                 }
                 Ok(Operation::Stop)
-                    if matches!(status, Status::Starting | Status::Running | Status::Failed) =>
+                    if matches!(status, Status::Starting | Status::AgentRestarting | Status::Running | Status::Failed) =>
                 {
                     self.stop();
                     Status::Stopped

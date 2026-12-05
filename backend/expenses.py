@@ -36,7 +36,8 @@ FORECAST_RENEWALS = """
     WITH RECURSIVE days(due) AS (
         SELECT :today UNION ALL SELECT date(due, '+1 day') FROM days WHERE due < :last_day
     )
-    SELECT due, s.id, s.name, s.currency, s.amount_minor FROM days CROSS JOIN subscriptions s
+    SELECT due, s.id, s.name, s.currency, s.amount_minor
+    FROM days CROSS JOIN subscriptions s INDEXED BY forecast_billing_day
     WHERE s.active=1 AND s.billing_anchor <= due
       AND substr(s.billing_anchor,9,2) BETWEEN substr(due,9,2) AND
           CASE WHEN substr(date(due,'+1 day'),9,2)='01' THEN '31' ELSE substr(due,9,2) END
@@ -196,6 +197,7 @@ class ExpenseStore:
         self.zone = zone
         self.rates = rates
         self.bark_lock = asyncio.Lock()
+        self.upcoming_preview = None
 
     def initialize(self):
         with self.connect() as db:
@@ -237,7 +239,15 @@ class ExpenseStore:
                 );
                 CREATE INDEX IF NOT EXISTS forecast_billing_day ON subscriptions
                     (substr(billing_anchor,9,2),billing_anchor) WHERE active=1;
+                CREATE TABLE IF NOT EXISTS expense_revision (
+                    id INTEGER PRIMARY KEY CHECK(id=1), token TEXT NOT NULL
+                );
+                INSERT OR IGNORE INTO expense_revision VALUES (1, lower(hex(randomblob(16))));
             """)
+
+    @staticmethod
+    def changed(db):
+        db.execute("UPDATE expense_revision SET token=lower(hex(randomblob(16))) WHERE id=1")
 
     def local_date(self, now=None):
         return (now or datetime.now(timezone.utc)).astimezone(self.zone).date()
@@ -254,6 +264,7 @@ class ExpenseStore:
         with self.connect() as db:
             db.execute("""INSERT INTO expense_settings(id,base_currency) VALUES (1,?)
                 ON CONFLICT(id) DO UPDATE SET base_currency=excluded.base_currency""", (currency,))
+            self.changed(db)
         return {"base_currency": currency}
 
     def money(self, amount, currency):
@@ -304,6 +315,7 @@ class ExpenseStore:
                 minor, _ = self.money(amount, currency)
                 db.execute("""INSERT INTO expense_budgets(currency,amount_minor) VALUES (?,?)
                     ON CONFLICT(currency) DO UPDATE SET amount_minor=excluded.amount_minor""", (currency, minor))
+            self.changed(db)
         return {"currency": currency, "amount": None if amount is None else amount_text(minor, currency)}
 
     def get_receipt(self, item_id):
@@ -320,6 +332,8 @@ class ExpenseStore:
                                  source, occurred_at, ingest_key))
             item_id = cursor.lastrowid if cursor.rowcount else db.execute(
                 "SELECT id FROM expenses WHERE ingest_key=?", (ingest_key,)).fetchone()["id"]
+            if cursor.rowcount:
+                self.changed(db)
             return self.receipt(db, item_id)
 
     def update_receipt(self, item_id, update):
@@ -337,12 +351,14 @@ class ExpenseStore:
             db.execute("""UPDATE expenses SET amount_minor=?,currency=?,merchant=?,category=?,card=?,note=?,occurred_at=?
                 WHERE id=?""", (amount_minor, currency, fields["merchant"], fields["category"],
                                 fields["card"], fields["note"], occurred_at, item_id))
+            self.changed(db)
             return self.receipt(db, item_id)
 
     def delete_receipt(self, item_id):
         with self.connect() as db:
             if not db.execute("DELETE FROM expenses WHERE id=?", (item_id,)).rowcount:
                 raise HTTPException(404, "找不到这笔账单")
+            self.changed(db)
 
     def subscriptions(self, today):
         with self.connect() as db:
@@ -368,6 +384,7 @@ class ExpenseStore:
             cursor = db.execute("""INSERT INTO subscriptions(name,amount_minor,currency,cycle,billing_anchor,active)
                 VALUES (?,?,?,?,?,?)""", (payload.name, amount_minor, currency, payload.cycle,
                                           payload.next_billing_date.isoformat(), payload.active))
+            self.changed(db)
             return public_subscription(self.subscription_row(db, cursor.lastrowid), self.local_date())
 
     def update_subscription(self, item_id, update):
@@ -390,6 +407,7 @@ class ExpenseStore:
                 anchor = due
             db.execute("""UPDATE subscriptions SET name=?,amount_minor=?,currency=?,cycle=?,billing_anchor=?,active=?
                 WHERE id=?""", (fields["name"], amount_minor, currency, fields["cycle"], anchor, fields["active"], item_id))
+            self.changed(db)
             return public_subscription(self.subscription_row(db, item_id), today)
 
     def delete_subscription(self, item_id):
@@ -397,14 +415,34 @@ class ExpenseStore:
             if not db.execute("DELETE FROM subscriptions WHERE id=?", (item_id,)).rowcount:
                 raise HTTPException(404, "找不到这项订阅")
             db.execute("DELETE FROM subscription_reminders WHERE subscription_id=?", (item_id,))
+            self.changed(db)
 
-    def snapshot(self, today):
+    def snapshot(self, today, preview=False):
+        with self.connect() as db:
+            db.execute("BEGIN")
+            revision = db.execute("SELECT token FROM expense_revision WHERE id=1").fetchone()[0]
+            if preview:
+                key = today, revision
+                cached = self.upcoming_preview
+                if cached is None or cached[0] != key:
+                    def due(anchor, cycle):
+                        result = next_billing_date(date.fromisoformat(anchor), cycle, today)
+                        return result.isoformat() if result else None
+
+                    db.create_function("next_due", 2, due, deterministic=True)
+                    rows = db.execute("""SELECT id, next_due(billing_anchor,cycle) AS due FROM subscriptions
+                        WHERE active=1 AND due IS NOT NULL ORDER BY due,id LIMIT 2""")
+                    upcoming = [public_subscription(self.subscription_row(db, row["id"]), today) for row in rows]
+                    self.upcoming_preview = key, upcoming
+                else:
+                    upcoming = cached[1]
+        if not preview:
+            upcoming = [item for item in self.subscriptions(today) if item["active"] and item["next_billing_date"]]
         receipts = self.month_receipts(today)
         totals = defaultdict(int)
         for row in receipts:
             totals[row["currency"]] += row["amount_minor"]
-        upcoming = [item for item in self.subscriptions(today) if item["active"] and item["next_billing_date"]]
-        return receipts, totals, upcoming, self.budget()
+        return receipts, totals, upcoming, self.budget(), revision
 
     def forecast(self, today=None, *, after_date=None, after_id=0, limit=30):
         today = today or self.local_date()
@@ -495,9 +533,9 @@ class ExpenseStore:
                 "missing_rates": sorted(set(missing) | missing_renewals),
                 "month_end_remaining": format(remaining, "f") if remaining is not None else None}
 
-    async def summary(self, client):
+    async def summary(self, client, *, preview=False):
         today = self.local_date()
-        receipts, totals, upcoming, settings = await run_in_threadpool(self.snapshot, today)
+        receipts, totals, upcoming, settings, revision = await run_in_threadpool(self.snapshot, today, preview)
         base, budget_amount = settings["currency"], settings["amount"]
         targets = set(totals) - {base}
         quotes = await self.rates.expense_quotes(client, base, targets) if targets else {}
@@ -510,6 +548,7 @@ class ExpenseStore:
                 budget["remaining"] = format(limit - converted, "f")
                 budget["used_percent"] = int(converted * 1000 / limit) / 10
         return {"date": today.isoformat(), "time_zone": self.zone.key, "base_currency": base,
+                "forecast_revision": f"{today}:{revision}:{self.rates.forecast_revision}",
                 "month_total": format(converted, "f") if converted is not None else None, "monthly_budget": budget,
                 "monthly_count": len(receipts), "missing_rates": missing,
                 "totals_by_currency": {code: amount_text(minor, code) for code, minor in sorted(totals.items())},
@@ -526,8 +565,10 @@ class ExpenseStore:
 
     def record_reminder(self, item_id, due):
         with self.connect() as db:
-            db.execute("""INSERT OR IGNORE INTO subscription_reminders(subscription_id,due_date)
+            cursor = db.execute("""INSERT OR IGNORE INTO subscription_reminders(subscription_id,due_date)
                 SELECT id, ? FROM subscriptions WHERE id=?""", (due, item_id))
+            if cursor.rowcount:
+                self.changed(db)
 
     async def bark_if_due(self, client, webhook: WebhookConfig, now=None):
         if webhook.kind != "bark":
@@ -569,9 +610,9 @@ def expenses_router(store: ExpenseStore):
         return store.forecast(after_date=after_date, after_id=after_id, limit=limit)
 
     @router.get("/expenses/summary")
-    async def summary(request: Request, response: Response):
+    async def summary(request: Request, response: Response, preview: bool = False):
         response.headers["Cache-Control"] = "no-store"
-        return await store.summary(request.app.state.external_client)
+        return await store.summary(request.app.state.external_client, preview=preview)
 
     @router.get("/expenses/budget")
     def budget(response: Response):

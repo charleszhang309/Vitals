@@ -27,6 +27,21 @@ def create_private_file(path):
     ]
     kernel.CreateFileW.restype = wt.HANDLE
 
+    # Check the containing volume, including volumes mounted beneath an NTFS
+    # directory. FAT/exFAT can accept a security descriptor without enforcing it.
+    parent = str(path.parent.resolve())
+    root = ct.create_unicode_buffer(32768)
+    kernel.GetVolumePathNameW.argtypes = [wt.LPCWSTR, wt.LPWSTR, wt.DWORD]
+    if not kernel.GetVolumePathNameW(parent, root, len(root)):
+        raise ct.WinError(ct.get_last_error())
+    flags = wt.DWORD()
+    kernel.GetVolumeInformationW.argtypes = [wt.LPCWSTR, wt.LPWSTR, wt.DWORD, ct.POINTER(wt.DWORD),
+                                            ct.POINTER(wt.DWORD), ct.POINTER(wt.DWORD), wt.LPWSTR, wt.DWORD]
+    if not kernel.GetVolumeInformationW(root, None, 0, None, None, ct.byref(flags), None, 0):
+        raise ct.WinError(ct.get_last_error())
+    if not flags.value & 8:  # FILE_PERSISTENT_ACLS
+        raise PermissionError("volume lacks persistent ACLs (FAT/exFAT)")
+
     # GetCurrentProcessToken() is the constant pseudo-handle -4. TOKEN_USER
     # starts with a pointer to the SID of the account actually running the hub.
     size = wt.DWORD()

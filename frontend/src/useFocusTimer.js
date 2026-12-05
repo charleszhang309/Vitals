@@ -5,6 +5,7 @@ import { t } from './i18n/messages.js';
 const path = '/api/focus/timer';
 const legacyKey = 'vitals-focus-timer';
 const cacheKey = 'vitals-focus-snapshot';
+const choiceKey = 'vitals-focus-idle-minutes';
 const migrationBackoffMs = 1000;
 const empty = { state: 'idle', duration_s: 1800, remaining_s: 1800, revision: 0, label: null };
 export const presets = [15, 30, 45];
@@ -66,7 +67,10 @@ export function useFocusTimer(connection) {
   const [ready, setReady] = useState(false);
   const [busy, setBusy] = useState(false);
   const [now, setNow] = useState(Date.now);
-  const [choice, setChoice] = useState(null);
+  const [choice, setChoice] = useState(() => {
+    const saved = read(choiceKey);
+    return validFocusMinutes(saved) ? saved : null;
+  });
   const [notice, setNotice] = useState('');
   const [completion, setCompletion] = useState(null);
   const [attempt, setAttempt] = useState(0);
@@ -117,7 +121,10 @@ export function useFocusTimer(connection) {
           setNotice(t('专注完成，已计入今日统计。'));
           setCompletion(value.revision);
         }
-        if (value.state !== 'idle') setChoice(null);
+        if (value.state !== 'idle') {
+          setChoice(null);
+          try { localStorage.removeItem(choiceKey); } catch { /* Memory still works. */ }
+        }
         channel.current = localSnapshot(value);
         try { localStorage.setItem(cacheKey, JSON.stringify(channel.current)); } catch { /* Memory still works. */ }
       }
@@ -168,18 +175,46 @@ export function useFocusTimer(connection) {
     }
     channel.retryMigration = migrate;
 
+    let loading = false;
+    let initialized = false;
+    let advertisedRevision = -1;
+    function revisionChanged(event) {
+      advertisedRevision = event.detail;
+      if (advertisedRevision > (channel.confirmed?.revision ?? -1)) void load();
+    }
     async function load() {
+      if (loading) return;
+      loading = true;
+      const revisionAtStart = advertisedRevision;
       try {
         const value = await request(path, options);
         if (controller.signal.aborted || !valid(value)) return;
         accept(value);
-        pendingLegacy = legacyPayload(read(legacyKey));
-        setMigrationPending(Boolean(pendingLegacy));
-        if (pendingLegacy) await migrate();
-        else markReady();
-      } catch { /* The next connection or manual retry refreshes the snapshot. */ }
+        if (!initialized) {
+          initialized = true;
+          pendingLegacy = legacyPayload(read(legacyKey));
+          setMigrationPending(Boolean(pendingLegacy));
+          if (pendingLegacy) {
+            await migrate();
+            return;
+          }
+        }
+        markReady();
+      } catch {
+        if (!controller.signal.aborted) {
+          channel.ready = false;
+          setReady(false);
+        }
+      } finally {
+        loading = false;
+        // A frame may announce a change after this GET took its snapshot.
+        if (!controller.signal.aborted && advertisedRevision > revisionAtStart
+            && advertisedRevision > (channel.confirmed?.revision ?? -1)) void load();
+      }
     }
     window.addEventListener('vitals-focus-timer', pushed);
+    window.addEventListener('vitals-focus-reconcile', load);
+    window.addEventListener('vitals-focus-revision', revisionChanged);
     void load();
     return () => {
       controller.abort();
@@ -187,6 +222,8 @@ export function useFocusTimer(connection) {
       session.current = null;
       if (channel.current) setTimer(channel.current);
       window.removeEventListener('vitals-focus-timer', pushed);
+      window.removeEventListener('vitals-focus-reconcile', load);
+      window.removeEventListener('vitals-focus-revision', revisionChanged);
     };
   }, [connection, attempt]);
 
@@ -245,6 +282,7 @@ export function useFocusTimer(connection) {
     const seconds = Math.round(selected * 60);
     if (action === 'reset' && Number.isFinite(selected)) {
       setChoice(selected);
+      try { localStorage.setItem(choiceKey, JSON.stringify(selected)); } catch { /* Memory still works. */ }
       setNotice('');
       if (current.state === 'idle') return current;
       return change(channel, 'stop');

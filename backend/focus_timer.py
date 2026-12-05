@@ -40,6 +40,7 @@ def initialize_timer(db):
         INSERT OR IGNORE INTO focus_timer VALUES (1,'idle',NULL,1800,1800,NULL,0,NULL,NULL,NULL);
         CREATE TABLE IF NOT EXISTS focus_timer_imports (session_id TEXT PRIMARY KEY);
     """)
+    return db.execute("SELECT revision FROM focus_timer WHERE id=1").fetchone()[0]
 
 
 def snapshot(row, now):
@@ -60,6 +61,7 @@ class FocusTimer:
         self.lock = asyncio.Lock()
         self.changed = asyncio.Event()
         self.deadline = None
+        self.revision = 0
         self.listeners = set()
 
     def complete_if_due(self, db, row, now):
@@ -151,6 +153,7 @@ class FocusTimer:
     async def update(self, command=None, actor=None):
         async with self.lock:
             row, status, changed = await run_in_threadpool(self.transact, command, actor)
+            self.revision = row["revision"]
             if self.deadline != row["deadline"]:
                 self.deadline = row["deadline"]
                 self.changed.set()

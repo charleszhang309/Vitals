@@ -17,9 +17,14 @@
           body: JSON.stringify({ code }), signal: controller.signal,
         });
         if (!result.ok) continue;
+        const proof = result.headers.get('X-Vitals-Host-Proof');
+        if (proof && localStorage.getItem('vitals.hostProof') !== proof) {
+          localStorage.setItem('vitals.hostProof', proof);
+          refreshNeeded = true;
+        }
         refreshNeeded ||= result.headers.has('X-Vitals-New-Session');
         if (refreshNeeded) {
-          const info = await fetch('/api/system/info', { ...options, signal: controller.signal });
+          const info = await fetch('/api/system/info', { ...options, headers: proof ? { 'X-Vitals-Host-Proof': proof } : {}, signal: controller.signal });
           if (!info.ok || !(await info.json()).host_session) continue;
           location.reload();
         }

@@ -38,22 +38,27 @@ impl Language {
     pub fn status(self, role: &Role, status: Status) -> &'static str {
         if matches!(role, Role::Remote(_)) {
             return match status {
+                Status::AgentRestarting => self.choose(
+                    "Remote mode: Mac agent restarting",
+                    "远程模式：Mac agent 正在重启",
+                ),
                 Status::Running if cfg!(target_os = "macos") => self.choose(
                     "Remote mode: Mac agent running",
                     "远程模式：Mac agent 运行中",
                 ),
                 Status::Running => self.choose("Remote mode: enabled", "远程模式：已启用"),
                 Status::Starting => self.choose("Remote mode: starting", "远程模式：正在启动"),
-                Status::Failed => self.choose(
+                Status::Failed if cfg!(target_os = "macos") => self.choose(
                     "Remote mode: Mac agent failed or exited",
                     "远程模式：Mac agent 启动失败或已退出",
                 ),
+                Status::Failed => self.choose("Remote mode: viewer enrollment failed", "远程模式：查看端注册失败"),
                 _ => self.choose("Remote mode: stopped", "远程模式：已停止"),
             };
         }
 
         match status {
-            Status::Starting => self.choose("Hub mode: starting", "主机模式：正在启动"),
+            Status::Starting | Status::AgentRestarting => self.choose("Hub mode: starting", "主机模式：正在启动"),
             Status::Running => self.choose("Hub mode: running", "主机模式：运行中"),
             Status::External => self.choose(
                 "Hub mode: running externally",
@@ -159,6 +164,28 @@ fn language_from_locale(locale: &str) -> Language {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_menu_labels_match_the_platform_in_both_languages() {
+        let role = Role::Remote(crate::settings::Remote {
+            url: "https://hub.test/".into(),
+            token: "shared".into(),
+            device_id: "fixture".into(),
+            mac_agent: Default::default(),
+        });
+        let failed = if cfg!(target_os = "macos") {
+            ("Remote mode: Mac agent failed or exited", "远程模式：Mac agent 启动失败或已退出")
+        } else {
+            ("Remote mode: viewer enrollment failed", "远程模式：查看端注册失败")
+        };
+        for (status, (english, chinese)) in [
+            (Status::AgentRestarting, ("Remote mode: Mac agent restarting", "远程模式：Mac agent 正在重启")),
+            (Status::Failed, failed),
+        ] {
+            assert_eq!(Language::English.status(&role, status), english);
+            assert_eq!(Language::Chinese.status(&role, status), chinese);
+        }
+    }
 
     #[test]
     fn explicit_language_survives_relaunch_without_touching_pairing() {

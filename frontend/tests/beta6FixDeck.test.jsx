@@ -97,6 +97,39 @@ it('reports a rejected timer mutation and stops before another action', async ()
   expect(screen.queryByText('Action complete')).toBeNull();
 });
 
+it('hides an idle Mac reading until the first live audio sample even after the opening deadline', async () => {
+  vi.useFakeTimers();
+  try {
+    const api = serve([step('mute'), step('volume', { step: 10 })]);
+    const cached = mac();
+    cached.snapshot.audio_refresh_pending = true;
+    cached.snapshot.volume.muted = true;
+    const page = devices => <DeckPage hub={{ device_id: 'hub', name: 'Hub' }} defaultDevice="mac"
+      devices={devices} focus={{}} close={() => {}} refreshDevices={() => {}} />;
+    const view = render(page([]));
+    await act(async () => vi.advanceTimersByTime(4000));
+    await act(async () => view.rerender(page([cached])));
+    const button = screen.getByRole('button', { name: 'Test macro' });
+    const speaker = within(screen.getByRole('group', { name: 'Speaker' }));
+    expect(speaker.getByText('Updating')).toBeTruthy();
+    expect(speaker.queryByText('50%')).toBeNull();
+    expect(speaker.getByRole('slider').disabled).toBe(true);
+    expect(button.disabled).toBe(true);
+    await act(async () => fireEvent.contextMenu(button));
+    const run = () => within(screen.getByRole('dialog')).getByRole('button', { name: 'Run' });
+    expect(run().disabled).toBe(true);
+    fireEvent.click(run());
+    expect(api.run).not.toHaveBeenCalled();
+    const fresh = mac();
+    fresh.snapshot.volume.percent = 12;
+    await act(async () => view.rerender(page([fresh])));
+    expect(speaker.getByText('12%')).toBeTruthy();
+    expect(speaker.getByRole('slider').disabled).toBe(false);
+    expect(button.disabled).toBe(false);
+    expect(run().disabled).toBe(false);
+  } finally { vi.useRealTimers(); }
+});
+
 it('disables an open mixed macro preview and its key immediately when focus sync drops', async () => {
   const api = serve([step('media'), focusStep('start')]);
   const view = render(<Deck />);

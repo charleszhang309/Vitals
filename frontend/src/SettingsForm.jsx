@@ -1,4 +1,4 @@
-import { createContext, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { createContext, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { request } from './api.js';
 import { t } from './i18n/messages.js';
@@ -21,11 +21,19 @@ function HostOnlyToast() {
 export function SettingsSession({ resource, children }) {
   const [denied, setDenied] = useState(false);
   const replace = resource?.replace;
+  const needsRefresh = useRef(true);
+  useLayoutEffect(() => {
+    if (resource?.data) needsRefresh.current = resource.data.host_session === true;
+  }, [resource?.data]);
   useEffect(() => {
     let timeout;
-    function handleDenied() {
+    function handleDenied(event) {
+      if (needsRefresh.current) {
+        needsRefresh.current = false;
+        replace?.(null);
+      }
+      if (!event.detail?.write) return;
       setDenied(true);
-      replace?.(null); // Drop stale privileges and restart the existing system/info request.
       clearTimeout(timeout);
       timeout = setTimeout(() => setDenied(false), 6000);
     }
@@ -44,19 +52,26 @@ export function SettingsSession({ resource, children }) {
 export function useSettingsResource(path) {
   const [snapshot, setSnapshot] = useState(null);
   const pending = useRef(null);
+  const scope = useMemo(() => ({ path }), [path]);
+  const active = useRef(null);
+  useLayoutEffect(() => {
+    active.current = scope;
+    setSnapshot(null);
+    return () => { active.current = null; };
+  }, [scope]);
 
   const reload = useCallback((reusePending = false) => {
-    if (!path) return Promise.resolve(null);
+    if (!path || active.current !== scope) return Promise.resolve(null);
     if (reusePending && pending.current?.path === path) return pending.current.result;
     pending.current?.controller.abort();
     const controller = new AbortController();
     const result = request(path, { signal: controller.signal }).then((data) => {
-      if (controller.signal.aborted) return null;
-      setSnapshot({ path, data, error: '' });
+      if (controller.signal.aborted || active.current !== scope) return null;
+      setSnapshot({ scope, data, error: '' });
       return data;
     }).catch((failure) => {
-      if (!controller.signal.aborted) setSnapshot((previous) => ({
-        path, data: previous?.path === path ? previous.data : null, error: failure.message,
+      if (!controller.signal.aborted && active.current === scope) setSnapshot((previous) => ({
+        scope, data: previous?.scope === scope && failure.code !== 'host_only' ? previous.data : null, error: failure.message,
       }));
       return null;
     }).finally(() => {
@@ -64,7 +79,7 @@ export function useSettingsResource(path) {
     });
     pending.current = { path, controller, result };
     return result;
-  }, [path]);
+  }, [path, scope]);
 
   useEffect(() => {
     if (!path) return undefined;
@@ -81,14 +96,15 @@ export function useSettingsResource(path) {
   }, [path, reload]);
 
   const setData = useCallback((update) => {
+    if (active.current !== scope) return;
     pending.current?.controller.abort();
     pending.current = null;
     setSnapshot((previous) => ({
-      path, data: typeof update === 'function' ? update(previous?.data) : update, error: '',
+      scope, data: typeof update === 'function' ? update(previous?.data) : update, error: '',
     }));
-  }, [path]);
+  }, [scope]);
 
-  const current = snapshot?.path === path ? snapshot : null;
+  const current = snapshot?.scope === scope ? snapshot : null;
   function retry() {
     setSnapshot(null);
     return reload();

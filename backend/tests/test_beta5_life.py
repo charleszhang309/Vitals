@@ -27,8 +27,8 @@ def store(tmp_path):
 
 def test_alert_context_index_exists_after_init_and_request_issues_no_ddl(store, monkeypatch):
     with store.connect() as db:
-        columns = [row["name"] for row in db.execute("PRAGMA index_info(alert_context_series)")]
-        assert columns == ["device_id", "kind", "target", "created_at", "id", "sample_interval"]
+        columns = [row["name"] for row in db.execute("PRAGMA index_info(alert_device_time)")]
+        assert columns == ["device_id", "kind", "created_at", "id", "origin", "target", "sample_interval"]
         alert_id = db.execute("""INSERT INTO alert_history(kind,title,message,target,device_id,created_at)
             VALUES ('disk_space','Disk','5 GiB','C','hub','2026-12-04T12:00:00.000+00:00')""").lastrowid
 

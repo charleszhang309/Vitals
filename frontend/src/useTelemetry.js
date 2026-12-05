@@ -31,6 +31,8 @@ export function useTelemetry(enabled = true, { activeTelemetry = false } = {}) {
     let staleAfter = STALE_MS;
     let attempts = 0;
     let disposed = false;
+    let handledReturn = false;
+    let advertisedRevision;
 
     function publishClientState() {
       if (!socket || socket.readyState !== WebSocket.OPEN) return;
@@ -75,6 +77,7 @@ export function useTelemetry(enabled = true, { activeTelemetry = false } = {}) {
       startedAt = Date.now();
       lastFrameAt = undefined;
       lastClientState = undefined;
+      advertisedRevision = undefined;
       staleAfter = STALE_MS;
       setConnection('connecting');
       let current;
@@ -106,6 +109,10 @@ export function useTelemetry(enabled = true, { activeTelemetry = false } = {}) {
         }
         const epoch = Date.parse(sample?.timestamp);
         if (!Number.isFinite(epoch) || !sample.cpu || !sample.memory || !Array.isArray(sample.gpus)) return;
+        if (Number.isInteger(sample.focus_revision) && sample.focus_revision !== advertisedRevision) {
+          advertisedRevision = sample.focus_revision;
+          window.dispatchEvent(new CustomEvent('vitals-focus-revision', { detail: advertisedRevision }));
+        }
         attempts = 0;
         lastFrameAt = Date.now();
         const interval = sample.sampling_interval_seconds;
@@ -146,6 +153,22 @@ export function useTelemetry(enabled = true, { activeTelemetry = false } = {}) {
       current?.close();
     }
 
+    function leftWindow() { handledReturn = false; }
+
+    function returned() {
+      if (document.hidden) return;
+      checkFreshness();
+      if (!socket) {
+        window.clearTimeout(retry);
+        attempts = 0;
+        connect();
+      } else if (!handledReturn && socket.readyState === WebSocket.OPEN) {
+        window.dispatchEvent(new Event('vitals-focus-reconcile'));
+      }
+      // A connecting socket's open GET also covers this return.
+      handledReturn = true;
+    }
+
     function visibilityChanged() {
       if (document.hidden) {
         // 后台标签页释放订阅，让中心端在没有查看者时降频。
@@ -153,11 +176,11 @@ export function useTelemetry(enabled = true, { activeTelemetry = false } = {}) {
         idleTimer = undefined;
         publishClientState();
         disconnect();
+        setConnection('offline');
+        leftWindow();
       } else {
         recordInteraction();
-        window.clearTimeout(retry);
-        attempts = 0;
-        connect();
+        returned();
       }
     }
 
@@ -166,6 +189,8 @@ export function useTelemetry(enabled = true, { activeTelemetry = false } = {}) {
     connect();
     const heartbeat = window.setInterval(checkFreshness, 2500);
     document.addEventListener('visibilitychange', visibilityChanged);
+    window.addEventListener('focus', returned);
+    window.addEventListener('blur', leftWindow);
     for (const event of INTERACTION_EVENTS) {
       window.addEventListener(event, recordInteraction, { capture: true, passive: true });
     }
@@ -175,6 +200,8 @@ export function useTelemetry(enabled = true, { activeTelemetry = false } = {}) {
       window.clearTimeout(idleTimer);
       window.clearInterval(heartbeat);
       document.removeEventListener('visibilitychange', visibilityChanged);
+      window.removeEventListener('focus', returned);
+      window.removeEventListener('blur', leftWindow);
       for (const event of INTERACTION_EVENTS) window.removeEventListener(event, recordInteraction, true);
       disconnect();
     };

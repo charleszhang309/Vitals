@@ -7,67 +7,6 @@ import { number } from './format.js';
 const minute = 60_000;
 const clock = localizedDate({ hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
 const offsets = [[0, 0], [4, -3], [2, 4], [-4, 2], [-2, -4]];
-const gibibyte = 1024 ** 3;
-const cpuAlert = { type: 'cpu_temperature', title: 'CPU 温度告警' };
-const gpuAlert = { type: 'gpu_temperature', title: 'GPU 温度告警' };
-const diskAlert = { type: 'disk_space', title: '磁盘空间告警' };
-
-function above(value, threshold) {
-  return Number.isFinite(value) && value > threshold;
-}
-
-function sameRules(first, second) {
-  if (first === second) return true;
-  if (!first || !second || typeof first !== 'object' || typeof second !== 'object') return false;
-  const keys = Object.keys(first);
-  return keys.length === Object.keys(second).length &&
-    keys.every((key) => Object.hasOwn(second, key) && sameRules(first[key], second[key]));
-}
-
-function advanceEpisodes(previous, samples, rules) {
-  let current = sameRules(previous?.rules, rules) ? previous : { rules, epoch: -Infinity, interval: 0, hotSince: new Map() };
-  for (const sample of samples) {
-    const epoch = sample?.epoch ?? Date.parse(sample?.timestamp);
-    if (!Number.isFinite(epoch) || epoch <= current.epoch) continue;
-    const interval = sample.sampling_interval_seconds ?? 0;
-    // A gap beyond the Hub's sampling tolerance breaks continuity.
-    const continuous = epoch - current.epoch <= Math.max(10, Math.max(interval, current.interval) + 5) * 1000;
-    const hotSince = new Map();
-    const keepHot = (key) => hotSince.set(key, continuous ? current.hotSince.get(key) ?? epoch : epoch);
-    if (rules.enabled.cpu_temperature) {
-      for (const [id, temperature] of Object.entries(sample.cpu_temperatures ?? {})) {
-        if (above(temperature, rules.cpu_temperature_c)) keepHot(`cpu:${id}`);
-      }
-    }
-    if (rules.enabled.gpu_temperature) {
-      for (const gpu of sample.gpus ?? []) {
-        if (above(gpu.temperature_c, rules.gpu_temperature_c)) keepHot(`gpu:${gpu.id}`);
-      }
-    }
-    current = { rules, epoch, interval, hotSince };
-  }
-  return current;
-}
-
-export function useAmbientAlerts(sample, history, rules) {
-  const [episodes, setEpisodes] = useState(null);
-  useEffect(() => {
-    if (!rules?.enabled || sample?.active_alerts) return;
-    setEpisodes((previous) => advanceEpisodes(previous, history?.length ? history : [sample], rules));
-  }, [sample, history, rules]);
-  if (sample?.active_alerts) return sample.active_alerts;
-  if (!sample || !rules?.enabled || !sameRules(episodes?.rules, rules) ||
-      episodes.epoch !== (sample.epoch ?? Date.parse(sample.timestamp))) return [];
-  const cutoff = episodes.epoch - rules.temperature_seconds * 1000;
-  const alerts = [];
-  const sustained = (prefix) => [...episodes.hotSince].some(([key, since]) => key.startsWith(prefix) && since <= cutoff);
-  if (sustained('cpu:')) alerts.push(cpuAlert);
-  if (sustained('gpu:')) alerts.push(gpuAlert);
-  if (rules.enabled.disk_space && sample.disks?.some((disk) => Number.isFinite(disk.free_bytes) &&
-    disk.free_bytes < rules.disk_free_gib * gibibyte)) alerts.push(diskAlert);
-  return alerts;
-}
-
 export function useDeckAmbient(minutes, enabled, region) {
   const [shown, setShown] = useState(false);
   useEffect(() => {
@@ -145,7 +84,7 @@ export function useDeckAmbient(minutes, enabled, region) {
   return Boolean(enabled && minutes && shown);
 }
 
-export function DeckAmbient({ track, calendar, peripherals, sample, rules, alerts = [] }) {
+export function DeckAmbient({ track, calendar, peripherals, sample, lowBatteries, alerts = [] }) {
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
     let timer;
@@ -182,13 +121,12 @@ export function DeckAmbient({ track, calendar, peripherals, sample, rules, alert
   }, []);
 
   const event = nextCalendarEvent(calendar, now);
-  const low = (value) => Number.isFinite(value) && (rules?.peripheral_battery_percent != null
-    ? value <= rules.peripheral_battery_percent : batteryTone(value) === 'hot' || batteryTone(value) === 'warm');
+  const low = (value, id) => lowBatteries ? lowBatteries.includes(id) : Number.isFinite(value) && (batteryTone(value) === 'hot' || batteryTone(value) === 'warm');
   const hostBattery = sample?.battery;
   const batteries = (peripherals ?? []).filter((device) => device.connected && !device.asleep && !device.charging &&
-    Date.parse(device.last_seen ?? device.updated_at) >= now - 10 * minute && low(peripheralLevel(device)))
+    Date.parse(device.last_seen ?? device.updated_at) >= now - 10 * minute && low(peripheralLevel(device), device.id))
     .map((device) => ({ id: device.id, label: device.name, level: peripheralLevel(device) }));
-  if (low(hostBattery?.percent) && !hostBattery.charging) {
+  if (hostBattery && (hostBattery.low ?? low(hostBattery.percent, 'host')) && !hostBattery.charging) {
     batteries.unshift({ id: 'host', label: t('目标主机'), level: hostBattery.percent });
   }
   const [x, y] = offsets[Math.floor(now / minute) % offsets.length];

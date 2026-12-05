@@ -1,12 +1,15 @@
 """Copy portable Vitals rows into a database built with the application's schema."""
 
 from contextlib import closing
+from datetime import date, datetime, timezone
+import re
 import sqlite3
 from time import monotonic
+from uuid import UUID, uuid4
 
 from fastapi import HTTPException
 
-from .agents import AgentRegistry
+from .agents import AgentRegistry, DEVICE_PATTERN
 from .ai_usage import UsageLedger
 from .config import FinanceConfig, HealthConfig
 from .deck import DeckStore, MAX_LAYOUT_BYTES, MAX_PROFILES, seed_deck_profiles
@@ -14,7 +17,7 @@ from .deck_plugin_manager import initialize_plugin_tables
 from .expenses import ExpenseStore
 from .health import HealthStore
 from .life import LifeStore
-from .rate_history import RateHistory
+from .dated_rate_history import DatedRateHistory
 from .rates import RatePins
 from .scratchpad import Scratchpad, STORAGE_KEY
 
@@ -22,7 +25,8 @@ from .scratchpad import Scratchpad, STORAGE_KEY
 # Adding a column to an application table must never implicitly make it portable.
 PORTABLE_COLUMNS = {
     "scratchpad": "id kind text filename size_bytes mime_type storage_key created_at pinned",
-    "alert_history": "id kind title message target device_id created_at threshold sample_interval",
+    "scratchpad_deliveries": "id item_id sender target created_at delivered_at opened_at expired",
+    "alert_history": "id kind title message target device_id created_at threshold sample_interval readings origin",
     "scratchpad_settings": "id retention_days",
     "ai_messages": "id role content created_at",
     "ai_briefings": "date content created_at bark_attempted_at health_fingerprint",
@@ -34,6 +38,8 @@ PORTABLE_COLUMNS = {
     "habit_logs": "habit_id day",
     "countdowns": "id title target_date note created_at",
     "focus_sessions": "id duration_minutes completed_at day started_at label",
+    "focus_timer": "id state started_at duration_s remaining_s label revision updated_by session_id deadline",
+    "focus_timer_imports": "session_id",
     "health_samples": "metric at payload priority updated_at",
     "health_file_imports": "path modified_ns size",
     "health_sync": "id received_at",
@@ -43,7 +49,7 @@ PORTABLE_COLUMNS = {
     "subscriptions": "id name amount_minor currency cycle billing_anchor active",
     "subscription_reminders": "subscription_id due_date",
     "rate_pins": "id pairs",
-    "rate_snapshots": "base target hour rate",
+    "rate_snapshots": "base target hour rate rate_date",
     "deck_layout": "id revision document",
     "deck_profiles": "device_id document",
 }
@@ -52,7 +58,7 @@ REQUIRED_COLUMNS = {
     "todos": {"id", "title", "day", "done"},
     "habits": {"id", "title"},
 }
-AUTOINCREMENT_TABLES = {"scratchpad", "ai_messages", "todos", "habits", "countdowns", "expenses", "subscriptions"}
+AUTOINCREMENT_TABLES = {"scratchpad", "scratchpad_deliveries", "ai_messages", "todos", "habits", "countdowns", "expenses", "subscriptions"}
 LOCAL_PLUGIN_COLUMNS = {
     "deck_plugin_settings": "id,enabled,settings",
     "deck_plugin_management": "id,key",
@@ -71,13 +77,70 @@ def upload_manifest(db):
     return files
 
 
+def validate_portable_state(db):
+    invalid = "SQLite 文件缺少 Vitals 字段"
+
+    def timestamp(value):
+        if not isinstance(value, str):
+            raise ValueError(invalid)
+        result = datetime.fromisoformat(value)
+        if result.tzinfo is None:
+            raise ValueError(invalid)
+        return result
+
+    def session_id(value):
+        if not isinstance(value, str) or str(UUID(value)) != value:
+            raise ValueError(invalid)
+
+    for (session,) in db.execute("SELECT session_id FROM focus_timer_imports"):
+        session_id(session)
+    for (day,) in db.execute("SELECT DISTINCT rate_date FROM rate_snapshots WHERE rate_date IS NOT NULL"):
+        if not isinstance(day, str) or date.fromisoformat(day).isoformat() != day:
+            raise ValueError(invalid)
+    for row in db.execute("""SELECT d.id,s.id,d.sender,d.target,d.created_at,d.delivered_at,d.opened_at,d.expired
+                             FROM scratchpad_deliveries d LEFT JOIN scratchpad s ON s.id=d.item_id"""):
+        key, item, sender, target, created, delivered, opened, expired = row
+        if (key < 1 or item is None or not isinstance(target, str) or not re.fullmatch(DEVICE_PATTERN, target)
+                or not isinstance(sender, str) or (sender and not re.fullmatch(DEVICE_PATTERN, sender))
+                or expired not in (0, 1) or (opened is not None and delivered is None)):
+            raise ValueError(invalid)
+        timestamp(created)
+        for stamp in (delivered, opened):
+            if stamp is not None:
+                timestamp(stamp)
+
+    row = db.execute("""SELECT state,started_at,duration_s,remaining_s,label,revision,updated_by,session_id,deadline
+                        FROM focus_timer WHERE id=1""").fetchone()
+    if row is None:
+        raise ValueError(invalid)
+    state, start, duration, remaining, label, revision, actor, session, deadline = row
+    if (state not in ("idle", "running", "paused") or type(duration) is not int or not 1 <= duration <= 10800
+            or not isinstance(remaining, (float, int)) or not 0 <= remaining < 253402300799
+            or type(revision) is not int or not 0 <= revision < 2**63 - 1
+            or (label is not None and (not isinstance(label, str) or len(label) > 520))
+            or (actor is not None and not isinstance(actor, str))):
+        raise ValueError(invalid)
+    if state == "idle":
+        if any(value is not None for value in (start, session, deadline, label)) or remaining != duration:
+            raise ValueError(invalid)
+    else:
+        session_id(session)
+        timestamp(start)
+        if state == "running":
+            if not isinstance(deadline, (float, int)) or not 0 <= deadline < 253402300799:
+                raise ValueError(invalid)
+            datetime.fromtimestamp(deadline, timezone.utc)
+        elif deadline is not None:
+            raise ValueError(invalid)
+
+
 def copy_portable_database(source, directory, *, exporting=False):
     # Initialize an empty directory. Scratchpad startup also reconciles its uploads.
     store = Scratchpad(directory)
     store.initialize()
     health = HealthStore(store.connect, HealthConfig())
     for service in (health, LifeStore(store.connect, health.zone), ExpenseStore(store.connect, health.zone, None),
-                    RatePins(store.connect, FinanceConfig()), RateHistory(None, store.connect),
+                    RatePins(store.connect, FinanceConfig()), DatedRateHistory(None, store.connect),
                     UsageLedger(store.connect), DeckStore(store.connect)):
         service.initialize()
 
@@ -100,16 +163,23 @@ def copy_portable_database(source, directory, *, exporting=False):
                 raise ValueError("SQLite 完整性校验失败")
             uploads = upload_manifest(db)
             for table, allowed in PORTABLE_COLUMNS.items():
+                if table == "focus_timer" and table not in tables:
+                    continue  # Preserve the initialized idle singleton for legacy backups.
                 db.execute(f"DELETE FROM main.{table}")
                 if table not in tables:
                     continue
                 present = {row[1] for row in db.execute(f"PRAGMA incoming.table_info({table})")}
+                if table in ("scratchpad_deliveries", "focus_timer", "focus_timer_imports") and set(allowed.split()) - present:
+                    raise ValueError("SQLite 文件缺少 Vitals 字段")
                 if REQUIRED_COLUMNS.get(table, set()) - present:
                     raise ValueError("SQLite 文件缺少 Vitals 字段")
                 columns = ",".join(name for name in allowed.split() if name in present)
                 if not columns:
                     raise ValueError("SQLite 文件缺少 Vitals 字段")
                 db.execute(f"INSERT INTO main.{table} ({columns}) SELECT {columns} FROM incoming.{table} NOT INDEXED")
+            validate_portable_state(db)
+            if not exporting:
+                db.execute("UPDATE alert_history SET origin=? WHERE origin=''", (uuid4().hex,))
             # A v3.1 backup only carries the hub layout in deck_layout.
             seed_deck_profiles(db)
             count, largest = db.execute("SELECT count(*), max(length(CAST(document AS BLOB))) FROM deck_profiles").fetchone()

@@ -2,7 +2,7 @@
 
 from fastapi.testclient import TestClient
 
-from backend.host_session import HostSessions
+from backend.host_session import HostSessions, PROOF_HEADER
 
 
 HOST_DENIAL = {"detail": "只能在主机上更改", "code": "host_only"}
@@ -19,5 +19,14 @@ def host_client(app, *, base_url="http://127.0.0.1:3993", peer="127.0.0.1"):
     assert issued.status_code == 200, issued.text
     redeemed = client.post("/api/host/session", json={"code": issued.json()["code"]})
     assert redeemed.status_code == 204, redeemed.text
-    assert client.cookies["vitals_host"]
+    client.headers[PROOF_HEADER] = redeemed.headers[PROOF_HEADER]
+    port = client.base_url.port or (443 if client.base_url.scheme == "https" else 80)
+    assert client.cookies[f"vitals_host_{port}"]
+    return client
+
+
+def pair_client(app, client):
+    paired = host_client(app, base_url=str(client.base_url))
+    client.cookies.update(paired.cookies)
+    client.headers[PROOF_HEADER] = paired.headers[PROOF_HEADER]
     return client

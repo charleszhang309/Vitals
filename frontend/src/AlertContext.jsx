@@ -8,8 +8,9 @@ const clock = localizedDate({ hour: '2-digit', minute: '2-digit' });
 export function timelineSegments(data, history) {
   const start = Date.parse(data.start), end = Date.parse(data.end);
   const readings = new Map(data.points.map((p) => [Date.parse(p.at), p]));
-  const targets = data.target.split(', ');
-  for (const sample of data.device === 'hub' ? history : []) {
+  const targets = data.targets ?? [data.target];
+  // Older hubs cannot establish that a restored alert belongs to this hub.
+  for (const sample of data.device === 'hub' && data.live_allowed === true ? history : []) {
     if (data.metric === 'peripheral_battery') {
       for (const device of sample.peripherals ?? []) {
         const at = Date.parse(device.updated_at);

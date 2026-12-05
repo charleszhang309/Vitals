@@ -38,7 +38,7 @@ export function NetworkSettings({ config, saveConfig }) {
       <div className="settings-row host-listen-scope"><span>{t('监听范围')}</span>
         <Segmented label={t('监听范围')} value={scope} options={[
           ...(scope === 'custom' ? [{ value: 'custom', label: t('自定义：{p1}', { p1: host }), disabled: true }] : []),
-          { value: 'all', label: t('所有网卡（推荐）') }, { value: 'local', label: t('仅本机') },
+          { value: 'all', label: t('所有网卡（推荐）') }, { value: 'local', label: t('仅限本机') },
         ]} onChange={(value) => {
           if (value === 'local') setConfirming(true);
           else form.change({ host: ipv6 ? '::' : '0.0.0.0' });

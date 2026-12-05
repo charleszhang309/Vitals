@@ -35,13 +35,15 @@ def test_audio_notification_defers_identity_reads_until_viewed():
     publisher.control = Mock()
     agent.publish_notified_volume(publisher, sampler)
     sampler.invalidate_volume.assert_called_once_with()
-    sampler.sample_volume.assert_not_called()
+    sampler.sample_volume_update.assert_not_called()
     publisher.control.assert_not_called()
 
     publisher.live = True
+    update = {"volume": {"percent": 40}, "volume_checked_at": "2026-12-01T12:00:00Z"}
+    sampler.sample_volume_update.return_value = update, frozenset()
     agent.publish_notified_volume(publisher, sampler)
-    sampler.sample_volume.assert_called_once_with(force=True)
-    publisher.control.assert_called_once_with({"volume": sampler.sample_volume.return_value})
+    sampler.sample_volume_update.assert_called_once_with(force=True)
+    publisher.control.assert_called_once_with(update)
 
 
 def test_view_hint_restores_full_snapshot_before_waiting_for_next_heartbeat():
@@ -85,6 +87,7 @@ def test_viewer_after_idle_device_change_publishes_fresh_volume_first(monkeypatc
     sampler.playback.sample.return_value = None
     sampler.sample_hardware = sampler.sample_idle = dict
     sampler._read_volume = Mock(return_value=(fresh, frozenset()))
+    sampler.volume_checked_at = "2026-12-01T12:00:00Z"
     config = SimpleNamespace(device_id="mac", device_name="Mac")
     with httpx.Client(base_url="http://fixture", transport=httpx.MockTransport(post)) as client:
         publisher = agent.SnapshotPublisher(client, config, None, Queue())
@@ -94,7 +97,7 @@ def test_viewer_after_idle_device_change_publishes_fresh_volume_first(monkeypatc
         list(agent.command_events([": viewer"], hint))
         agent.hardware_heartbeats(publisher, sampler, SimpleNamespace(ident=1), stopped, hint)
 
-    assert published[-1]["volume_checked_at"]
+    assert published[-1]["volume_checked_at"] == sampler.volume_checked_at
     assert [payload["volume"] for payload in published[1:] if "volume" in payload] == [fresh]
     sampler._read_volume.assert_called_once_with()
 
@@ -127,22 +130,22 @@ def test_idle_heartbeat_retries_mic_refresh_after_output_update(monkeypatch):
             assert force
             sampled = {"percent": 35, **mic_b}
             publisher.control({"volume": {"percent": 45}})
-            return sampled, frozenset()
+            return {"volume": sampled}, frozenset()
 
-        sampler.sample_volume_reading.side_effect = sample_during_output_change
+        sampler.sample_volume_update.side_effect = sample_during_output_change
         stopped = Mock()
         stopped.is_set.side_effect = [False, True]
         agent.hardware_heartbeats(publisher, sampler, listener, stopped, Mock(), audio_refresh)
         assert published[1:] == [{"percent": 45, **mic_a}] * 2
         assert audio_refresh.pending() is request
 
-        sampler.sample_volume_reading.side_effect = None
-        sampler.sample_volume_reading.return_value = {"percent": 45, **mic_b}, frozenset()
+        sampler.sample_volume_update.side_effect = None
+        sampler.sample_volume_update.return_value = {"volume": {"percent": 45, **mic_b}}, frozenset()
         stopped.is_set.side_effect = [False, False, True]
         agent.hardware_heartbeats(publisher, sampler, listener, stopped, Mock(), audio_refresh)
         assert published[3:] == [{"percent": 45, **mic_b}] * 2
         assert audio_refresh.pending() is None
-        assert sampler.sample_volume_reading.call_count == 2
+        assert sampler.sample_volume_update.call_count == 2
         sampler.sample.assert_not_called()
 
 
@@ -287,8 +290,8 @@ def test_volume_sample_retries_once_on_mic_switch(monkeypatch, settles):
     monkeypatch.setattr(macos, "volume", read_volume)
 
     expected_input = mic_b if settles else dict.fromkeys(mic_b)
-    snapshot, unstable_scopes = sampler.sample_volume_reading()
-    assert snapshot == {"percent": 45, **expected_input}
+    update, unstable_scopes = sampler.sample_volume_update()
+    assert update["volume"] == {"percent": 45, **expected_input}
     assert unstable_scopes == (set() if settles else {"input"})
     assert read_volume.call_count == 2
     assert defaults.call_count == 4

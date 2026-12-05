@@ -496,6 +496,7 @@ function DefaultDeviceSetting({ entries, defaultDevice, onDefault }) {
 
 function DeviceSettings({ hub, hubVersion, devices, aliases, error, onRename, onRemove, hostSession }) {
   const [pendingRemoval, setPendingRemoval] = useState(null);
+  useEffect(() => { if (!hostSession) setPendingRemoval(null); }, [hostSession]);
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState('');
   const entries = [hub, ...devices];
@@ -519,7 +520,7 @@ function DeviceSettings({ hub, hubVersion, devices, aliases, error, onRename, on
         onRemove={(item) => { setFeedback(''); setPendingRemoval(item); }} />)}
     </div>
     {(error || (feedback && !pendingRemoval)) && <p className="feedback error" role="alert">{feedback || error}</p>}
-    <AnimatePresence>
+    {hostSession && <AnimatePresence>
       {pendingRemoval && <Modal id="remove-device" title={t('移除离线设备')} className="detail-dialog shutdown-dialog"
         onClose={() => !busy && setPendingRemoval(null)}>
         <p>{t('移除「{p1}」并清除它的昵称及最后一次设备快照？', { p1: pendingRemoval.name })}</p>
@@ -529,7 +530,7 @@ function DeviceSettings({ hub, hubVersion, devices, aliases, error, onRename, on
           <Button className="primary-button" disabled={busy} onClick={() => mutate(() => onRemove(pendingRemoval.device_id))}>{t('确认移除')}</Button>
         </div>
       </Modal>}
-    </AnimatePresence>
+    </AnimatePresence>}
   </section>;
 }
 
@@ -593,7 +594,15 @@ function BackupSettings() {
   return <section className="settings-subsection">
     <h3>{t('数据备份与迁移')}</h3>
     <div className="settings-backup-actions">
-      <a className="button" href={httpUrl('/api/system/backup').href} download><Download size={16} />{t('导出数据备份 (.zip)')}</a>
+      <Button disabled={busy} onClick={async () => {
+        try {
+          const { ticket } = await request('/api/host/backup-ticket', { method: 'POST' });
+          const link = document.createElement('a');
+          link.href = httpUrl('/api/system/backup?ticket=' + encodeURIComponent(ticket)).href;
+          link.download = '';
+          link.click();
+        } catch (failure) { setFeedback({ text: failure.message, error: true }); }
+      }}><Download size={16} />{t('导出数据备份 (.zip)')}</Button>
       <Button disabled={busy} onClick={() => input.current?.click()}><Upload size={16} />{t('导入备份恢复')}</Button>
     </div>
     <input type="file" ref={input} accept=".zip,application/zip" hidden onChange={(event) => {
@@ -651,13 +660,13 @@ export function AppearanceDialog({ systemInfo, ...props }) {
   const info = systemInfo ?? sessionInfo;
   const hostSession = info?.host_session === true;
   const hostName = props.deviceSettings?.aliases?.[HUB_DEVICE_ID] || info?.name || props.deviceSettings?.hub?.name;
-  return <SettingsDialog key={String(hostSession)} {...props} hostSession={hostSession} hostName={hostName} />;
+  return <SettingsDialog {...props} hostSession={hostSession} hostName={hostName} />;
 }
 
 function SettingsDialog({ appearance, onClose, ai, telemetry, deviceSettings, initialCategory, onOpenWizard,
   wizardOpen, onPowerSlotsSaved, canRestart = false, hostSession, hostName }) {
   const input = useRef(null);
-  const hostWrites = useRef(Promise.resolve());
+  const hostWrites = useRef(null);
   const [selected, setCategory] = useState(initialCategory);
   const [healthToken, setHealthToken] = useState('');
   const [tokenPending, setTokenPending] = useState(false);
@@ -665,6 +674,25 @@ function SettingsDialog({ appearance, onClose, ai, telemetry, deviceSettings, in
   const hostConfig = host.data;
   const [notificationCooldown, setNotificationCooldown] = useState(0);
   const rates = useSettingsResource(hostSession ? RATES : null);
+  useLayoutEffect(() => {
+    if (!hostSession) return;
+    const controller = new AbortController();
+    hostWrites.current = { controller, pending: Promise.resolve() };
+    return () => {
+      controller.abort();
+      hostWrites.current = null;
+    };
+  }, [hostSession]);
+  const previousHost = useRef(hostSession);
+  useLayoutEffect(() => {
+    if (previousHost.current && !hostSession) {
+      setCategory(current => current === 'host' || baseCategories.some(c => c.id === current && c.hostOnly) ? 'appearance' : current);
+      setHealthToken('');
+      setTokenPending(false);
+      setNotificationCooldown(0);
+    }
+    previousHost.current = hostSession;
+  }, [hostSession]);
   const categories = [
     ...baseCategories.filter(({ hostOnly }) => !hostOnly || hostSession),
     ...(hostSession ? [{ id: 'host', label: t('主机配置'), Icon: ServerCog }] : []),
@@ -674,24 +702,29 @@ function SettingsDialog({ appearance, onClose, ai, telemetry, deviceSettings, in
   const entries = deviceSettings ? [deviceSettings.hub, ...deviceSettings.devices] : [];
   const { preferences, busy, appearanceError, update, changeWallpaper } = appearance;
   function writeHost(method, path, payload, merge) {
-    const operation = hostWrites.current.then(async () => {
-      const result = await sendJson(method, path, payload);
+    const queue = hostWrites.current;
+    const operation = queue.pending.then(async () => {
+      const { signal } = queue.controller;
+      if (signal.aborted) throw new DOMException(t('请求已取消。'), 'AbortError');
+      const result = await sendJson(method, path, payload, { signal });
+      if (signal.aborted) throw new DOMException(t('请求已取消。'), 'AbortError');
       host.setData((previous) => merge ? merge(previous, result) : result);
       return result;
     });
-    hostWrites.current = operation.catch(() => {});
+    queue.pending = operation.catch(() => {});
     return operation;
   }
 
   async function saveConfig(patch) {
     const generatingToken = patch.health?.ingest_token_action === 'generate';
+    const queue = hostWrites.current;
     if (generatingToken) setTokenPending(true);
     try {
       const result = await writeHost('PATCH', '/api/setup/config', patch, (_, { ingest_token, ...config }) => config);
-      if (result.ingest_token) setHealthToken(result.ingest_token);
+      if (queue === hostWrites.current && result.ingest_token) setHealthToken(result.ingest_token);
       return result;
     } finally {
-      if (generatingToken) setTokenPending(false);
+      if (queue === hostWrites.current && generatingToken) setTokenPending(false);
     }
   }
   const saveModes = (patch) => writeHost('PUT', '/api/control/power/modes', patch, (previous, result) => ({

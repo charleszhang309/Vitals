@@ -1,6 +1,6 @@
-import { useEffect, useId, useRef, useState } from 'react';
-import { Clipboard, Download, Settings2, Trash2 } from 'lucide-react';
-import { request } from './api.js';
+import { useEffect, useId, useState } from 'react';
+import { Download, Settings2, Trash2 } from 'lucide-react';
+import { request, sendJson } from './api.js';
 import { getLocale, t } from './i18n/messages.js';
 import { Button, IconButton, Modal } from './ui.jsx';
 import './deckPlugins.css';
@@ -11,16 +11,6 @@ function localizedName(names, fallback) {
   const locale = getLocale();
   return names?.[locale] ?? names?.[locale.split('-')[0]] ?? names?.['en-US'] ?? names?.en
     ?? Object.values(names ?? {})[0] ?? fallback;
-}
-
-function pluginRequest(key, path = pluginsPath, { method = 'GET', body, signal, timeoutMs } = {}) {
-  const headers = {};
-  if (key) headers['X-Vitals-Deck-Key'] = key;
-  if (body !== undefined) headers['Content-Type'] = 'application/json';
-  return request(path, {
-    method, headers, signal, timeoutMs,
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
 }
 
 function PluginName({ plugin }) {
@@ -125,22 +115,19 @@ function GitHubInstall({ disabled, install }) {
   </form>;
 }
 
-export default function DeckPlugins({ close, initialKey, rememberKey, onChange }) {
+export default function DeckPlugins({ close, onChange }) {
   const id = useId();
-  const key = useRef(initialKey);
   const [data, setData] = useState(null);
   const [loadError, setLoadError] = useState('');
   const [reload, setReload] = useState(0);
   const [pending, setPending] = useState('');
   const [message, setMessage] = useState(null);
-  const [keyInput, setKeyInput] = useState('');
-  const [copyFallback, setCopyFallback] = useState('');
   const [expanded, setExpanded] = useState(null);
   const busy = Boolean(pending);
 
   useEffect(() => {
     const controller = new AbortController();
-    pluginRequest(key.current, pluginsPath, { signal: controller.signal }).then((result) => {
+    request(pluginsPath, { signal: controller.signal }).then((result) => {
       if (!controller.signal.aborted) setData(result);
     }).catch((error) => {
       if (!controller.signal.aborted) setLoadError(error.message);
@@ -166,39 +153,10 @@ export default function DeckPlugins({ close, initialKey, rememberKey, onChange }
   async function change(method, suffix, body) {
     const installing = suffix === '/install';
     return perform(installing ? t('正在安装插件…') : t('正在更新插件…'), async () => {
-      const result = await pluginRequest(key.current, pluginsPath + suffix, {
-        method, body, timeoutMs: installing ? 90_000 : undefined,
-      });
+      const result = await sendJson(method, pluginsPath + suffix, body, { timeoutMs: installing ? 90_000 : undefined });
       setData({ ...result, can_manage: result.can_manage ?? data.can_manage });
       setMessage({ text: t(installing ? '插件已安装' : method === 'DELETE' ? '插件已卸载' : '插件已更新') });
       onChange();
-    });
-  }
-
-  function authorize(event) {
-    event.preventDefault();
-    const candidate = keyInput.trim();
-    perform(t('正在验证管理密钥…'), async () => {
-      if (!/^[A-Za-z0-9_-]{1,128}$/.test(candidate)) throw new Error(t('无法使用此 Deck 插件管理密钥。'));
-      const result = await pluginRequest(candidate);
-      if (!result.can_manage) throw new Error(t('无法使用此 Deck 插件管理密钥。'));
-      key.current = candidate;
-      rememberKey(candidate);
-      setKeyInput('');
-      setData(result);
-    });
-  }
-
-  function copyManagementKey() {
-    perform(t('正在获取管理密钥…'), async () => {
-      const { key: localKey } = await request('/api/setup/deck/plugins/key');
-      try {
-        await navigator.clipboard.writeText(localKey);
-        setCopyFallback('');
-        setMessage({ text: t('Deck 插件管理密钥已复制') });
-      } catch {
-        setCopyFallback(localKey);
-      }
     });
   }
 
@@ -216,18 +174,7 @@ export default function DeckPlugins({ close, initialKey, rememberKey, onChange }
         }}>{t('重试')}</Button></div>
       </div> : <p className="deck-plugin-description" role="status">{t('正在加载 Deck 插件…')}</p>)}
       {data && <>
-        {!data.can_manage && <section className="deck-plugin-section">
-          <h3>{t('远程管理')}</h3>
-          <p className="deck-plugin-description">{t('请在 Vitals 主机上打开 Deck 插件并复制管理密钥。')}</p>
-          <form className="deck-plugin-inline-form" onSubmit={authorize}>
-            <label className="deck-field">
-              <span>{t('Deck 插件管理密钥')}</span>
-              <input type="password" autoComplete="new-password" required value={keyInput} disabled={busy}
-                onChange={(event) => setKeyInput(event.target.value)} />
-            </label>
-            <Button type="submit" disabled={busy}>{t('解锁管理')}</Button>
-          </form>
-        </section>}
+        {!data.can_manage && <p className="deck-plugin-description">{t('请在 Vitals 主机上管理 Deck 插件。')}</p>}
         <section className="deck-plugin-section">
           <h3>{t('已安装插件')}</h3>
           {data.installed.length ? <ul className="deck-plugin-list">
@@ -292,19 +239,6 @@ export default function DeckPlugins({ close, initialKey, rememberKey, onChange }
         {data.can_manage && <section className="deck-plugin-section">
           <h3>{t('从 GitHub 安装')}</h3>
           <GitHubInstall disabled={busy} install={(body) => change('POST', '/install', body)} />
-        </section>}
-        {data.can_manage && !key.current && <section className="deck-plugin-section">
-          <h3>{t('远程管理')}</h3>
-          <p className="deck-plugin-description">{t('使用管理密钥在另一台设备上管理 Deck 插件。')}</p>
-          <div>
-            <Button disabled={busy} onClick={copyManagementKey}>
-              <Clipboard size={15} aria-hidden="true" />{t('复制管理密钥')}
-            </Button>
-          </div>
-          {copyFallback && <label className="deck-field">
-            <span>{t('手动复制管理密钥')}</span>
-            <input type="text" readOnly value={copyFallback} onFocus={(event) => event.target.select()} />
-          </label>}
         </section>}
       </>}
     </div>

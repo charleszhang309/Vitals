@@ -94,7 +94,7 @@ def test_stream_reconnects_after_token_save_error(tmp_path, monkeypatch):
         return httpx.Response(200, headers={"Content-Type": "text/event-stream"},
                               text='event: command\ndata: {"id":"next"}\n\n')
 
-    monkeypatch.setattr(api.Config, "client", lambda config, timeout=5: httpx.Client(
+    monkeypatch.setattr(api.Config, "client", lambda config, timeout=5, **kwargs: httpx.Client(
         base_url=config.server_url, auth=config.auth, transport=httpx.MockTransport(respond)))
     real_save = api.save_state
     attempts = 0

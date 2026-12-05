@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { ArrowDown, ArrowUp, Trash2 } from 'lucide-react';
 import { sendJson } from './api.js';
+import { pauseKey, useDeckDisplaySwitch, zenKey } from './useDeckDisplaySwitch.js';
 import { t } from './i18n/messages.js';
 import { Button, IconButton, Segmented } from './ui.jsx';
 import { numberError, SettingsError, SettingsField, SettingsForm, SettingsLoad, SettingsNumber, useSettingsDraft,
@@ -10,18 +11,10 @@ const TASK = '/api/alerts/task';
 export const RATES = '/api/rates/settings';
 
 function DeckDisplaySwitch({ storageKey, label }) {
-  const [checked, setChecked] = useState(() => {
-    try { return localStorage.getItem(storageKey) === '1'; } catch { return false; }
-  });
+  const [checked, save] = useDeckDisplaySwitch(storageKey);
   const [error, setError] = useState('');
   function change(value) {
-    try {
-      localStorage.setItem(storageKey, value ? '1' : '0');
-      setChecked(value);
-      setError('');
-    } catch {
-      setError(t('无法保存到本设备。'));
-    }
+    setError(save(value) ? '' : t('无法保存到本设备。'));
   }
   return <>
     <label className="settings-row"><span>{label}</span>
@@ -35,9 +28,9 @@ function DeckDisplaySwitch({ storageKey, label }) {
 export function DeckDisplaySettings({ devices }) {
   return <section className="settings-subsection">
     <h3>{t('Deck 显示')}</h3>
-    <DeckDisplaySwitch storageKey="vitals.deck.zen" label={t('沉浸模式')} />
+    <DeckDisplaySwitch storageKey={zenKey} label={t('沉浸模式')} />
     {devices.map(({ device_id, name }) => <DeckDisplaySwitch key={device_id}
-      storageKey={`vitals.deck.pauseAutoSwitch.${device_id}`} label={t('暂停 {p1} 的自动场景切换', { p1: name })} />)}
+      storageKey={pauseKey(device_id)} label={t('暂停 {p1} 的自动场景切换', { p1: name })} />)}
   </section>;
 }
 

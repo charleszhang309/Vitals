@@ -2,6 +2,7 @@
 
 import asyncio
 import ctypes
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 import logging
 import ntpath
@@ -23,6 +24,7 @@ from .config import POWER_MODE_NAME, ROOT, ConfigModel, Settings, load_settings_
 
 
 logger = logging.getLogger(__name__)
+power_host_request = ContextVar("power_host_request", default=False)
 GUID = re.compile(r"\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b", re.IGNORECASE)
 SCHEME_NAME = re.compile(r"\s*(?:\((.*)\)|（(.*)）)\s*(\*)?\s*")
 FAN_MODE_FLOORS = {"silent": 30, "balanced": 45, "performance": 0}
@@ -486,6 +488,8 @@ class PowerControl:
                 return snapshot()
 
             guid, mode, overlay = wanted
+            if overlay is not None and overlay != expected[2]:
+                self.require_overlay_permission(next((key for key, value in OVERLAY_MODES.items() if value == overlay), None), guid)
             if expected[0] != guid:
                 powercfg("/setactive", str(UUID(guid)))
             if overlay is not None:
@@ -508,6 +512,12 @@ class PowerControl:
                 raise HTTPException(503, "Windows 未确认恢复电源计划")
             return observed
 
+    def require_overlay_permission(self, mode, guid):
+        preset = self.settings.power_modes.get(mode)
+        if not power_host_request.get() and (not preset or not preset.guid or str(preset.guid) != str(guid)):
+            from .host_session import HostOnly
+            raise HostOnly()
+
     def set_power(self, mode: str):
         with self.lock:
             plans = power_plans()
@@ -515,6 +525,7 @@ class PowerControl:
             preset = self.settings.power_modes.get(mode)
             if len(plans) == 1 and set_overlay is not None and mode in OVERLAY_MODES:
                 plan = plans[0]
+                self.require_overlay_permission(mode, plan["guid"])
                 set_power_overlay(set_overlay, OVERLAY_MODES[mode])
                 overlay, _ = overlay_state()
                 via = "overlay"

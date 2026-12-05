@@ -17,6 +17,7 @@ import pytest
 from backend import config, control, main, notification_test, setup_api
 from backend.tests.hostauth import HOST_DENIAL, host_client
 from backend.config import Settings, load_settings, update_settings_file
+from backend.host_session import PROOF_HEADER
 from backend.monitor import Monitor, utc_now
 
 
@@ -317,7 +318,10 @@ def test_slow_serve_status_does_not_block_an_unrelated_config_write(hub, monkeyp
 
     async def patch_concurrently():
         transport = httpx.ASGITransport(app=client.app, client=("127.0.0.1", 50000))
-        async with httpx.AsyncClient(transport=transport, base_url=client.base_url, cookies=client.cookies) as session:
+        async with httpx.AsyncClient(
+            transport=transport, base_url=client.base_url, cookies=client.cookies,
+            headers={PROOF_HEADER: client.headers[PROOF_HEADER]},
+        ) as session:
             port_patch = asyncio.create_task(session.patch(SETUP, json={"port": 4242}))
             try:
                 assert await asyncio.to_thread(started.wait, 5)

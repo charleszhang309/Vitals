@@ -6,7 +6,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 import pytest
 
-from backend.tests.hostauth import host_client
+from backend.tests.hostauth import pair_client
 from backend.agents import AgentRegistry, EnrollmentRequest, Heartbeat, agents_router, require_agent_token
 from backend.config import Settings
 from backend.host_session import HostOnly, denied, host_router
@@ -102,7 +102,7 @@ def test_viewer_deliveries_without_metrics_and_host_revocation(store):
     unused = api.post(path + "/receipt-code", headers=bearer(token)).json()["code"]
     denial = api.delete(path + "/token")
     assert denial.status_code == 403 and denial.json()["code"] == "host_only"
-    api.cookies.update(host_client(api.app).cookies)
+    pair_client(api.app, api)
     assert api.delete(path + "/token", headers={"X-Forwarded-For": "100.64.0.1"}).status_code == 403
     assert api.delete(path + "/token").status_code == 204
     assert api.post(redeem, json={"target": "win", "code": unused}).status_code == 403

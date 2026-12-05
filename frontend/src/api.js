@@ -22,14 +22,23 @@ export async function request(path, options = {}, read = (response) => response.
   try {
     let response;
     try {
-      response = await fetch(httpUrl(path), { cache: 'no-store', ...init, headers, signal: controller.signal });
+      const url = httpUrl(path);
+      let proof;
+      if (url.origin === window.location.origin && ['127.0.0.1', '[::1]'].includes(url.hostname)) {
+        try { proof = localStorage.getItem('vitals.hostProof'); } catch { /* Storage can be disabled. */ }
+      }
+      if (proof) headers.set('X-Vitals-Host-Proof', proof);
+      response = await fetch(url, { cache: 'no-store', ...init, ...(proof && { mode: 'same-origin', redirect: 'error' }), headers, signal: controller.signal });
     } catch (error) {
       if (controller.signal.aborted) throw error;
       throw new Error(t('无法连接控制中心，请检查网络后重试。'));
     }
     if (!response.ok) {
       const body = await response.json().catch(() => null);
-      if (response.status === 403 && body?.code === 'host_only' && init.method && init.method !== 'GET') window.dispatchEvent(new Event('vitals:host-only'));
+      if (!controller.signal.aborted && response.status === 403 && body?.code === 'host_only') {
+        const method = (init.method ?? 'GET').toUpperCase();
+        window.dispatchEvent(new CustomEvent('vitals:host-only', { detail: { write: !['GET', 'HEAD'].includes(method) } }));
+      }
       const detail = typeof body?.detail === 'string' ? t(body.detail) : t('请求失败（{p1}）', { p1: response.status });
       throw Object.assign(new Error(detail), { status: response.status, detail: body?.detail, code: body?.code });
     }

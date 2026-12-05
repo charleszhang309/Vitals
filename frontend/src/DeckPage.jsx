@@ -18,13 +18,14 @@ import DeckProfiles from './DeckProfiles.jsx';
 import { deckActionTile, deckSlots, fitsDeckGrid, grids } from './deckLayout.js';
 import { deckTarget, HUB_DEVICE_ID, KEYBOARD_ACTIONS, keyboardBlockReason, reports, targetState, usesKeyboard } from './controlDevice.js';
 import DeckPlugins from './DeckPlugins.jsx';
+import { pauseKey, useDeckDisplaySwitch, zenKey } from './useDeckDisplaySwitch.js';
 import { TouchStrip as DeckTouchStrip, useDeckAudioGuard, useDeckFaders, usesCachedAudio } from './DeckTouchStrip.jsx';
 import ScreenshotControl from './ScreenshotControl.jsx';
 import { desktopPlatform } from './DesktopChrome.jsx';
 import './deck.css';
 import { autoScene, fromTemplate } from './deckTemplates.js';
 import useDeckScene from './useDeckScene.js';
-import { DeckAmbient, useAmbientAlerts, useDeckAmbient } from './DeckAmbient.jsx';
+import { DeckAmbient, useDeckAmbient } from './DeckAmbient.jsx';
 
 const root = '/api/deck';
 const canceledAction = '目标或布局已更改，操作已取消。请重新选择按键。';
@@ -71,8 +72,6 @@ function tileBlockReason(tile, context) {
   return null;
 }
 
-const zenKey = 'vitals.deck.zen';
-const readZen = () => { try { return localStorage.getItem(zenKey) === '1'; } catch { return false; } };
 const profileUrl = (device) => `${root}?device=${encodeURIComponent(device)}`;
 const fileSlug = (name) => String(name).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'device';
 
@@ -122,7 +121,7 @@ function SceneRail({ list, scene, trail, onSelect }) {
   </div>;
 }
 
-export default function DeckPage({ close, hub, devices, defaultDevice, sample, history, focus, refreshDevices, onTarget, calendar, ambientMinutes, onAmbientMinutes }) {
+export default function DeckPage({ close, hub, devices, defaultDevice, sample, focus, refreshDevices, onTarget, calendar, ambientMinutes, onAmbientMinutes }) {
   const [selection, setSelection] = useState(defaultDevice);
   const target = deckTarget(selection, hub, devices);
   // Tell the shell which host the Deck is driving so that agent keeps full-rate sampling.
@@ -140,7 +139,6 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, h
   const [sceneId, setScene] = useState(null);
   const [foregroundEvent, setForegroundEvent] = useState(null);
   const [chip, setChip] = useState('');
-  const [pauseOverrides, setPauseOverrides] = useState({});
   const tracked = useRef(null);
   const manualFor = useRef(null);
   const [folderTrail, setTrail] = useState([]);
@@ -151,11 +149,10 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, h
   const suppressTap = useRef(null);
   const [confirm, setConfirm] = useState(null);
   const [pluginsOpen, setPluginsOpen] = useState(false);
-  const [managementKey, setManagementKey] = useState('');
   const [message, setMessage] = useState(null);
   const [restoreNotice, setRestoreNotice] = useState('');
   const [syncConflict, setSyncConflict] = useState(false);
-  const [zen, setZenState] = useState(readZen);
+  const [zen, saveZen] = useDeckDisplaySwitch(zenKey);
   const [zenIdle, setZenIdle] = useState(false);
   const [profilesOpen, setProfilesOpen] = useState(false);
   const [feedback, setFeedback] = useState({});
@@ -194,14 +191,9 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, h
   const { data: catalog, retry: refreshCatalog } = useResource(`${root}/catalog`, 60_000);
   const { data: hostAudio, setData: setHostAudio, retry: refreshAudio } = useResource(`${root}/audio?target=hub`, 2500, target.device_id === HUB_DEVICE_ID);
   const foreground = foregroundEvent?.device === audioTarget ? foregroundEvent.foreground_app : target.foreground_app;
-  const pauseKey = `vitals.deck.pauseAutoSwitch.${audioTarget}`;
-  let paused = pauseOverrides[audioTarget];
-  if (paused === undefined) {
-    try { paused = localStorage.getItem(pauseKey) === '1'; } catch { paused = false; }
-  }
+  const [paused, savePaused] = useDeckDisplaySwitch(pauseKey(audioTarget));
   function togglePause() {
-    setPauseOverrides((values) => ({ ...values, [audioTarget]: !paused }));
-    try { localStorage.setItem(pauseKey, paused ? '0' : '1'); } catch { /* storage unavailable */ }
+    savePaused(!paused, true);
   }
   const currentTarget = useRef(audioTarget);
   currentTarget.current = canRun ? audioTarget : null;
@@ -211,8 +203,8 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, h
   const targetTrack = localTarget ? media.current : target.snapshot?.media && { ...target.snapshot.media, agent_id: audioTarget };
   function reportError(text) { setMessage({ text, error: true }); }
   const faders = useDeckFaders(canRun ? audioTarget : null, localTarget ? hostAudio : target.snapshot?.volume, setHostAudio, refreshDevices, reportError);
-  const audio = faders.values;
-  const eligibility = { focus, blockReason, audio, audioUpdating,
+  const audio = audioUpdating ? null : faders.values;
+  const eligibility = { focus, blockReason, audio: target.snapshot?.audio_refresh_pending ? null : faders.values, audioUpdating,
     screenRecording: (target.snapshot?.permissions ?? target.permissions)?.screen_recording };
   const execution = useRef(null);
   useLayoutEffect(() => {
@@ -226,11 +218,12 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, h
   const ambient = useDeckAmbient(ambientMinutes, Boolean(scene) && !editing && !profilesOpen && !pluginsOpen && !preview && !confirm && !busy, region);
   const hubBatteries = localTarget && reports(target, 'peripherals');
   const pollsPeripherals = hubBatteries && scene?.tiles.some((tile) => tile?.live === 'peripherals');
-  const { data: hubPeripherals } = useResource('/api/peripherals?target=hub', pollsPeripherals ? 60_000 : null,
+  const { data: hubPeripherals } = useResource(ambient ? '/api/alerts/ambient' : '/api/peripherals?target=hub', pollsPeripherals ? 60_000 : null,
     Boolean(pollsPeripherals || (hubBatteries && ambient)));
   const peripherals = localTarget ? sample?.peripherals ?? hubPeripherals?.devices : target.snapshot?.peripherals;
-  const { data: ambientRules } = useResource('/api/alerts/settings', null, ambient);
-  const hubAlerts = useAmbientAlerts(sample, history, ambientRules);
+  const ambientPeripherals = localTarget ? hubPeripherals?.devices ?? peripherals : peripherals;
+  const ambientSample = localTarget ? sample : target.snapshot;
+  const lowBatteries = localTarget ? hubPeripherals?.low : ambientSample?.low_batteries;
   const savedTile = (action) => deckActionTile(action, audioTarget, Math.max(savedRevision ?? -1, announcedRevision),
     saved?.layout.scenes.find((s) => s.id === scene?.id));
   const matchesSaved = (action) => Boolean(savedTile(action)) && JSON.stringify(savedTile(action).steps) === JSON.stringify(scene?.tiles[action.slot]?.steps);
@@ -399,8 +392,7 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, h
   }, [activeSceneId, feedbackKey, savedRevision, editing, profileDevice]);
 
   function setZen(value) {
-    setZenState(value);
-    try { localStorage.setItem(zenKey, value ? '1' : '0'); } catch { /* storage unavailable */ }
+    saveZen(value, true);
   }
 
   // Zen fades its restore button after a few idle seconds; any touch brings it back.
@@ -996,8 +988,7 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, h
           }}
           sources={otherDevices} status={profileStatus} supported={profilesSupported} busy={busy}
           onExport={exportLayout} onImport={() => fileInput.current?.click()} onClone={cloneFrom} onReset={resetProfile} />}
-        {pluginsOpen && <DeckPlugins key="plugins" close={() => setPluginsOpen(false)} initialKey={managementKey}
-          rememberKey={setManagementKey} onChange={refreshCatalog} />}
+        {pluginsOpen && <DeckPlugins key="plugins" close={() => setPluginsOpen(false)} onChange={refreshCatalog} />}
         {confirmedTile && <Modal key="lock" id={confirmationId} title={t('确认锁屏')} onClose={() => setConfirm(null)}>
           <p>{t('要锁定 {p1} 吗？', { p1: confirm.name })}</p>
           <div className="deck-editor-actions">
@@ -1008,7 +999,7 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, h
       </AnimatePresence>
     </div>
     {ambient && <DeckAmbient track={targetTrack} calendar={calendar}
-      peripherals={localTarget ? hubPeripherals?.devices ?? peripherals : peripherals} rules={ambientRules}
-      sample={localTarget ? sample : target.snapshot} alerts={localTarget ? hubAlerts : target.snapshot?.active_alerts} />}
+      peripherals={ambientPeripherals} lowBatteries={lowBatteries}
+      sample={ambientSample} alerts={ambientSample?.active_alerts} />}
   </section>;
 }

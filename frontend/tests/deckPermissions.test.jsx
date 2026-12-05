@@ -1,6 +1,7 @@
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import DeckPage from '../src/DeckPage.jsx';
+import { DeckDisplaySettings } from '../src/PreferenceSettings.jsx';
 import { MacPermissions } from '../src/RemoteDevice.jsx';
 import { setLocale } from '../src/i18n/messages.js';
 
@@ -44,6 +45,31 @@ function renderDeck(device) {
 }
 
 const notice = /hasn't granted keyboard control yet/;
+
+it('keeps Settings and Deck in sync after local toggles and cross-tab changes', async () => {
+  const device = mac({});
+  renderDeck(device);
+  render(<DeckDisplaySettings devices={[device]} />);
+  const deck = screen.getByRole('region', { name: 'Vitals Deck' });
+  const zen = screen.getByRole('switch', { name: 'Zen Mode' });
+  const pause = screen.getByRole('switch', { name: /Studio/ });
+  function otherTab(key, value) {
+    localStorage.setItem(key, value);
+    act(() => window.dispatchEvent(new StorageEvent('storage', { key, newValue: value })));
+  }
+  fireEvent.click(await within(deck).findByRole('button', { name: 'Pause automatic switching' }));
+  expect(pause.checked).toBe(true);
+  otherTab('vitals.deck.pauseAutoSwitch.mac', '0');
+  expect(pause.checked).toBe(false);
+  expect(within(deck).getByRole('button', { name: 'Pause automatic switching' }).getAttribute('aria-pressed')).toBe('false');
+  fireEvent.click(zen);
+  expect(deck.dataset.zen).toBe('true');
+  otherTab('vitals.deck.zen', '0');
+  expect(deck.dataset.zen).toBe('false');
+  expect(zen.checked).toBe(false);
+  otherTab('vitals.deck.zen', '1');
+  expect(deck.dataset.zen).toBe('true');
+});
 
 it('shows plugin errors as compact warnings on feedback and variable keys', async () => {
   const cover = `/api/deck/icons/${'a'.repeat(64)}.png`;

@@ -488,7 +488,7 @@ class Rules:
         self.task = config
 
     def evaluate(self, sample: Snapshot, cpu_temperatures: dict[str, float], now: float,
-                 *, expected_interval: float = REALTIME_INTERVAL) -> list[Snapshot]:
+                 *, expected_interval: float = REALTIME_INTERVAL, include_active=False) -> list[Snapshot]:
         timestamp = sample["timestamp"]
         events = []
         gap_limit = max(RULES_GAP_SECONDS, expected_interval + ECO_INTERVAL)
@@ -548,11 +548,14 @@ class Rules:
             and gpu["temperature_c"] > self.alerts.gpu_temperature_c
         })
         self.hot_since = {key: self.hot_since.get(key, now) for key in hot}
+        active_alerts = [] if include_active else None
         for kind, title in (("cpu_temperature", "CPU 温度告警"), ("gpu_temperature", "GPU 温度告警")):
             targets = {
                 key[1]: f"{key[1]} {value:.1f} °C" for key, value in hot.items()
                 if key[0] == kind and now - self.hot_since[key] >= self.alerts.temperature_seconds
             }
+            if include_active and targets:
+                active_alerts.append({"type": kind, "title": title})
             self.add_alert(events, kind, title, targets, timestamp, now)
 
         low_disks = {
@@ -561,6 +564,12 @@ class Rules:
             if self.alerts.enabled.disk_space and disk["free_bytes"] < self.alerts.disk_free_gib * GIB
         }
         self.add_alert(events, "disk_space", "磁盘空间告警", low_disks, timestamp, now)
+        if include_active:
+            if low_disks:
+                active_alerts.append({"type": "disk_space", "title": "磁盘空间告警"})
+            sample["active_alerts"] = active_alerts
+            if (battery := sample.get("battery")) and battery.get("percent") is not None:
+                sample["battery"] = {**battery, "low": battery["percent"] <= self.alerts.peripheral_battery_percent}
         for event in events:
             if isinstance(event, AlertEvent):
                 event.threshold = getattr(self.alerts, {"disk_space": "disk_free_gib"}.get(event["type"], event["type"] + "_c"))
@@ -584,6 +593,8 @@ class Rules:
         ready = {target: message for target, message in targets.items() if self.claim_alert((kind, target), now)}
         if ready:
             event = AlertEvent(kind, title, "，".join(ready.values()), timestamp, ", ".join(ready))
+            # Group labels can themselves contain either display delimiter.
+            event.readings = {key: float(message.rsplit(" ", 2)[-2]) for key, message in ready.items()}
             self.last_alerts[kind] = event
             events.append(event)
 
@@ -603,6 +614,7 @@ class Rules:
                   and key not in self.battery_latched and self.claim_alert((kind, *key), now)):
                 self.battery_latched.add(key)
                 event = AlertEvent(kind, "外设低电量告警", f"{row.name} 电量 {battery}%", timestamp, row.id)
+                event.readings = {row.id: battery}
                 event.threshold = threshold
                 events.append(event)
         return events
@@ -734,7 +746,8 @@ class Monitor:
                 temperatures = merge_hardware(sample, hardware)
                 if power_snapshot is not None:
                     sample["power"] = power_snapshot()
-                events = self.rules.evaluate(sample, temperatures, monotonic(), expected_interval=expected_interval)
+                events = self.rules.evaluate(sample, temperatures, monotonic(), expected_interval=expected_interval,
+                                             include_active=bool(self.subscribers))
                 self.publish(sample)
                 await self.record_and_notify(events, "hub")
             except Exception:

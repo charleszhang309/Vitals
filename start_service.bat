@@ -26,26 +26,8 @@ if not exist "config.json" (
     if errorlevel 1 exit /b 1
 )
 
-if not exist "backend\static\index.html" (
-    where npm.cmd >nul 2>&1
-    if errorlevel 1 (
-        echo Node.js with npm is required to build the frontend.
-        exit /b 1
-    )
-    pushd "frontend"
-    if errorlevel 1 exit /b 1
-    call npm.cmd ci
-    if errorlevel 1 (
-        popd
-        exit /b 1
-    )
-    call npm.cmd run build
-    if errorlevel 1 (
-        popd
-        exit /b 1
-    )
-    popd
-)
+python -B build_source_frontend.py
+if errorlevel 1 exit /b 1
 
 python -B -m backend.main
 exit /b %ERRORLEVEL%

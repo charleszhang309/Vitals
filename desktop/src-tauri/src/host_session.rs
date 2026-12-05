@@ -79,25 +79,10 @@ pub fn sidecar_secret(address: SocketAddr) -> String {
     secret
 }
 
-pub fn external_secret_path(home: &Path) -> std::io::Result<PathBuf> {
-    // Hub::new uses the source checkout when debugging without a packaged hub.
-    #[cfg(debug_assertions)]
-    if std::env::var_os("VITALS_DESKTOP_HOME").is_none() {
-        let sidecar = std::env::current_exe()?.with_file_name(if cfg!(windows) {
-            "vitals-hub.exe"
-        } else {
-            "vitals-hub"
-        });
-        if !sidecar.is_file() {
-            return Ok(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/host.secret"));
-        }
-    }
-    Ok(home.join("data/host.secret"))
-}
-
-pub fn attach_external(url: &Url, path: &Path) {
-    // The supervisor supplies its numeric loopback URL, including the configured port.
-    PAIRING.lock().unwrap().target = Target::external(url, path);
+pub fn attach_external(url: &Url, pairing_root: &Path) {
+    PAIRING.lock().unwrap().target = url.port_or_known_default().and_then(|port| {
+        Target::external(url, &pairing_root.join(port.to_string()).join("host.secret"))
+    });
 }
 
 impl Pairing {

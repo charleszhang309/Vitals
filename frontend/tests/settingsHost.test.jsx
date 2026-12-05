@@ -1,8 +1,9 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { AppearanceDialog, AppearanceFrame, useAppearance } from '../src/appearance.jsx';
 import { I18nProvider } from '../src/i18n/index.jsx';
 import { languageKey, setLocale, t } from '../src/i18n/messages.js';
+import { request } from '../src/api.js';
 import useOverviewResource from '../src/useOverviewResource.js';
 
 const infoPath = '/api/system/info';
@@ -134,4 +135,56 @@ it('keeps shared wallpaper editable on a remote browser and preserves unrelated 
   expect(await screen.findByRole('alert')).toHaveProperty('textContent', 'Wallpaper unavailable');
   expect(calls).toContainEqual(['DELETE', '/api/wallpaper']);
   expect(calls.filter(([, path]) => path === infoPath)).toHaveLength(1);
+});
+
+it('keeps the active public panel and its focused nickname draft when host discovery finishes', async () => {
+  let finish;
+  mockHub({}, path => {
+    if (path === infoPath) return new Promise(resolve => { finish = resolve; });
+    if (path === configPath) return new Promise(() => {});
+    if (path === cleanupPath) return Response.json({ code: 'host_only' }, { status: 403 });
+  });
+  render(<Settings />);
+  fireEvent.click(tab('系统状态'));
+  const name = screen.getByRole('textbox', { name: t('{p1} 的昵称', { p1: 'Studio Mac' }) });
+  name.focus();
+  fireEvent.change(name, { target: { value: 'My desk' } });
+  await act(async () => finish(Response.json({ host_session: true })));
+  expect(tab('主机配置')).toBeTruthy();
+  expect(tab('系统状态').getAttribute('aria-selected')).toBe('true');
+  expect(document.activeElement).toBe(name);
+  expect(name.value).toBe('My desk');
+  fireEvent.click(screen.getByRole('button', { name: t('移除') }));
+  expect(screen.getByRole('dialog', { name: t('移除离线设备') })).toBeTruthy();
+  await act(async () => { await expect(request(cleanupPath)).rejects.toMatchObject({ status: 403 }); });
+  expect(screen.queryByRole('dialog', { name: t('移除离线设备') })).toBeNull();
+  expect(name.isConnected).toBe(true);
+  expect(name.value).toBe('My desk');
+});
+
+it('drops loaded host config on concurrent denied reads before the single info refresh resolves', async () => {
+  let expired = false;
+  let finishInfo;
+  const calls = mockHub({ host_session: true }, path => {
+    if (path === infoPath && expired) return new Promise(resolve => { finishInfo = resolve; });
+    if (expired && [configPath, ratesPath].includes(path)) return Response.json({ code: 'host_only' }, { status: 403 });
+    if (path === configPath) return Response.json({ upload_limit_mib: 731, restart_required: true });
+  });
+  render(<Settings initial="scratchpad" />);
+  expect(await screen.findByDisplayValue('731')).toBeTruthy();
+  expired = true;
+  fireEvent(window, new Event('focus'));
+  await waitFor(() => expect(finishInfo).toBeTypeOf('function'));
+  expect(screen.queryByRole('tab', { name: t('主机配置') })).toBeNull();
+  expect(screen.queryByDisplayValue('731')).toBeNull();
+  expect(screen.queryByText(t('部分设置需要重启 Vitals 后生效。'))).toBeNull();
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(calls.filter(([, path]) => path === infoPath)).toHaveLength(2);
+  expired = false;
+  const freshConfig = new Promise(() => {});
+  fetch.mockImplementation(async url => url.pathname === configPath ? freshConfig : Response.json({}));
+  await act(async () => finishInfo(Response.json({ host_session: true })));
+  expect(tab('本设备显示').getAttribute('aria-selected')).toBe('true');
+  fireEvent.click(tab('中转站'));
+  expect(screen.queryByDisplayValue('731')).toBeNull();
 });

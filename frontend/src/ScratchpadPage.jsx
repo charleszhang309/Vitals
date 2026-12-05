@@ -277,7 +277,7 @@ export default memo(function ScratchpadPage({ aiEnabled = false, directHost = fa
   }, [sendItem]);
   const targets = useMemo(() => [hub, ...(recipients ?? devices)].filter(Boolean), [hub, recipients, devices]);
   // Telemetry snapshots change much more often than device names.
-  const labels = JSON.stringify(targets.map(({ device_id, name }) => [device_id, name]));
+  const labels = JSON.stringify([...targets, ...devices].map(({ device_id, name }) => [device_id, name]));
   const names = useMemo(() => new Map(JSON.parse(labels)), [labels]);
   const deliveryName = useCallback((id) => id ? names.get(id) ?? id : t('网页客户端'), [names, t]);
   const delivery = useMemo(() => ({

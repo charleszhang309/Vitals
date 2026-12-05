@@ -53,9 +53,10 @@ def test_bootstrap_cookie_replay_and_restart(app):
     response = browser.post("/api/host/session", json={"code": code})
     assert response.status_code == 204
     cookie = response.headers["set-cookie"].lower()
-    assert all(part in cookie for part in ["vitals_host=", "httponly", "samesite=strict", "path=/"])
+    assert all(part in cookie for part in ["vitals_host_3993=", "httponly", "samesite=strict", "path=/"])
     assert "secure" not in cookie and "domain=" not in cookie
     assert response.headers["X-Vitals-New-Session"] == "1"
+    browser.headers[host.PROOF_HEADER] = response.headers[host.PROOF_HEADER]
     assert browser.get("/api/system/info").json()["host_session"]
     assert browser.get("/api/setup/config").status_code == 200
     again = browser.post("/api/host/session", json={"code": issue(browser)})
@@ -81,9 +82,10 @@ def test_bootstrap_cookie_replay_and_restart(app):
 def test_even_valid_credentials_require_direct_loopback(app, peer, origin, headers):
     browser = client(app)
     code = issue(browser)
-    assert browser.post("/api/host/session", json={"code": code}).status_code == 204
+    paired = browser.post("/api/host/session", json={"code": code})
+    assert paired.status_code == 204
     other = client(app, peer, origin)
-    other.headers.update({**headers, "Cookie": "vitals_host=" + browser.cookies[host.COOKIE]})
+    other.headers.update({host.PROOF_HEADER: paired.headers[host.PROOF_HEADER], **headers, "Cookie": "vitals_host_3993=" + browser.cookies["vitals_host_3993"]})
     forbidden(other.get("/api/system/backup"))
     forbidden(other.post("/api/host/code", headers={"X-Vitals-Host-Secret": SECRET}))
     second = issue(browser)
@@ -95,9 +97,11 @@ def test_ipv6_and_independent_browsers(app):
     first = client(app, "::1", "http://[::1]:3993")
     second = client(app)
     for browser in [first, second]:
-        assert browser.post("/api/host/session", json={"code": issue(browser)}).status_code == 204
+        paired = browser.post("/api/host/session", json={"code": issue(browser)})
+        assert paired.status_code == 204
+        browser.headers[host.PROOF_HEADER] = paired.headers[host.PROOF_HEADER]
         assert browser.get("/api/system/info").json()["host_session"]
-    assert first.cookies[host.COOKIE] != second.cookies[host.COOKIE]
+    assert first.cookies["vitals_host_3993"] != second.cookies["vitals_host_3993"]
 
 
 def test_single_use_atomic_and_ten_minute_expiry(monkeypatch):
@@ -120,7 +124,8 @@ def test_legacy_deck_key_cannot_read_or_change_plugin_config(app, tmp_path):
                                 Path(__file__).resolve().parents[2] / "plugins", store.connect)
     manager.initialize()
     browser = client(app)
-    browser.post("/api/host/session", json={"code": issue(browser)})
+    paired = browser.post("/api/host/session", json={"code": issue(browser)})
+    browser.headers[host.PROOF_HEADER] = paired.headers[host.PROOF_HEADER]
     key = browser.get("/api/setup/deck/plugins/key").json()["key"]
     assert key and manager.authorized(key)
     assert browser.post("/api/deck/plugins/install", json={"plugin_id": "obs-studio"}).status_code == 201
@@ -167,14 +172,14 @@ def test_raw_forward_and_old_plugin_key_do_not_authorize_configuration(app):
         ("GET", "setup/deck/plugins/key"), ("PUT", "control/power/slots"), ("PUT", "control/power/modes"),
         ("GET", "control/power/plans"), ("POST", "control/webhook/test"), ("PUT", "system/sampling"),
         ("PATCH", "ai/settings"), ("GET", "ai/instructions"), ("PUT", "ai/instructions"),
-        ("PATCH", "alerts/settings"), ("PATCH", "alerts/task"), ("PATCH", "rates/settings"),
+        ("GET", "alerts/settings"), ("PATCH", "alerts/settings"), ("PATCH", "alerts/task"), ("PATCH", "rates/settings"),
         ("PATCH", "scratchpad/settings"), ("POST", "deck/plugins/install"), ("POST", "deck/plugins/x/toggle"),
         ("PUT", "deck/plugins/x/config"), ("DELETE", "deck/plugins/x"), ("GET", "system/backup"),
         ("POST", "system/backup/inspect"), ("POST", "system/backup/restore"), ("DELETE", "agents/example"),
         ("DELETE", "agents/example/token"),
     ]:
         forbidden(browser.request(method, "/api/" + path))
-    for path in ["ai/settings", "alerts/settings", "ai/status", "control/launchers"]:
+    for path in ["ai/settings", "ai/status", "control/launchers"]:
         assert browser.get("/api/" + path).status_code == 200
     for path in ["deck", "expenses", "habits", "focus", "focus/timer", "scratchpad/text", "rates/pins",
                  "calendar/events", "ai/chat", "alerts", "control/power"]:

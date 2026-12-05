@@ -112,10 +112,9 @@ class AgentAuthentication:
                         return profile.token_hash
                     raise HTTPException(403, "无法确认本机设备身份")
                 # Reminders sync has no device ID or device-scoped resources in its payload.
-                if device_id is None and any(p.kind == "agent" and p.token_hash and compare_digest(digest, p.token_hash)
-                                             for p in self.registry.enrollments.values()):
+                if device_id is None and digest in self.registry.agent_hashes:
                     return
-                if shared and (profile or route == "receipt-code"):
+                if shared and (profile or route == "receipt-code" or self.registry.is_revoked(device_id)):
                     raise DeviceAccessError(401, "Agent token 无效", "device_token_required")
                 if shared:
                     return
@@ -471,7 +470,9 @@ class Device:
     stream_loop: asyncio.AbstractEventLoop | None = None
     refresh_requested: bool = False
     profile_dirty: bool = False
+    revoked: bool = False
     viewed_until: float = float("-inf")
+    audio_refresh_pending: bool = False
     heartbeat_timeout: float = OFFLINE_AFTER
     rate: BurstLimit = field(default_factory=lambda: BurstLimit(40))
 
@@ -501,6 +502,8 @@ class AgentRegistry:
         self.epoch_origin = time() - monotonic()
         self.devices: dict[str, Device] = {}
         self.enrollments: dict[str, Enrollment] = {}
+        self.agent_hashes = set()
+        self.has_revocations = False
         self._aliases: dict[str, str] = {}
         self.connect = connect
         self.lock = Lock()
@@ -522,13 +525,17 @@ class AgentRegistry:
     def restore_profiles(self):
         with self.connect() as db:
             self.migrate_enrollment(db)
-            rows = db.execute("SELECT * FROM agent_profiles ORDER BY last_seen DESC").fetchall()
+            self.has_revocations = bool(db.execute("SELECT 1 FROM agent_profiles WHERE device_kind IS NOT NULL "
+                                                   "AND device_token_hash IS NULL LIMIT 1").fetchone())
+            rows = db.execute("SELECT * FROM agent_profiles WHERE device_token_hash IS NOT NULL "
+                              "OR alias IS NOT NULL OR snapshot IS NOT NULL ORDER BY last_seen DESC").fetchall()
         with self.lock:
             self.enrollments = {
                 row["device_id"]: Enrollment(row["device_kind"], row["device_name"], row["device_token_hash"],
                                              row["receipt_session_hash"])
-                for row in rows if row["device_kind"]
+                for row in rows if row["device_kind"] and row["device_token_hash"]
             }
+            self.agent_hashes = {p.token_hash for p in self.enrollments.values() if p.kind == "agent"}
             self._aliases = {row["device_id"]: row["alias"] for row in rows if row["alias"]}
             for row in rows:
                 device_id = row["device_id"]
@@ -541,9 +548,25 @@ class AgentRegistry:
                         continue
                 except (ValidationError, ValueError, TypeError):
                     continue
-                self.devices[device_id] = Device(snapshot, seen, float("-inf"), receipt_session_hash=row["receipt_session_hash"])
+                self.devices[device_id] = Device(snapshot, seen, float("-inf"), receipt_session_hash=row["receipt_session_hash"],
+                                                 revoked=bool(row["device_kind"] and not row["device_token_hash"]))
                 if len(self.devices) >= MAX_DEVICES:
                     break
+
+    def is_revoked(self, device_id):
+        # Called under lock. Live snapshots cache their state. Historical lookups
+        # use the device_id PRIMARY KEY and never materialize the revocation list.
+        if not self.has_revocations or device_id is None:
+            return False
+        if device := self.devices.get(device_id):
+            return device.revoked
+        with self.connect() as db:
+            return bool(db.execute("SELECT 1 FROM agent_profiles WHERE device_id=? AND device_kind IS NOT NULL "
+                                   "AND device_token_hash IS NULL", (device_id,)).fetchone())
+
+    def discard_enrollment(self, device_id):
+        if previous := self.enrollments.pop(device_id, None):
+            self.agent_hashes.discard(previous.token_hash)
 
     def enroll(self, device_id, payload):
         if device_id == HUB_DEVICE_ID:
@@ -554,8 +577,7 @@ class AgentRegistry:
             db.execute("BEGIN IMMEDIATE")
             self.migrate_enrollment(db)
             existed = device_id in self.enrollments
-            if (not existed or not self.enrollments[device_id].token_hash) and sum(
-                    p.token_hash is not None for p in self.enrollments.values()) >= MAX_DEVICES:
+            if not existed and len(self.enrollments) >= MAX_DEVICES:
                 raise HTTPException(409, "Agent 设备数量已达上限")
             db.execute("""INSERT INTO agent_profiles(device_id,device_kind,device_name,device_token_hash)
                           VALUES(?,?,?,?) ON CONFLICT(device_id) DO UPDATE SET device_kind=excluded.device_kind,
@@ -567,6 +589,11 @@ class AgentRegistry:
             self.invalidate_sessions(device_id)
             if profile.kind == "viewer":
                 self.devices.pop(device_id, None)
+            elif device := self.devices.get(device_id):
+                device.revoked = False
+            self.discard_enrollment(device_id)
+            if profile.kind == "agent":
+                self.agent_hashes.add(profile.token_hash)
             self.enrollments[device_id] = profile
         logger.info("Device token %s for %s", "rotated" if existed else "issued", device_id)
         return token
@@ -583,22 +610,22 @@ class AgentRegistry:
     def revoke(self, device_id):
         with self.profile_lock, self.connect() as db, self.lock:
             profile = self.enrollments.get(device_id)
-            if profile is None:
+            if profile is None and not self.is_revoked(device_id):
                 raise HTTPException(404, "找不到该设备")
             db.execute("UPDATE agent_profiles SET device_token_hash=NULL, receipt_session_hash=NULL WHERE device_id=?",
                        (device_id,))
             db.commit()
             self.invalidate_sessions(device_id)
-            profile.token_hash = profile.receipt_code = profile.receipt_session_hash = None
+            self.discard_enrollment(device_id)
+            self.has_revocations = True
+            if device := self.devices.get(device_id):
+                device.revoked = True
 
     def recipients(self):
         with self.lock:
-            names = {key: device.snapshot["name"] for key, device in self.devices.items()}
+            names = {key: device.snapshot["name"] for key, device in self.devices.items() if not device.revoked}
             for key, profile in self.enrollments.items():
-                if profile.token_hash:
-                    names.setdefault(key, profile.name)
-                else:
-                    names.pop(key, None)
+                names.setdefault(key, profile.name)
             return [{"device_id": key, "name": self._aliases.get(key, name)} for key, name in names.items()]
 
     @staticmethod
@@ -633,8 +660,11 @@ class AgentRegistry:
             with self.connect() as db:
                 if payload.alias is None:
                     db.execute("UPDATE agent_profiles SET alias=NULL WHERE device_id=?", (payload.device_id,))
-                    if payload.device_id not in self.enrollments:
+                    if payload.device_id not in self.enrollments and not self.has_revocations:
                         db.execute("DELETE FROM agent_profiles WHERE device_id=? AND snapshot IS NULL", (payload.device_id,))
+                    elif self.has_revocations:
+                        db.execute("DELETE FROM agent_profiles WHERE device_id=? AND snapshot IS NULL AND device_kind IS NULL",
+                                   (payload.device_id,))
                 else:
                     db.execute("""INSERT INTO agent_profiles(device_id,alias) VALUES(?,?)
                                   ON CONFLICT(device_id) DO UPDATE SET alias=excluded.alias""",
@@ -657,13 +687,16 @@ class AgentRegistry:
                     raise HTTPException(404, "找不到该设备")
                 if device.online(monotonic()):
                     raise HTTPException(409, "只能移除离线设备")
-                if profile := self.enrollments.get(device_id):
+                enrolled = device_id in self.enrollments or device.revoked
+                if enrolled:
                     db.execute("""UPDATE agent_profiles SET alias=NULL,snapshot=NULL,last_seen=NULL,
                                   device_token_hash=NULL,receipt_session_hash=NULL WHERE device_id=?""", (device_id,))
-                    profile.token_hash = profile.receipt_code = profile.receipt_session_hash = None
                 else:
                     db.execute("DELETE FROM agent_profiles WHERE device_id=?", (device_id,))
                 db.commit()
+                if enrolled:
+                    self.has_revocations = True
+                    self.discard_enrollment(device_id)
                 self._aliases.pop(device_id, None)
                 del self.devices[device_id]
                 wake, device.stream_wake = device.stream_wake, None
@@ -728,7 +761,7 @@ class AgentRegistry:
         snapshot["top_processes"] = sorted(snapshot["top_processes"], key=lambda row: -row["rss_bytes"])[:5]
         with self.lock:
             profile = self.enrollments.get(device_id)
-            if profile and (not token_hash or token_hash != profile.token_hash):
+            if (profile and token_hash != profile.token_hash) or (not profile and (token_hash or self.is_revoked(device_id))):
                 raise DeviceAccessError(401, "Agent token 无效", "device_token_required")
             now = monotonic()
             seen = datetime.now(timezone.utc)
@@ -737,15 +770,23 @@ class AgentRegistry:
                 if len(self.devices) >= MAX_DEVICES:
                     raise HTTPException(409, "Agent 设备数量已达上限")
                 device = self.devices[device_id] = Device(snapshot, seen, now)
-            device.snapshot, device.last_seen, device.heartbeat_at = snapshot, seen, now
             device.foreground_app = foreground.model_dump() if foreground else None
             device.heartbeat_timeout = OFFLINE_AFTER
             if cadence_headers is not None:
                 viewed = now < device.viewed_until
+                if snapshot["os"] == "macos":
+                    # The heartbeat that wakes the agent can still carry the idle reading.
+                    stamp = snapshot.get("volume_checked_at")
+                    same_read = stamp is not None and stamp == device.snapshot.get("volume_checked_at")
+                    device.audio_refresh_pending = not viewed or (
+                        device.audio_refresh_pending and (snapshot["volume"] is None or same_read))
                 interval = 3 if viewed or device.stream_wake is None else 25
                 cadence_headers["X-Vitals-Sample-Interval"] = str(interval)
                 cadence_headers["X-Vitals-Sample-Detail"] = "live" if viewed else "idle"
                 device.heartbeat_timeout = interval + 12
+            if cadence_headers is None or snapshot["os"] != "macos":
+                device.audio_refresh_pending = False
+            device.snapshot, device.last_seen, device.heartbeat_at = snapshot, seen, now
             device.profile_dirty = True
             minimum_age = STREAM_FALLBACK_DELAY if device.stream_wake is not None else 0
             commands = list(device.claim(now, minimum_age))
@@ -761,6 +802,8 @@ class AgentRegistry:
     @staticmethod
     def public_snapshot(device):
         snapshot = {**device.snapshot, "peripherals": list(live_peripherals(device.snapshot.get("peripherals", [])))}
+        if device.audio_refresh_pending:
+            snapshot["audio_refresh_pending"] = True
         media = snapshot["media"]
         if media and media["artwork_version"] and not device.artwork:
             return {**snapshot, "media": {**media, "artwork_version": None}}
@@ -973,7 +1016,7 @@ class AgentRegistry:
         with self.lock:
             device = self.devices.get(device_id)
             profile = self.enrollments.get(device_id)
-            if device is None or (profile and (not token_hash or token_hash != profile.token_hash)):
+            if device is None or device.revoked or token_hash != (profile.token_hash if profile else None):
                 return
             if device.stream_wake is not None:
                 device.stream_wake.set()
@@ -1072,7 +1115,7 @@ def agent_is_outdated(version: str | None) -> bool:
         return False
 
 
-def agents_router(registry, authenticate, on_peripherals=None, on_foreground=None):
+def agents_router(registry, authenticate, on_peripherals=None, on_foreground=None, low_batteries=None):
     if isinstance(authenticate, AgentAuthentication):
         authenticate.registry = registry
     router = APIRouter(prefix="/api/agents", tags=["agents"])
@@ -1080,8 +1123,12 @@ def agents_router(registry, authenticate, on_peripherals=None, on_foreground=Non
     @router.get("")
     def list_agents(request: Request, response: Response):
         response.headers["Cache-Control"] = "no-store"
-        return {"devices": registry.list(viewed_target=request.headers.get("X-Vitals-Viewed-Device")),
-                "hub_version": updates.APP_VERSION}
+        devices = registry.list(viewed_target=request.headers.get("X-Vitals-Viewed-Device"))
+        if low_batteries:
+            for device in devices:
+                snapshot = device["snapshot"]
+                snapshot["low_batteries"] = low_batteries(snapshot)
+        return {"devices": devices, "hub_version": updates.APP_VERSION}
 
     @router.get("/aliases")
     def aliases(response: Response):

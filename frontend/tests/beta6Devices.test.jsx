@@ -21,3 +21,18 @@ it('loads named receipt-only desktops when the recipient picker opens', async ()
   expect(dialog.getByText('Send to Office PC?')).toBeTruthy();
   expect(paths.filter((path) => path.endsWith('/recipients'))).toHaveLength(1);
 });
+
+it('uses live agent names after caching the picker names', async () => {
+  setLocale('en-US');
+  vi.stubGlobal('fetch', vi.fn(async url => url.pathname.endsWith('/recipients')
+    ? Response.json([{ device_id: 'mac', name: 'Old Mac' }])
+    : Response.json([{ id: 1, kind: 'text', text: 'Delivery', created_at: '2026-12-04T12:00:00Z' }])));
+  const page = name => <I18nProvider><ScratchpadPage hub={{ device_id: 'hub', name: 'Hub' }}
+    devices={[{ device_id: 'mac', name }]} /></I18nProvider>;
+  const { rerender } = render(page('Old Mac'));
+  fireEvent.click(await screen.findByRole('button', { name: 'Send to device…' }));
+  const dialog = within(screen.getByRole('dialog'));
+  fireEvent.click(await dialog.findByRole('button', { name: 'Old Mac' }));
+  rerender(page('Renamed Mac'));
+  expect(dialog.getByText('Send to Renamed Mac?')).toBeTruthy();
+});

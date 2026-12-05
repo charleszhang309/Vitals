@@ -353,7 +353,7 @@ class DeckActions:
                 if not declared or not plugin["enabled"]:
                     status = "unconfigured"
             elif action in AUDIO_ACTIONS:
-                if audio is None:
+                if audio is None or snapshot.get("audio_refresh_pending"):
                     status = "unknown"
                 elif audio_unavailable(action, args, audio):
                     status = "unavailable"
@@ -401,6 +401,8 @@ class DeckActions:
 
     async def audio(self, client, snapshot):
         if snapshot is not None:
+            if snapshot.get("audio_refresh_pending"):
+                return {}
             return snapshot.get("volume") or {}
         self.last_host_volume = await self.media.volume(client)
         return self.last_host_volume
@@ -411,6 +413,8 @@ class DeckActions:
             self.last_host_volume = await self.media.set_volume(client, VolumeChange(**changes))
             return self.last_host_volume
         volume = snapshot.get("volume") or {}
+        if snapshot.get("audio_refresh_pending"):
+            raise HTTPException(409, "更新中")
         if any(volume.get(key) is None for key in changes):
             raise HTTPException(409, "音频设备暂不可用")
         for key, value in changes.items():

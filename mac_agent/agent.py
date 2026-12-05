@@ -228,8 +228,10 @@ class SnapshotPublisher:
                 return False
             invalidate_volume()
             self.snapshot.pop("volume", None)
+            self.snapshot.pop("volume_checked_at", None)
             self.generation += 1
             self.changed["volume"] = self.generation
+            self.changed["volume_checked_at"] = self.generation
             return True
 
     def _post(self):
@@ -278,8 +280,6 @@ class SnapshotPublisher:
                         del snapshot[field]
             if self.caffeinate is not None:
                 snapshot["caffeinate"] = self.caffeinate.active()
-            if volume_published:
-                self.snapshot["volume_checked_at"] = datetime.now(timezone.utc).isoformat()
             self.snapshot.update(snapshot)
             needs_artwork = self._post()
             version = (self.snapshot.get("media") or {}).get("artwork_version")
@@ -298,7 +298,8 @@ class SnapshotPublisher:
     def control(self, updates):
         with self.lock:
             if "volume" in updates:
-                updates = {**updates, "volume": {**(self.snapshot.get("volume") or {}), **updates["volume"]}}
+                updates = {"volume_checked_at": self.snapshot.get("volume_checked_at"), **updates,
+                           "volume": {**(self.snapshot.get("volume") or {}), **updates["volume"]}}
             if media := updates.get("media"):
                 current = self.snapshot.get("media") or {}
                 if media.get("track_id") == current.get("track_id"):
@@ -693,7 +694,8 @@ def hardware_heartbeats(publisher, sampler, listener, stopped, refresh_hint, aud
             snapshot = sampler.sample(include_volume=refresh_request is None) if live else sampler.sample_idle()
             if refresh_request is not None:
                 # Fold all skipped writes into the ordinary heartbeat, including in idle mode.
-                snapshot["volume"], unstable_scopes = sampler.sample_volume_reading(force=True)
+                update, unstable_scopes = sampler.sample_volume_update(force=True)
+                snapshot.update(update)
             volume_published = publisher.hardware(snapshot, revision, sampler.playback)
             if refresh_request is not None:
                 refreshed = volume_published and not unstable_scopes
@@ -729,9 +731,9 @@ def publish_notified_volume(publisher, sampler):
     if publisher.defer_idle_volume(sampler.invalidate_volume):
         return
     try:
-        value = sampler.sample_volume(force=True)
-        if value is not None:
-            publisher.control({"volume": value})
+        update, _ = sampler.sample_volume_update(force=True)
+        if update["volume"] is not None:
+            publisher.control(update)
     except FAILURES as exc:
         logger.warning("Audio notification refresh failed (%s)", type(exc).__name__)
 

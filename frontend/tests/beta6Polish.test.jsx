@@ -67,7 +67,7 @@ it('shows the destination of each preview step and disables an unavailable macro
 
 it('keeps consecutive readings for the same battery together using collection time', () => {
   const iso = s => new Date(Date.UTC(2026, 11, 4) + s * 1000).toISOString();
-  const data = { device: 'hub', metric: 'peripheral_battery', target: 'mouse', points: [], start: iso(0), end: iso(600) };
+  const data = { device: 'hub', live_allowed: true, metric: 'peripheral_battery', target: 'mouse', points: [], start: iso(0), end: iso(600) };
   const history = [0, 60, 60, 185].map(at => ({ timestamp: iso(590), peripherals: [
     { id: 'other', battery: 80, updated_at: iso(5) }, { id: 'mouse', battery: 10, updated_at: iso(at) }] }));
   expect(timelineSegments(data, history).map(group => group.map(p => p.at))).toEqual([

@@ -19,3 +19,6 @@ class DatedRateHistory(RateHistory):
                 for item in quotes if item["status"] == "live" and item["base"] != item["target"]
             ))
             db.execute("DELETE FROM rate_snapshots WHERE hour < ?", (hour - 48 * HOUR,))
+            changed = db.total_changes
+            if changed and db.execute("SELECT 1 FROM sqlite_schema WHERE name='expense_revision'").fetchone():
+                db.execute("UPDATE expense_revision SET token=lower(hex(randomblob(16))) WHERE id=1")

@@ -836,8 +836,8 @@ class HealthStore:
             for name in (*LATEST, "heart_rate"):
                 row = db.execute("SELECT payload FROM health_samples WHERE metric = ? ORDER BY at DESC LIMIT 1", (name,)).fetchone()
                 latest[name] = json.loads(row[0]) if row else None
-            sleep = latest_sleep(db, end)
             last_night = last_night_sleep(db, self.zone, day, start, sleep_cutoff)
+            sleep = last_night or latest_sleep(db, sleep_cutoff)
             sync = self.last_health_sync(db, updated) if today else None
         sync_today = sync if sync and sync.date() == day else None
         sleep_status = "recorded" if last_night else "pending_sync" if today else "not_recorded"

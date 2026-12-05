@@ -51,6 +51,25 @@ it('aborts a stalled standalone attempt and keeps the link usable on reload', as
   expect(render).toHaveBeenCalledOnce();
 });
 
+it('persists the paired origin proof and sends it only to that origin', async () => {
+  standalone();
+  const send = vi.fn().mockResolvedValueOnce(new Response(null, {
+    status: 204, headers: { 'X-Vitals-Host-Proof': 'paired-proof' },
+  })).mockImplementation(async () => Response.json({}));
+  vi.stubGlobal('fetch', send);
+  try {
+    await import('../src/main.jsx');
+    await vi.waitFor(() => expect(localStorage.getItem('vitals.hostProof')).toBe('paired-proof'));
+    const { request } = await import('../src/api.js');
+    await request('/api/system/info');
+    await request('http://127.0.0.1:3994/api/system/info');
+    const [, same, other] = send.mock.calls;
+    expect(same[1].headers.get('X-Vitals-Host-Proof')).toBe('paired-proof');
+    expect(same[1].redirect).toBe('error');
+    expect(other[1].headers.has('X-Vitals-Host-Proof')).toBe(false);
+  } finally { localStorage.removeItem('vitals.hostProof'); }
+});
+
 it('refreshes the desktop page after confirming the cookie even if the first info request fails', async () => {
   vi.useFakeTimers();
   vi.stubGlobal('AbortSignal', {});

@@ -1,6 +1,7 @@
 """Read the observations retained in alert history. No telemetry collection."""
 from datetime import datetime, timedelta, timezone
 from heapq import heappush, heappushpop
+import json
 import re
 
 from fastapi import HTTPException
@@ -21,12 +22,40 @@ def evenly_spaced(size, limit):
     return [round(i * (size - 1) / (limit - 1)) for i in range(limit)]
 
 
-def sample_history(db, event, bounds, live, unit):
-    targets = set(event["target"].split(", "))
-    window = """FROM alert_history INDEXED BY alert_history_created_at
-                WHERE device_id=? AND kind=? AND created_at BETWEEN ? AND ? AND matches_target(target)"""
-    db.create_function("matches_target", 1, lambda value: not targets.isdisjoint(value.split(", ")), deterministic=True)
-    params = (event["device_id"], event["kind"], *bounds)
+def target_readings(kind, target, message, stored):
+    unit = METRICS[kind][1]
+    suffix = re.compile(r"(-?\d+(?:\.\d+)?)\s*" + re.escape(unit) + "$")
+    if stored:
+        try:
+            parts = json.loads(stored)
+            if isinstance(parts, dict):
+                return {key: value for key, value in parts.items()
+                        if type(value) in (int, float) and -1e308 < value < 1e308}
+        except (ValueError, TypeError, RecursionError):
+            pass
+    if ", " not in target or kind == "peripheral_battery":
+        match = suffix.search(message)
+        return {target: float(match[1])} if match else {}
+    # Legacy grouped events retain each complete label in their notification text.
+    values = {}
+    for part in message.split("，"):
+        match = suffix.search(part)
+        if match:
+            label = part[:match.start()].rstrip()
+            key = label.removesuffix(" 剩余") if kind == "disk_space" else label
+            values[key] = float(match[1])
+    return values
+
+
+def sample_history(db, event, bounds, live, unit, targets):
+    window = """FROM alert_history INDEXED BY alert_device_time
+                WHERE device_id=? AND kind=? AND created_at BETWEEN ? AND ? AND origin=?
+                AND CASE WHEN instr(target,', ')=0 THEN matches_single(target)
+                         ELSE matches_group(target,message,readings) END"""
+    db.create_function("matches_single", 1, targets.__contains__, deterministic=True)
+    db.create_function("matches_group", 3, lambda *args: not targets.isdisjoint(
+        target_readings(event["kind"], *args)), deterministic=True)
+    params = (event["device_id"], event["kind"], *bounds, event["origin"])
     count = db.execute("SELECT COUNT(*) " + window, params).fetchone()[0]
     positions = set(evenly_spaced(count, POINT_LIMIT))
     rows = db.execute("SELECT id,created_at,sample_interval " + window + " ORDER BY created_at,id", params)
@@ -83,18 +112,16 @@ def sample_history(db, event, bounds, live, unit):
         required[point[0]] = point
 
     ids = [point[1] for point in required.values() if point[1] is not None]
-    messages = {key: (target, message) for key, target, message in db.execute(
-        "SELECT id,target,message FROM alert_history WHERE id IN (%s)" % ",".join("?" for _ in ids), ids
+    messages = {row[0]: tuple(row)[1:] for row in db.execute(
+        "SELECT id,target,message,readings FROM alert_history WHERE id IN (%s)" % ",".join("?" for _ in ids), ids
     )} if ids else {}
-    pattern = re.compile(r"(-?\d+(?:\.\d+)?)\s*" + re.escape(unit) + r"(?=，|$)")
     points = []
     for _, row_id, stamp, interval, segment in sorted(required.values()):
         if row_id is None:
             value = live["value"]
         else:
-            row_target, message = messages[row_id]
-            values = [float(match[1]) for key, match in zip(row_target.split(", "), pattern.finditer(message))
-                      if key in targets]
+            readings = target_readings(event["kind"], *messages[row_id])
+            values = [readings[key] for key in targets.intersection(readings)]
             if not values:
                 continue
             value = (max if unit == "°C" else min)(values)
@@ -102,11 +129,10 @@ def sample_history(db, event, bounds, live, unit):
     return points
 
 
-def snapshot_reading(sample, kind, target):
-    targets = target.split(", ")
+def snapshot_reading(sample, kind, targets):
     at = sample.get("timestamp")
     if kind == "peripheral_battery":
-        device = next((p for p in sample.get("peripherals", []) if p["id"] == target), {})
+        device = next((p for p in sample.get("peripherals", []) if p["id"] in targets), {})
         values = [device.get("battery")]
         at = device.get("updated_at")
     elif kind == "disk_space":
@@ -124,19 +150,21 @@ def snapshot_reading(sample, kind, target):
 def alert_context(store, alert_id, settings, latest=None):
     with store.connect() as db:
         db.execute("BEGIN")
-        event = db.execute("SELECT id,device_id,kind,target,created_at,threshold FROM alert_history WHERE id=?",
+        event = db.execute("SELECT id,device_id,kind,target,created_at,threshold,message AS body,readings,origin FROM alert_history WHERE id=?",
                            (alert_id,)).fetchone()
         if not event or event["kind"] not in METRICS:
             raise HTTPException(404, "找不到该告警")
         at = datetime.fromisoformat(event["created_at"]).astimezone(timezone.utc)
         start, end = at - timedelta(minutes=30), at + timedelta(minutes=10)
         config_key, unit = METRICS[event["kind"]]
-        live = snapshot_reading(latest(event["device_id"]), event["kind"], event["target"]) if latest else None
+        targets = set(target_readings(event["kind"], event["target"], event["body"], event["readings"])) or {event["target"]}
+        live = snapshot_reading(latest(event["device_id"]), event["kind"], targets) if latest and not event["origin"] else None
         if live and not start <= datetime.fromisoformat(live["at"]) <= end:
             live = None
         bounds = [moment.isoformat(timespec="milliseconds") for moment in (start, end)]
-        points = sample_history(db, event, bounds, live, unit)
+        points = sample_history(db, event, bounds, live, unit, targets)
     return {"alert_at": event["created_at"], "device": event["device_id"], "metric": event["kind"],
-            "target": event["target"], "unit": unit, "start": start.isoformat(), "end": end.isoformat(),
+            "target": event["target"], "targets": sorted(targets), "live_allowed": not event["origin"],
+            "unit": unit, "start": start.isoformat(), "end": end.isoformat(),
             "threshold": event["threshold"] if event["threshold"] is not None else getattr(settings.alerts, config_key),
             "historical_threshold": event["threshold"] is not None, "points": points}

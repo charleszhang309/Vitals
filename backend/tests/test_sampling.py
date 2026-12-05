@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 
-from backend.tests.hostauth import host_client
+from backend.tests.hostauth import host_client, pair_client
 from backend.config import Settings, load_settings
 from backend.main import create_app
 from backend.monitor import Monitor, Rules
@@ -68,8 +68,8 @@ def test_concurrent_sampling_and_setup_updates_keep_both_changes(sampling_app):
 
     async def update():
         transport = httpx.ASGITransport(app, client=("127.0.0.1", 50000))
-        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:3993",
-                                     cookies=host_client(app).cookies) as client:
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:3993") as client:
+            pair_client(app, client)
             results = await asyncio.gather(
                 client.put(SAMPLING_URL, json={"mode": "eco"}),
                 client.patch("/api/setup/config", json={"ai": {"api_key": "fixture-new-key"}}),

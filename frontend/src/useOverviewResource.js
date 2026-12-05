@@ -14,9 +14,11 @@ export default function useOverviewResource(path, interval, enabled = true, fore
   const [error, setError] = useState('');
   const [version, refresh] = useState(0);
   const loader = useRef(null);
+  const activeRequest = useRef(null);
   const read = useCallback(() => loader.current?.(), []);
   useEffect(() => {
     const controller = new AbortController();
+    activeRequest.current = controller;
     let pending = false;
     let lastAttempt = -Infinity;
     async function load() {
@@ -55,6 +57,7 @@ export default function useOverviewResource(path, interval, enabled = true, fore
   }, [path, interval, version, enabled, foregroundThrottle, headerKey]);
 
   const replace = useCallback((value) => {
+    activeRequest.current?.abort(); // A response from before replacement must not restore the old state.
     setData(value);
     setError('');
     refresh((current) => current + 1);

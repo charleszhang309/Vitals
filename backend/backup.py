@@ -14,6 +14,7 @@ from tempfile import TemporaryDirectory, TemporaryFile
 from threading import Lock
 from time import monotonic, sleep, time
 from uuid import UUID, uuid4
+from zoneinfo import ZoneInfo
 from zipfile import BadZipFile, ZIP_DEFLATED, ZIP_STORED, ZipFile
 from zlib import error as CompressionError
 
@@ -113,12 +114,13 @@ def move_restore_directory(source: Path, destination: Path):
 
 
 class Backups:
-    def __init__(self, store, data_dir, wallpaper_lock):
+    def __init__(self, store, data_dir, wallpaper_lock, health_timezone="UTC"):
         self.store = store
         self.data_dir = data_dir
         self.work = data_dir.parent / "backups" / data_dir.name
         self.pending = self.work / "pending"
         self.wallpaper_lock = wallpaper_lock
+        self.health_zone = ZoneInfo(health_timezone)
         self.restore_lock = Lock()
         self.preview = None  # (token, monotonic deadline), protected by restore_lock
 
@@ -203,7 +205,9 @@ class Backups:
                 db.execute("PRAGMA busy_timeout = 100")
                 now = int(time())
                 db.execute("DELETE FROM media_lyrics WHERE expires_at <= ?", (now,))
-                db.execute("DELETE FROM rate_snapshots WHERE hour < ?", (now // 3600 * 3600 - 48 * 3600,))
+                removed = db.execute("DELETE FROM rate_snapshots WHERE hour < ?", (now // 3600 * 3600 - 48 * 3600,)).rowcount
+                if removed and db.execute("SELECT 1 FROM sqlite_schema WHERE name='expense_revision'").fetchone():
+                    db.execute("UPDATE expense_revision SET token=lower(hex(randomblob(16))) WHERE id=1")
                 db.commit()
                 db.execute("PRAGMA optimize")
                 if idle:
@@ -368,7 +372,7 @@ class Backups:
                     image.load()
             (staged / PORTABLE_MARKER).touch()
             if inspect:
-                contents = inspect_contents(staged, manifest, total_bytes)
+                contents = inspect_contents(staged, manifest, total_bytes, self.health_zone)
                 token = uuid4()
                 staged.rename(self.work / f"preview-{token.hex}")
                 self.preview = (token, monotonic() + 900)
@@ -376,7 +380,7 @@ class Backups:
             staged.rename(self.pending)
 
 
-def inspect_contents(staged, manifest, total_bytes):
+def inspect_contents(staged, manifest, total_bytes, health_zone):
     created = version = None
     newer = False
     try:
@@ -393,7 +397,7 @@ def inspect_contents(staged, manifest, total_bytes):
         "expenses": "count(*) FROM expenses", "tasks": "count(*) FROM todos WHERE deleted=0",
         "habits": "count(*) FROM habits", "scratchpad": "count(*) FROM scratchpad",
         "file_bytes": "coalesce(sum(size_bytes),0) FROM scratchpad WHERE kind='file'",
-        "layouts": "count(*) FROM deck_profiles", "health_days": "count(DISTINCT substr(at,1,10)) FROM health_samples",
+        "layouts": "count(*) FROM deck_profiles", "health_days": "count(DISTINCT health_day(at)) FROM health_samples",
         "alerts": "count(*) FROM alert_history",
         "settings": "(EXISTS(SELECT 1 FROM scratchpad_settings WHERE retention_days IS NOT NULL) OR "
                     "EXISTS(SELECT 1 FROM expense_settings) OR EXISTS(SELECT 1 FROM rate_pins))",
@@ -402,6 +406,7 @@ def inspect_contents(staged, manifest, total_bytes):
     counts = {"plugins": 0}
     deadline = monotonic() + 5
     with closing(sqlite3.connect((staged / "app.db").resolve().as_uri() + "?mode=ro", uri=True, timeout=0.1)) as db:
+        db.create_function("health_day", 1, lambda at: datetime.fromisoformat(at).astimezone(health_zone).date().isoformat())
         db.set_progress_handler(lambda: int(monotonic() >= deadline), 1000)
         for name, query in queries.items():
             if monotonic() >= deadline:

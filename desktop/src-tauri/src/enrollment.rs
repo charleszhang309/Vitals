@@ -1,6 +1,6 @@
 use crate::settings::{Remote, SettingsStore};
 use serde_json::{json, Value};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::{IpAddr, ToSocketAddrs};
 use std::process::{Command, Stdio};
 
@@ -45,16 +45,34 @@ fn tailnet(ip: IpAddr) -> bool {
     }
 }
 
-// The bearer enters the OS curl process over stdin. No redirects, proxies or curlrc.
-pub fn post(remote: &Remote, action: &str, token: &str, body: Option<Value>) -> Result<Value, u16> {
-    let url = endpoint(remote, action);
+pub fn pin_destination(command: &mut Command, url: &tauri::Url, allow_local: bool) -> Result<(), u16> {
     let host = url.host_str().ok_or(0u16)?.trim_matches(['[', ']']);
     let port = url.port_or_known_default().ok_or(0u16)?;
+    command.args(["--disable", "--noproxy", "*"]);
+    if allow_local && url.scheme() == "http" && host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback()) {
+        return Ok(());
+    }
+    if url.scheme() != "https" {
+        return Err(0);
+    }
     let destination = (host, port)
         .to_socket_addrs()
         .map_err(|_| 0u16)?
         .find(|addr| tailnet(addr.ip()))
         .ok_or(0u16)?;
+    if host.parse::<IpAddr>().is_err() {
+        let ip = match destination.ip() {
+            IpAddr::V4(ip) => ip.to_string(),
+            IpAddr::V6(ip) => format!("[{ip}]"),
+        };
+        command.arg("--resolve").arg(format!("{host}:{port}:{ip}"));
+    }
+    Ok(())
+}
+
+// The bearer enters the OS curl process over stdin. No redirects, proxies or curlrc.
+pub fn post(remote: &Remote, action: &str, token: &str, body: Option<Value>) -> Result<Value, u16> {
+    let url = endpoint(remote, action);
     #[cfg(windows)]
     let mut command = {
         use std::os::windows::process::CommandExt;
@@ -65,19 +83,10 @@ pub fn post(remote: &Remote, action: &str, token: &str, body: Option<Value>) -> 
     };
     #[cfg(not(windows))]
     let mut command = Command::new("/usr/bin/curl");
-    command.arg("--disable");
-    if host.parse::<IpAddr>().is_err() {
-        let ip = match destination.ip() {
-            IpAddr::V4(ip) => ip.to_string(),
-            IpAddr::V6(ip) => format!("[{ip}]"),
-        };
-        command.arg("--resolve").arg(format!("{host}:{port}:{ip}"));
-    }
+    pin_destination(&mut command, &url, false)?;
     let mut child = command
         .args([
             "--silent",
-            "--noproxy",
-            "*",
             "--proto",
             "=https",
             "--max-time",
@@ -104,17 +113,29 @@ pub fn post(remote: &Remote, action: &str, token: &str, body: Option<Value>) -> 
         child.stdin.take().ok_or(0u16)?,
         "Authorization: Bearer {token}"
     );
-    let output = child.wait_with_output().map_err(|_| 0u16)?;
-    if sent.is_err() || !output.status.success() {
+    // Older system curl versions only enforce --max-filesize for known lengths.
+    let output = bounded_reply(child.stdout.take().ok_or(0u16)?);
+    if output.is_err() || sent.is_err() {
+        let _ = child.kill();
+    }
+    if !child.wait().map_err(|_| 0u16)?.success() || sent.is_err() {
         return Err(0);
     }
-    let reply = std::str::from_utf8(&output.stdout).map_err(|_| 0u16)?;
+    let output = output?;
+    let reply = std::str::from_utf8(&output).map_err(|_| 0u16)?;
     let (body, status) = reply.rsplit_once('\n').ok_or(0u16)?;
     let status = status.parse::<u16>().map_err(|_| 0u16)?;
     if status != 200 {
         return Err(status);
     }
     serde_json::from_str(body).map_err(|_| 0)
+}
+
+fn bounded_reply(reader: impl Read) -> Result<Vec<u8>, u16> {
+    // Includes curl's newline and three-digit status trailer.
+    let mut output = Vec::new();
+    reader.take(4101).read_to_end(&mut output).map_err(|_| 0u16)?;
+    if output.len() > 4100 { Err(0) } else { Ok(output) }
 }
 
 pub fn device_token(
@@ -141,6 +162,9 @@ impl From<u16> for EnrollmentError {
     }
 }
 
+#[cfg(test)]
+std::thread_local! { pub(super) static ENROLL_REQUESTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
+
 pub fn enroll_device(
     store: &SettingsStore,
     remote: &Remote,
@@ -148,6 +172,8 @@ pub fn enroll_device(
     rejected: Option<&str>,
 ) -> Result<String, EnrollmentError> {
     device_token_with(store, remote, kind, rejected, |body| {
+        #[cfg(test)]
+        ENROLL_REQUESTS.set(ENROLL_REQUESTS.get() + 1);
         post(remote, "enroll", &remote.token, Some(body))
     })
 }
@@ -182,6 +208,26 @@ fn device_token_with(
 mod tests {
     use super::*;
     use crate::settings::{Role, Selection};
+
+    #[test]
+    fn catalog_allows_only_explicit_local_http_or_tailnet_https() {
+        for (url, local, allowed) in [
+            ("http://127.0.0.1:3993", true, true),
+            ("http://127.0.0.1:3993", false, false),
+            ("http://100.64.0.7", true, false),
+            ("https://100.64.0.7", false, true),
+            ("https://192.0.2.1", true, false),
+        ] {
+            let url = tauri::Url::parse(url).unwrap();
+            assert_eq!(pin_destination(&mut Command::new("curl"), &url, local).is_ok(), allowed);
+        }
+    }
+
+    #[test]
+    fn bounds_unknown_length_responses_before_buffering() {
+        assert!(bounded_reply(&[0u8; 4100][..]).is_ok());
+        assert_eq!(bounded_reply(std::io::repeat(0)), Err(0));
+    }
 
     #[test]
     fn enrollment_accepts_only_tailnet_destinations() {

@@ -7,7 +7,7 @@ from zipfile import ZipFile
 import httpx
 import pytest
 
-from backend.tests.hostauth import HOST_DENIAL, host_client
+from backend.tests.hostauth import HOST_DENIAL, pair_client
 from backend.config import Settings
 from backend.life import LifeStore
 from backend.main import create_app
@@ -21,7 +21,7 @@ async def live_client(data, config_path=None, *, host=False):
         transport=transport, base_url="http://127.0.0.1"
     ) as client:
         if host:
-            client.cookies.update(host_client(app, base_url=str(client.base_url)).cookies)
+            pair_client(app, client)
         yield client
 
 

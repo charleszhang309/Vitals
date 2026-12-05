@@ -30,6 +30,7 @@ def power_client(controller):
 
 
 def test_scene_restores_captured_plan_and_overlay_under_lock(monkeypatch):
+    monkeypatch.setattr(control, "power_host_request", SimpleNamespace(get=lambda: True))
     controller = control.PowerControl(Settings())
     controller.settings.power_modes["balanced"].guid = UUID(CUSTOM)
     state = {"guid": CUSTOM, "mode": "balanced", "overlay": "performance"}
@@ -116,6 +117,7 @@ def test_power_slots_validate_and_persist_without_losing_fan_profiles(tmp_path, 
     (False, False, "balanced", "plan"),
 ])
 def test_set_power_uses_overlay_only_for_one_plan_with_native_support(monkeypatch, single_plan, supported, target, via):
+    monkeypatch.setattr(control, "power_host_request", SimpleNamespace(get=lambda: True))
     active = UUID(int=0)
 
     def get_overlay(pointer):

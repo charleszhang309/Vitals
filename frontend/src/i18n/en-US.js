@@ -1297,4 +1297,12 @@ export default {
   "缺少汇率：{currencies}": "Missing exchange rates: {currencies}",
   // beta6 focus-4
   "旧计时尚未同步 · 重试": "Earlier timer not synced · Retry",
+  // 3.5.0 deck
+  "请在 Vitals 主机上管理 Deck 插件。": "Manage Deck plugins on the Vitals host.",
+  // 3.5.0 ui
+  "重启后，仍使用共享令牌的设备需要更新令牌。已使用独立设备令牌配对的设备可继续连接。": "After restart, update devices that still use the shared token. Devices enrolled with their own token will stay connected.",
+  "仅限本机": "Local only",
+  // 3.5.0 agent-restart
+  "远程模式：Mac agent 正在重启": "Remote mode: Mac agent restarting",
+  "远程模式：查看端注册失败": "Remote mode: viewer enrollment failed",
 };

@@ -348,8 +348,8 @@ export function ExpensesDetails({ resource }) {
   const [forecastPages, setForecastPages] = useState([]);
   const cursor = forecastPages.at(-1);
   const forecast = useResource('/api/expenses/forecast' + (cursor ? '?' + new URLSearchParams(cursor) : ''), null);
-  const summaryKey = useMemo(() => data && JSON.stringify([data.date, data.base_currency, data.monthly_budget,
-    data.month_total, data.monthly_count, data.totals_by_currency, data.missing_rates, data.upcoming_bills]), [data]);
+  const summaryKey = useMemo(() => data && (data.forecast_revision ?? JSON.stringify([data.date, data.base_currency, data.monthly_budget,
+    data.month_total, data.monthly_count, data.totals_by_currency, data.missing_rates, data.upcoming_bills])), [data]);
   const previousSummary = useRef(summaryKey);
   const refreshForecast = forecast.retry;
   useEffect(() => {

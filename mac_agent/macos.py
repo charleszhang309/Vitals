@@ -1,6 +1,7 @@
 """Read Mac telemetry and execute the fixed set of Vitals commands."""
 
 from functools import lru_cache
+from datetime import datetime, timezone
 import ctypes as C
 from ipaddress import ip_address, ip_network
 import json
@@ -497,6 +498,7 @@ class Sampler:
         self.audio_lock = Lock()
         self.output_listener = None
         self.cached_volume = None
+        self.volume_checked_at = None
         self.volume_refresh_scopes = frozenset()
         self.volume_expires = 0
         self.details_at = float("-inf")
@@ -582,20 +584,23 @@ class Sampler:
                     snapshot = {}
                 snapshot.update(dict.fromkeys(prefix + field for field in ("device_id", "percent", "muted")))
         self.cached_volume = snapshot
+        self.volume_checked_at = datetime.now(timezone.utc).isoformat() if snapshot is not None else None
         self.volume_refresh_scopes = frozenset(changed_scopes | unverified_scopes)
         self.volume_expires = monotonic() + (30 if settings is not None and not changed_scopes else 0)
         return snapshot, self.volume_refresh_scopes
 
-    def sample_volume_reading(self, *, force=False) -> tuple[dict | None, frozenset[str]]:
-        """Return the volume and the scopes that still need a scene refresh."""
+    def sample_volume_update(self, *, force=False):
+        """Capture volume and its native read time together under the audio lock."""
         with self.audio_lock:
             if not force and monotonic() < self.volume_expires:
-                return self.cached_volume, self.volume_refresh_scopes
-            return self._read_volume()
+                volume, scopes = self.cached_volume, self.volume_refresh_scopes
+            else:
+                volume, scopes = self._read_volume()
+            return {"volume": volume, "volume_checked_at": self.volume_checked_at}, scopes
 
     def sample_volume(self, *, force=False):
-        snapshot, _ = self.sample_volume_reading(force=force)
-        return snapshot
+        update, _ = self.sample_volume_update(force=force)
+        return update["volume"]
 
     def invalidate_volume(self):
         with self.audio_lock:
@@ -604,6 +609,7 @@ class Sampler:
     def sample(self, *, include_volume=True):
         snapshot = self.sample_hardware()
         if include_volume:
-            snapshot["volume"] = read_optional("volume", self.sample_volume)
+            update = read_optional("volume", self.sample_volume_update)
+            snapshot.update(update[0] if update else {"volume": None, "volume_checked_at": None})
         snapshot["media"] = self.playback.sample()
         return snapshot
