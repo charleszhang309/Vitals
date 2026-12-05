@@ -118,11 +118,18 @@ it('waits for the calendar timezone before anchoring week navigation', () => {
   expect(week.getByRole('button', { pressed: true }).getAttribute('aria-label')).toMatch(/December 9/);
 });
 
-it('localizes a missing event title in the event list and edit button', () => {
+it('localizes a missing event title and saves a location-only edit', async () => {
   const data = { date: example.date, timezone: 'UTC', events: [{ ...example, title: '' }], sources: [source] };
-  render(<CalendarDetails resource={{ data }} />);
+  const send = vi.fn(async () => Response.json({ ...data.events[0], location: 'Office' }));
+  vi.stubGlobal('fetch', send);
+  render(<CalendarDetails resource={{ data, retry: vi.fn() }} />);
   expect(screen.getByText('Untitled event')).toBeTruthy();
-  expect(screen.getByRole('button', { name: 'Edit event Untitled event' })).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Edit event Untitled event' }));
+  expect(screen.getByLabelText('Title').required).toBe(false);
+  fireEvent.change(screen.getByLabelText('Location'), { target: { value: 'Office' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Save event' }));
+  expect(await screen.findByText('Event saved')).toBeTruthy();
+  expect(JSON.parse(send.mock.calls[0][1].body)).toEqual({ location: 'Office' });
 });
 
 it('reuses a create operation ID after an ambiguous response and changes it for an edited draft', async () => {

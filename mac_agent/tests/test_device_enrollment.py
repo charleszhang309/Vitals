@@ -40,7 +40,7 @@ def test_standalone_enrolls_reuses_and_refreshes_on_rejection(tmp_path, monkeypa
             assert session.post("/api/agents/studio/heartbeat").status_code == 200
     assert used == [f"Bearer {issued[0]}"] * 3 + [f"Bearer {issued[1]}"]
     data = json.loads(path.read_text(encoding="utf-8"))
-    credential = path.with_name(path.name + ".credential")
+    credential = Config.load(path).auth.credentials
     assert json.loads(credential.read_text())["device_token"] == issued[1]
     assert "device_token" not in data and data["token"] == "shared" and data["unrelated"] == 73
     if os.name == "posix":
@@ -67,3 +67,51 @@ def test_standalone_enrollment_rejects_non_tailnet_host(tmp_path, monkeypatch):
     with pytest.raises(httpx.ConnectError, match="Tailscale"):
         Config.load(path).auth.enroll(None)
     assert "device_token" not in json.loads(path.read_text(encoding="utf-8"))
+
+
+def test_capacity_is_retryable_even_for_legacy_macbook(tmp_path, monkeypatch):
+    path = tmp_path / "agent"
+    path.write_text(json.dumps({"server_url": "https://a.test", "device_id": "macbook", "token": "shared"}))
+    auth = Config.load(path).auth
+    stops = []
+    auth.on_revoked = lambda: stops.append(True)
+    replies = iter([httpx.Response(409), httpx.Response(200, json={"device_token": "a" * 43})])
+    monkeypatch.setattr(Config, "client", lambda cfg, **kw: httpx.Client(
+        base_url=cfg.server_url, transport=httpx.MockTransport(lambda req: next(replies))))
+    with pytest.raises(httpx.HTTPStatusError) as rejected:
+        auth.enroll(None)
+    assert rejected.value.response.status_code == 409
+    assert auth.enroll(None) == "a" * 43 and not stops
+
+
+def test_switch_hubs_preserves_legacy_and_new_scopes(tmp_path):
+    path = tmp_path / "agent"
+    def config(host):
+        path.write_text(json.dumps({"server_url": "https://" + host, "device_id": "studio", "token": "shared"}))
+        return Config.load(path).auth
+    old = path.with_name("agent.credential")
+    old.write_text(json.dumps({"device_token_scope": ["https://a.test", "studio"], "device_token": "a" * 43}))
+    assert config("a.test").token == "a" * 43
+    b = config("b.test")
+    assert b.token is None
+    b.persist("b" * 43)
+    a = config("a.test")
+    assert a.token == "a" * 43
+    a.persist("c" * 43)
+    assert config("b.test").token == "b" * 43
+    assert config("a.test").token == "c" * 43
+
+
+def test_unscoped_401_leaves_missing_enrollment_recovery_to_device_route():
+    signals = []
+    auth = DesktopAuth("token", lambda: signals.append("missing"), stale=lambda: signals.append("stale"))
+    replies = iter([httpx.Response(401), httpx.Response(401, headers={"X-Vitals-Pairing": "device_not_enrolled"}),
+                    httpx.Response(401)])
+    with httpx.Client(base_url="https://hub.test", auth=auth,
+                      transport=httpx.MockTransport(lambda req: next(replies))) as client:
+        client.post("/api/todos/sync/reminders")
+        assert not signals
+        client.post("/api/agents/studio/heartbeat")
+        assert signals == ["missing"]
+        client.post("/api/agents/studio/heartbeat")
+        assert signals == ["missing", "stale"]

@@ -28,7 +28,7 @@ Title = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, ma
 
 class EventInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    title: Title
+    title: Annotated[str, StringConstraints(strip_whitespace=True, max_length=300)]
     start: DateText
     end: DateText
     all_day: bool = False
@@ -37,6 +37,7 @@ class EventInput(BaseModel):
 
 
 class NewEvent(EventInput):
+    title: Title
     operation_id: UUID | None = None
     source_id: str = Field(pattern=r"^[a-z][a-z0-9_-]{0,31}$")
 
@@ -113,14 +114,15 @@ class SourceState:
 
 
 class CalendarService:
-    def __init__(self, config, zone: ZoneInfo):
+    def __init__(self, config, zone: ZoneInfo, connect=None):
         self.zone = zone
         self.sources = {}
         if not config.sources:
             return
         from .calendar_sources import CalDAVSource, ICSFeed, OAuthSource
 
-        types = {"icloud": CalDAVSource, "google": OAuthSource, "outlook": OAuthSource, "ics": ICSFeed}
+        types = {"icloud": lambda item, tz: CalDAVSource(item, tz, connect), "google": OAuthSource,
+                 "outlook": OAuthSource, "ics": ICSFeed}
         self.sources = {item.id: SourceState(types[item.type](item, zone)) for item in config.sources}
 
     def bounds(self, now):

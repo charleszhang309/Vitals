@@ -124,6 +124,60 @@ it('reanchors an unchanged running revision after a viewer clock correction', as
   expect(result.current.remaining).toBe(1188000);
 });
 
+it('retries a failed focus GET on a previously confirmed revision', async () => {
+  const { result, get, sockets } = await client();
+  const frame = () => sockets[0].frame(metric(1));
+  act(frame);
+  let reject;
+  get.mockImplementationOnce(() => new Promise((_resolve, fail) => { reject = fail; }));
+  act(focus);
+  act(frame);
+  await act(async () => reject(new Error('offline')));
+  expect(result.current.unsynced).toBe(true);
+  act(frame);
+  expect(get).toHaveBeenCalledTimes(2);
+  act(() => vi.advanceTimersByTime(1100));
+  get.mockResolvedValueOnce(Response.json(running));
+  await act(async () => { frame(); frame(); });
+  expect(result.current.unsynced).toBe(false);
+  expect(get).toHaveBeenCalledTimes(3);
+});
+
+it.each([1200, 1195, 1190])('keeps an accurate deadline when a slow foreground GET sampled %s seconds', async sampled => {
+  const { result, get } = await client();
+  let done;
+  get.mockImplementationOnce(() => new Promise(resolve => { done = resolve; }));
+  act(focus);
+  act(() => vi.advanceTimersByTime(10000));
+  expect(result.current.remaining).toBe(1190000);
+  await act(async () => done(Response.json({ ...running, remaining_s: sampled })));
+  expect(result.current.remaining).toBe(1190000);
+  expect(JSON.parse(localStorage.getItem('vitals-focus-snapshot')).deadline).toBe(Date.now() + 1190000);
+  expect(get).toHaveBeenCalledTimes(2);
+});
+
+it('allows a same-revision read to correct a countdown that is too far ahead', async () => {
+  const { result, get } = await client();
+  get.mockResolvedValueOnce(Response.json({ ...running, remaining_s: 1210 }));
+  await act(async () => focus());
+  expect(result.current.remaining).toBe(1210000);
+});
+
+it('preserves the live countdown through a delayed GET on a replacement foreground connection', async () => {
+  const { result, get, sockets } = await client();
+  const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+  act(() => document.dispatchEvent(new Event('visibilitychange')));
+  hidden.mockReturnValue(false);
+  act(() => document.dispatchEvent(new Event('visibilitychange')));
+  let done;
+  get.mockImplementationOnce(() => new Promise(resolve => { done = resolve; }));
+  act(() => sockets[1].open());
+  act(() => vi.advanceTimersByTime(10000));
+  await act(async () => done(Response.json(running)));
+  expect(result.current.remaining).toBe(1190000);
+  expect(result.current.unsynced).toBe(false);
+});
+
 it('uses elapsed time between reconciliations despite a wall clock jump', async () => {
   const { result } = await client();
   const start = result.current.remaining;

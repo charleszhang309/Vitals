@@ -83,9 +83,9 @@ def acknowledge(db, ack):
                   (APPLE_REMINDERS, ack.external_id, ack.local_id)).fetchone():
         return "mapping_changed"
     if revision > row["updated_at"]:
-        # Re-send the restored hub revision against the verified external ID.
-        db.execute("UPDATE todos SET external_source=?,external_id=?,reminders_synced_at=NULL WHERE id=?",
-                   (APPLE_REMINDERS, ack.external_id, ack.local_id))
+        if row["external_id"] is None:
+            return "unverified_revision"
+        db.execute("UPDATE todos SET reminders_synced_at=NULL WHERE id=?", (ack.local_id,))
         return "restored_revision"
     db.execute("UPDATE todos SET external_source=?,external_id=?,reminders_synced_at=? WHERE id=?",
                (APPLE_REMINDERS, ack.external_id, max(revision, row["reminders_synced_at"] or ""), ack.local_id))
@@ -119,8 +119,11 @@ def sync_reminders(store, payload):
         for ack in payload.acknowledgements:
             if reason := acknowledge(db, ack):
                 conflicts.append({"local_id": ack.local_id, "external_id": ack.external_id, "reason": reason})
+        conflicted_ids = {conflict["external_id"] for conflict in conflicts
+                          if conflict["reason"] in {"mapping_changed", "unverified_revision"}}
         for item in payload.items:
-            merge_item(db, item, store.day)
+            if item.external_id not in conflicted_ids:
+                merge_item(db, item, store.day)
         rows = db.execute("""SELECT id,title,done,external_id,updated_at,deleted FROM todos
                              WHERE ((external_source=? AND (reminders_synced_at IS NULL OR updated_at>reminders_synced_at))
                                  OR (external_source IS NULL AND deleted=0 AND reminders_synced_at IS NULL))

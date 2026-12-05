@@ -1,8 +1,21 @@
-LangString VitalsSaveLaunchedApps ${LANG_ENGLISH} "Save your work in apps launched by Vitals, quit the older Vitals desktop, and retry setup."
-LangString VitalsSaveLaunchedApps ${LANG_SIMPCHINESE} "请保存由 Vitals 启动的应用中的工作，退出旧版 Vitals 桌面端，然后重试安装。"
+LangString VitalsSaveLaunchedApps 1033 "Save your work in apps launched by Vitals, quit the older Vitals desktop, and retry setup."
+LangString VitalsSaveLaunchedApps 2052 "请保存由 Vitals 启动的应用中的工作，退出旧版 Vitals 桌面端，然后重试安装。"
 
-LangString VitalsCloseForSetup ${LANG_ENGLISH} "Close the installed Vitals desktop and Hub to continue?"
-LangString VitalsCloseForSetup ${LANG_SIMPCHINESE} "关闭已安装的 Vitals 桌面端和主机服务以继续吗？"
+LangString VitalsCloseForSetup 1033 "Close the installed Vitals desktop and Hub to continue?"
+LangString VitalsCloseForSetup 2052 "关闭已安装的 Vitals 桌面端和主机服务以继续吗？"
+
+; The maintenance page can launch the previous uninstaller before PREINSTALL.
+; GUIINIT also runs in passive UI. Silent installs skip the maintenance page.
+!define MUI_CUSTOMFUNCTION_GUIINIT VitalsCheckUpgrade
+Function VitalsCheckUpgrade
+  nsExec::ExecToLog `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "try { foreach ($$p in (Get-CimInstance Win32_Process -Filter 'Name = ''vitals-desktop.exe''' -ErrorAction Stop)) { $$v = [Diagnostics.FileVersionInfo]::GetVersionInfo($$p.ExecutablePath).ProductVersion; if ($$v -notmatch '^\d+\.\d+\.\d+$$' -or [version]$$v -lt [version]'3.5.0') { exit 1 } }; exit 0 } catch { exit 1 }"`
+  Pop $R9
+  ${If} $R9 != 0
+    MessageBox MB_OK|MB_ICONSTOP "$(VitalsSaveLaunchedApps)" /SD IDOK
+    SetErrorLevel 1
+    Quit
+  ${EndIf}
+FunctionEnd
 
 !macro VitalsStopInstalledProcesses
   ; The hooks run before Tauri's check. Give interactive users its normal
@@ -47,7 +60,7 @@ LangString VitalsCloseForSetup ${LANG_SIMPCHINESE} "关闭已安装的 Vitals �
     $$hub = Join-Path $$env:VITALS_NSIS_INSTALL_DIR 'vitals-hub.exe'; \
     $$filter = 'Name = ''vitals-desktop.exe'' OR Name = ''vitals-hub.exe'''; \
     $$installed = { Get-CimInstance Win32_Process -Filter $$filter -ErrorAction Stop | Where-Object { $$_.ExecutablePath -eq $$desktop -or $$_.ExecutablePath -eq $$hub } }; \
-    & $$installed | Sort-Object Name | ForEach-Object { $p = Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue; if ($p) { try { $null = $p.Handle; if ($p.Path -eq $desktop -or $p.Path -eq $hub) { $p.Kill() } } finally { $p.Dispose() } } }; \
+    & $$installed | Sort-Object Name | ForEach-Object { $$p = Get-Process -Id $$_.ProcessId -ErrorAction SilentlyContinue; if ($$p) { try { $$null = $$p.Handle; if ($$p.Path -eq $$desktop -or $$p.Path -eq $$hub) { $$p.Kill() } } finally { $$p.Dispose() } } }; \
     Start-Sleep -Milliseconds 800; \
     if (& $$installed) { throw 'Vitals is still running in the install directory.' }; \
     exit 0 } catch { Write-Output $$_.Exception.Message; exit 1 } }"`

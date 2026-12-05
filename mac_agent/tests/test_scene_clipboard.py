@@ -864,14 +864,21 @@ def test_mac_pasteboard_serializes_clear_and_set_in_autorelease_pool(monkeypatch
 
 
 @pytest.mark.parametrize("action,key,observed", [("volume_set", "percent", 49), ("volume_mute", "muted", True)])
-def test_relative_audio_publishes_readback_before_success_receipt(tmp_path, monkeypatch, action, key, observed):
+@pytest.mark.parametrize("heartbeat_fails", [False, True])
+def test_relative_audio_publishes_readback_before_success_receipt(tmp_path, monkeypatch, action, key, observed, heartbeat_fails):
     events = []
     monkeypatch.setattr(agent, "execute_command", lambda *a, **kw: {"volume": {key: observed}})
     def report(request):
         events.append(("receipt", json.loads(request.content)["ok"]))
         return httpx.Response(204)
-    publisher = SimpleNamespace(control=lambda reading: events.append(("observed", reading["volume"][key])))
+    def publish(reading):
+        events.append(("observed", reading["volume"][key]))
+        if heartbeat_fails:
+            raise httpx.ConnectError("offline")
+    publisher = SimpleNamespace(control=publish)
     with httpx.Client(base_url="http://hub", transport=httpx.MockTransport(report)) as client:
+        agent.process_commands(client, SimpleNamespace(device_id="mac"), [{"id": "change", "action": action}],
+                               tmp_path, None, None, publisher, None)
         agent.process_commands(client, SimpleNamespace(device_id="mac"), [{"id": "change", "action": action}],
                                tmp_path, None, None, publisher, None)
     assert events == [("observed", observed), ("receipt", True)]

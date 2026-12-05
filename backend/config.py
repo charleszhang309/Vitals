@@ -5,6 +5,7 @@ import errno
 from hashlib import sha256
 import ipaddress
 import json
+import logging
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
@@ -376,17 +377,42 @@ class Settings(ConfigModel):
         return modes
 
 
-def load_settings(path: Path = ROOT / "config.json", *, port_override: int | None = None) -> Settings:
-    try:
-        raw = path.read_text(encoding="utf-8-sig")
-    except FileNotFoundError:
-        raw = "{}"
-    if port_override is not None:
+def _settings_from_bytes(raw, port_override):
+    if port_override is None:
+        return Settings.model_validate_json(raw.decode("utf-8-sig"))
+    document = json.loads(raw)
+    if isinstance(document, dict):
+        document["port"] = port_override
+    return Settings.model_validate(document)
+
+
+def load_settings(path: Path = ROOT / "config.json", *, port_override: int | None = None,
+                  migrate_local_only: bool = False) -> Settings:
+    for _ in range(3):
+        original = read_config_bytes(path)
+        raw = original if original is not None else b"{}"
+        settings = _settings_from_bytes(raw, port_override)
+        if not migrate_local_only or "local_only" in settings.model_fields_set:
+            return settings
+        from .setup_api import TAILSCALE_ERRORS, loopback_host, tailscale_candidates, tailscale_status
+        if not loopback_host(settings.host):
+            return settings
+        try:
+            _, status = tailscale_status(tailscale_candidates(), settings.port)
+            private_serve = status["serve_enabled"]
+        except TAILSCALE_ERRORS:
+            private_serve = False
         document = json.loads(raw)
-        if isinstance(document, dict):
-            document["port"] = port_override
-        return Settings.model_validate(document)
-    return Settings.model_validate_json(raw)
+        document["local_only"] = settings.local_only = not private_serve
+        with config_file_lock(path):
+            if read_config_bytes(path) != original:
+                continue  # A concurrent edit can change both the port and the operator's intent.
+            replace_config_document(path, document, original, revision=None)
+        logging.getLogger(__name__).info("Migrated beta loopback settings on port %s: local_only=%s (%s)",
+                                         settings.port, settings.local_only,
+                                         "matching private Serve rule" if private_serve else "no verified private Serve rule")
+        return settings
+    raise ConfigChanged("Settings changed repeatedly during listener migration.")
 
 
 def settings_with_port_fallback(document, fallback_port: int | None) -> tuple[Settings, bool]:
@@ -492,6 +518,10 @@ def _update_settings_file(path: Path, update, fallback_port: int | None, revisio
     result = Settings.model_validate(document)
     if not invalid_port and not has_retired_serve_record and result == previous:
         return result, current_revision
+    return result, replace_config_document(path, document, original, revision)
+
+
+def replace_config_document(path, document, original, revision):
     pending = None
     try:
         staging = path.parent / (".config-" + token_hex(16) + ".tmp")
@@ -513,7 +543,7 @@ def _update_settings_file(path: Path, update, fallback_port: int | None, revisio
     finally:
         if pending is not None:
             pending.unlink(missing_ok=True)
-    return result, saved_revision
+    return saved_revision
 
 
 def save_ai_preferences(path: Path, updates: dict[str, bool]) -> AiConfig:

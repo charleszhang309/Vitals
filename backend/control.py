@@ -213,6 +213,21 @@ def power_plans() -> list[dict]:
     return plans
 
 
+def power_scheme_revision():
+    """Changes when a scheme is added/removed, activated or its display name changes."""
+    if os.name != "nt":
+        return None
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                            r"SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes") as plans:
+            selected, _ = winreg.QueryValueEx(plans, "ActivePowerScheme")
+            with winreg.OpenKey(plans, str(UUID(selected))) as active:
+                return selected, winreg.QueryInfoKey(plans), winreg.QueryInfoKey(active)
+    except (OSError, TypeError, ValueError):
+        return None
+
+
 def powercfg(*args: str) -> str:
     if os.name != "nt":
         raise HTTPException(503, "电源计划控制需要 Windows")
@@ -340,6 +355,7 @@ class PowerControl:
         self.latest: dict | None = None
         self.plan_cache = []
         self.sampled_plan = None
+        self.active_scheme_cache = None
         self.dispatched_fan_mode: tuple[str, str, Path, Path] | None = None
         self.shutdown_at: datetime | None = None
         self.shutdown_task: asyncio.Task | None = None
@@ -476,15 +492,19 @@ class PowerControl:
 
     def active_power(self):
         with self.lock:
-            output = powercfg("/getactivescheme")
-            try:
-                guid, name = parse_active_scheme(output)
-            except ValueError as error:
-                raise HTTPException(502, "无法解析 Windows 电源计划") from error
             overlay, _ = overlay_state()
+            revision = power_scheme_revision() if overlay["active"] is not None else None
+            if revision is not None and self.active_scheme_cache and self.active_scheme_cache[0] == revision:
+                _, guid, name = self.active_scheme_cache
+            else:
+                try:
+                    guid, name = parse_active_scheme(powercfg("/getactivescheme"))
+                except ValueError as error:
+                    raise HTTPException(502, "无法解析 Windows 电源计划") from error
+                self.active_scheme_cache = (revision, guid, name)
             plans = []
             if name is None or overlay["active"] is not None:
-                key = (guid, name, overlay["active"])
+                key = (guid, name, overlay["active"], revision)
                 if self.sampled_plan != key:
                     self._refresh_plans()
                     self.sampled_plan = key

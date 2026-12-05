@@ -536,7 +536,7 @@ function PlaybackControls({ open, onOpenPlayer, ...playback }) {
   useLayoutEffect(() => { source.publish(playback); });
   return <>
     <div className="media-control-grid">
-      <PlayerCard media={media} onOpen={event => onOpenPlayer(event.currentTarget, source)} onAction={onAction} />
+      <PlayerCard key={media.track?.session_id} media={media} onOpen={event => onOpenPlayer(event.currentTarget, source)} onAction={onAction} />
       <VolumeCard sound={sound} />
     </div>
     {!open && (commandError ? <p className="feedback error" role="alert">{commandError}</p>
@@ -554,7 +554,7 @@ function TodayHostPlayer({ platform, ...props }) {
   return <NowPlaying {...props} sound={sound} />;
 }
 
-function TodayAgentPlayer({ device, deviceId, reload, ...props }) {
+function TodayAgentPlayer({ device, deviceId, reload, commandsReadAt, ...props }) {
   const [feedback, setFeedback] = useState('');
   const [lastCommand, setLastCommand] = useState(null);
   const [toggle, setToggle] = useState(null);
@@ -575,7 +575,8 @@ function TodayAgentPlayer({ device, deviceId, reload, ...props }) {
   const receiptFor = id => commands?.find(command => command.id === id);
   const receipt = receiptFor(lastCommand?.id) ?? lastCommand;
   const lastToggleId = lastToggle?.id;
-  const toggleReceipt = receiptFor(lastToggleId) ?? (lastToggle?.commands === commands ? lastToggle : null);
+  // A list requested before enqueue acknowledgement can legitimately omit this ID.
+  const toggleReceipt = receiptFor(lastToggleId) ?? (commandsReadAt > lastToggle?.acknowledgedAt ? null : lastToggle);
   const failed = command => command?.status === 'failed' || command?.status === 'expired';
   const pending = command => command?.status === 'queued' || command?.status === 'delivered';
   const media = snapshot?.media;
@@ -615,7 +616,7 @@ function TodayAgentPlayer({ device, deviceId, reload, ...props }) {
     try {
       const queued = await postJson(`/api/agents/${encodeURIComponent(deviceId)}/command`, { action, payload: {} });
       setLastCommand({ ...queued, action });
-      if (toggling) setLastToggle({ ...queued, commands });
+      if (toggling) setLastToggle({ ...queued, acknowledgedAt: performance.now() });
     } catch (error) {
       if (toggling) setToggle(null);
       throw error;

@@ -607,13 +607,6 @@ def process_commands(client, config, commands, directory, caffeinate, quick, pub
                 update = execute_command(action, params, caffeinate=caffeinate, clipboard_push=send_clipboard, **freshness)
             logger.debug("指令 %s %s 本机执行耗时 %.1f ms", command_id, action, 1000 * (monotonic() - started))
             receipt["result"] = {"ok": True, "message": "已完成"}
-            # A relative Deck step can start as soon as the hub accepts this receipt.
-            # Publish the observed level first, including before persisting a replayable success.
-            if action in {"volume_set", "input_volume_set", "volume_mute", "input_volume_mute"} and update:
-                if invalidate_volume is not None:
-                    invalidate_volume()
-                publisher.control(update)
-                update = None
             if action == "scene_write":
                 if update == scene_control.AUDIO_DEVICE_CHANGED:
                     receipt["result"]["message"] = scene_control.AUDIO_DEVICE_CHANGED
@@ -635,6 +628,14 @@ def process_commands(client, config, commands, directory, caffeinate, quick, pub
         except FAILURES as exc:
             receipt["result"] = {"ok": False, "message": "剪贴板写入失败" if action == "clipboard_set" else str(exc)[:500]}
         save_state(path, receipts)
+        if action in {"volume_set", "input_volume_set", "volume_mute", "input_volume_mute"} and update:
+            try:
+                if invalidate_volume is not None:
+                    invalidate_volume()
+                publisher.control(update)
+            except FAILURES as exc:
+                logger.warning("即时心跳失败，将在定时心跳重试：%s", exc)
+            update = None
         if action == "scene_write" and receipt["result"].get("code") == "unconfirmed" and media_refresh is not None:
             media_refresh.set()
         skipped_audio = (action == "scene_write" and receipt["result"]["ok"] and update is False
@@ -737,6 +738,25 @@ def refresh_media(publisher, playback, requested, stopped):
             logger.warning("播放状态即时心跳失败：%s", exc)
 
 
+class PlaybackNotifications:
+    def __init__(self, sender, publisher, playback, deferred):
+        self.sender = sender
+        self.publisher = publisher
+        self.playback = playback
+        self.deferred = deferred
+        self.lock = Lock()
+        self.pending = None
+
+    def changed(self):
+        if not self.publisher.live:
+            self.deferred.set()
+            return
+        with self.lock:
+            # Keep one trailing read for changes that arrive during the current read.
+            if self.pending is None or self.pending.running() or self.pending.done():
+                self.pending = self.sender.submit(publish_notified_media, self.publisher, self.playback, self.deferred)
+
+
 def publish_notified_media(publisher, playback, deferred):
     if not publisher.live:
         deferred.set()
@@ -807,11 +827,7 @@ def run_agent(config, directory, stopped):
                         pending.cancel()
                     pending = sender.submit(publisher.control, {"foreground_app": value}, passive=True)
 
-                def playback_changed():
-                    if publisher.live:
-                        sender.submit(publish_notified_media, publisher, sampler.playback, passive_media)
-                    else:
-                        passive_media.set()
+                playback_notifications = PlaybackNotifications(sender, publisher, sampler.playback, passive_media)
 
                 def on_wake():
                     inbox.invalidate_clock()
@@ -819,7 +835,7 @@ def run_agent(config, directory, stopped):
 
                 with (observe_sleep(lambda: inbox.invalidate_clock(sleeping=True), on_wake),
                       observe(inbox, publish) as receive):
-                    controls = (observe_controls(sampler, playback_changed,
+                    controls = (observe_controls(sampler, playback_notifications.changed,
                                                  lambda: sender.submit(publish_notified_volume, publisher, sampler))
                                 if receive is not None else nullcontext())
                     with controls:
@@ -911,10 +927,10 @@ def main() -> int:
                 run_agent(config, directory, stopped)
                 if revoked.is_set():
                     return 78 if args.desktop_stdio else 0
+                if args.desktop_stdio and rejected.is_set():
+                    return 77  # A scoped missing-enrollment response authorizes recovery.
                 if args.desktop_stdio and stale.is_set():
                     return 79
-                if args.desktop_stdio and rejected.is_set():
-                    return 77  # Desktop supervisor refreshes the credential before relaunch.
     except FAILURES as exc:
         logger.error("%s", exc)
         return 1

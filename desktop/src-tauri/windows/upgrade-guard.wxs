@@ -1,0 +1,12 @@
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Fragment>
+    <!-- The referenced group links this fragment into Tauri's generated MSI. -->
+    <ComponentGroup Id="VitalsUpgradeGuard" />
+    <Property Id="MSIRESTARTMANAGERCONTROL" Value="DisableShutdown" />
+    <CustomAction Id="VitalsCheckLegacyDesktop" Directory="SystemFolder" Execute="immediate"
+                  Return="check" ExeCommand="&quot;[SystemFolder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -Command &quot;try { foreach ($p in (Get-CimInstance Win32_Process -Filter 'Name = ''vitals-desktop.exe''' -ErrorAction Stop)) { $v = (Get-Item -LiteralPath $p.ExecutablePath -ErrorAction Stop).VersionInfo.ProductVersion; if ($v -notmatch '^\d+\.\d+\.\d+$' -or (New-Object Version $v) -lt (New-Object Version '3.5.0')) { exit 1 } }; exit 0 } catch { exit 1 }&quot;" />
+    <InstallExecuteSequence>
+      <Custom Action="VitalsCheckLegacyDesktop" Before="InstallValidate">1</Custom>
+    </InstallExecuteSequence>
+  </Fragment>
+</Wix>

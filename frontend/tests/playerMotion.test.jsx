@@ -160,13 +160,15 @@ async function startRemote(status) {
   const send = vi.fn(async () => Response.json(receipt));
   vi.stubGlobal('fetch', (url, options) => url.pathname === '/api/agents/mac/command'
     ? send(JSON.parse(options.body)) : Promise.resolve(Response.json({})));
-  const overlay = device => <I18nProvider><PlayerOverlay player={{ origin: 'today', deviceId: 'mac' }}
-    device={device} reload={state.read} onClose={() => {}} /></I18nProvider>;
+  const overlay = (device, commandsReadAt) => <I18nProvider><PlayerOverlay player={{ origin: 'today', deviceId: 'mac' }}
+    device={device} commandsReadAt={commandsReadAt} reload={state.read} onClose={() => {}} /></I18nProvider>;
   const { rerender } = render(overlay(device));
   const dialog = screen.getByRole('dialog');
   await opened(dialog);
   const toggle = () => dialog.querySelector('.player-primary');
-  return { send, dialog, toggle, update(command, last_seen = lastSeen, media = track) {
+  return { send, dialog, toggle, missing(startedAt) {
+    rerender(overlay({ ...device, commands: [] }, startedAt));
+  }, update(command, last_seen = lastSeen, media = track) {
     rerender(overlay({ ...device, commands: [{ ...receipt, ...command }], last_seen, snapshot: { ...device.snapshot, media } }));
   }, track };
 }
@@ -218,12 +220,54 @@ it('keeps a delivered toggle disabled after the animation expires', async () => 
   } finally { vi.useRealTimers(); }
 });
 
+it('keeps the acknowledged toggle through a delayed pre-enqueue poll and releases it after a fresh omission', async () => {
+  const { toggle, missing, send } = await startRemote('playing');
+  vi.useFakeTimers();
+  try {
+    const pollStart = performance.now();
+    act(() => vi.advanceTimersByTime(100));
+    await act(async () => fireEvent.click(toggle()));
+    missing(pollStart);
+    act(() => vi.advanceTimersByTime(9000));
+    fireEvent.click(toggle());
+    expect(toggle().disabled).toBe(true);
+    expect(send).toHaveBeenCalledTimes(1);
+    missing(performance.now());
+    expect(toggle().disabled).toBe(false);
+  } finally { vi.useRealTimers(); }
+});
+
 it('announces a failed media command on the hub player card', async () => {
   await act(async () => render(<I18nProvider><App /></I18nProvider>));
   fireEvent.click(within(document.querySelector('.music-strip')).getByRole('button', { name: t('控制') }));
   vi.stubGlobal('fetch', vi.fn(async () => Response.json({ detail: 'Player unavailable' }, { status: 502 })));
   fireEvent.click(within(document.querySelector('.player-card')).getByRole('button', { name: t('播放') }));
   expect(await within(document.querySelector('.player-card')).findByRole('alert')).toHaveProperty('textContent', 'Player unavailable');
+});
+
+it.each([true, false])('isolates a hub command failure when the session changes (reply before switch: %s)', async early => {
+  const app = () => <I18nProvider><App /></I18nProvider>;
+  const { rerender } = render(app());
+  fireEvent.click(within(document.querySelector('.music-strip')).getByRole('button', { name: t('控制') }));
+  let reply;
+  vi.stubGlobal('fetch', vi.fn(url => url.pathname === '/api/media/action'
+    ? new Promise(resolve => { reply = resolve; }) : Promise.resolve(Response.json({}))));
+  fireEvent.click(within(document.querySelector('.player-card')).getByRole('button', { name: t('播放') }));
+  const fail = () => act(async () => reply(Response.json({ detail: 'First player failed' }, { status: 502 })));
+  if (early) {
+    await fail();
+    expect(screen.getByRole('alert').textContent).toBe('First player failed');
+  }
+  const first = state.track;
+  try {
+    state.track = { ...first, session_id: 'second', title: 'Second player' };
+    rerender(app());
+    if (!early) await fail();
+    const card = within(document.querySelector('.player-card'));
+    expect(card.getByText('Second player')).toBeTruthy();
+    expect(card.queryByRole('alert')).toBeNull();
+    expect(card.getByRole('button', { name: t('播放') }).disabled).toBe(false);
+  } finally { state.track = first; }
 });
 
 it('restores the reported Today playback state after eight seconds without media confirmation', async () => {

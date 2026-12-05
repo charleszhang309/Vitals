@@ -246,7 +246,7 @@ def test_ics_subscriptions_expand_and_degrade_without_write(tmp_path):
     asyncio.run(verify())
 
 
-def test_caldav_edit_delete_and_recurring_occurrence(monkeypatch):
+def test_caldav_edit_delete_and_recurring_occurrence(tmp_path, monkeypatch):
     now = datetime.now(timezone.utc)
     initial_day = now.strftime("%Y%m%d")
     instant = datetime.fromisoformat(f"{now.date().isoformat()}T15:00:00+00:00")
@@ -285,13 +285,17 @@ def test_caldav_edit_delete_and_recurring_occurrence(monkeypatch):
     items["sample"] = RemoteEvent("sample", ics_text(initial_day, "RRULE:FREQ=DAILY;COUNT=2\r\n"))
 
     async def verify():
-        service = CalendarService(sources, zone)
+        service = CalendarService(sources, zone, Scratchpad(tmp_path).connect)
         draft = NewEvent(source_id="apple", operation_id=uuid4(), title="Standalone", start=instant.isoformat(),
                          end=(instant + timedelta(hours=1)).isoformat())
         one = await service.write(None, "apple", draft)
         assert await service.write(None, "apple", draft) == one
         assert len(items) == 2
         assert any(event["id"] == one["id"] for event in (await service.summary(None))["events"])
+        remote = items[str(draft.operation_id)]
+        remote.data = remote.data.replace("SUMMARY:Standalone", "SUMMARY:")
+        moved = await service.write(None, "apple", EventEdit(location="Office"), one["id"])
+        assert moved["title"] == "" and moved["location"] == "Office"
         two = await service.write(None, "apple", EventEdit(title="Changed"), one["id"])
         assert two["title"] == "Changed"
         await service.write(None, "apple", event_id=one["id"])
@@ -304,6 +308,58 @@ def test_caldav_edit_delete_and_recurring_occurrence(monkeypatch):
         await service.close()
 
     asyncio.run(verify())
+
+
+def test_caldav_ambiguous_create_keeps_child_across_restart(tmp_path, monkeypatch):
+    config = CalendarSource(id="apple", name="iCloud", type="icloud")
+    connect = Scratchpad(tmp_path).connect
+    first, other = Mock(), Mock()
+    children = [EventCalendar(first, "first", True, True), EventCalendar(other, "other", True, True)]
+    monkeypatch.setattr(CalDAVSource, "calendars", lambda self: nullcontext(children))
+    zone = ZoneInfo("UTC")
+    start = datetime.now(zone)
+    fields = {"title": "Test", "start": start, "end": start + timedelta(hours=1),
+              "operation_id": uuid4(), "location": "", "notes": "", "all_day": False}
+    first.save_event.side_effect = OSError("lost response")
+    with pytest.raises(OSError):
+        CalDAVSource(config, zone, connect).create_sync(fields)
+    expected = first.save_event.call_args.args[0]
+    children.pop(0)
+    restarted = CalDAVSource(config, zone, connect)
+    with pytest.raises(OSError):
+        restarted.create_sync(fields)
+    children.append(EventCalendar(first, "first", True, True))
+    first.save_event.side_effect = dav_error.ConsistencyError("exists")
+    first.event_by_uid.return_value.data = f"BEGIN:VCALENDAR\r\nVERSION:2.0\r\n{expected}END:VCALENDAR\r\n"
+    assert restarted.create_sync(fields)["title"] == "Test"
+    first.event_by_uid.assert_called_once_with(str(fields["operation_id"]))
+    other.save_event.assert_not_called()
+
+
+def test_refresh_scan_uses_its_own_worker_deadline(monkeypatch):
+    from backend.calendar_sources import write_deadline
+    source = CalDAVSource(CalendarSource(id="apple", name="iCloud", type="icloud"), ZoneInfo("UTC"))
+    monkeypatch.setattr(source, "scan", lambda *_: [])
+    async def refresh():
+        token = write_deadline.set(1)
+        try:
+            assert await source.list(None, None, None) == []
+        finally:
+            write_deadline.reset(token)
+    asyncio.run(refresh())
+
+
+@pytest.mark.parametrize("persistent", [True, False])
+def test_calendar_target_binding_survives_changed_discovery_order(tmp_path, persistent):
+    source = CalDAVSource(CalendarSource(id="apple", name="iCloud", type="icloud"), ZoneInfo("UTC"),
+                          Scratchpad(tmp_path).connect if persistent else None)
+    first = EventCalendar(None, "first", True, True)
+    second = EventCalendar(None, "second", True, True)
+    operation = uuid4()
+    assert source.create_target(operation, [first, second]) == "first"
+    assert source.create_target(operation, [second]) == "first"
+    assert source.create_target(operation, []) == "first"
+    assert source.create_target(uuid4(), [second, first]) == "second"
 
 
 def test_icloud_scans_all_event_calendars_and_writes_to_owner(monkeypatch):

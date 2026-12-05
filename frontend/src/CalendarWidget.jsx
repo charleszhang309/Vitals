@@ -200,7 +200,7 @@ function CalendarForm({ event, data, day, onSave, onCancel, busy, savingError })
     {!event && <label>{t('日历')}<select required value={fields.source_id} onChange={(change) => set('source_id', change.target.value)}>
       {(data?.sources ?? []).filter((source) => source.writable).map((source) => <option key={source.id} value={source.id}>{source.name}</option>)}
     </select></label>}
-    <label>{t('标题')}<input required maxLength={300} value={fields.title} onChange={(change) => set('title', change.target.value)} /></label>
+    <label>{t('标题')}<input required={!event || Boolean(event.title)} maxLength={300} value={fields.title} onChange={(change) => set('title', change.target.value)} /></label>
     <label className="widget-checkbox"><input type="checkbox" checked={fields.all_day} onChange={(change) => toggleDay(change.target.checked)} />{t('全天')}</label>
     <div className="widget-form-pair"><label>{fields.all_day ? t('开始日期') : t('开始时间')}<input required type={type} value={fields.start} onChange={(change) => set('start', change.target.value)} /></label>
       <label>{fields.all_day ? t('最后一天') : t('结束时间')}<input required type={type} value={fields.end} onChange={(change) => set('end', change.target.value)} /></label></div>

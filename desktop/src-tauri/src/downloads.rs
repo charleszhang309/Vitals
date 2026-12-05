@@ -111,10 +111,12 @@ fn allows_download(origin: &DashboardOrigin, url: &Url) -> bool {
 }
 
 fn emit_finished(webview: &Webview, file_name: &str, path: Option<&Path>, success: bool) {
+    // Beta dashboards echo the "path" field back unchanged. Give them the same opaque ID.
+    let id = path.map(|p| webview.state::<Completed>().record(p));
     let _ = webview.emit_to(
         EventTarget::webview(MAIN_WINDOW),
         FINISHED,
-        serde_json::json!({ "file_name": file_name, "id": path.map(|p| webview.state::<Completed>().record(p)), "success": success }),
+        serde_json::json!({ "file_name": file_name, "id": id, "path": id, "success": success }),
     );
 }
 
@@ -206,7 +208,8 @@ pub(super) fn reveal_download(
     window: WebviewWindow,
     active: tauri::State<'_, DashboardOrigin>,
     scope: CommandScope<String>,
-    id: String,
+    id: Option<String>,
+    path: Option<String>,
 ) -> Result<(), &'static str> {
     require_dashboard(&window, &active, &scope)?;
     let app = window.app_handle();
@@ -217,7 +220,7 @@ pub(super) fn reveal_download(
         )
     };
     let dir = app.path().download_dir().map_err(|_| error())?;
-    let path = app.state::<Completed>().lookup(&id).ok_or_else(error)?;
+    let path = app.state::<Completed>().lookup(&id.or(path).ok_or_else(error)?).ok_or_else(error)?;
     let path = download_file(&dir, &path).map_err(|_| error())?;
     reveal_file(&path).map_err(|_| error())
 }

@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict, StringConstraints
 
 from mac_agent import clipboard_transfer as transfer
 from . import deck_windows
-from .agents import DEVICE_PATTERN, DeviceId, ScratchpadClipboardCommand
+from .agents import DEVICE_PATTERN, OFFLINE_AFTER, RESULT_TIMEOUT, DeviceId, ScratchpadClipboardCommand
 from .scratchpad import ItemID
 
 INTERACTIVE_REQUIRED = "主机未在活动的 Windows 交互式控制台会话中运行，无法写入剪贴板"
@@ -67,7 +67,7 @@ def prepare(store, item_id, target, platform):
     else:
         payload = {"kind": "image", "item_id": item_id}
         if target != "hub":
-            return payload  # Only an eligible device can fetch and convert the attachment.
+            return payload
         png, dib, _ = read_image(store, item_id, platform)
         if target == "hub" and platform == "macos":
             return payload  # Conversion and delivery already ran under the same pasteboard lock.
@@ -89,6 +89,27 @@ def prepare(store, item_id, target, platform):
 
 def clipboard_router(store, agents, authenticate, platform):
     router = APIRouter(tags=["scratchpad"])
+    images = {}
+    image_lock = asyncio.Lock()
+
+    async def queue_image(target, payload):
+        async with image_lock:
+            agents.check_clipboard_target(target)
+            contents, _, mime = await asyncio.to_thread(read_image, store, payload["item_id"])
+            total = sum(len(data) for _, data, _ in images.values()) + len(contents)
+            if total > 4 * transfer.PNG_BYTES:
+                for key, (device, data, _) in list(images.items()):
+                    if agents.command_state(device, key)[0] not in {"queued", "delivered"}:
+                        del images[key]
+                        total -= len(data)
+                if total > 4 * transfer.PNG_BYTES:
+                    raise HTTPException(429, "设备指令队列已满")
+            receipt = agents.enqueue(target, ScratchpadClipboardCommand(payload=payload))
+            key = UUID(receipt["id"])
+            images[key] = target, contents, mime
+            # A pending command may still be fetched after the sender disconnects.
+            asyncio.get_running_loop().call_later(OFFLINE_AFTER + RESULT_TIMEOUT + 1, images.pop, key, None)
+            return receipt
 
     @router.post("/api/scratchpad/{id}/clipboard")
     async def push(id: ItemID, destination: Destination, response: Response):
@@ -98,9 +119,14 @@ def clipboard_router(store, agents, authenticate, platform):
         payload = await asyncio.to_thread(prepare, store, id, target, platform)
         result = {"target": target, "status": "succeeded", "command_id": None}
         if target != "hub":
-            receipt = agents.enqueue(target, ScratchpadClipboardCommand(payload=payload))
+            if payload["kind"] == "image":
+                receipt = await queue_image(target, payload)
+            else:
+                receipt = agents.enqueue(target, ScratchpadClipboardCommand(payload=payload))
             result["command_id"] = receipt["id"]
             ack = await agents.wait_result(target, UUID(receipt["id"]), 10)
+            if ack is not None:
+                images.pop(UUID(receipt["id"]), None)
             if ack is None:
                 response.status_code = 202
                 result["status"] = "pending"
@@ -109,12 +135,12 @@ def clipboard_router(store, agents, authenticate, platform):
         return result
 
     @router.get("/api/agents/{device_id}/commands/{cmd_id}/clipboard-image", dependencies=[Depends(authenticate)])
-    def fetch(device_id: DeviceId, cmd_id: UUID):
+    async def fetch(device_id: DeviceId, cmd_id: UUID):
         # Paired agents are the same user's computers and share one trust boundary.
         payload = agents.require_delivery(device_id, cmd_id, "clipboard_set")
-        if payload.get("kind") != "image":
+        if payload.get("kind") != "image" or cmd_id not in images:
             raise HTTPException(404, "设备请求已失效")
-        contents, _, media_type = read_image(store, payload["item_id"])
+        _, contents, media_type = images[cmd_id]
         return Response(contents, media_type=media_type, headers={"Cache-Control": "private, no-store"})
 
     return router

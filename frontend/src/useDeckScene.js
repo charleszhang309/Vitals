@@ -126,9 +126,13 @@ export default function useDeckScene(target, revision, enabled, onComplete, onEr
       }
     } catch (error) {
       if (signal.aborted) return;
-      if (error.status === 409 && error.detail === 'stale') {
+      if (!error.status || error.status >= 500 || (error.status === 409 && error.detail === 'stale')) {
+        // A lost reply can follow a committed transition. Queued taps need a fresh generation.
+        state.active = null;
+        setActive(null);
         if (await refresh(state).catch(() => null) && stillEligible()) current.current.onStale();
-      } else if (stillEligible() && error.status !== 429 && error.status !== 404 &&
+      }
+      if (stillEligible() && error.detail !== 'stale' && error.status !== 429 && error.status !== 404 &&
                  !(error.status === 409 && ['busy', busyDetail].includes(error.detail))) {
         current.current.onError(error.message);
       }
@@ -138,8 +142,13 @@ export default function useDeckScene(target, revision, enabled, onComplete, onEr
   const activate = useCallback(async (scene, manual = false) => {
     const state = session.current;
     const intent = ++state.intent;
+    const selectedRevision = current.current.revision;
     if (state.flight) await state.flight;
     if (state.controller.signal.aborted || intent !== state.intent) return;
+    if (current.current.revision !== selectedRevision) {
+      current.current.onStale();
+      return;
+    }
     const flight = transition(scene, intent, manual);
     state.flight = flight;
     try {

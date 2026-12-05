@@ -472,8 +472,10 @@ def test_agent_pending_authenticated_image_and_result(tmp_path, monkeypatch):
         {"id": cmd_id, "action": "clipboard_set", "payload": {"kind": "image", "item_id": item}}]
     assert client.get(url).status_code == 401
     assert client.get(url.replace("/mac/", "/other/"), headers=auth).status_code == 404
-    convert.assert_not_called()
-    assert Image.open(BytesIO(client.get(url, headers=auth).content)).format == "PNG"
+    convert.assert_called_once()
+    first = client.get(url, headers=auth)
+    assert Image.open(BytesIO(first.content)).format == "PNG"
+    assert client.get(url, headers=auth).content == first.content
     convert.assert_called_once()
     registry.result("mac", UUID(cmd_id), CommandResult(ok=True))
     assert client.get(url, headers=auth).status_code == 404
@@ -487,6 +489,43 @@ def test_agent_pending_authenticated_image_and_result(tmp_path, monkeypatch):
     registry.heartbeat("old", heartbeat)
     assert push(client, item, "old").status_code == 409
     assert push(client, item, "unknown").status_code == 404
+
+
+def test_invalid_remote_image_rejected_before_command_is_visible(tmp_path, monkeypatch):
+    client, store, registry = setup(tmp_path)
+    heartbeat = Heartbeat(name="Mac", os="macos", timestamp=datetime.now(timezone.utc), capabilities=["clipboard"])
+    registry.heartbeat("mac", heartbeat)
+    wait = AsyncMock(return_value=None)
+    monkeypatch.setattr(registry, "wait_result", wait)
+    invalid = store.add_file(BytesIO(b"broken"), "bad.jpg", 6, "image/jpeg")["id"]
+    assert push(client, invalid, "mac").status_code == 415
+    valid = image_item(store)
+    monkeypatch.setattr(transfer, "PIXELS", 1)
+    assert push(client, valid, "mac").status_code == 413
+    monkeypatch.setattr(transfer, "image_data", Mock(side_effect=AssertionError("ineligible conversion")))
+    assert push(client, valid, "missing").status_code == 404
+    assert registry.heartbeat("mac", heartbeat)["commands"] == []
+    wait.assert_not_awaited()
+
+
+def test_image_cache_keeps_pending_commands_and_reclaims_late_results(tmp_path, monkeypatch):
+    from backend.scratchpad_clipboard import read_image
+
+    client, store, registry = setup(tmp_path)
+    heartbeat = Heartbeat(name="Mac", os="macos", timestamp=datetime.now(timezone.utc), capabilities=["clipboard"])
+    registry.heartbeat("mac", heartbeat)
+    item = image_item(store)
+    size = len(read_image(store, item)[0])
+    monkeypatch.setattr(transfer, "PNG_BYTES", (size + 3) // 4)
+    monkeypatch.setattr(registry, "wait_result", AsyncMock(return_value=None))
+    first = push(client, item, "mac")
+    assert first.status_code == 202
+    assert push(client, item, "mac").status_code == 429
+    command, = registry.heartbeat("mac", heartbeat)["commands"]
+    url = f"/api/agents/mac/commands/{command['id']}/clipboard-image"
+    assert len(client.get(url, headers={"Authorization": "Bearer test"}).content) == size
+    registry.result("mac", UUID(command["id"]), CommandResult(ok=True))
+    assert push(client, item, "mac").status_code == 202
 
 
 def test_acknowledgement_wakes_waiting_request(tmp_path, monkeypatch):

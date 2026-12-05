@@ -1067,9 +1067,16 @@ fn allow_dashboard_ipc(app: &AppHandle, origin: &Url, registered: &mut HashSet<S
 struct DashboardNavigation {
     current: MainPage,
     registered_origins: HashSet<String>,
+    #[cfg(windows)]
+    reopen_visible: Option<bool>,
 }
 
 impl DashboardNavigation {
+    #[cfg(windows)]
+    fn take_reopen(&mut self, label_free: bool) -> Option<bool> {
+        if label_free { self.reopen_visible.take() } else { None }
+    }
+
     fn authorize(&mut self, app: &AppHandle) {
         let origin = self.current.origin();
         if let Some(origin) = origin {
@@ -1092,17 +1099,17 @@ impl DashboardNavigation {
             || target.url().scheme() == "https" && target.origin().is_some();
         self.current = target;
         #[cfg(windows)]
+        if self.reopen_visible.is_some() { return; }
+        #[cfg(windows)]
         if rebuild {
             // WebView2 resolver rules belong to its browser environment. Drop the old
             // window before granting a new origin access to dashboard commands.
             *app.state::<DashboardOrigin>().lock().unwrap() = None;
             if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
                 let visible = window.is_visible().unwrap_or(false);
-                if let Err(error) = window.destroy().and_then(|_| self.build_window(app)).and_then(|w| {
-                    if visible { w.show()?; }
-                    Ok(())
-                }) {
-                    *app.state::<DashboardOrigin>().lock().unwrap() = None;
+                self.reopen_visible = Some(visible);
+                if let Err(error) = window.destroy() {
+                    self.reopen_visible = None;
                     eprintln!("Could not switch the Vitals dashboard: {error}");
                 }
             }
@@ -1126,12 +1133,28 @@ fn browser_environment(url: &Url, pinned: Option<&(Url, std::net::IpAddr)>) -> O
     let dest = match ip { std::net::IpAddr::V4(v) => v.to_string(), std::net::IpAddr::V6(v) => format!("[{v}]") };
     let args = format!("--no-proxy-server --disable-quic --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --host-resolver-rules=\"MAP {host} {dest}, MAP * ~NOTFOUND\"");
     let mut key = std::collections::hash_map::DefaultHasher::new();
-    (origin.as_str(), ip).hash(&mut key);
+    origin.origin().ascii_serialization().hash(&mut key);
     Some((args, format!("{:016x}", key.finish())))
+}
+
+#[cfg(windows)]
+fn viewer_profile(root: &std::path::Path, profile: &str, pin: &(Url, std::net::IpAddr)) -> std::io::Result<std::path::PathBuf> {
+    use std::hash::{Hash, Hasher};
+    let path = root.join(profile);
+    // The RC kept each viewer profile in its own directory named for origin + IP.
+    // Adopt an existing directory before WebView2 opens it, preserving its contents.
+    let mut legacy = std::collections::hash_map::DefaultHasher::new();
+    (pin.0.as_str(), &pin.1).hash(&mut legacy);
+    let previous = root.join(format!("{:016x}", legacy.finish()));
+    if !path.try_exists()? && previous.try_exists()? {
+        std::fs::rename(previous, &path)?;
+    }
+    Ok(path)
 }
 
 fn build_main_window(app: &AppHandle, url: WebviewUrl) -> tauri::Result<WebviewWindow> {
     let navigation_origin = app.state::<DashboardOrigin>().inner().clone();
+    let navigation_app = app.clone();
     let popup_origin = navigation_origin.clone();
     let download_origin = navigation_origin.clone();
     let downloads = downloads::Downloads::default();
@@ -1141,7 +1164,8 @@ fn build_main_window(app: &AppHandle, url: WebviewUrl) -> tauri::Result<WebviewW
             let pinned = app.state::<SettingsStore>().browser_pin.lock().unwrap().clone();
             let (args, profile) = browser_environment(page, pinned.as_ref())
                 .ok_or_else(|| std::io::Error::other("Missing validated Tailscale destination"))?;
-            Some((args, app.path().app_local_data_dir()?.join("webview-tailnet").join(profile)))
+            let root = app.path().app_local_data_dir()?.join("webview-tailnet");
+            Some((args, viewer_profile(&root, &profile, pinned.as_ref().expect("validated pin"))?))
         }
         _ => None,
     };
@@ -1164,7 +1188,14 @@ fn build_main_window(app: &AppHandle, url: WebviewUrl) -> tauri::Result<WebviewW
             }
         })
         .on_navigation(move |url| {
-            is_bundled_page(url, "/index.html") || is_allowed_origin(&navigation_origin, url)
+            if is_bundled_page(url, "/index.html") { return true; }
+            if !is_allowed_origin(&navigation_origin, url) { return false; }
+            let session = *navigation_app.state::<Mutex<HubSession>>().lock().unwrap();
+            if session == HubSession::External && !host_session::verify_external_navigation(url) {
+                *navigation_origin.lock().unwrap() = None;
+                return false;
+            }
+            true
         })
         .on_download(move |webview, event| downloads.handle(&webview, event, &download_origin))
         .on_new_window(move |url, _| {
@@ -1254,6 +1285,8 @@ fn build_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     app.manage(Mutex::new(DashboardNavigation {
         current: navigation_target(&role, initial_status, &hub_url, language),
         registered_origins: HashSet::new(),
+        #[cfg(windows)]
+        reopen_visible: None,
     }));
 
     let launches_at_login = autostart::is_enabled().unwrap_or_else(|error| {
@@ -1444,6 +1477,22 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("could not initialize Vitals");
     app.run(|app, event| {
+        #[cfg(windows)]
+        if matches!(&event, RunEvent::WindowEvent { label, event: tauri::WindowEvent::Destroyed, .. } if label == MAIN_WINDOW) {
+            // Tauri has now removed the label. Build off the event thread for WebView2.
+            let handle = app.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                let state = handle.state::<Mutex<DashboardNavigation>>();
+                let mut navigation = state.lock().unwrap();
+                if let Some(visible) = navigation.take_reopen(handle.get_webview_window(MAIN_WINDOW).is_none()) {
+                    let result = navigation.build_window(&handle);
+                    if let Err(error) = result.and_then(|window| if visible { window.show() } else { Ok(()) }) {
+                        *handle.state::<DashboardOrigin>().lock().unwrap() = None;
+                        eprintln!("Could not reopen the Vitals dashboard: {error}");
+                    }
+                }
+            });
+        }
         #[cfg(target_os = "macos")]
         match &event {
             RunEvent::Reopen {
@@ -1660,10 +1709,33 @@ mod tests {
         let pin = (url.clone(), "100.66.4.1".parse().unwrap());
         assert!(browser_environment(&url, None).is_none());
         assert!(browser_environment(&Url::parse("https://other.ts.net").unwrap(), Some(&pin)).is_none());
-        let (args, _) = browser_environment(&url, Some(&pin)).unwrap();
+        let (args, profile) = browser_environment(&url, Some(&pin)).unwrap();
+        let changed = (url.clone(), "100.64.1.42".parse().unwrap());
+        let (new_args, new_profile) = browser_environment(&url, Some(&changed)).unwrap();
+        assert_eq!(profile, new_profile);
+        assert_ne!(args, new_args);
         assert!(args.contains("MAP example.ts.net 100.66.4.1"));
         assert!(args.contains("--no-proxy-server"));
         assert!(browser_environment(&url, Some(&(url.clone(), "192.0.2.1".parse().unwrap()))).is_none());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn adopts_closed_rc_profile_before_changing_the_resolver_pin() {
+        use std::hash::{Hash, Hasher};
+        let root = tempfile::tempdir().unwrap();
+        let url = Url::parse("https://viewer.ts.net/").unwrap();
+        let mut pin = (url.clone(), "100.64.0.7".parse().unwrap());
+        let (_, profile) = browser_environment(&url, Some(&pin)).unwrap();
+        let mut legacy = std::collections::hash_map::DefaultHasher::new();
+        (url.as_str(), &pin.1).hash(&mut legacy);
+        let previous = root.path().join(format!("{:016x}", legacy.finish()));
+        std::fs::create_dir(&previous).unwrap();
+        std::fs::write(previous.join("preferences"), b"prior").unwrap();
+        let adopted = viewer_profile(root.path(), &profile, &pin).unwrap();
+        pin.1 = "100.64.0.8".parse().unwrap();
+        assert_eq!(viewer_profile(root.path(), &profile, &pin).unwrap(), adopted);
+        assert_eq!(std::fs::read(adopted.join("preferences")).unwrap(), b"prior");
     }
 
     #[test]
@@ -1694,6 +1766,19 @@ mod tests {
         let waiting = navigation_target(&remote, Status::Stopped, &hub, Language::English);
         assert!(is_bundled_page(waiting.url(), "/index.html"));
         assert!(waiting.origin().is_none());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn replacement_waits_for_label_release_and_consumes_visibility_once() {
+        let mut nav = DashboardNavigation {
+            current: MainPage::Startup(bundled_url("/")),
+            registered_origins: HashSet::new(),
+            reopen_visible: Some(true),
+        };
+        assert_eq!(nav.take_reopen(false), None);
+        assert_eq!(nav.take_reopen(true), Some(true));
+        assert_eq!(nav.take_reopen(true), None);
     }
 
     #[test]

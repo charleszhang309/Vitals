@@ -67,3 +67,23 @@ def test_enrollment_body_is_capped_before_persisting(tmp_path, monkeypatch, enco
         api.Config.load(path).auth.enroll(None)
     assert len(chunks) == (5 if encoding == "identity" else 0)
     assert "device_token" not in json.loads(path.read_text())
+
+
+def test_tls_timeout_falls_back_before_request_body_is_sent(monkeypatch):
+    monkeypatch.setattr(api.socket, "getaddrinfo", lambda *a, **kw: [
+        (0, 0, 0, "", (ip, 443)) for ip in ("100.64.0.1", "192.0.2.1", "100.64.0.2")])
+    stalled, ready = Mock(), Mock()
+    stalled.start_tls.side_effect = httpcore.ConnectTimeout("TLS stalled")
+    ready.start_tls.return_value = ready
+    ready.get_extra_info.return_value = None
+    ready.read.return_value = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+    dial = Mock(side_effect=[stalled, ready])
+    monkeypatch.setattr(httpcore.SyncBackend, "connect_tcp", dial)
+    cfg = api.Config.from_data({"server_url": "https://hub.test", "token": "shared"})
+    with cfg.client(deadline=api.monotonic() + 5) as client:
+        assert client.post("/enroll", json={}).status_code == 200
+    assert [call.args[0] for call in dial.call_args_list] == ["100.64.0.1", "100.64.0.2"]
+    assert 0 < stalled.start_tls.call_args.kwargs["timeout"] <= 2.5
+    assert ready.start_tls.call_args.kwargs["server_hostname"] == "hub.test"
+    stalled.write.assert_not_called()
+    stalled.close.assert_called()

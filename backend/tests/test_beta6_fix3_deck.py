@@ -27,8 +27,8 @@ def setup(monkeypatch):
 
 
 def run(client, **fields):
-    if fields.get("step") == 0:
-        fields.setdefault("generation", client.get("/api/deck/scene/active").json()["generation"])
+    if not fields.get("step") and "generation" not in fields:
+        fields["generation"] = client.get("/api/deck/scene/active", params={"target": fields.get("target", "hub")}).json()["generation"]
     return client.post("/api/deck/run", json={"scene": "work", "revision": 1, "slot": 0, **fields})
 
 
@@ -62,9 +62,10 @@ def test_only_the_owner_can_continue_and_final_step_releases_target(setup):
     assert run(other, slot=1).json() == {"results": [{}]}
 
 
-def test_legacy_indexed_start_is_rejected_before_dispatch(setup):
+@pytest.mark.parametrize("fields", [{}, {"step": 0}])
+def test_legacy_start_is_rejected_before_dispatch(setup, fields):
     owner, other, actions, _ = setup
-    response = run(owner, step=0, generation=None)
+    response = run(owner, generation=None, **fields)
     assert response.status_code == 409 and "重新加载" in response.json()["detail"]
     actions.invoke.assert_not_awaited()
     assert run(other, slot=1).is_success

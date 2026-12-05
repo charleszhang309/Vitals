@@ -78,6 +78,29 @@ it('uses a newer proof after another tab successfully pairs', async () => {
   localStorage.removeItem('vitals.hostProof');
 });
 
+it.each([true, false])('adopts a replacement after a failed pairing write (storage readable: %s)', async readable => {
+  standalone();
+  const { request, rememberHostProof } = await import('../src/api.js');
+  const key = 'vitals.hostProof';
+  localStorage.setItem(key, 'older');
+  vi.spyOn(Storage.prototype, 'setItem').mockImplementationOnce(() => { throw new Error('write blocked'); });
+  if (!readable) vi.spyOn(Storage.prototype, 'getItem').mockImplementationOnce(() => { throw new Error('read blocked'); });
+  rememberHostProof(location.origin, 'memory');
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({})));
+  try {
+    await request('/api/system/info');
+    localStorage.setItem(key, 'replacement');
+    window.dispatchEvent(new StorageEvent('storage', { key, storageArea: localStorage, oldValue: 'older',
+      newValue: 'replacement', url: location.href }));
+    await request('/api/system/info');
+    await request('http://127.0.0.1:3994/api/system/info');
+    localStorage.removeItem(key);
+    await request('/api/system/info');
+    expect(fetch.mock.calls.map(([, init]) => init.headers.get('X-Vitals-Host-Proof')))
+      .toEqual(['memory', 'replacement', null, null]);
+  } finally { localStorage.removeItem(key); }
+});
+
 it('persists the paired origin proof and sends it only to that origin', async () => {
   standalone();
   const send = vi.fn().mockResolvedValueOnce(new Response(null, {

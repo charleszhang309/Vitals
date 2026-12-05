@@ -54,8 +54,10 @@ class LayoutBodyRoute(APIRoute):
 
         async def preview_request(request: Request):
             if request.method in {"POST", "PUT"}:
+                # A compact save wraps the document with a revision and two field names.
+                limit = MAX_LAYOUT_BYTES + 64 if request.method == "PUT" else MAX_LAYOUT_BYTES
                 length = request.headers.get("content-length", "").lstrip("0")
-                if length.isascii() and length.isdecimal() and (len(length) > 10 or int(length) > MAX_LAYOUT_BYTES):
+                if length.isascii() and length.isdecimal() and (len(length) > 10 or int(length) > limit):
                     raise HTTPException(413, "Deck 布局超过大小限制")
                 receive = request.receive
                 consumed = 0
@@ -64,7 +66,7 @@ class LayoutBodyRoute(APIRoute):
                     nonlocal consumed
                     message = await receive()
                     consumed += len(message.get("body", b""))
-                    if consumed > MAX_LAYOUT_BYTES:
+                    if consumed > limit:
                         raise HTTPException(413, "Deck 布局超过大小限制")
                     return message
 
@@ -335,6 +337,8 @@ class DeckStore:
             return self.resolved(db, device)
 
     def advance_revision(self, db, revision):
+        if revision >= 2**53 - 1:
+            raise HTTPException(409, "Deck 布局版本无效")
         if not db.execute("UPDATE deck_layout SET revision=revision+1 WHERE id=1 AND revision=?", (revision,)).rowcount:
             raise HTTPException(409, REVISION_CONFLICT)
 
@@ -556,7 +560,7 @@ def deck_router(store: DeckStore, actions: DeckActions):
             # Older clients do not distinguish foreground activation, so default to remote control.
             if not manual:
                 power_host_request.set(False)
-            current = ActiveScene(scene.id, definition=scene)
+            current = ActiveScene(scene.id, definition=scene, host_power_undo=power_host_request.get())
 
             def still_active(candidate):
                 pending = entering.get(target)
@@ -672,9 +676,9 @@ def deck_router(store: DeckStore, actions: DeckActions):
                     reservation.revision, reservation.scene, reservation.slot, reservation.next_step):
                 raise HTTPException(409, "stale")
             # Keep the grant cancellable until the step settles.
-        elif payload.step == 0 and payload.generation is None:
-            raise HTTPException(409, "请重新加载 Deck 后再执行宏")
-        elif payload.generation is not None and payload.generation != generation(target):
+        elif payload.generation is None:
+            raise HTTPException(409, "请重新加载 Deck 后再使用此按键。")
+        elif payload.generation != generation(target):
             raise HTTPException(409, "stale")
         executing.add(target)
         try:

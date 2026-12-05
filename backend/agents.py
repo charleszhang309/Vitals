@@ -482,6 +482,10 @@ class Device:
     def online(self, now):
         return not self.revoked and now - self.heartbeat_at <= self.heartbeat_timeout
 
+    def require_scratchpad_clipboard(self):
+        if self.snapshot["os"] != "macos" or "clipboard" not in self.snapshot["capabilities"]:
+            raise HTTPException(409, "该设备不支持中转站剪贴板写入")
+
     def claim(self, now, minimum_age=0):
         # 由注册表持锁调用，SSE 和心跳共用同一份下发状态。
         if self.online(now):
@@ -604,7 +608,8 @@ class AgentRegistry:
             if profile.kind == "viewer":
                 db.execute("UPDATE agent_profiles SET snapshot=NULL,last_seen=NULL WHERE device_id=?", (device_id,))
             db.commit()
-            self.invalidate_sessions(device_id)
+            owner_rotation = previous is not None and token_hash == previous.token_hash and previous.kind == payload.kind
+            self.invalidate_sessions(device_id, keep_receipts=owner_rotation)
             self.legacy_ids.discard(device_id)
             if profile.kind == "viewer":
                 self.devices.pop(device_id, None)
@@ -617,23 +622,34 @@ class AgentRegistry:
         logger.info("Device token %s for %s", "rotated" if existed else "issued", device_id)
         return token
 
-    def invalidate_sessions(self, device_id):
+    def invalidate_sessions(self, device_id, *, keep_receipts=False):
         # Called under the registry lock on rotation and revocation.
         device = self.devices.get(device_id)
         if device:
             device.heartbeat_at = float("-inf")
-            for command in device.commands.values():
-                if waiter := command.waiter:
+            for identifier, command in list(device.commands.items()):
+                if keep_receipts and command.sent_at is not None and command.action not in {"screenshot", "apps_sync"}:
+                    if command.action == "clipboard_set":
+                        command.payload = {}  # Keep the receipt, expire the image download.
+                    continue
+                del device.commands[identifier]
+                if (waiter := command.waiter) is not None and not waiter.done() and not waiter.get_loop().is_closed():
                     def finish(future=waiter):
                         if not future.done():
                             future.set_result(None)
                     waiter.get_loop().call_soon_threadsafe(finish)
-            device.commands.clear()
-            device.late_scene_commands.clear()
+            if not keep_receipts:
+                device.late_scene_commands.clear()
             device.receipt_session_hash = None
             if device.stream_wake is not None:
                 device.stream_loop.call_soon_threadsafe(device.stream_wake.set)
                 device.stream_wake = device.stream_loop = None
+            # Inventory snapshots and in-flight icon uploads bind to this object's identity.
+            self.devices[device_id] = Device(
+                device.snapshot, device.last_seen, float("-inf"), commands=device.commands,
+                late_scene_commands=device.late_scene_commands, profile_dirty=device.profile_dirty,
+                revoked=device.revoked, rate=device.rate,
+            )
 
     def revoke(self, device_id):
         with self.profile_lock, self.connect() as db, self.lock:
@@ -892,18 +908,26 @@ class AgentRegistry:
                 for device_id, device in self.devices.items()
             ]
 
-    def enqueue(self, device_id, payload, *, scene=None):
-        return self.enqueue_batch(device_id, [payload], scene=scene)[0]
+    def enqueue(self, device_id, payload, *, scene=None, waiter=None):
+        return self.enqueue_batch(device_id, [payload], scene=scene, waiter=waiter)[0]
 
-    def enqueue_batch(self, device_id, payloads, *, scene=None):
+    def _online_device(self, device_id, now):
+        device = self.devices.get(device_id)
+        if device is None:
+            raise HTTPException(404, "找不到该设备")
+        if not device.online(now):
+            raise HTTPException(409, "设备已休眠或离线")
+        return device
+
+    def check_clipboard_target(self, device_id):
+        with self.lock:
+            self._online_device(device_id, monotonic()).require_scratchpad_clipboard()
+
+    def enqueue_batch(self, device_id, payloads, *, scene=None, waiter=None):
         # 从异步 POST 路由调用，使 Event.set 在流所在的事件循环执行。
         with self.lock:
             now = monotonic()
-            device = self.devices.get(device_id)
-            if device is None:
-                raise HTTPException(404, "找不到该设备")
-            if not device.online(now):
-                raise HTTPException(409, "设备已休眠或离线")
+            device = self._online_device(device_id, now)
             if scene is not None and SCENE_COMMAND_CAPABILITY not in device.snapshot["capabilities"]:
                 raise HTTPException(409, "请更新 Mac Agent 以安全执行 Deck 场景")
             volume = device.snapshot["volume"] or {}
@@ -918,8 +942,7 @@ class AgentRegistry:
                 if native and native[0] not in device.snapshot.get("capabilities", ()):
                     raise HTTPException(409, native[1])
                 if isinstance(payload, ScratchpadClipboardCommand):
-                    if device.snapshot["os"] != "macos" or "clipboard" not in device.snapshot["capabilities"]:
-                        raise HTTPException(409, "该设备不支持中转站剪贴板写入")
+                    device.require_scratchpad_clipboard()
                 elif payload.action in DECK_CAPABILITY_ERRORS and payload.action not in device.snapshot["capabilities"]:
                     raise HTTPException(409, DECK_CAPABILITY_ERRORS[payload.action])
                 if payload.action == "deck_keyboard" and (
@@ -954,7 +977,7 @@ class AgentRegistry:
             for payload in payloads:
                 identifier = uuid4()
                 device.commands[identifier] = AgentCommand(payload.action, payload.payload.model_dump(), now,
-                                                           scene=scene, scene_deadline_ms=deadline)
+                                                           scene=scene, scene_deadline_ms=deadline, waiter=waiter)
                 queued.append({"id": str(identifier), "status": "queued"})
             if device.stream_wake is not None:
                 device.stream_wake.set()
@@ -1092,8 +1115,15 @@ class AgentRegistry:
                     device.stream_loop = None
                     device.refresh_requested = False
 
-    def result(self, device_id, cmd_id, result):
+    def result(self, device_id, cmd_id, result, *, token_hash=None):
         with self.lock:
+            profile = self.enrollments.get(device_id)
+            if not profile and self.is_revoked(device_id):
+                raise DeviceAccessError(403, "Agent token 无效", "device_revoked")
+            if token_hash and not profile:
+                raise DeviceAccessError(401, "Agent token 无效", "device_not_enrolled")
+            if token_hash != (profile.token_hash if profile else None):
+                raise HTTPException(401, "Agent token 无效", headers={"WWW-Authenticate": "Bearer"})
             device = self.devices.get(device_id)
             command = (device.commands.get(cmd_id) or device.late_scene_commands.get(cmd_id)) if device else None
             if command is None or command.sent_at is None or command.action == "screenshot":
@@ -1253,8 +1283,8 @@ def agents_router(registry, authenticate, on_peripherals=None, on_foreground=Non
                                    headers={"Cache-Control": "no-store, no-transform", "X-Accel-Buffering": "no",
                                             **registry.scene_clock_headers()})
 
-    @router.post("/{device_id}/commands/{cmd_id}/result", status_code=204, dependencies=[Depends(authenticate)])
-    def result(device_id: DeviceId, cmd_id: UUID, payload: CommandResult):
-        registry.result(device_id, cmd_id, payload)
+    @router.post("/{device_id}/commands/{cmd_id}/result", status_code=204)
+    def result(device_id: DeviceId, cmd_id: UUID, payload: CommandResult, token_hash=Depends(authenticate)):
+        registry.result(device_id, cmd_id, payload, token_hash=token_hash)
 
     return router

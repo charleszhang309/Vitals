@@ -347,10 +347,18 @@ class PartialCalendarScan(Exception):
         self.failed = failed
 
 
+def initialize_create_targets(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS calendar_create_targets (
+                  source TEXT NOT NULL, operation TEXT NOT NULL, child TEXT NOT NULL,
+                  PRIMARY KEY(source,operation))""")
+
+
 class CalDAVSource:
-    def __init__(self, config, zone):
+    def __init__(self, config, zone, connect=None):
         self.config = config
         self.zone = zone
+        self.connect = connect
+        self.create_targets = {} if connect is None else None
 
     @contextmanager
     def diagnose(self, stage):
@@ -494,11 +502,33 @@ class CalDAVSource:
         component.pop("DTSTAMP", None)
         component.add("DTSTAMP", datetime.now(timezone.utc))
 
+    def create_target(self, operation, calendars):
+        candidate = next((item.identifier for item in calendars if item.can_create), None)
+        if self.connect is None:
+            # Standalone adapters have no hub database.
+            return self.create_targets.setdefault(operation, candidate) if candidate else self.create_targets.get(operation)
+        with self.connect() as db:
+            initialize_create_targets(db)
+            if candidate:
+                db.execute("INSERT OR IGNORE INTO calendar_create_targets(source,operation,child) VALUES(?,?,?)",
+                           (self.config.id, str(operation), candidate))
+            row = db.execute("SELECT child FROM calendar_create_targets WHERE source=? AND operation=?",
+                             (self.config.id, str(operation))).fetchone()
+            return row[0] if row else None
+
     def create_sync(self, fields):
         with self.calendars() as calendars:
             component = Event()
-            component.add("UID", str(fields.get("operation_id") or uuid4()))
+            operation = fields.get("operation_id")
+            component.add("UID", str(operation or uuid4()))
             self.fill(component, fields, fields.keys())
+            if operation:
+                # Commit the destination before the PUT. A timed-out worker and
+                # a retry (including after restart) must use the same child.
+                bound = self.create_target(operation, calendars)
+                calendars = [item for item in calendars if item.identifier == bound]
+                if bound and not calendars:
+                    raise OSError("Bound calendar unavailable")
             for source in calendars:
                 if source.can_create:
                     try:
@@ -569,7 +599,7 @@ class CalDAVSource:
         cancelled = ThreadEvent()
         deadline = monotonic() + CALDAV_SCAN_TIMEOUT
         try:
-            result = await asyncio.wait_for(CALDAV_WORKERS.run(self.scan, start, end, cancelled, deadline),
+            result = await asyncio.wait_for(CALDAV_WORKERS.run(self.scan, start, end, cancelled, deadline, deadline=deadline),
                                             timeout=max(0, deadline - monotonic()))
             if monotonic() >= deadline:
                 raise TimeoutError("CalDAV scan deadline exceeded")

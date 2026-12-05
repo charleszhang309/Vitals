@@ -244,7 +244,7 @@ class MacMediaBridge(MediaBridge):
                 if not change.track_id or not self.seek_identity:
                     raise HTTPException(409, "当前曲目已变化")
                 args.append(self.seek_identity)
-            if javascript(MEDIA_SCRIPT, *args) == "track_changed":
+            if javascript(MEDIA_SCRIPT, *args).strip() == "track_changed":
                 raise HTTPException(409, "当前曲目已变化")
             self.last_state = None
             return {"accepted": True}

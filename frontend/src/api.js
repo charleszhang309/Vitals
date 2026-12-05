@@ -10,12 +10,26 @@ export function metricsUrl() {
 }
 
 let pairedProof;
+const proofKey = 'vitals.hostProof';
+function proofStorageChanged(event) {
+  if (event.key !== proofKey || !event.newValue || event.url && new URL(event.url).origin !== pairedProof.origin) return;
+  try {
+    if (event.storageArea !== localStorage || localStorage.getItem(proofKey) !== event.newValue) return;
+  } catch { return; }
+  pairedProof = { origin: pairedProof.origin, proof: event.newValue, persisted: true };
+  window.removeEventListener('storage', proofStorageChanged);
+}
 export function rememberHostProof(origin, proof) {
+  window.removeEventListener('storage', proofStorageChanged);
   pairedProof = { origin, proof, persisted: false };
   try {
-    localStorage.setItem('vitals.hostProof', proof);
+    localStorage.setItem(proofKey, proof);
     pairedProof.persisted = true;
-  } catch { /* Use memory for this page. */ }
+  } catch {
+    // A readable old proof must not supersede the newly redeemed one.
+    try { pairedProof.previous = localStorage.getItem(proofKey); }
+    catch { window.addEventListener('storage', proofStorageChanged); }
+  }
 }
 
 export function requestTimeout(body) {
@@ -42,9 +56,14 @@ export async function request(path, options = {}, read = (response) => response.
       if (url.origin === window.location.origin && ['127.0.0.1', '[::1]'].includes(url.hostname)) {
         const paired = pairedProof?.origin === url.origin ? pairedProof : null;
         proof = paired?.proof;
-        if (!paired || paired.persisted) {
-          try { proof = localStorage.getItem('vitals.hostProof'); } catch { /* Keep the in-memory proof. */ }
-        }
+        try {
+          const stored = localStorage.getItem(proofKey);
+          if (!paired || paired.persisted) proof = stored;
+          else if (stored && paired.previous !== undefined && stored !== paired.previous) {
+            proof = stored;
+            pairedProof = { origin: url.origin, proof, persisted: true };
+          }
+        } catch { /* Keep the in-memory proof. */ }
       }
       if (proof) headers.set('X-Vitals-Host-Proof', proof);
       response = await fetch(url, { cache: 'no-store', ...init, ...(proof && { mode: 'same-origin', redirect: 'error' }), headers, signal: controller.signal });

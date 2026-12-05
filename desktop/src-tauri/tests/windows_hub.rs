@@ -8,6 +8,7 @@ mod settings;
 
 // The supervisor passes a fresh secret to the sidecar. This harness has no webview to pair.
 mod host_session {
+    pub fn poll_external(_: &tauri::Url) -> Option<bool> { None }
     pub fn sidecar_secret(_: std::net::SocketAddr) -> String {
         uuid::Uuid::new_v4().simple().to_string()
     }

@@ -137,6 +137,40 @@ def test_shared_scene_power_requires_manual_paired_request(tmp_path, paired, man
         power_host_request.reset(token)
 
 
+def test_automatic_exit_can_undo_only_the_recorded_host_power_change(tmp_path):
+    from backend.control import power_host_request
+    _, client, actions, _, activate = setup(tmp_path, [step("power", mode="balanced")])
+    layout = client.get("/api/deck").json()["layout"]
+    layout["scenes"][1].update(restore_on_leave=True, on_enter=[step("power", mode="balanced")])
+    client.put("/api/deck", json={"revision": 1, "layout": layout}).raise_for_status()
+    original = ("one", None, "original")
+    applied = ("one", "balanced", "new")
+    state = original
+    actions.power = Mock()
+    actions.power.active_power.side_effect = lambda: {"guid": state[0], "mode": state[1], "overlay": {"active": state[2]}}
+
+    def write(expected, wanted):
+        nonlocal state
+        if not power_host_request.get():
+            raise HTTPException(403, "host only")
+        assert expected == state
+        state = applied if wanted == "balanced" else wanted
+        return state
+
+    actions.power.scene_power.side_effect = write
+    token = power_host_request.set(True)
+    try:
+        generation = client.get("/api/deck/scene/active").json()["generation"]
+        entered = client.post("/api/deck/scene/activate?manual=true", json={
+            "scene": "work", "revision": 2, "expected_generation": generation})
+        assert entered.json()["enter_error"] is None and state == applied
+    finally:
+        power_host_request.reset(token)
+    left = activate("home", 2)
+    assert state == original and left["restore"][0]["status"] == "restored"
+    assert left["enter_error"]["detail"] == "host only"
+
+
 def test_scene_selector_requires_targets_resolved_profile(tmp_path):
     _, client, _, _, _ = setup(tmp_path, [])
     shared = client.get("/api/deck").json()
@@ -645,7 +679,7 @@ def test_activation_and_tile_runs_share_rate_limit_without_charging_noops(tmp_pa
         assert client.post("/api/deck/scene/activate", json={**body, "expected_generation": generation}).json()["noop"]
     assert client.post("/api/deck/scene/activate", json={"revision": 2, "scene": "work",
                                                         "expected_generation": generation}).status_code == 429
-    assert client.post("/api/deck/run", json={"scene": "work", "slot": 0, "revision": 2}).status_code == 429
+    assert client.post("/api/deck/run", json={"scene": "work", "slot": 0, "revision": 2, "generation": generation}).status_code == 429
     assert actions.invoke.await_count == 60
 
 

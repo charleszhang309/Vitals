@@ -44,6 +44,51 @@ def archive_bytes(database, members=None):
     return output
 
 
+@pytest.mark.parametrize("at,end", [
+    ("0001-01-01T00:00:00+00:00", "0001-01-01T02:00:00+00:00"),
+    ("2026-01-01T00:00:00+00:00", "9999-12-31T23:59:59-04:00"),
+])
+def test_preview_rejects_unusable_sleep_dates(tmp_path, at, end):
+    import json
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from backend.backup import backup_router
+    hub = fixture_hub(tmp_path / "hub")
+    HealthStore(hub.store.connect, HealthConfig()).initialize()
+    with hub.store.connect() as db:
+        db.execute("INSERT INTO health_samples VALUES('sleep_segment',?,?,1,?)", (at, json.dumps({"deep": end}), at))
+    app = FastAPI()
+    app.include_router(backup_router(hub))
+    with TestClient(app) as client:
+        response = client.post("/api/system/backup/inspect", content=archive_bytes(hub.store.database).getvalue(),
+                               headers={"Content-Type": "application/zip"})
+        assert response.status_code == 422 and not hub.pending.exists()
+
+
+def test_pre_restore_clear_cannot_delete_reused_id(tmp_path):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from backend.scratchpad import scratchpad_router
+
+    hub = fixture_hub(tmp_path / "destination")
+    old = hub.store.add_text("old")
+    preview = hub.store.clear_preview()
+    empty = fixture_hub(tmp_path / "source")
+    hub.stage(archive_bytes(empty.store.database))
+    with hub.restore_on_startup():
+        hub.store.initialize()
+    new = hub.store.add_text("new")
+    assert new["id"] == old["id"]
+    app = FastAPI()
+    app.include_router(scratchpad_router(hub.store, 1024))
+    with TestClient(app) as client:
+        response = client.post("/api/scratchpad/clear", headers={"X-Scratchpad-Generation": preview["generation"]},
+                               json=preview["ids"])
+        assert response.status_code == 409
+        assert client.post("/api/scratchpad/clear", json=preview["ids"]).status_code == 422
+        assert [item["text"] for item in hub.store.list_items()] == ["new"]
+
+
 def test_maintenance_preserves_active_restore_and_keeps_three_recent_upgrade_backups(tmp_path):
     from backend.rate_history import RateHistory
 
@@ -127,6 +172,7 @@ def test_export_copies_only_portable_columns_and_valid_icons(tmp_path):
 
 
 def test_legacy_restore_preserves_destination_plugin_state_at_restart(tmp_path):
+    from backend.calendar_sources import initialize_create_targets
     source = fixture_hub(tmp_path / "source")
     target = fixture_hub(tmp_path / "destination")
     source.store.add_text("legacy note")
@@ -135,12 +181,15 @@ def test_legacy_restore_preserves_destination_plugin_state_at_restart(tmp_path):
     code.write_bytes(b"# synthetic local plugin")
     target.stage(archive_bytes(source.store.database))
     with target.store.connect() as db:
+        initialize_create_targets(db)
+        db.execute("INSERT INTO calendar_create_targets VALUES('apple','pending-create','home')")
         db.execute("UPDATE deck_plugin_management SET key='destination-key'")
         db.execute("""UPDATE deck_plugin_settings SET enabled=0,settings='{"password":"destination-only"}'""")
     with target.restore_on_startup():
         assert code.read_bytes() == b"# synthetic local plugin"
         assert target.store.list_items()[0]["text"] == "legacy note"
         with target.store.connect() as db:
+            assert db.execute("SELECT child FROM calendar_create_targets WHERE operation='pending-create'").fetchone()[0] == "home"
             assert db.execute("SELECT key FROM deck_plugin_management").fetchone()[0] == "destination-key"
             assert tuple(db.execute("SELECT enabled,settings FROM deck_plugin_settings").fetchone()) == (
                 0, '{"password":"destination-only"}',
@@ -190,6 +239,23 @@ def test_restore_preserves_profiles_and_advances_global_revision(tmp_path, legac
         with target.store.connect() as db:
             assert db.execute("""SELECT l.document=p.document FROM deck_layout l CROSS JOIN deck_profiles p
                                  WHERE l.id=1 AND p.device_id='hub'""").fetchone()[0]
+
+
+@pytest.mark.parametrize("revision", [2**53 - 3, 2**53 - 2])
+def test_ceiling_restore_can_be_exported(tmp_path, revision):
+    hub = fixture_hub(tmp_path / "hub")
+    DeckStore(hub.store.connect).initialize()
+    with hub.store.connect() as db:
+        db.execute("UPDATE deck_layout SET revision=?", (revision,))
+    hub.stage(archive_bytes(hub.store.database))
+    with hub.restore_on_startup():
+        assert DeckStore(hub.store.connect).read()["revision"] == revision + 1
+    response = hub.export()
+    try:
+        with ZipFile(response.path) as archive:
+            assert "app.db" in archive.namelist()
+    finally:
+        response.directory.cleanup()
 
 
 @pytest.mark.parametrize("profile", ["hub", "second"])

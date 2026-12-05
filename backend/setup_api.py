@@ -9,8 +9,10 @@ import plistlib
 import re
 import secrets
 import shutil
+import socket
 import subprocess
 import sys
+from time import monotonic
 from typing import Literal
 from urllib.parse import quote, urlsplit
 
@@ -488,11 +490,27 @@ def proxy_matches(handler, port):
                                     for host in ("127.0.0.1", "localhost") for slash in ("", "/")}
 
 
-async def verify_serve_upstream(port, sessions):
+async def verify_serve_upstream(port, sessions, host="127.0.0.1"):
+    if host == "localhost":
+        # Serve can select either address family. Prove each possible destination.
+        try:
+            resolved = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except OSError:
+            return False
+        addresses = {address[0] for *_, address in resolved}
+        if not addresses or not addresses <= LOOPBACK:
+            return False
+        replies = await asyncio.gather(*(probe_serve_address(port, sessions, ip) for ip in addresses))
+        return True in replies and False not in replies
+    return await probe_serve_address(port, sessions, host) is True
+
+
+async def probe_serve_address(port, sessions, host):
+    authority = "[::1]" if host == "::1" else "127.0.0.1"
     nonce = secrets.token_hex(16)
     try:
         async with httpx.AsyncClient(trust_env=False, timeout=2) as client:
-            async with client.stream("POST", f"http://127.0.0.1:{port}/api/host/challenge",
+            async with client.stream("POST", f"http://{authority}:{port}/api/host/challenge",
                                      json={"client_nonce": nonce}) as response:
                 if response.status_code != 200:
                     return False
@@ -503,6 +521,14 @@ async def verify_serve_upstream(port, sessions):
                     body.extend(chunk)
         reply = json.loads(body)
         return isinstance(reply, dict) and sessions.verifies_challenge(nonce, reply)
+    except httpx.ConnectError as error:
+        # No listener on this family is normal for an IPv4-only hub. A different
+        # listener or a timeout must still prevent reporting a verified rule.
+        while error is not None:
+            if isinstance(error, ConnectionRefusedError):
+                return None
+            error = error.__cause__ or error.__context__
+        return False
     except (httpx.HTTPError, ValueError):
         return False
 
@@ -547,6 +573,7 @@ def tailscale_status(candidates, port):
                                  or (listener and not listener.get("HTTPS")))
         if result["serve_enabled"]:
             result["https_url"] = f"https://{dns}/"
+            result["_upstream"] = urlsplit(root["Proxy"]).hostname
     except (ValueError, OSError, subprocess.TimeoutExpired, AttributeError, TypeError):
         result["error"] = "已连接 Tailscale，但无法读取 Serve HTTPS 设置"
     return exe, result
@@ -745,8 +772,16 @@ def setup_router(path: Path, running: Settings, power, *, health=None, inventory
         return await tester.deliver(request, config)
 
     @router.get("/tailscale")
-    def get_tailscale():
-        _, current = tailscale_status(tailscale_candidates(), running.port)
+    async def get_tailscale(request: Request):
+        sampled = monotonic()
+        _, current = await run_in_threadpool(lambda: tailscale_status(tailscale_candidates(), running.port))
+        refresh = getattr(request.app.state, "refresh_tailnet_listeners", None)
+        if refresh:
+            await refresh(current["ip_addresses"] if current["logged_in"] else [], sampled)
+        upstream = current.pop("_upstream", "127.0.0.1")
+        if current["serve_enabled"] and (running.local_only or not await verify_serve_upstream(
+                running.port, request.app.state.host_sessions, upstream)):
+            current.update(serve_enabled=False, https_url=None, error="Tailscale Serve 更新失败，请检查 HTTPS 设置和本机操作权限")
         return JSONResponse(current, headers=PRIVATE)
 
     @router.post("/tailscale/serve")
@@ -768,7 +803,8 @@ def setup_router(path: Path, running: Settings, power, *, health=None, inventory
                 raise HTTPException(409, "请启动并登录 Tailscale，在管理后台开启 MagicDNS 和 HTTPS")
             if current["blocked"]:
                 raise HTTPException(409, "HTTPS 443 根路径或 Funnel 已由其他规则占用，请先在 Tailscale 中检查")
-            if enabled and not await verify_serve_upstream(effective_port, request.app.state.host_sessions):
+            upstream = current.pop("_upstream", "127.0.0.1")
+            if enabled and not await verify_serve_upstream(effective_port, request.app.state.host_sessions, upstream):
                 raise HTTPException(502, "Tailscale Serve 更新失败，请检查 HTTPS 设置和本机操作权限")
             if current["serve_enabled"] != enabled:
                 args = ("serve", "--bg", "--https=443", "--set-path=/", str(effective_port) if enabled else "off")
@@ -777,6 +813,10 @@ def setup_router(path: Path, running: Settings, power, *, health=None, inventory
                     _, current = await run_in_threadpool(tailscale_status, (exe,), effective_port)
                     if result.returncode or current["serve_enabled"] != enabled or current["error"]:
                         raise OSError("Tailscale Serve did not change")
+                    actual = current.pop("_upstream", "127.0.0.1")
+                    if enabled and actual != upstream and not await verify_serve_upstream(
+                            effective_port, request.app.state.host_sessions, actual):
+                        raise OSError("Tailscale Serve upstream did not verify")
                 except (OSError, subprocess.TimeoutExpired):
                     raise HTTPException(502, "Tailscale Serve 更新失败，请检查 HTTPS 设置和本机操作权限") from None
             return JSONResponse(current, headers=PRIVATE)

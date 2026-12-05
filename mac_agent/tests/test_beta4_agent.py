@@ -155,4 +155,30 @@ def test_conflicted_ack_reconciles_only_affected_list_mapping(tmp_path):
     assert state["acks"] == {} and set(state["seen"]) == {"other"}
     client.post.return_value.json.return_value = {"changes": [], "has_more": False}
     sync_once(client, config, tmp_path, reminders)
-    assert [row["external_id"] for row in client.post.call_args.kwargs["json"]["items"]] == ["first"]
+    assert client.post.call_args.kwargs["json"]["items"] == []
+    items["first"] = {**items["first"], "title": "Changed on the losing list"}
+    sync_once(client, config, tmp_path, reminders)
+    assert client.post.call_args.kwargs["json"]["items"] == []
+
+
+def test_restored_unmapped_todo_gets_a_fresh_list_marker(tmp_path):
+    config = SimpleNamespace(server_url="https://hub.example.test")
+    scope = sha256(f"{config.server_url}\nwork".encode()).hexdigest()[:20]
+    old_key = f"vitals-{scope}-1"
+    path = tmp_path / f"reminders-{scope}.json"
+    old = {"title": "Original", "done": False, "updated_at": "2026-11-25T10:00:00Z"}
+    ack = {"external_id": old_key, "local_id": 1, "updated_at": old["updated_at"]}
+    path.write_text(json.dumps({"seen": {old_key: old}, "acks": {"1": ack}, "items": {}, "pending": []}))
+    create = {**old, "title": "Restored", "updated_at": "2026-11-20T10:00:00Z", "action": "create",
+              "local_id": 1, "external_id": None, "deleted": False}
+    reminders, client = Mock(), Mock()
+    reminders.snapshot.return_value = "work", {old_key: old}
+    client.post.return_value.json.side_effect = [
+        {"has_more": False, "changes": [create], "conflicts": [{**ack, "reason": "unverified_revision"}]},
+        {"has_more": False, "changes": []},
+    ]
+    sync_once(client, config, tmp_path, reminders)
+    args = reminders.apply.call_args.args
+    assert args[1] != old_key and args[2:] == ({"title": "Restored", "done": False}, None)
+    sent = client.post.call_args.kwargs["json"]
+    assert not sent["items"] and sent["acknowledgements"][0]["external_id"] == args[1]

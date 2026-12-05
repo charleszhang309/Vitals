@@ -1341,4 +1341,9 @@ export default {
   "标准键 1×1": "1×1",
   "关闭编辑窗口": "Close Window",
   "确认锁定屏幕": "Confirm Lock",
+  // 3.5.0 fix2-deck
+  "请重新加载 Deck 后再使用此按键。": "Reload Deck before using this key.",
+  "请更新 Mac Agent 以使用 Deck 相对音量和静音控制。": "Update Mac Agent to use Deck volume steps and mute toggles.",
+  // 3.5.0 fix2-data
+  "中转站已重新载入，请重新预览清理内容。": "The Scratchpad was reloaded. Preview the cleanup again.",
 };

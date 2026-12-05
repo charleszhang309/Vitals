@@ -111,3 +111,32 @@ it('sends only edited receipt fields and removes the budget for the displayed cu
   fireEvent.click(screen.getByRole('button', { name: t('移除预算') }));
   await waitFor(() => expect(writes[1]).toEqual(['/api/expenses/budget', { amount: null, currency: 'CAD' }]));
 });
+
+it.each([
+  ['expenses', 'amount'], ['subscriptions', 'amount'],
+  ['expenses', 'currency'], ['subscriptions', 'currency'],
+])('guards the opening amount and currency when editing %s %s', async (list, field) => {
+  const subscription = list === 'subscriptions';
+  const row = { id: 7, amount: '100.00', currency: 'CAD', ...(subscription
+    ? { name: 'Plan', cycle: 'month', next_billing_date: '2026-12-10', active: true }
+    : { merchant: 'Cafe', note: '', category: '', card: '', occurred_at: '2026-12-04T12:00:00Z' }) };
+  let patch;
+  vi.stubGlobal('fetch', vi.fn(async (url, init) => {
+    if (init.method === 'PATCH') {
+      patch = { path: url.pathname, body: JSON.parse(init.body) };
+      return Response.json({ detail: 'Changed elsewhere' }, { status: 409 });
+    }
+    return Response.json({ base_currency: 'CAD', items: url.pathname === '/api/' + list ? [row] : [] });
+  }));
+  const data = { base_currency: 'CAD', monthly_count: 1, month_total: '100', missing_rates: [] };
+  render(<I18nProvider><ExpensesDetails resource={{ data, retry: vi.fn() }} /></I18nProvider>);
+  if (subscription) fireEvent.click(screen.getByRole('tab', { name: t('订阅') }));
+  fireEvent.click(await screen.findByRole('button', { name: t('编辑{p1}', { p1: subscription ? 'Plan' : 'Cafe' }) }));
+  const input = screen.getByLabelText(t(field === 'amount' ? '金额' : '币种'));
+  const value = field === 'amount' ? '10.00' : 'USD';
+  fireEvent.change(input, { target: { value } });
+  fireEvent.click(screen.getByRole('button', { name: t(subscription ? '保存订阅' : '保存账单') }));
+  expect(await screen.findByText('Changed elsewhere')).toBeTruthy();
+  expect(patch).toEqual({ path: '/api/' + list + '/7', body: { [field]: value, expected: { amount: '100.00', currency: 'CAD' } } });
+  expect(input.value).toBe(value);
+});

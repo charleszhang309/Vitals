@@ -346,6 +346,7 @@ class DailyBriefing:
         self.lock = asyncio.Lock()
         self.retry = None
         self.checked_health = None
+        self.sleep_boundary = None
 
     def cached(self, day):
         with self.store.connect() as db:
@@ -392,9 +393,13 @@ class DailyBriefing:
                 return {"available": False}
             try:
                 revision = (day, self.health.revision)
-                if cached and not refresh and self.checked_health == (revision, previous):
+                if (cached and not refresh and self.checked_health == (revision, previous)
+                        and (self.sleep_boundary is None or requested <= self.sleep_boundary)):
                     return fallback
+                self.checked_health = None
                 summary = await run_in_threadpool(self.health.summary, requested)
+                self.sleep_boundary = (await run_in_threadpool(self.health.next_sleep_boundary, requested, summary["day_end"])
+                                       if summary["sleep_status"] == "pending_sync" else None)
                 sleep_minutes = summary["sleep_minutes"]
                 totals, heart_rate = summary["totals"], summary["heart_rate"]["today"]
                 fingerprint = {"version": 1, "no_data_today": summary["no_data_today"],

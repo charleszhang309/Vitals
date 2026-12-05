@@ -126,7 +126,11 @@ def test_obs_pins_only_verified_peer_and_rejects_lan(registry, obs, monkeypatch)
     assert obs.connect.call_args.kwargs["sock"] is module.create_connection.return_value
 
 
-def test_previous_official_obs_source_uses_updated_transport(tmp_path, monkeypatch):
+@pytest.mark.parametrize("digest", [
+    "d4ab7af580ecca6629a960447427760c1cbe91fe33a58c17c4603afc9771ce04",
+    "ab19d02dd007ce336b8f58a289d1adc2075410efe8e0fe95fc67e6c0fb458ac3",
+])
+def test_previous_official_obs_source_uses_updated_transport(tmp_path, monkeypatch, digest):
     from hashlib import sha256
     from backend import deck_plugins
     directory = tmp_path / OBS
@@ -134,7 +138,8 @@ def test_previous_official_obs_source_uses_updated_transport(tmp_path, monkeypat
     source = b"raise AssertionError('obsolete transport loaded')"
     (directory / "plugin.py").write_bytes(source)
     (directory / "manifest.json").write_bytes((PLUGINS / OBS / "manifest.json").read_bytes())
-    monkeypatch.setattr(deck_plugins, "LEGACY_OBS_HASH", sha256(source).hexdigest())
+    monkeypatch.setattr(deck_plugins, "sha256", lambda data: SimpleNamespace(hexdigest=lambda: digest)
+                        if data == source else sha256(data))
     registry = DeckPluginRegistry(tmp_path, enabled=[OBS])
     registry.load_enabled()
     module = registry.find(OBS).module

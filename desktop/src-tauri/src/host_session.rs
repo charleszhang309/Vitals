@@ -79,14 +79,44 @@ pub fn sidecar_secret(address: SocketAddr) -> String {
     secret
 }
 
+// Reuse the proven connection for the existing status poll. A new listener cannot
+// answer on that connection even if it serves the same label and URL.
+static EXTERNAL_SOCKET: Mutex<Option<TcpStream>> = Mutex::new(None);
+
+pub fn poll_external(url: &Url) -> Option<bool> {
+    let mut socket = EXTERNAL_SOCKET.lock().unwrap();
+    let stream = socket.as_mut()?;
+    let result = (|| {
+        let address = stream.peer_addr().map_err(|_| ())?;
+        if !url.socket_addrs(|| None).map_err(|_| ())?.contains(&address) { return Err(()); }
+        let request = format!("GET /api/setup/status HTTP/1.1\r\nHost: {address}\r\n\r\n");
+        let reply = request_json(stream, &request, Instant::now() + Duration::from_millis(350))?;
+        if reply["service"] == "Vitals" { Ok(()) } else { Err(()) }
+    })();
+    if result.is_err() { *socket = None; }
+    Some(result.is_ok())
+}
+
 pub fn attach_external(url: &Url, pairing_root: &Path) -> bool {
     let target = url.port_or_known_default().and_then(|port| {
         Target::external(url, &pairing_root.join(port.to_string()).join("host.secret"))
-    }).filter(|target| target.credential.clone().read()
-        .and_then(|secret| issue(target.address, secret)).is_ok());
+    }).filter(|target| {
+        let verified = target.credential.clone().read().and_then(|secret| issue_connection(target.address, secret));
+        let ok = verified.is_ok();
+        *EXTERNAL_SOCKET.lock().unwrap() = verified.ok().map(|(_, stream)| stream);
+        ok
+    });
     let verified = target.is_some();
     PAIRING.lock().unwrap().target = target;
     verified
+}
+
+pub fn verify_external_navigation(url: &Url) -> bool {
+    let candidate = PAIRING.lock().unwrap().target.as_ref().and_then(|target| {
+        let Credential::External(path) = &target.credential else { return None };
+        Target::external(url, path).filter(|next| next.address == target.address)
+    });
+    candidate.is_some_and(|target| target.credential.read().and_then(|secret| issue(target.address, secret)).is_ok())
 }
 
 impl Pairing {
@@ -308,10 +338,14 @@ fn post(
     deadline: Instant,
 ) -> Result<Value, ()> {
     let body = body.to_string();
+    let request = format!("POST /api/host/{path} HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+    request_json(stream, &request, deadline)
+}
+
+fn request_json(stream: &mut TcpStream, request: &str, deadline: Instant) -> Result<Value, ()> {
     stream
         .set_write_timeout(Some(deadline.saturating_duration_since(Instant::now())))
         .map_err(|_| ())?;
-    let request = format!("POST /api/host/{path} HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
     stream.write_all(request.as_bytes()).map_err(|_| ())?;
     // Starlette JSONResponse always supplies Content-Length. Read exactly one
     // bounded reply so the second POST stays on the authenticated connection.
@@ -349,6 +383,10 @@ fn post(
 }
 
 fn issue(address: SocketAddr, secret: String) -> Result<String, ()> {
+    issue_connection(address, secret).map(|(code, _)| code)
+}
+
+fn issue_connection(address: SocketAddr, secret: String) -> Result<(String, TcpStream), ()> {
     let timeout = Duration::from_secs(3);
     let deadline = Instant::now() + timeout;
     let mut stream = TcpStream::connect_timeout(&address, timeout).map_err(|_| ())?;
@@ -361,9 +399,10 @@ fn issue(address: SocketAddr, secret: String) -> Result<String, ()> {
         address.port()
     );
     let nonce = uuid::Uuid::new_v4().simple().to_string();
-    exchange(&secret, &nonce, &channel, |path, body| {
+    let code = exchange(&secret, &nonce, &channel, |path, body| {
         post(&mut stream, address, path, body, deadline)
-    })
+    })?;
+    Ok((code, stream))
 }
 
 #[tauri::command]
@@ -467,6 +506,13 @@ mod tests {
             assert!(!valid_restart(&Url::parse("http://127.0.0.1:19875").unwrap(), &ticket, address, secret, now));
         }
         assert!(!valid_restart(&page, &RestartTicket { expires: now + 10, signature: String::new() }, address, secret, now));
+    }
+
+    #[test]
+    fn external_navigation_and_status_require_an_attached_listener() {
+        let page = Url::parse("http://127.0.0.1:1/").unwrap();
+        assert_ne!(poll_external(&page), Some(true));
+        assert!(!verify_external_navigation(&page));
     }
 
     #[test]

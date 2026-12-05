@@ -30,7 +30,7 @@ def test_legacy_duplicate_surfaces_pairing_conflict(tmp_path, monkeypatch):
     auth = api.Config.load(path).auth
     with httpx.Client(auth=auth, transport=httpx.MockTransport(lambda _: httpx.Response(401))) as client:
         with pytest.raises(ValueError, match="macbook pairing conflict"):
-            client.get("https://hub.test/heartbeat")
+            client.get("https://hub.test/api/agents/macbook/heartbeat")
 
 
 def test_revoked_desktop_stops_without_enrollment():
@@ -43,13 +43,14 @@ def test_revoked_desktop_stops_without_enrollment():
     rejected.assert_not_called()
 
 
-def test_rotated_bearer_retries_only_the_receipt(tmp_path):
+@pytest.mark.parametrize("storage", ["credentials", "legacy_credentials"])
+def test_rotated_bearer_retries_only_the_receipt(tmp_path, storage):
     path = tmp_path / "settings"
     scope = ["https://hub.test", "studio"]
     path.write_text(json.dumps({"server_url": scope[0], "device_id": scope[1], "token": "shared",
                                 "device_token": "a"*43, "device_token_scope": scope}))
     auth = api.Config.load(path).auth
-    auth.credentials.write_text(json.dumps({"device_token": "b"*43, "device_token_scope": scope}))
+    getattr(auth, storage).write_text(json.dumps({"device_token": "b"*43, "device_token_scope": scope}))
     seen = []
     def reply(request):
         seen.append((request.url.path, request.headers["Authorization"]))
@@ -128,7 +129,7 @@ def test_seek_rechecks_identity_at_dispatch(monkeypatch):
     monkeypatch.setattr(playback, "read_playback", read)
     first = bridge._state(fresh=True)["sessions"][0]
     action = MediaAction(action="seek", position_seconds=23, session_id=first["session_id"], track_id=first["track_id"])
-    dispatch = Mock(return_value="track_changed")
+    dispatch = Mock(return_value="track_changed\n")
     monkeypatch.setattr("mac_agent.native.javascript", dispatch)
     with pytest.raises(HTTPException) as changed:
         bridge._action(action)
@@ -160,3 +161,22 @@ def test_installer_only_targets_vitals_binaries():
     assert "ExecutablePath -eq" in script
     assert script.index("ProductVersion") < script.index("$p.Kill()")
     assert "CheckIfAppIsRunning" not in script
+
+
+def test_live_playback_burst_keeps_only_one_trailing_read():
+    from concurrent.futures import Future
+    from threading import Event
+    first, trailing = Future(), Future()
+    sender = Mock()
+    sender.submit.side_effect = [first, trailing]
+    publisher = Mock(live=True)
+    dirty = Event()
+    notifications = agent.PlaybackNotifications(sender, publisher, Mock(), dirty)
+    notifications.changed()
+    first.set_running_or_notify_cancel()
+    for _ in range(30):
+        notifications.changed()
+    assert sender.submit.call_count == 2
+    publisher.live = False
+    notifications.changed()
+    assert dirty.is_set() and sender.submit.call_count == 2

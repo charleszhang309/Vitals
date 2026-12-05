@@ -25,22 +25,23 @@ it.each([null, 'desktop_unavailable', 'media_unavailable'])('keeps a stale track
     return result ? Response.json(result) : Response.json({}, { status: 503 });
   }));
   await act(async () => { render(<I18nProvider><Control /></I18nProvider>); });
-  const player = within(screen.getByRole('region', { name: 'Now playing' }));
-  expect(player.getByText('A track')).toBeTruthy();
+  // fix2-ui R3 remounts the card when the issuing session changes or disappears.
+  const player = () => within(screen.getByRole('region', { name: 'Now playing' }));
+  expect(player().getByText('A track')).toBeTruthy();
   await act(() => vi.advanceTimersByTimeAsync(1799));
   expect(media).toHaveBeenCalledTimes(1);
   await act(() => vi.advanceTimersByTimeAsync(1));
   expect(media).toHaveBeenCalledTimes(2);
   expect(screen.getByTestId('media-state').textContent).toBe('stale');
   await act(() => vi.advanceTimersByTimeAsync(28_199));
-  expect(player.getByText('A track')).toBeTruthy();
+  expect(player().getByText('A track')).toBeTruthy();
   await act(() => vi.advanceTimersByTimeAsync(1));
-  expect(player.getByText('Media information is temporarily unavailable')).toBeTruthy();
-  expect(player.queryByText('Nothing is playing')).toBeNull();
+  expect(player().getByText('Media information is temporarily unavailable')).toBeTruthy();
+  expect(player().queryByText('Nothing is playing')).toBeNull();
 
   media.mockResolvedValueOnce({ sessions: [] });
-  await act(async () => { fireEvent.click(player.getByRole('button', { name: 'Retry' })); });
-  expect(player.getByText('Nothing is playing')).toBeTruthy();
-  expect(player.queryByRole('button', { name: 'Retry' })).toBeNull();
+  await act(async () => { fireEvent.click(player().getByRole('button', { name: 'Retry' })); });
+  expect(player().getByText('Nothing is playing')).toBeTruthy();
+  expect(player().queryByRole('button', { name: 'Retry' })).toBeNull();
   expect(screen.getByTestId('media-state').textContent).toBe('ready');
 });

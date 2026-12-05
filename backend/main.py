@@ -62,6 +62,7 @@ from .setup_api import (TAILSCALE_ERRORS, direct_setup_request, has_proxy_header
                         tailscale_candidates, tailscale_json, tailscale_status)
 from .screenshot import screenshot_router
 from .streaming import HubServer
+from .tailnet_listeners import TailnetListeners, configure_socket
 from .updates import updates_router
 from .wallpaper import wallpaper_router
 from .weather import Weather, weather_router
@@ -201,7 +202,8 @@ class PrivateNetwork:
     async def accepts_ingress(self, peer, host, scope, headers):
         proxied = has_proxy_headers(headers)
         if not proxied and ipaddress.ip_address(peer).is_loopback:
-            return True
+            authority = http_origin(f"http://{host}")
+            return bool(authority and authority[1] in {"localhost", "127.0.0.1", "::1"})
         local = scope.get("server")
         if self.local_only or not local or local[1] != self.port:
             return False
@@ -218,8 +220,13 @@ class PrivateNetwork:
         if monotonic() >= self.ingress_expires:
             async with self.ingress_lock:
                 if monotonic() >= self.ingress_expires:
+                    sampled = monotonic()
                     _, self.ingress = await asyncio.to_thread(lambda: tailscale_status(tailscale_candidates(), self.port))
                     self.ingress_expires = monotonic() + (60 if self.ingress["logged_in"] else 5)
+                    state = getattr(scope.get("app"), "state", None)
+                    refresh = getattr(state, "refresh_tailnet_listeners", None)
+                    if refresh:
+                        await refresh(self.ingress["ip_addresses"] if self.ingress["logged_in"] else [], sampled)
         if not self.ingress["logged_in"]:
             return False
         if proxied:
@@ -317,14 +324,14 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
                tailnet_listeners=None) -> FastAPI:
     if settings is None:
         config_path = config_path or ROOT / "config.json"
-        settings = load_settings(config_path)
+        settings = load_settings(config_path, migrate_local_only=True)
     identity = host_identity()
     macos = identity["platform"] == "macos"
     store = Scratchpad(data_dir)
     wallpaper_lock = Lock()
     backups = Backups(store, data_dir, wallpaper_lock, settings.health.timezone)
     health = HealthStore(store.connect, settings.health)
-    calendar = CalendarService(settings.calendar, health.zone)
+    calendar = CalendarService(settings.calendar, health.zone, store.connect)
     life = LifeStore(store.connect, health.zone)
     agent_auth = require_agent_token(settings.agents)
     agents = AgentRegistry(store.connect)
@@ -632,23 +639,31 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
     return app
 
 
+def discover_tailnet_addresses():
+    try:
+        return running_tailnet().get("TailscaleIPs") or []
+    except RuntimeError:
+        return []
+
+
+def selected_tailnet_addresses(host, addresses):
+    configured = ipaddress.ip_address(host)
+    if not isinstance(addresses, list):
+        return set()
+    verified = {ipaddress.ip_address(ip) for ip in addresses if isinstance(ip, str) and tailnet_address(ip)}
+    return {str(ip) for ip in verified if ip == configured or (configured.is_unspecified and ip.version == configured.version)}
+
+
 @contextmanager
-def bound_sockets(host: str, port: int, desktop: bool = False):
+def bound_sockets(host: str, port: int, desktop: bool = False, *, selected=None):
     # 先占用端口，再启动数据库和后台任务。Windows 需要独占绑定以阻止通配地址与指定接口重复监听。
     hosts = [host]
     if not loopback_host(host):
-        host = str(ipaddress.ip_address(host))
-        try:
-            verified = [str(ipaddress.ip_address(ip)) for ip in (running_tailnet().get("TailscaleIPs") or [])
-                        if isinstance(ip, str) and tailnet_address(ip)]
-        except RuntimeError:
-            verified = []
-        if host in {"0.0.0.0", "::"}:
-            hosts = [ip for ip in verified if (":" in ip) == (":" in host)]
-        elif host in verified:
-            hosts = [host]
-        else:
-            raise OSError("Configured listener is not an active Tailscale address")
+        if not ipaddress.ip_address(host).is_unspecified and not tailnet_address(host):
+            raise OSError("Configured listener is not a Tailscale address")
+        if selected is None:
+            selected = selected_tailnet_addresses(host, discover_tailnet_addresses())
+        hosts = sorted(selected)
     addresses = [addr for value in hosts for addr in
                  socket.getaddrinfo(value, port, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP)]
     bound_hosts = {address[0] for *_, address in addresses}
@@ -659,15 +674,21 @@ def bound_sockets(host: str, port: int, desktop: bool = False):
     with ExitStack() as resources:
         listeners = []
         for family, kind, protocol, _, address in addresses:
-            listener = resources.enter_context(socket.socket(family, kind, protocol))
-            if family == socket.AF_INET6:
-                listener.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
-            option = getattr(socket, "SO_EXCLUSIVEADDRUSE", socket.SO_REUSEADDR)
-            listener.setsockopt(socket.SOL_SOCKET, option, 1)
-            listener.bind((address[0], port, *address[2:]))
+            direct = tailnet_address(address[0]) and selected is not None and address[0] in selected
+            if not (ipaddress.ip_address(address[0]).is_loopback or direct):
+                raise OSError("Refusing unverified listener address")
+            listener = None
+            try:
+                listener = resources.enter_context(socket.socket(family, kind, protocol))
+                configure_socket(listener, (address[0], port, *address[2:]))
+            except OSError:
+                if direct:
+                    if listener is not None:
+                        listener.close()
+                    continue
+                raise
             if port == 0:
                 port = listener.getsockname()[1]
-            listener.listen()
             listeners.append(listener)
         yield listeners
 
@@ -713,19 +734,29 @@ def main():
 
 
 def run_hub(args):
-    settings = load_settings(args.config, port_override=args.port)
+    settings = load_settings(args.config, port_override=args.port, migrate_local_only=True)
     if args.host is not None:
         settings = Settings.model_validate({**settings.model_dump(), "host": args.host})
     logging.getLogger("httpx").setLevel(logging.WARNING)
     with ExitStack() as resources:
+        host = settings.host
+        if settings.local_only and not loopback_host(host):
+            host = "::1" if ":" in host else "127.0.0.1"
+        direct = not loopback_host(host)
+
+        def select(addresses):
+            return selected_tailnet_addresses(host, addresses)
+
+        selected = select(discover_tailnet_addresses()) if direct else set()
         try:
-            listeners = resources.enter_context(bound_sockets(settings.host, settings.port, desktop=args.desktop_stdio))
+            listeners = resources.enter_context(bound_sockets(host, settings.port, desktop=args.desktop_stdio, selected=selected))
         except OSError as error:
             logger.error("Vitals 无法绑定 %s:%s（%s）", settings.host, settings.port, error)
             raise SystemExit(1) from None
+        allowed = {s.getsockname()[0] for s in listeners if tailnet_address(s.getsockname()[0])}
         app = create_app(settings, data_dir=args.data_dir.resolve(), config_path=args.config.resolve(),
                          interactive_media=args.desktop_stdio, publish_desktop_pairing=True,
-                         tailnet_listeners={s.getsockname()[0] for s in listeners if tailnet_address(s.getsockname()[0])})
+                         tailnet_listeners=allowed)
         log_config = deepcopy(uvicorn.config.LOGGING_CONFIG)
         log_config["formatters"] = {name: {"()": HubLogFormatter} for name in log_config["formatters"]}
         config = uvicorn.Config(
@@ -738,6 +769,8 @@ def run_hub(args):
             logging.getLogger("uvicorn.access").addFilter(desktop_access_errors)
         logger.info("Vitals 正在监听 %s:%s", settings.host, settings.port)
         server = HubServer(config)
+        if direct:
+            server.tailnet = TailnetListeners(settings.port, discover_tailnet_addresses, select, allowed, selected)
         if args.desktop_stdio:
             # The tray owns the write end. EOF also shuts down the hub if the tray crashes.
             def wait_for_desktop():

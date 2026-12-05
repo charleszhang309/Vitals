@@ -109,6 +109,38 @@ def test_official_failure_stops_macro_and_custom_json_is_preserved(plugin):
         subject.plugins.execute_action.assert_called_once()
 
 
+@pytest.mark.parametrize("op,direction,initial,expected", [
+    ("volume", "output", 50, [60, 70]), ("volume", "input", 22, [32, 42]),
+    ("mute", "output", False, [True, False]), ("mute", "input", True, [False, True]),
+])
+def test_relative_mac_audio_reads_the_device_between_steps(op, direction, initial, expected):
+    actions = engine()
+    prefix = "input_" if direction == "input" else ""
+    key = "percent" if op == "volume" else "muted"
+    field = prefix + key
+    current = initial
+    writes = []
+    actions.target = lambda _: ("macos", {"volume": {field: initial}, "capabilities": ["scene_control_v2"]})
+
+    async def dispatch(target, command, **kwargs):
+        nonlocal current
+        if command.action == "scene_read":
+            assert command.payload.field == field
+            return SimpleNamespace(value={"1": current, "2": current})
+        current = getattr(command.payload, key)
+        writes.append(current)
+
+    actions.remote = dispatch
+    params = {"direction": direction, **({"step": 10} if op == "volume" else {})}
+    for _ in range(2):
+        asyncio.run(actions.invoke(Action(id=op, params=params), "mac", None))
+    assert writes == expected
+    actions.target = lambda _: ("macos", {"volume": {field: initial}})
+    with pytest.raises(HTTPException, match="Mac Agent"):
+        asyncio.run(actions.invoke(Action(id=op, params=params), "mac", None))
+    assert writes == expected
+
+
 def test_catalog_advertises_platforms_live_sources_and_url_field():
     catalog = asyncio.run(engine().catalog())
     assert catalog["live_sources"] == ["cpu", "gpu", "system", "focus", "ai", "peripherals", "memory", "network"]

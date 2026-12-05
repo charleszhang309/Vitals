@@ -91,6 +91,13 @@ def validate_portable_state(db):
             raise ValueError(invalid)
         return result
 
+    def health_time(value):
+        result = timestamp(value)
+        # Sleep lookback and local-day conversion need headroom at both ends.
+        if result.year in (1, 9999):
+            raise ValueError(invalid)
+        return result
+
     def session_id(value):
         if not isinstance(value, str) or str(UUID(value)) != value:
             raise ValueError(invalid)
@@ -99,13 +106,13 @@ def validate_portable_state(db):
         return type(value) in (int, float) and 0 <= value <= 1e16 and isfinite(value)
 
     for metric, at, raw, updated in db.execute("SELECT metric,at,payload,updated_at FROM health_samples"):
-        timestamp(at)
-        timestamp(updated)
+        measured_at = health_time(at)
+        health_time(updated)
         payload = json.loads(raw)
         if not isinstance(payload, dict):
             raise ValueError(invalid)
         if metric == "sleep_segment":
-            if not payload or any(key not in (*SLEEP_PHASES, "in_bed") or timestamp(end) <= timestamp(at)
+            if not payload or any(key not in (*SLEEP_PHASES, "in_bed") or health_time(end) <= measured_at
                                   for key, end in payload.items()):
                 raise ValueError(invalid)
         elif metric == "sleep_analysis":
@@ -113,7 +120,7 @@ def validate_portable_state(db):
                 if key not in payload:
                     raise ValueError(invalid)
                 if payload[key] is not None:
-                    timestamp(payload[key])
+                    health_time(payload[key])
             stages = payload.get("stages")
             if not isinstance(stages, dict) or type(payload.get("adjusted")) is not bool:
                 raise ValueError(invalid)
@@ -128,7 +135,7 @@ def validate_portable_state(db):
         elif not number(payload.get("qty")):
             raise ValueError(invalid)
     for (received,) in db.execute("SELECT received_at FROM health_sync"):
-        timestamp(received)
+        health_time(received)
 
     for (session,) in db.execute("SELECT session_id FROM focus_timer_imports"):
         session_id(session)
@@ -230,7 +237,9 @@ def copy_portable_database(source, directory, *, exporting=False):
                 except ValueError:
                     raise ValueError("Deck 场景配置无效") from None
             revision, = db.execute("SELECT revision FROM deck_layout WHERE id=1").fetchone()
-            if type(revision) is not int or not 0 <= revision < 2**53 - 2:
+            # Export preserves the revision. Staging needs one further JS-safe integer.
+            ceiling = 2**53 - 1 if exporting else 2**53 - 2
+            if type(revision) is not int or not 0 <= revision <= ceiling:
                 raise ValueError("Deck 布局版本无效")
             if not exporting:
                 db.execute("UPDATE deck_layout SET revision=revision+1 WHERE id=1")
@@ -257,20 +266,28 @@ def retain_local_plugin_settings(live_path, restored_path):
         db.execute("ATTACH DATABASE ? AS local", (live_path.resolve().as_uri() + "?mode=ro",))
         db.execute("BEGIN")
         if db.execute("SELECT 1 FROM local.sqlite_schema WHERE type='table' AND name='deck_layout'").fetchone():
+            live = db.execute("SELECT revision FROM local.deck_layout WHERE id=1").fetchone()
+            if live and live[0] >= 2**53 - 1:
+                raise ValueError("Deck 布局版本无效")
             db.execute("""UPDATE main.deck_layout SET revision=max(revision, coalesce(
                           (SELECT revision FROM local.deck_layout WHERE id=1), 0)+1) WHERE id=1""")
         initialize_plugin_tables(db)
+        if db.execute("SELECT 1 FROM local.sqlite_schema WHERE type='table' AND name='calendar_create_targets'").fetchone():
+            from .calendar_sources import initialize_create_targets
+            initialize_create_targets(db)
+            db.execute("""INSERT OR REPLACE INTO main.calendar_create_targets(source,operation,child)
+                          SELECT source,operation,child FROM local.calendar_create_targets""")
         for table, columns in LOCAL_SETTING_COLUMNS.items():
             if db.execute("SELECT 1 FROM local.sqlite_schema WHERE type='table' AND name=?", (table,)).fetchone():
                 db.execute(f"INSERT OR REPLACE INTO main.{table} ({columns}) SELECT {columns} FROM local.{table}")
         columns = {row[1] for row in db.execute("PRAGMA local.table_info(agent_profiles)")}
         AgentRegistry.migrate_enrollment(db, adopt_legacy=False)
         if "snapshot" in columns:
-            legacy = "snapshot IS NOT NULL"
+            # After migration the local flag survives even when a portable restore
+            # omitted this device's telemetry. Only pre-migration rows need a snapshot.
+            legacy = "legacy_agent=1" if "legacy_agent" in columns else "snapshot IS NOT NULL"
             if "device_kind" in columns:
                 legacy += " AND device_kind IS NULL"
-            if "legacy_agent" in columns:
-                legacy += " AND legacy_agent=1"
             db.execute(f"INSERT INTO main.agent_profiles(device_id,legacy_agent) "
                        f"SELECT device_id,1 FROM local.agent_profiles WHERE {legacy} "
                        "ON CONFLICT(device_id) DO UPDATE SET legacy_agent=1")

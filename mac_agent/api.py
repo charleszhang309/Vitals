@@ -1,6 +1,7 @@
 """Local configuration and the HTTPS connection shared by the two CLIs."""
 
 from dataclasses import dataclass, field, replace
+from hashlib import sha256
 from ipaddress import ip_address, ip_network
 import json
 import os
@@ -101,6 +102,34 @@ class DeadlineStream(httpcore.NetworkStream):
         return self.stream.get_extra_info(info)
 
 
+class CandidateStream(httpcore.NetworkStream):
+    """Delay address selection until httpcore completes TLS with the original hostname."""
+    def __init__(self, candidates, first, deadline):
+        self.candidates = candidates
+        self.stream, self.attempt_deadline = first
+        self.deadline = deadline
+
+    def start_tls(self, ssl_context, server_hostname=None, timeout=None):
+        while True:
+            budget = timeout
+            if self.attempt_deadline is not None:
+                left = max(0, self.attempt_deadline - monotonic())
+                budget = left if timeout is None else min(left, timeout)
+            try:
+                secured = self.stream.start_tls(ssl_context=ssl_context, server_hostname=server_hostname, timeout=budget)
+            except (httpcore.ConnectError, httpcore.ConnectTimeout):
+                self.stream.close()
+                candidate = next(self.candidates, None)
+                if candidate is None:
+                    raise
+                self.stream, self.attempt_deadline = candidate
+            else:
+                return DeadlineStream(secured, self.deadline) if self.deadline is not None else secured
+
+    def close(self):
+        self.stream.close()
+
+
 class TailnetBackend(httpcore.SyncBackend):
     def __init__(self, origin, deadline=None, allow_loopback=False):
         self.origin = origin
@@ -118,23 +147,34 @@ class TailnetBackend(httpcore.SyncBackend):
         candidates = list(dict.fromkeys(ip_address(row[4][0]) for row in rows))
         allowed = [ip for ip in candidates if (ip.is_loopback if self.local else any(ip in net for net in TAILNET))]
         deadline = self.deadline or (monotonic() + timeout if timeout is not None else None)
-        for index, ip in enumerate(allowed):
-            attempt = timeout
-            if deadline is not None:
-                remaining = deadline - monotonic()
-                if remaining <= 0:
-                    raise httpcore.ConnectTimeout("Connection deadline exceeded")
-                attempt = remaining / (len(allowed) - index)
-                if timeout is not None:
-                    attempt = min(timeout, attempt)
-            try:
-                stream = super().connect_tcp(str(ip), port, attempt, local_address, socket_options)
-            except (httpcore.ConnectError, httpcore.ConnectTimeout):
-                if index + 1 == len(allowed):
-                    raise
-                continue
-            return DeadlineStream(stream, self.deadline) if self.deadline is not None else stream
-        raise httpcore.ConnectError("No Tailscale address for the configured hub")
+        if not allowed:
+            raise httpcore.ConnectError("No Tailscale address for the configured hub")
+        connect = super().connect_tcp
+
+        def candidates():
+            for index, ip in enumerate(allowed):
+                now = monotonic()
+                attempt = timeout
+                if deadline is not None:
+                    remaining = deadline - now
+                    if remaining <= 0:
+                        raise httpcore.ConnectTimeout("Connection deadline exceeded")
+                    attempt = remaining / (len(allowed) - index)
+                    if timeout is not None:
+                        attempt = min(timeout, attempt)
+                try:
+                    stream = connect(str(ip), port, attempt, local_address, socket_options)
+                except (httpcore.ConnectError, httpcore.ConnectTimeout):
+                    if index + 1 == len(allowed):
+                        raise
+                    continue
+                yield stream, now + attempt if attempt is not None else None
+
+        attempts = candidates()
+        first = next(attempts)
+        if not self.local and len(allowed) > 1:
+            return CandidateStream(attempts, first, self.deadline)
+        return DeadlineStream(first[0], self.deadline) if self.deadline is not None else first[0]
 
 
 class HubTransport(httpx.HTTPTransport):
@@ -218,14 +258,23 @@ class StandaloneAuth(httpx.Auth):
         self.path = path
         self.lock = Lock()
         self.scope = [config.server_url, config.device_id]
-        self.credentials = path.with_name(path.name + ".credential")
-        data = load_state(self.credentials, data)
+        scope_key = sha256("\n".join(self.scope).encode()).hexdigest()
+        self.legacy_credentials = path.with_name(path.name + ".credential")
+        self.credentials = path.with_name(path.name + ".credential." + scope_key)
+        data = self.read_credentials(data)
         self.pending = None
         self.denied = False
         self.on_revoked = None
         saved = data.get("device_token")
         self.token = (saved if data.get("device_token_scope") == self.scope and isinstance(saved, str)
                       and re.fullmatch(r"[A-Za-z0-9_-]{32,128}", saved) else None)
+
+    def read_credentials(self, fallback):
+        scoped = load_state(self.credentials, None)
+        if scoped is not None:
+            return scoped
+        legacy = load_state(self.legacy_credentials, {})
+        return legacy if legacy.get("device_token_scope") == self.scope else fallback
 
     def enroll(self, rejected):
         with self.lock:
@@ -247,11 +296,11 @@ class StandaloneAuth(httpx.Auth):
             with current.client(deadline=deadline) as client, client.stream(
                     "POST", f"/api/agents/{current.device_id}/enroll", headers={"Accept-Encoding": "identity"},
                     json={"kind": "agent", "name": current.device_name}) as reply:
-                if reply.status_code in (401, 403, 409):
+                if reply.status_code in (401, 403):
                     self.denied = True
                     if self.on_revoked:
                         self.on_revoked()
-                    if current.device_id == "macbook" and reply.status_code in (401, 409):
+                    if current.device_id == "macbook" and reply.status_code == 401:
                         raise ValueError(t("macbook 配对冲突，请检查每台 Mac 的设备 ID"))
                 reply.raise_for_status()
                 if reply.headers.get("Content-Encoding", "identity").lower() != "identity":
@@ -284,7 +333,7 @@ class StandaloneAuth(httpx.Auth):
             if self.on_revoked:
                 self.on_revoked()
         if response.status_code == 401 and pairing != "device_not_enrolled":
-            saved = load_state(self.credentials, {})
+            saved = self.read_credentials({})
             current = saved.get("device_token")
             if (saved.get("device_token_scope") == self.scope and isinstance(current, str)
                     and current != token and re.fullmatch(r"[A-Za-z0-9_-]{32,128}", current)):
@@ -292,7 +341,8 @@ class StandaloneAuth(httpx.Auth):
                 request.headers["Authorization"] = f"Bearer {current}"
                 yield request
                 return
-        if response.status_code == 401 and pairing != "device_not_enrolled" and self.config.device_id == "macbook":
+        if (response.status_code == 401 and pairing != "device_not_enrolled"
+                and self.config.device_id == "macbook" and request.url.path.startswith("/api/agents/")):
             if self.on_revoked:
                 self.on_revoked()
             raise ValueError(t("macbook 配对冲突，请检查每台 Mac 的设备 ID"))
@@ -314,7 +364,7 @@ class DesktopAuth(httpx.Auth):
         pairing = response.headers.get("X-Vitals-Pairing")
         if response.status_code == 401 and pairing == "device_not_enrolled":
             self.rejected()
-        elif response.status_code == 401 and self.stale:
+        elif response.status_code == 401 and self.stale and request.url.path.startswith("/api/agents/"):
             self.stale()
         elif self.revoked and response.status_code == 403 and pairing == "device_revoked":
             self.revoked()

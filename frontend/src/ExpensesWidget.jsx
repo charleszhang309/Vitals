@@ -291,6 +291,10 @@ function BillingList({ resource, summary, subscription }) {
         const changes = Object.fromEntries(Object.entries(payload).filter(([key, value]) => value !== original.current[key]));
         if (!Object.keys(changes).length) return;
         const expected = Object.fromEntries(Object.keys(changes).map(key => [key, original.current[key]]));
+        if ('amount' in changes || 'currency' in changes) {
+          expected.amount = original.current.amount;
+          expected.currency = original.current.currency;
+        }
         return sendJson('PATCH', `${path}/${draft.id}`, { ...changes, expected });
       })} />}
     {data?.items.length > 0 ? <ul className="widget-detail-stack" aria-label={subscription ? t('订阅列表') : t('本月账单列表')}>

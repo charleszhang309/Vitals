@@ -57,10 +57,17 @@ export function focusClock(milliseconds) {
   return `${String(Math.floor(seconds / 60)).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`;
 }
 
-function localSnapshot(value) {
-  const running = value.state === 'running';
-  return { ...value, deadline: running ? Date.now() + value.remaining_s * 1000 : null,
-    monotonicDeadline: running ? performance.now() + value.remaining_s * 1000 : null };
+function localSnapshot(value, readStartedAt, previousDeadline) {
+  if (value.state !== 'running') return { ...value, deadline: null, monotonicDeadline: null };
+  const now = performance.now();
+  const remaining = value.remaining_s * 1000;
+  let monotonicDeadline = now + remaining;
+  if (readStartedAt != null && previousDeadline != null) {
+    // The hub sampled somewhere between dispatch and receipt. Keep an existing
+    // deadline inside that window, and correct only as far as the sample proves.
+    monotonicDeadline = Math.min(monotonicDeadline, Math.max(previousDeadline, readStartedAt + remaining));
+  }
+  return { ...value, monotonicDeadline, deadline: Date.now() + (monotonicDeadline - now) };
 }
 
 function preview(current, action, seconds, label) {
@@ -93,6 +100,7 @@ export function useFocusTimer(connection) {
   const [attempt, setAttempt] = useState(0);
   const [migrationPending, setMigrationPending] = useState(false);
   const session = useRef(null);
+  const lastConfirmedTimer = useRef(null);
   const synced = connection === 'online' && ready;
 
   useEffect(() => {
@@ -129,11 +137,12 @@ export function useFocusTimer(connection) {
       }
     }
 
-    function accept(value, authoritative = false) {
+    function accept(value, readStartedAt) {
       if (controller.signal.aborted || !valid(value)) return;
       if (channel.current && value.revision < channel.current.revision) return;
       channel.confirmed = value;
-      if (channel.current?.revision !== value.revision) {
+      const changed = channel.current?.revision !== value.revision;
+      if (changed) {
         if (channel.current && value.state === 'idle' && value.updated_by === 'timer') {
           setNotice(t('专注完成，已计入今日统计。'));
           setCompletion(value.revision);
@@ -142,10 +151,12 @@ export function useFocusTimer(connection) {
           setChoice(null);
           try { localStorage.removeItem(choiceKey); } catch { /* Memory still works. */ }
         }
-        channel.current = localSnapshot(value);
-        try { localStorage.setItem(cacheKey, JSON.stringify(channel.current)); } catch { /* Memory still works. */ }
-      } else if (authoritative && value.state === 'running') {
-        channel.current = localSnapshot(value);
+      }
+      if (changed || (readStartedAt != null && value.state === 'running')) {
+        const previous = lastConfirmedTimer.current;
+        const sameRun = previous?.revision === value.revision && previous.started_at === value.started_at;
+        channel.current = localSnapshot(value, readStartedAt, sameRun ? previous.monotonicDeadline : null);
+        lastConfirmedTimer.current = channel.current;
         try { localStorage.setItem(cacheKey, JSON.stringify(channel.current)); } catch { /* Memory still works. */ }
       }
       setTimer(channel.current);
@@ -201,7 +212,7 @@ export function useFocusTimer(connection) {
     let repairAfter = 0;
     function revisionChanged(event) {
       advertisedRevision = event.detail;
-      if (!channel.ready || advertisedRevision > (channel.confirmed?.revision ?? -1)) {
+      if (loading || !channel.ready || advertisedRevision > (channel.confirmed?.revision ?? -1)) {
         event.preventDefault();
         if (performance.now() >= repairAfter) void load();
       }
@@ -210,10 +221,11 @@ export function useFocusTimer(connection) {
       if (loading) return;
       loading = true;
       const revisionAtStart = advertisedRevision;
+      const readStartedAt = performance.now();
       try {
         const value = await request(path, options);
         if (controller.signal.aborted || !valid(value)) return;
-        accept(value, true);
+        accept(value, readStartedAt);
         repairAfter = 0;
         if (!initialized) {
           initialized = true;

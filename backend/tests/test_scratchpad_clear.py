@@ -26,12 +26,12 @@ def test_clear_keeps_pinned_items_and_counts_only_unpinned_attachment_bytes(tmp_
         late = store.add_file(BytesIO(b"new"), "later.txt", 3, "text/plain")
         store.set_pin(5, True)
         assert client.post("/api/scratchpad/clear").status_code == 422
-        assert client.post("/api/scratchpad/clear", json=preview["ids"]).json() == {"deleted": 2, "freed_bytes": 3}
+        assert client.post("/api/scratchpad/clear", headers={"X-Scratchpad-Generation": preview["generation"]}, json=preview["ids"]).json() == {"deleted": 2, "freed_bytes": 3}
         assert {item["id"] for item in client.get("/api/scratchpad").json()} == {kept_text["id"], kept_file["id"], 5, late["id"]}
         assert len(list(store.uploads.iterdir())) == 3
         assert kept_path.read_bytes() == b"kept"
-        assert client.get("/api/scratchpad/clear/preview").json() == {"count": 1, "bytes": 3, "ids": [str(late["id"])]}
-        assert client.post("/api/scratchpad/clear", json=preview["ids"]).json() == {"deleted": 0, "freed_bytes": 0}
+        assert client.get("/api/scratchpad/clear/preview").json() == {**preview, "count": 1, "bytes": 3, "ids": [str(late["id"])]}
+        assert client.post("/api/scratchpad/clear", headers={"X-Scratchpad-Generation": preview["generation"]}, json=preview["ids"]).json() == {"deleted": 0, "freed_bytes": 0}
 
 
 def test_clear_rolls_back_rows_and_tombstones_when_an_attachment_is_busy(tmp_path, monkeypatch):
@@ -41,7 +41,7 @@ def test_clear_rolls_back_rows_and_tombstones_when_an_attachment_is_busy(tmp_pat
     app.include_router(scratchpad_router(store, 1024))
     with TestClient(app) as client:
         preview = store.clear_preview()
-        assert client.post("/api/scratchpad/clear", json=preview["ids"]).json() == {"deleted": 0, "freed_bytes": 0}
+        assert client.post("/api/scratchpad/clear", headers={"X-Scratchpad-Generation": preview["generation"]}, json=preview["ids"]).json() == {"deleted": 0, "freed_bytes": 0}
         store.add_text("保留到下一次清理")
         for name in ("first.txt", "second.txt"):
             store.add_file(BytesIO(b"x"), name, 1, "text/plain")
@@ -58,7 +58,7 @@ def test_clear_rolls_back_rows_and_tombstones_when_an_attachment_is_busy(tmp_pat
             return rename(path, target)
 
         monkeypatch.setattr(path_type, "rename", fail_second_attachment)
-        assert client.post("/api/scratchpad/clear", json=preview["ids"]).status_code == 409
+        assert client.post("/api/scratchpad/clear", headers={"X-Scratchpad-Generation": preview["generation"]}, json=preview["ids"]).status_code == 409
         assert len(moved) == 1
         assert set(store.uploads.iterdir()) == original_paths
         assert client.get("/api/scratchpad/clear/preview").json() == preview
@@ -76,5 +76,5 @@ def test_clear_handles_adjacent_ids_above_javascript_integer_precision(tmp_path)
     app = FastAPI()
     app.include_router(scratchpad_router(store, 1024))
     with TestClient(app) as client:
-        assert client.post("/api/scratchpad/clear", json=preview["ids"]).json()["deleted"] == 1
+        assert client.post("/api/scratchpad/clear", headers={"X-Scratchpad-Generation": preview["generation"]}, json=preview["ids"]).json()["deleted"] == 1
     assert [row["id"] for row in store.list_items()] == [late["id"]]

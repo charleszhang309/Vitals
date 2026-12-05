@@ -6,7 +6,7 @@ import { request } from './api.js';
  * a change to them triggers an immediate reload so the hub learns about it without waiting a full interval.
  * A null interval loads once, and `read` requests a single refresh even when polling is disabled.
  */
-export default function useOverviewResource(path, interval, enabled = true, foregroundThrottle = 0, headers = undefined) {
+export default function useOverviewResource(path, interval, enabled = true, foregroundThrottle = 0, headers = undefined, lastRead) {
   const headerKey = headers ? JSON.stringify(headers) : '';
   const latestHeaders = useRef(headers);
   latestHeaders.current = headers;
@@ -27,7 +27,11 @@ export default function useOverviewResource(path, interval, enabled = true, fore
       lastAttempt = performance.now();
       try {
         const result = await request(path, { signal: controller.signal, headers: latestHeaders.current });
-        if (!controller.signal.aborted) { setData(result); setError(''); }
+        if (!controller.signal.aborted) {
+          if (lastRead) lastRead.current = { data: result, startedAt: lastAttempt };
+          setData(result);
+          setError('');
+        }
       } catch (failure) {
         if (!controller.signal.aborted) setError(failure.message);
       } finally {
@@ -54,7 +58,7 @@ export default function useOverviewResource(path, interval, enabled = true, fore
         if (foregroundThrottle) window.removeEventListener('focus', onForeground);
       }
     };
-  }, [path, interval, version, enabled, foregroundThrottle, headerKey]);
+  }, [path, interval, version, enabled, foregroundThrottle, headerKey, lastRead]);
 
   const replace = useCallback((value) => {
     activeRequest.current?.abort(); // A response from before replacement must not restore the old state.

@@ -183,7 +183,7 @@ class PendingAction:
 
 
 def requests_health(prompt):
-    intent = direct_intent(prompt, keep_spaces=True)
+    intent = " ".join(unicodedata.normalize("NFKC", prompt).casefold().split())
     # Match a direct request, excluding quoted text and incidental topics such as
     # health insurance, computer sleep settings, or the rest of a calendar week.
     intent = intent.strip(" ?!.。！？")
@@ -195,7 +195,8 @@ def requests_health(prompt):
         rf"(?:(?:please )?(?:show|check|compare|summari[sz]e|review)(?: me)?|what (?:is|was|were)|what's|how (?:is|was|long was)|when was) "
         rf"my (?:weekly |daily )?{metric}{period}"
         rf"|(?:how (?:well |long )?(?:did|have) i (?:sleep|slept)|how much time was i sleeping"
-        rf"|how much sleep did i get|how i slept|what time did i wake up|when did i wake up|how many steps did i (?:take|walk)){period}",
+        rf"|how much sleep did i get|how i slept|what time did i wake up|when did i wake up|how many steps did i (?:take|walk)){period}"
+        r"(?: compared (?:with|to) (?:the (?:night|day|week) before|last (?:night|week)|yesterday))?",
         intent,
     ):
         return True

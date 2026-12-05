@@ -29,13 +29,20 @@ def with_transport_abort(app):
 
 
 class HubServer(uvicorn.Server):
+    tailnet = None
+
     async def startup(self, sockets=None):
         self.config.loaded_app = with_transport_abort(self.config.loaded_app)
         await super().startup(sockets=sockets)
+        if self.tailnet and self.started:
+            self.tailnet.start(self, sockets)
+            self.config.app.state.refresh_tailnet_listeners = self.tailnet.refresh
 
     async def shutdown(self, sockets=None):
         # Lifespan shutdown runs after the connection drain.
         state = self.config.app.state
+        if self.tailnet:
+            await self.tailnet.stop()
         state.stream_shutdown.set()
         stop_audio = getattr(state, "stop_audio", None)
         audio_worker = stop_audio() if stop_audio is not None else None

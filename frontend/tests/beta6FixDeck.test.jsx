@@ -24,6 +24,7 @@ function serve(steps) {
   const scene = { id: 'main', title: 'Home', grid: '3x2', tiles: [tile] };
   const api = {
     put: vi.fn(),
+    launchers: [],
     run: vi.fn(({ step: index = 0 }) => {
       const { id, params } = steps[index].action;
       return { generation: 'grant', results: id === 'focus' ? [{ effect: 'focus', ...params }] : [] };
@@ -37,7 +38,7 @@ function serve(steps) {
     switch (url.pathname) {
       case '/api/deck': return Response.json({ revision: 1, device: 'mac', layout: { scenes: [scene] } });
       case '/api/deck/scene/active': return Response.json({ target: 'mac', revision: 1, scene: 'main', generation: 'initial' });
-      case '/api/deck/catalog': return Response.json({ actions: [], launchers: [], plugins: [] });
+      case '/api/deck/catalog': return Response.json({ actions: [], launchers: api.launchers, plugins: [] });
       case '/api/deck/run': return Response.json(await api.run(body));
       case '/api/deck/preview': return Response.json(await api.preview());
       case '/api/focus/timer': return options.method === 'PUT' ? api.put(body) : Response.json(timer('idle', 0));
@@ -160,7 +161,7 @@ it.each([
   const button = await key();
   const run = await openPreview();
   expect(run.disabled).toBe(true);
-  expect(button.disabled).toBe(!['hotkey', 'text'].includes(action.action.id));
+  expect(button.disabled).toBe(!['hotkey', 'text', 'screenshot'].includes(action.action.id));
   view.rerender(<Deck />);
   await waitFor(() => expect(run.disabled).toBe(false));
   expect(button.disabled).toBe(false);
@@ -168,9 +169,38 @@ it.each([
   expect(api.preview).toHaveBeenCalledTimes(2);
   view.rerender(<Deck device={denied} />);
   expect(run.disabled).toBe(true);
-  expect(button.disabled).toBe(!['hotkey', 'text'].includes(action.action.id));
+  expect(button.disabled).toBe(!['hotkey', 'text', 'screenshot'].includes(action.action.id));
   fireEvent.click(run);
   expect(api.run).not.toHaveBeenCalled();
+});
+
+it('makes the Screen Peek permission explanation reachable without taking a screenshot', async () => {
+  const api = serve([step('screenshot')]);
+  render(<Deck device={mac(undefined, { screen_recording: false })} />);
+  const button = await key();
+  button.focus();
+  expect(document.activeElement).toBe(button);
+  expect(button.getAttribute('aria-description')).toMatch(/record the screen/i);
+  fireEvent.click(button);
+  expect((await screen.findByRole('alert')).textContent).toBe(button.getAttribute('aria-description'));
+  expect(api.run).not.toHaveBeenCalled();
+});
+
+it('exposes a URL launcher only after the hub accepts the selected generation', async () => {
+  const api = serve([step('launcher', { id: 'link' })]);
+  api.launchers = [{ id: 'link', kind: 'url' }];
+  const pending = deferred();
+  api.run.mockReturnValueOnce(pending.promise);
+  const open = vi.spyOn(window, 'open').mockImplementation(() => {});
+  try {
+    render(<Deck />);
+    fireEvent.click(await key());
+    await waitFor(() => expect(api.run).toHaveBeenCalledWith(expect.objectContaining({ generation: 'initial' })));
+    expect(open).not.toHaveBeenCalled();
+    expect(document.querySelector('a[href*="/launchers/link/open"]')).toBeNull();
+    await act(async () => pending.resolve({ results: [{ effect: 'link', id: 'link' }] }));
+    expect(document.querySelector('a[href*="/launchers/link/open"]')).toBeTruthy();
+  } finally { open.mockRestore(); }
 });
 
 it('rechecks permission after a native step before dispatching the next one', async () => {

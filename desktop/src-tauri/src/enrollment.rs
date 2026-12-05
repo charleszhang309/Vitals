@@ -135,9 +135,13 @@ fn try_destinations<T>(
 
 const CONNECT_FAILED: u16 = 1002;
 
-fn post_address(url: &tauri::Url, action: &str, token: &str, body: Option<&Value>, ip: IpAddr, left: Duration, connect: Duration) -> Result<Value, u16> {
+fn before_tls_failure(code: Option<i32>, handshake_time: &str) -> bool {
+    matches!(code, Some(7 | 28 | 35 | 60)) && handshake_time.parse::<f64>() == Ok(0.0)
+}
+
+fn system_curl() -> Result<Command, u16> {
     #[cfg(windows)]
-    let mut command = {
+    let command = {
         use std::os::windows::process::CommandExt;
         let root = std::env::var_os("SystemRoot").ok_or(0u16)?;
         let mut curl = Command::new(std::path::PathBuf::from(root).join("System32/curl.exe"));
@@ -145,7 +149,12 @@ fn post_address(url: &tauri::Url, action: &str, token: &str, body: Option<&Value
         curl
     };
     #[cfg(not(windows))]
-    let mut command = Command::new("/usr/bin/curl");
+    let command = Command::new("/usr/bin/curl");
+    Ok(command)
+}
+
+fn post_address(url: &tauri::Url, action: &str, token: &str, body: Option<&Value>, ip: IpAddr, left: Duration, connect: Duration) -> Result<Value, u16> {
+    let mut command = system_curl()?;
     pin(&mut command, url, &[ip]);
     command.arg("--connect-timeout").arg(format!("{:.3}", connect.as_secs_f64().max(0.001)));
     let mut child = command
@@ -189,7 +198,7 @@ fn post_address(url: &tauri::Url, action: &str, token: &str, body: Option<&Value
     let (body, status) = reply.rsplit_once('\n').ok_or(0u16)?;
     let (connected, status) = status.split_once(' ').ok_or(0u16)?;
     if !exit.success() {
-        return Err(if exit.code() == Some(7) || (exit.code() == Some(28) && connected.parse::<f64>() == Ok(0.0)) { CONNECT_FAILED } else { 0 });
+        return Err(if before_tls_failure(exit.code(), connected) { CONNECT_FAILED } else { 0 });
     }
     if body.len() > 4096 { return Err(0); }
     let status = status.parse::<u16>().map_err(|_| 0u16)?;
@@ -230,7 +239,7 @@ pub enum EnrollmentError {
 impl From<u16> for EnrollmentError {
     fn from(status: u16) -> Self {
         match status {
-            0 | 404 | 405 | 408 | 425 | 429 | 500..=599 => Self::Transient,
+            0 | 404 | 405 | 408 | 409 | 425 | 429 | 500..=599 => Self::Transient,
             _ => Self::Permanent,
         }
     }
@@ -245,37 +254,58 @@ pub fn enroll_device(
     kind: &str,
     rejected: Option<&str>,
 ) -> Result<String, EnrollmentError> {
-    device_token_with(store, remote, kind, rejected, |body| {
+    device_token_with(store, remote, kind, rejected, None, |body| {
         #[cfg(test)]
         ENROLL_REQUESTS.set(ENROLL_REQUESTS.get() + 1);
         post(remote, "enroll", &remote.token, Some(body))
     })
 }
 
-pub fn prepare_remote(store: &SettingsStore, remote: &Remote, rejected: Option<&str>, cancelled: &AtomicBool) -> Result<(String, IpAddr), EnrollmentError> {
+// Dropping the supervisor may abandon DNS, but must let a submitted enrollment
+// finish saving its one-time reply. The network request has a single deadline.
+#[derive(Default)]
+pub struct EnrollmentWork {
+    pub cancelled: AtomicBool,
+    commit: std::sync::Mutex<()>,
+}
+
+impl EnrollmentWork {
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        drop(self.commit.lock().unwrap());
+    }
+}
+
+fn probe_tls(url: &tauri::Url, ip: IpAddr, budget: Duration) -> Result<(), u16> {
+    let mut curl = system_curl()?;
+    pin(&mut curl, url, &[ip]);
+    // No credentials or state changes. Any HTTP status proves the TLS handshake
+    // succeeded for this hostname, including the enrollment route's HEAD 405.
+    let result = curl.args(["--silent", "--head", "--proto", "=https", "--output",
+        if cfg!(windows) { "NUL" } else { "/dev/null" }, "--write-out", "%{time_appconnect}",
+        "--max-time", &format!("{:.3}", budget.as_secs_f64().max(0.001)), "--", url.as_str()])
+        .stdin(Stdio::null()).stderr(Stdio::null()).output().map_err(|_| 0u16)?;
+    if result.status.success() || std::str::from_utf8(&result.stdout).ok()
+        .and_then(|s| s.parse::<f64>().ok()).is_some_and(|s| s > 0.0) { Ok(()) } else { Err(CONNECT_FAILED) }
+}
+
+pub fn prepare_remote(store: &SettingsStore, remote: &Remote, rejected: Option<&str>, work: &EnrollmentWork) -> Result<(String, IpAddr), EnrollmentError> {
     let deadline = Instant::now() + TIMEOUT;
     let url = endpoint(remote, "enroll");
     let ips = destinations(&url, deadline)?;
+    let cancelled = &work.cancelled;
     let mut selected = None;
-    let token = device_token_with(store, remote, service_kind(), rejected, |body| {
+    let token = device_token_with(store, remote, service_kind(), rejected, Some(work), |body| {
         let (reply, ip) = post_addresses(&url, "enroll", &remote.token, Some(body), &ips, deadline, cancelled)?;
         selected = Some(ip);
         Ok(reply)
     })?;
     // A cached credential skips enrollment. When DNS returns several candidates,
-    // pick a reachable socket before binding the browser to one numeric address.
+    // verify the TLS handshake before binding the browser to one numeric address.
     let selected = match selected {
         Some(ip) => ip,
         None if ips.len() == 1 => ips[0],
-        None => {
-            let port = url.port_or_known_default().ok_or(EnrollmentError::Permanent)?;
-            ips.iter().enumerate().find_map(|(index, ip)| {
-                let left = deadline.saturating_duration_since(Instant::now());
-                if cancelled.load(Ordering::Acquire) || left.is_zero() { return None; }
-                std::net::TcpStream::connect_timeout(&(*ip, port).into(), left / (ips.len() - index) as u32)
-                    .is_ok().then_some(*ip)
-            }).ok_or(EnrollmentError::Transient)?
-        }
+        None => try_destinations(&ips, deadline, cancelled, |ip, _, budget| probe_tls(&url, ip, budget))?.1,
     };
     Ok((token, selected))
 }
@@ -285,6 +315,7 @@ fn device_token_with(
     remote: &Remote,
     kind: &str,
     rejected: Option<&str>,
+    work: Option<&EnrollmentWork>,
     enroll: impl FnOnce(Value) -> Result<Value, u16>,
 ) -> Result<String, EnrollmentError> {
     let _guard = store.enrollment_lock.lock().unwrap();
@@ -295,6 +326,10 @@ fn device_token_with(
         if Some(token.as_str()) != rejected {
             return Ok(token);
         }
+    }
+    let _commit = work.map(|work| work.commit.lock().unwrap());
+    if work.is_some_and(|work| work.cancelled.load(Ordering::Acquire)) {
+        return Err(EnrollmentError::Transient);
     }
     let reply = enroll(json!({"kind": kind, "name": device_name(remote)}))?;
     let token = reply["device_token"]
@@ -312,6 +347,26 @@ mod tests {
     use crate::settings::{Role, Selection};
 
     #[test]
+    fn quit_waits_until_a_submitted_enrollment_is_saved() {
+        let home = tempfile::tempdir().unwrap();
+        let (store, _) = SettingsStore::load(home.path());
+        store.apply(Selection::Remote, "https://hub.test", "shared", |_| Ok(())).unwrap();
+        let (store, Role::Remote(remote)) = SettingsStore::load(home.path()) else { panic!("remote") };
+        let work = EnrollmentWork::default();
+        let (started, submitted) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| device_token_with(&store, &remote, "viewer", None, Some(&work), |_| {
+                started.send(()).unwrap();
+                while !work.cancelled.load(Ordering::Acquire) { std::thread::yield_now(); }
+                Ok(json!({"device_token": "durable-token"}))
+            }).unwrap());
+            submitted.recv_timeout(Duration::from_secs(2)).unwrap();
+            work.cancel();
+            assert_eq!(store.device_token(&remote, "viewer").unwrap().as_deref(), Some("durable-token"));
+        });
+    }
+
+    #[test]
     fn catalog_allows_only_explicit_local_http_or_tailnet_https() {
         for (url, local, allowed) in [
             ("http://127.0.0.1:3993", true, true),
@@ -327,6 +382,10 @@ mod tests {
 
     #[test]
     fn retries_only_pre_tls_failures_inside_one_deadline() {
+        for code in [7, 28, 35, 60] {
+            assert!(before_tls_failure(Some(code), "0.000000"));
+            assert!(!before_tls_failure(Some(code), "0.010000"));
+        }
         let ips = ["100.64.0.1".parse().unwrap(), "100.64.0.2".parse().unwrap()];
         let deadline = Instant::now() + TIMEOUT;
         let cancel = AtomicBool::new(false);
@@ -376,24 +435,24 @@ mod tests {
         let (store, Role::Remote(remote)) = SettingsStore::load(home.path()) else {
             panic!("remote")
         };
-        let first = device_token_with(&store, &remote, "viewer", None, |body| {
+        let first = device_token_with(&store, &remote, "viewer", None, None, |body| {
             assert_eq!(body["kind"], "viewer");
             assert!(!body["name"].as_str().unwrap().is_empty());
             Ok(json!({"device_token": "first"}))
         })
         .unwrap();
-        assert!(device_token_with(&store, &remote, "viewer", Some(&first), |_| Err(503)).is_err());
+        assert!(device_token_with(&store, &remote, "viewer", Some(&first), None, |_| Err(503)).is_err());
         assert_eq!(
             store.device_token(&remote, "viewer").unwrap().as_deref(),
             Some("first")
         );
-        let next = device_token_with(&store, &remote, "viewer", Some(&first), |_| {
+        let next = device_token_with(&store, &remote, "viewer", Some(&first), None, |_| {
             Ok(json!({"device_token": "rotated"}))
         })
         .unwrap();
         assert_eq!(next, "rotated");
         assert_eq!(
-            device_token_with(&store, &remote, "viewer", Some(&first), |_| panic!(
+            device_token_with(&store, &remote, "viewer", Some(&first), None, |_| panic!(
                 "double rotation"
             ))
             .unwrap(),

@@ -170,7 +170,7 @@ def test_deck_limits_macro_starts_per_ip_and_target(monkeypatch):
     other = TestClient(app, client=("127.0.0.2", 102))
     initial = first.get("/api/deck/scene/active").json()["generation"]
     def run(client=first, **fields):
-        if fields.get("step") == 0:
+        if not fields.get("step"):
             fields.setdefault("generation", initial)
         return client.post("/api/deck/run", json={"revision": 0, "scene": "test", "slot": 0, **fields})
     for _ in range(56):
@@ -213,7 +213,7 @@ def test_host_origin_and_cors_guard(monkeypatch):
     monkeypatch.setattr(main, "tailnet_dnsname", lambda: "hub.fixture.ts.net")
     async def check():
         downstream = AsyncMock()
-        guard = main.PrivateNetwork(downstream)
+        guard = main.PrivateNetwork(downstream, tailnet_listeners={"100.64.0.1"})
         await guard.refresh_dns()
         for host, origin, extras, accepts in [
             ("hub.fixture.ts.net", "https://hub.fixture.ts.net", [], True),
@@ -228,7 +228,7 @@ def test_host_origin_and_cors_guard(monkeypatch):
                 downstream.reset_mock()
                 send = AsyncMock()
                 scope = {"type": protocol, "method": "GET", "scheme": "https" if protocol == "http" else "wss",
-                         "path": "/api/agents", "client": ("127.0.0.1", 1), "headers": [
+                         "path": "/api/agents", "client": ("100.64.0.2", 1), "server": ("100.64.0.1", 3993), "headers": [
                              (b"host",host.encode()), (b"origin", origin.encode()), *extras]}
                 await guard(scope, AsyncMock(), send)
                 assert bool(downstream.await_count) == accepts

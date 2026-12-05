@@ -5,6 +5,7 @@ from hashlib import sha256
 import json
 import logging
 import re
+from uuid import uuid4
 
 from .macos import javascript
 from .state import load_state, save_state
@@ -160,6 +161,8 @@ def finish_pending(path, state, reminders, list_id, scope):
         action = change["action"]
         local_id = change["local_id"]
         external_id = change["external_id"] or f"vitals-{scope}-{local_id}"
+        while action == "create" and external_id in state.get("detached", {}):
+            external_id = state["detached"][external_id]
         item = current.get(external_id)
         old = state["seen"].get(external_id)
         desired = None if action == "delete" else fields(change)
@@ -200,7 +203,8 @@ def sync_once(client, config, directory, reminders=None):
     if state["pending"]:
         count = finish_pending(path, state, reminders, list_id, scope)
     else:
-        changes = snapshot_changes(state["seen"], items)
+        detached = state.get("detached", {})
+        changes = snapshot_changes(state["seen"], {key: item for key, item in items.items() if key not in detached})
         for key, change in changes.items():
             if change.get("deleted"):
                 state["seen"].pop(key, None)
@@ -220,10 +224,16 @@ def sync_once(client, config, directory, reminders=None):
         reply = response.json()
         pending = validate_response(reply)
         for conflict in reply.get("conflicts", []):
-            if conflict["reason"] in {"mapping_changed", "missing"}:
-                state["seen"].pop(conflict["external_id"], None)
+            key = conflict["external_id"]
+            if conflict["reason"] in {"mapping_changed", "unverified_revision"}:
+                # Keep the losing copy local. A restored todo with a recycled
+                # numeric ID needs a fresh marker for an outbound create.
+                state.setdefault("detached", {}).setdefault(key, "vitals-" + uuid4().hex)
+            if conflict["reason"] in {"mapping_changed", "unverified_revision", "missing"}:
+                state["seen"].pop(key, None)
+                state["items"].pop(key, None)
         for item in upload:
-            del state["items"][item["external_id"]]
+            state["items"].pop(item["external_id"], None)
         for ack in acks:
             del state["acks"][str(ack["local_id"])]
         if pending or upload or acks:

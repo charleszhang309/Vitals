@@ -577,7 +577,19 @@ impl Hub {
                 self.stop();
                 Status::Failed
             }
-            Status::External | Status::Occupied => match self.probe() {
+            Status::External => match crate::host_session::poll_external(&self.url()) {
+                Some(true) => Status::External,
+                // Drop the origin grant before attempting to attach to a replacement.
+                Some(false) => Status::Occupied,
+                // Initial proof failed. The UI stays occupied until Start retries
+                // the proof or the unverified listener goes away.
+                None => match self.probe() {
+                    Probe::Vitals(_) => Status::External,
+                    Probe::Busy => Status::Occupied,
+                    Probe::Free => Status::Stopped,
+                },
+            },
+            Status::Occupied => match self.probe() {
                 Probe::Vitals(_) => Status::External,
                 Probe::Busy => Status::Occupied,
                 Probe::Free => Status::Stopped,
@@ -743,12 +755,12 @@ impl AgentRestart {
 
 struct PendingEnrollment {
     receive: Receiver<Result<(String, IpAddr), crate::enrollment::EnrollmentError>>,
-    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    cancel: std::sync::Arc<crate::enrollment::EnrollmentWork>,
 }
 
 impl Drop for PendingEnrollment {
     fn drop(&mut self) {
-        self.cancel.store(true, std::sync::atomic::Ordering::Release);
+        self.cancel.cancel();
     }
 }
 
@@ -846,7 +858,7 @@ impl Supervisor {
                 let remote = remote.clone();
                 let rejected: Option<String> = rejected.map(str::to_owned);
                 let store = self.settings.clone();
-                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let cancel = std::sync::Arc::new(crate::enrollment::EnrollmentWork::default());
                 let flag = cancel.clone();
                 let (send, receive) = std::sync::mpsc::channel();
                 std::thread::spawn(move || {

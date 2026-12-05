@@ -464,7 +464,7 @@ export default memo(function ScratchpadPage({ aiEnabled = false, directHost = fa
     setLoadingClearPreview(true);
     try {
       const preview = await request(`${SCRATCHPAD}/clear/preview`);
-      if (!Array.isArray(preview.ids) || preview.ids.length !== preview.count) throw new Error(t('请更新主机后再清理中转站。'));
+      if (!preview.generation || !Array.isArray(preview.ids) || preview.ids.length !== preview.count) throw new Error(t('请更新主机后再清理中转站。'));
       setClearDialog({ preview });
     } catch (error) {
       setClearDialog({ error: error.message });
@@ -477,7 +477,7 @@ export default memo(function ScratchpadPage({ aiEnabled = false, directHost = fa
     setClearDialog((current) => ({ ...current, error: null }));
     change(async () => {
       const { deleted } = await request(`${SCRATCHPAD}/clear`, { method: 'POST',
-        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(clearDialog.preview.ids) });
+        headers: { 'Content-Type': 'application/json', 'X-Scratchpad-Generation': clearDialog.preview.generation }, body: JSON.stringify(clearDialog.preview.ids) });
       setClearDialog(null);
       return { text: t('已清理 {p1} 张卡片', { p1: deleted }), transient: true };
     }, null, (error) => setClearDialog((current) => ({ ...current, error: error.message })));

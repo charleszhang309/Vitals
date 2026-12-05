@@ -38,6 +38,8 @@ def test_ingress_checks_socket_and_private_serve_for_http_and_websocket(monkeypa
                 ("127.0.0.1", "127.0.0.1", proxy + [(b"x-forwarded-for", b"100.64.1.2"),
                                                     (b"tailscale-funnel-request", b"?1")], False),
                 ("127.0.0.1", "127.0.0.1", proxy, False),
+                ("127.0.0.1", "127.0.0.1", [(b"host", b"hub.test.ts.net")], False),
+                ("127.0.0.1", "127.0.0.1", [(b"host", b"127.0.0.1:3993")], True),
             ]:
                 destination.reset_mock()
                 await guard({"type": proto, "method": "GET", "path": "/", "headers": headers,

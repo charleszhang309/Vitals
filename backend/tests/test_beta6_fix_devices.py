@@ -121,5 +121,6 @@ def test_stream_reconnects_after_token_save_error(tmp_path, monkeypatch):
     inbox = Queue()
     agent.listen_commands(api.Config.load(path), StopAfterThreeConnections(), inbox)
     assert waits == [agent.STREAM_BACKOFF[0], agent.STREAM_BACKOFF[1], agent.STREAM_BACKOFF[0]]
-    assert json.loads(path.with_name(path.name + ".credential").read_text(encoding="utf-8"))["device_token"] == fresh
+    # fix2-native R7 persists each hub/device credential separately.
+    assert api.Config.load(path).auth.token == fresh
     assert inbox.get_nowait() == [{"id": "next"}]

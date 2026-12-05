@@ -15,10 +15,10 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from mac_agent.desktop_input import PRESETS, dispatch_input, parse_hotkey, text_units
-from mac_agent import keyboard_policy, macos
+from mac_agent import keyboard_policy, macos, scene_control
 
 from .agents import (AudioDeviceCommand, ButtonCommand, ClipboardSetCommand, DeckKeyboardCommand,
-                     KeepAwake, KeepAwakeCommand, MuteCommand, OpenUrl, OpenUrlCommand, VolumeCommand)
+                     KeepAwake, KeepAwakeCommand, MuteCommand, OpenUrl, OpenUrlCommand, ReadSceneCommand, VolumeCommand)
 from .config import load_settings_snapshot
 from . import deck_webhooks
 from . import control_models as controls
@@ -558,6 +558,15 @@ class DeckActions:
             reason = audio_unavailable(action_id, args, volume)
             if reason:
                 raise HTTPException(409, reason)
+            if is_remote and action_id in {"mute", "volume"}:
+                # Older agents may acknowledge the setter before their next audio heartbeat.
+                if "scene_control_v2" not in remote.get("capabilities", ()):
+                    raise HTTPException(409, "请更新 Mac Agent 以使用 Deck 相对音量和静音控制。")
+                field = prefix + ("muted" if action_id == "mute" else "percent")
+                reading = await dispatch(ReadSceneCommand(payload={"field": field}))
+                if reading is None:
+                    raise HTTPException(409, "音频设备暂不可用")
+                volume = {field: scene_control.audio_level(field, reading.value)}
             if action_id == "mute":
                 current = volume.get(prefix + "muted")
                 change = {"muted": not current}

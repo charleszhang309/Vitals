@@ -1,8 +1,12 @@
 # Local host pairing
 
-A loopback listener can serve a private Tailscale Serve deployment. The Network settings “Local only” option saves `local_only: true` and disables remote access after restart. Existing loopback configurations without that setting can continue using private Serve. The source and desktop launchers open loopback and the active Tailscale addresses for the selected address family. If Tailscale starts later or assigns a different address, restart the hub to open its direct listener. Private Serve can use the IPv4 loopback listener on either address family.
+A loopback listener can serve a private Tailscale Serve deployment. The Network settings “Local only” option saves `local_only: true` and disables remote access after restart. In direct-access mode the hub keeps loopback available while waiting for its selected Tailscale addresses. It retries after 5 seconds, doubling the delay up to 60 seconds, and stops retrying once all selected addresses are listening. Opening Network settings or processing a private Serve status refresh lets the hub pick up address changes. Private Serve can use the IPv4 loopback listener on either address family.
 
 An enrolled device can rotate its bearer by sending its current bearer to its enrollment endpoint with the same role. For a lost credential or revoked ID, a host administrator can call the same endpoint from a paired direct-loopback dashboard with the host proof and shared enrollment bearer. Install the returned bearer on the replacement device. A new device ID can enroll normally.
+
+Owner-authenticated rotation retains receipts for delivered commands, including late scene results. Queued work and pending transfers expire. Revocation and host-authorized replacement also discard the delivered-command history. A device-scoped request with a missing enrollment returns 401 with `X-Vitals-Pairing: device_not_enrolled`. A revoked device gets 403 with `device_revoked`. A stale bearer for an active ID gets 401 without a missing-enrollment marker. The enrollment limit returns 409 with a `detail` field.
+
+Setup verifies the configured loopback upstream before displaying its Serve URL. For a `localhost` rule, every responding address family must prove the current hub identity. On the first startup with a beta loopback configuration, the hub checks for a private Serve rule targeting its port. A matching rule preserves Serve access. A missing rule or unavailable Tailscale selects Local only. The hub saves and logs this decision.
 
 A source hub prints a one-time loopback link at startup. Open the link in the browser that will administer the hub. Pair each localhost port separately. The dashboard stores a proof in that origin’s local storage and the hub sets an HttpOnly cookie named for its listening port. A browser can send loopback cookies to another port. Privileged requests require both the cookie and the proof. Restarting the hub expires both.
 
@@ -18,6 +22,8 @@ The hub also publishes `host.secret` in its data directory when that storage sup
 ## Stable route audit
 
 The audit compared 203 beta 6 method-and-path entries with 208 entries registered in the Windows hub with Setup enabled. Every baseline entry was present. The additional registrations were `POST /api/host/challenge`, `POST /api/host/backup-ticket`, `POST /api/host/restart-ticket`, `POST /api/deck/run/cancel`, and `GET /api/alerts/ambient`. The restart ticket arrived during the stable fix round.
+
+The second stable check compared all 208 registrations again. In-process requests without credentials received 403 on all 45 C1 operations and 401 on all 12 operations using the agent-bearer dependency. Compared with the beta 6 table, GET `/api/alerts/settings` now also requires C1. Loopback HTTP proxy provenance remains a separate deployment issue.
 
 | Prefix | Methods and paths | Required authority |
 | --- | --- | --- |

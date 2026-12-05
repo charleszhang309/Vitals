@@ -13,13 +13,14 @@ fn transient_agent_enrollment_stays_pending_and_caps_at_five_minutes() {
         (503, 300),
         (504, 300),
         (0, 300),
+        (409, 300),
     ] {
         let before = Instant::now();
         assert_eq!(retry.after_error("agent", error.into()), Status::Starting);
         let duration = Duration::from_secs(delay);
         assert!((before + duration..=Instant::now() + duration).contains(&retry.deadline.unwrap()));
     }
-    for error in [401, 403, 409, 422] {
+    for error in [401, 403, 422] {
         assert_eq!(retry.after_error("agent", error.into()), Status::Failed);
         assert!(retry.deadline.is_none());
     }
@@ -347,14 +348,14 @@ fn stop_quit_and_configure_interrupt_the_pending_restart() {
 
 #[test]
 fn stop_abandons_pending_enrollment_before_dns_returns() {
-    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    use std::sync::{Arc, atomic::Ordering};
     let home = tempfile::tempdir().unwrap();
     let (mut supervisor, _) = remote_service(home.path());
-    let flag = Arc::new(AtomicBool::new(false));
+    let flag = Arc::new(crate::enrollment::EnrollmentWork::default());
     let (send, receive) = std::sync::mpsc::channel();
     supervisor.pending = Some(PendingEnrollment { receive, cancel: flag.clone() });
     supervisor.stop();
-    assert!(flag.load(Ordering::Acquire));
+    assert!(flag.cancelled.load(Ordering::Acquire));
     assert!(send.send(Err(crate::enrollment::EnrollmentError::Transient)).is_err());
 }
 

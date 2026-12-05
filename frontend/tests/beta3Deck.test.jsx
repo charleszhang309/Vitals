@@ -444,6 +444,41 @@ it('waits for a pending scene observed on the first read before enabling keys', 
   expect(actions('run')).toHaveLength(0);
 });
 
+it('reads back a committed scene after a lost reply before processing the queued tap', async () => {
+  active.scene = 'home';
+  const complete = activate;
+  let finish;
+  activate = body => new Promise((_, reject) => {
+    finish = () => { activate = complete; complete(body); reject(new TypeError('lost reply')); };
+  });
+  renderDeck();
+  fireEvent.click(await screen.findByRole('button', { name: 'Work' }));
+  await waitFor(() => expect(finish).toBeTypeOf('function'));
+  fireEvent.click(screen.getByRole('button', { name: 'Home' }));
+  await act(async () => finish());
+  expect(actions('scene/activate').map(body => [body.scene, body.expected_generation])).toEqual([
+    ['work', 'initial'], ['home', 'after-work'],
+  ]);
+});
+
+it('drops a queued manual selection when the layout changes after the tap', async () => {
+  active.scene = 'home';
+  const complete = activate;
+  let finish;
+  activate = body => new Promise(resolve => { finish = () => resolve(complete(body)); });
+  renderDeck();
+  fireEvent.click(await screen.findByRole('button', { name: 'Work' }));
+  await waitFor(() => expect(finish).toBeTypeOf('function'));
+  fireEvent.click(screen.getByRole('button', { name: 'Home' }));
+  layoutRevision = 2;
+  await act(async () => stream.onmessage({ data: '2' }));
+  vi.useFakeTimers();
+  await act(async () => finish());
+  await act(async () => vi.advanceTimersByTimeAsync(1000));
+  expect(actions('scene/activate').map(body => [body.scene, body.revision])).toEqual([['work', 1]]);
+  expect(screen.getByRole('button', { name: 'Work', pressed: true })).toBeTruthy();
+});
+
 it.each([['en-US', /did not match/], ['zh-CN', /设备状态与请求的设置不一致/]])(
   'localizes scene readback errors in %s', async (locale, expected) => {
     setLocale(locale);
@@ -454,16 +489,28 @@ it.each([['en-US', /did not match/], ['zh-CN', /设备状态与请求的设置�
     expect((await screen.findByRole('alert')).textContent).toMatch(expected);
   });
 
-it('exports the same compact UTF-8 layout the importer measures', async () => {
+it.each([false, true])('exports compact UTF-8 JSON, including a boundary exponent (%s)', async boundary => {
+  if (boundary) {
+    layout = structuredClone(scenes);
+    const args = { amount: 1e20, literal: '1e20', padding: '' };
+    layout[1].on_enter = [{ action: { id: 'plugin', params: { plugin_id: 'example', action_id: 'run', args } } }];
+    args.padding = 'a'.repeat(256 * 1024 - JSON.stringify({ scenes: layout }).length + 17);
+  }
   let blob;
   const create = URL.createObjectURL;
   URL.createObjectURL = value => { blob = value; return 'blob:deck'; };
   const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
   try {
     renderDeck();
-    fireEvent.click(await screen.findByRole('button', { name: 'Device Layouts' }));
+    const layouts = await screen.findByRole('button', { name: 'Device Layouts' });
+    await waitFor(() => expect(layouts.disabled).toBe(false));
+    fireEvent.click(layouts);
     fireEvent.click(await screen.findByRole('button', { name: 'Export JSON' }));
-    expect(blob.size).toBe(new TextEncoder().encode(JSON.stringify({ scenes: layout })).length);
+    expect(blob.size).toBe(boundary ? 256 * 1024 : new TextEncoder().encode(JSON.stringify({ scenes: layout })).length);
+    const reader = new FileReader();
+    const contents = new Promise(resolve => { reader.onload = () => resolve(reader.result); });
+    reader.readAsText(blob);
+    expect(JSON.parse(await contents)).toEqual({ scenes: layout });
   } finally {
     URL.createObjectURL = create;
     click.mockRestore();

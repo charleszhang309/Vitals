@@ -201,10 +201,10 @@ def test_managed_serve_blocks_a_local_only_save_until_disabled(hub, serve_cli, h
     assert client.patch(SETUP, json={"host": host}).json()["restart_required"] is True
 
 
-def test_existing_loopback_deployment_can_enable_private_serve(hub, serve_cli):
+def test_explicit_private_serve_loopback_deployment_can_enable_serve(hub, serve_cli):
     handlers, _, _ = serve_cli
     del handlers["/"]
-    client, _, _ = hub({"host": "127.0.0.1"})
+    client, _, _ = hub({"host": "127.0.0.1", "local_only": False})
     assert client.post(SERVE, json={"enabled": True}).json()["serve_enabled"]
 
 

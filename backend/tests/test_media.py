@@ -86,12 +86,13 @@ async def test_smtc_keeps_late_artwork_for_the_same_track():
         read.assert_awaited_once()
 
 
+@pytest.mark.parametrize("native_current", [True, False])
 @async_test
-async def test_scene_media_rechecks_track_and_paused_state_at_play_time():
+async def test_scene_media_rechecks_track_and_paused_state_at_play_time(native_current):
     native = session("Chrome.exe", "First", 5)
     native.try_play_async = AsyncMock(return_value=True)
     media = WindowsMedia()
-    media.manager = SimpleNamespace(get_sessions=lambda: [native], get_current_session=lambda: native)
+    media.manager = SimpleNamespace(get_sessions=lambda: [native], get_current_session=lambda: native if native_current else None)
     track, = (await media.state())["sessions"]
     change = SceneMediaChange(session_id=track["session_id"], track_id=track["track_id"], expected="paused", value="playing")
     first = native.try_get_media_properties_async.return_value
@@ -735,13 +736,17 @@ async def test_lyrics_retry_endpoint_keeps_identity_and_origin_guard(tmp_path):
     cache = Mock(get=AsyncMock(return_value={"status": "missing", "lines": [], "plain": None}))
     with (patch("backend.main.host_identity", return_value={"platform": "windows", "name": "Fixture"}),
           patch("backend.main.MediaBridge", return_value=bridge), patch("backend.main.LyricsCache", return_value=cache)):
-        app = create_app(Settings(), tmp_path)
+        app = create_app(Settings(), tmp_path, tailnet_listeners={"100.64.0.1"})
     external = object()
     app.state.external_client = external
     path = f"/api/media/lyrics?track_id={track_id}&refresh=1"
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="https://100.64.0.1") as client:
+    origin = "https://100.64.0.1:3993"
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url=origin) as loopback:
+        assert (await loopback.get(path)).status_code == 403
+    transport = httpx.ASGITransport(app, client=("100.64.0.2", 41234))
+    async with httpx.AsyncClient(transport=transport, base_url=origin) as client:
         assert (await client.get(path, headers={"Origin": "https://external.invalid"})).status_code == 403
-        reply = await client.get(path, headers={"Origin": "https://100.64.0.1"})
+        reply = await client.get(path, headers={"Origin": origin})
         assert reply.status_code == 200 and reply.json()["status"] == "missing"
         assert (await client.get(path.replace(track_id, "d" * 64))).json()["status"] == "missing"
     cache.get.assert_awaited_once_with(external, track, refresh=True)

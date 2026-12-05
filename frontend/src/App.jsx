@@ -116,7 +116,8 @@ export default function App() {
   // Header for the next agents poll comes from the previous render's selection; an immediate reload follows any change.
   const [viewed, setViewed] = useState(HUB_DEVICE_ID);
   const viewedHeaders = useMemo(() => viewedDeviceHeaders(viewed), [viewed]);
-  const agents = useOverviewResource('/api/agents', agentActive ? 250 : 2500, watchAgents, 0, viewedHeaders);
+  const lastAgentRead = useRef(null);
+  const agents = useOverviewResource('/api/agents', agentActive ? 250 : 2500, watchAgents, 0, viewedHeaders, lastAgentRead);
   const { read: readAgents } = agents;
   const { read: readInfo } = info;
   const refreshClipboardDevices = useCallback(() => {
@@ -318,6 +319,7 @@ export default function App() {
           <PlayerOverlay player={player} open={player.open && view === player.origin && !deckOpen
             && (!player.deviceId || Boolean(playerDevice?.snapshot)) && player.deviceId === (view === 'today' ? primaryId : controlId)}
             media={media} platform={platform} device={playerDevice}
+            commandsReadAt={lastAgentRead.current?.data === agents.data ? lastAgentRead.current?.startedAt : undefined}
             reload={agents.retry} onClose={closePlayer} onExited={finishPlayer}
             lyricsPreferred={playerLyrics} onLyrics={setPlayerLyrics} />
         </SectionBoundary>}

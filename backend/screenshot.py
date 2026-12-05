@@ -33,7 +33,7 @@ def screenshot_error(status, detail):
 class PendingScreenshot:
     device_id: str
     command_id: UUID
-    ready: asyncio.Event = field(default_factory=asyncio.Event)
+    ready: asyncio.Future
     cancelled: asyncio.Event = field(default_factory=asyncio.Event)
     started: bool = False
     uploading: bool = False
@@ -47,7 +47,7 @@ async def disconnected(request):
 
 
 async def wait_for_capture(operation, cancellation, timeout):
-    work = asyncio.create_task(operation)
+    work = asyncio.ensure_future(operation)
     stop = asyncio.create_task(cancellation)
     try:
         ready, _ = await asyncio.wait({work, stop}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
@@ -123,7 +123,7 @@ def screenshot_router(registry, authenticate, platform):
     def active_request(device_id, cmd_id, *, publish=None):
         transfer = pending
         if (transfer is None or transfer.device_id != device_id or transfer.command_id != cmd_id
-                or transfer.ready.is_set()):
+                or transfer.ready.done()):
             raise screenshot_error(404, "截图请求已失效")
         try:
             registry.require_screenshot_delivery(device_id, cmd_id, publish=publish)
@@ -148,15 +148,18 @@ def screenshot_router(registry, authenticate, platform):
             raise screenshot_error(409, "正在截图，请稍候")
         async with capture_slot:
             try:
-                command = registry.enqueue(device_id, ScreenshotCommand())
+                ready = asyncio.get_running_loop().create_future()
+                command = registry.enqueue(device_id, ScreenshotCommand(), waiter=ready)
             except HTTPException as error:
                 raise screenshot_error(error.status_code, error.detail) from None
-            transfer = pending = PendingScreenshot(device_id, UUID(command["id"]))
+            transfer = pending = PendingScreenshot(device_id, UUID(command["id"]), ready)
             try:
-                await wait_for_capture(transfer.ready.wait(), disconnected(request), CAPTURE_TIMEOUT)
+                await wait_for_capture(ready, disconnected(request), CAPTURE_TIMEOUT)
                 if transfer.error:
                     denied = transfer.error == "permission"
                     raise screenshot_error(403 if denied else 503, SCREEN_RECORDING_HELP if denied else MAC_CAPTURE_HELP)
+                if transfer.image is None:
+                    raise screenshot_error(404, "截图请求已失效")
                 media_type, contents = transfer.image
                 return Response(contents, media_type=media_type, headers=HEADERS)
             finally:
@@ -189,7 +192,7 @@ def screenshot_router(registry, authenticate, platform):
             contents = await wait_for_capture(read_upload(request, format_name), transfer.cancelled.wait(), UPLOAD_TIMEOUT)
             def publish():
                 transfer.image = media_type, contents
-                transfer.ready.set()
+                transfer.ready.set_result(None)
             active_request(device_id, cmd_id, publish=publish)
         finally:
             transfer.uploading = False
@@ -201,7 +204,7 @@ def screenshot_router(registry, authenticate, platform):
         if not transfer.started:
             raise screenshot_error(409, "截图请求状态无效")
         transfer.error = code
-        transfer.ready.set()
+        transfer.ready.set_result(None)
         return Response(status_code=204, headers=HEADERS)
 
     return router

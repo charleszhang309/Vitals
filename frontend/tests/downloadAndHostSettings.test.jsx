@@ -38,6 +38,11 @@ it('announces the latest desktop download, routes reveal through IPC and unregis
   fireEvent.click(screen.getByRole('button', { name: 'Show in folder' }));
   expect(invoke).toHaveBeenCalledWith('reveal_download', { id });
 
+  const path = '/Downloads/legacy.pdf';
+  act(() => finish({ payload: { file_name: 'legacy.pdf', path, success: true } }));
+  fireEvent.click(screen.getByRole('button', { name: 'Show in folder' }));
+  expect(invoke).toHaveBeenLastCalledWith('reveal_download', { path });
+
   act(() => finish({ payload: { file_name: 'report.pdf', path: null, success: false } }));
   expect(screen.getByRole('alert').textContent).toBe('Download failed: report.pdf');
   expect(screen.queryByRole('button', { name: 'Show in folder' })).toBeNull();
@@ -84,7 +89,7 @@ it('previews Scratchpad cleanup, submits only on confirmation and refreshes the 
   const unpinned = entry(2, false, 'Loose card');
   let cleared = false;
   vi.mocked(request).mockImplementation(async (path) => {
-    if (path === '/api/scratchpad/clear/preview') return { count: 1, bytes: 1024, ids: [2] };
+    if (path === '/api/scratchpad/clear/preview') return { count: 1, bytes: 1024, ids: [2], generation: "current" };
     if (path === '/api/scratchpad/clear') {
       cleared = true;
       return { deleted: 1, freed_bytes: 1024 };
@@ -100,7 +105,7 @@ it('previews Scratchpad cleanup, submits only on confirmation and refreshes the 
   expect(cleared).toBe(false);
   fireEvent.click(dialog.getByRole('button', { name: 'Clear' }));
   expect(await screen.findByText('Cards cleared: 1')).toBeTruthy();
-  expect(request).toHaveBeenCalledWith('/api/scratchpad/clear', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '[2]' });
+  expect(request).toHaveBeenCalledWith('/api/scratchpad/clear', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Scratchpad-Generation': 'current' }, body: '[2]' });
   await waitFor(() => expect(toolbar.disabled).toBe(true));
   expect(screen.getByText('Pinned card')).toBeTruthy();
 });
@@ -131,7 +136,7 @@ it('coalesces slow Scratchpad polling and shows the first completed list', async
 
 it('shows a Scratchpad clear error inside the confirmation and omits the size for text', async () => {
   vi.mocked(request).mockImplementation(async (path) => {
-    if (path.endsWith('/preview')) return { count: 1, bytes: 0, ids: [1] };
+    if (path.endsWith('/preview')) return { count: 1, bytes: 0, ids: [1], generation: 'current' };
     if (path.endsWith('/clear')) throw new Error('The file is in use.');
     return [entry(1, false, 'Loose card')];
   });

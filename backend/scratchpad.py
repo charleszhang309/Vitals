@@ -16,7 +16,7 @@ from urllib.parse import quote
 from uuid import uuid4
 
 from anyio import CancelScope
-from fastapi import APIRouter, HTTPException, Path as PathParam, Request, Response
+from fastapi import APIRouter, Header, HTTPException, Path as PathParam, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 from python_multipart.exceptions import MultipartParseError
 from starlette.concurrency import run_in_threadpool
@@ -115,6 +115,8 @@ class Scratchpad:
             db.close()
 
     def initialize(self):
+        # Restore publishes its replacement database before this startup step.
+        self.clear_generation = uuid4().hex
         self.uploads.parent.mkdir(parents=True, exist_ok=True)
         check_local_path(self.uploads.parent, directory=True)
         self.uploads.mkdir(parents=True, exist_ok=True)
@@ -332,11 +334,14 @@ class Scratchpad:
         with self.connect() as db:
             rows = db.execute("SELECT id,kind,size_bytes FROM scratchpad WHERE pinned=0").fetchall()
         return {"count": len(rows), "bytes": sum(row["size_bytes"] for row in rows if row["kind"] == "file"),
-                "ids": [str(row["id"]) for row in rows]}
+                "ids": [str(row["id"]) for row in rows], "generation": self.clear_generation}
 
-    def clear(self, ids: list[Annotated[int, Field(ge=1, le=2**63 - 1)]]) -> dict:
+    def clear(self, ids: list[Annotated[int, Field(ge=1, le=2**63 - 1)]],
+              generation: Annotated[str, Header(alias="X-Scratchpad-Generation")]) -> dict:
         freed = 0
         with self._deletion_transaction() as (db, tombstones):
+            if generation != self.clear_generation:
+                raise HTTPException(409, "中转站已重新载入，请重新预览清理内容。")
             rows = db.execute("""SELECT id,kind,storage_key,size_bytes FROM scratchpad WHERE pinned=0
                                  AND id IN (SELECT value FROM json_each(?))""", (json.dumps(ids),)).fetchall()
             for row in rows:

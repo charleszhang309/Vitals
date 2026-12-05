@@ -42,20 +42,30 @@ def test_draft_preview_counts_body_bytes_before_decoding(deck):
     assert api.post(PREVIEW, content=valid, headers={"Content-Type": "application/json"}).status_code == 200
 
     async def check():
-        async def chunks():
-            yield b"{" + b" " * (MAX_LAYOUT_BYTES - 1)
+        async def chunks(limit):
+            yield b"{" + b" " * (limit - 1)
             yield b"x"
             pytest.fail("continued consuming oversized draft")
 
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api.app), base_url="http://test") as client:
             for method, path in (("POST", PREVIEW), ("PUT", "/api/deck"), ("POST", "/api/deck/validate")):
                 for length in ({}, {"Content-Length": "1"}):
-                    reply = await client.request(method, path, content=chunks(), headers={"Content-Type": "application/json", **length})
+                    limit = MAX_LAYOUT_BYTES + 64 if method == "PUT" else MAX_LAYOUT_BYTES
+                    reply = await client.request(method, path, content=chunks(limit), headers={"Content-Type": "application/json", **length})
                     assert reply.status_code == 413
             reply = await client.post(PREVIEW, content=b"x", headers={"Content-Length": str(MAX_LAYOUT_BYTES + 1)})
             assert reply.status_code == 413
 
     asyncio.run(check())
+
+
+def test_maximum_valid_layout_fits_in_save_envelope(deck):
+    api, _ = deck
+    document = b'{"scenes":[{"id":"home","title":"Home"}]}'.ljust(MAX_LAYOUT_BYTES)
+    headers = {"Content-Type": "application/json"}
+    assert api.post("/api/deck/validate", content=document, headers=headers).is_success
+    wrapped = b'{"revision":0,"layout":' + document + b'}'
+    assert api.put("/api/deck", content=wrapped, headers=headers).is_success
 
 
 def test_plugin_preview_and_execution_use_the_same_parameter_contract(deck):

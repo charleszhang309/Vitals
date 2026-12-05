@@ -19,7 +19,10 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field, JsonValue, St
 
 
 PLUGIN_ID_PATTERN = r"^(?:[a-z0-9][a-z0-9_-]{0,47}|_example)$"
-LEGACY_OBS_HASH = "ab19d02dd007ce336b8f58a289d1adc2075410efe8e0fe95fc67e6c0fb458ac3"
+LEGACY_OBS_HASHES = {
+    "d4ab7af580ecca6629a960447427760c1cbe91fe33a58c17c4603afc9771ce04",  # v3.0.0
+    "ab19d02dd007ce336b8f58a289d1adc2075410efe8e0fe95fc67e6c0fb458ac3",  # v3.0.1 onward
+}
 MAX_MANIFEST_BYTES = 64 * 1024
 logger = logging.getLogger(__name__)
 
@@ -148,12 +151,12 @@ class _PluginLoader(SourceFileLoader):
     def get_code(self, fullname: str):
         # Read the validated source directly without opening or creating a bytecode cache.
         source = self.get_data(self.path)
-        if Path(self.path).parent.name == "obs-studio" and sha256(source.replace(b"\r\n", b"\n")).hexdigest() == LEGACY_OBS_HASH:
+        if Path(self.path).parent.name == "obs-studio" and sha256(source.replace(b"\r\n", b"\n")).hexdigest() in LEGACY_OBS_HASHES:
             # Installed copies of the previous official plugin must use the pinned transport too.
             # Keep __file__ at the installed location so its local settings still apply.
             from .config import ROOT
             source = (ROOT / "plugins" / "obs-studio" / "plugin.py").read_bytes()
-            if sha256(source.replace(b"\r\n", b"\n")).hexdigest() == LEGACY_OBS_HASH:
+            if sha256(source.replace(b"\r\n", b"\n")).hexdigest() in LEGACY_OBS_HASHES:
                 raise ValueError("Updated OBS transport unavailable")
         return self.source_to_code(source, self.path)
 

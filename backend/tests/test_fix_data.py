@@ -29,18 +29,20 @@ from backend.scratchpad import Scratchpad, scratchpad_router
 def test_reminder_conflicts_do_not_block_unrelated_acknowledgements(tmp_path):
     store = LifeStore(Scratchpad(tmp_path).connect, ZoneInfo("UTC"))
     store.initialize()
-    for title in ("Restored", "Already mapped", "Other"):
+    for title in ("Restored", "Already mapped", "Other", "Unrelated"):
         store.add_task("todos", title)
     with store.connect() as db:
         db.execute("UPDATE todos SET updated_at='2026-01-01T12:00:00.000000+00:00'")
+        db.execute("UPDATE todos SET external_id='restored',external_source='apple_reminders' WHERE id=1")
         db.execute("UPDATE todos SET external_id='list-a',external_source='apple_reminders' WHERE id=2")
     ack = lambda key, remote, day: dict(local_id=key, external_id=remote, updated_at=f"2026-01-0{day}T12:00:00Z")
     reply = sync_reminders(store, RemindersSync(acknowledgements=[
-        ack(1, "restored", 2), ack(2, "list-b", 1), ack(3, "other", 1),
+        ack(1, "restored", 2), ack(2, "list-b", 1), ack(3, "other", 1), ack(4, "foreign", 2),
     ]))
-    assert [item["reason"] for item in reply["conflicts"]] == ["restored_revision", "mapping_changed"]
-    assert [(row["local_id"], row["action"]) for row in reply["changes"]] == [(1, "update"), (2, "update")]
-    reply = sync_reminders(store, RemindersSync(acknowledgements=[ack(1, "restored", 1), ack(2, "list-a", 1)]))
+    assert [item["reason"] for item in reply["conflicts"]] == ["restored_revision", "mapping_changed", "unverified_revision"]
+    assert [(row["local_id"], row["action"]) for row in reply["changes"]] == [(1, "update"), (2, "update"), (4, "create")]
+    assert reply["changes"][2]["external_id"] is None
+    reply = sync_reminders(store, RemindersSync(acknowledgements=[ack(1, "restored", 1), ack(2, "list-a", 1), ack(4, "fresh", 1)]))
     assert reply == {"changes": [], "has_more": False}
 
 

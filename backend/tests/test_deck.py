@@ -127,7 +127,8 @@ def test_run_and_feedback_resolve_target_profile(deck):
         assert client.put(f"/api/deck?device={target}", json={"revision": revision, "layout": layout}).is_success
     for target, source, action in [("mac", "mac", "screenshot"), ("other", "hub", "mute"), ("hub", "hub", "mute")]:
         payload = {"revision": 2, "scene": "test", "target": target}
-        assert client.post("/api/deck/run", json={**payload, "slot": 0}).json() == {
+        generation = client.get("/api/deck/scene/active", params={"target": target}).json()["generation"]
+        assert client.post("/api/deck/run", json={**payload, "slot": 0, "generation": generation}).json() == {
             "results": [{"action": action, "target": target}],
         }
         assert client.post("/api/deck/feedback", json={**payload, "slots": [0]}).json() == {"values": {"0": source}}
@@ -149,7 +150,7 @@ def test_clipboard_is_only_forwarded_to_clipboard_steps(deck):
     tile = {"steps": [{"action": {"id": "mute"}}, {"action": {"id": "clipboard"}}]}
     layout = {"scenes": [{"id": "daily", "title": "Daily", "tiles": [tile]}]}
     assert client.put("/api/deck", json={"revision": 0, "layout": layout}).is_success
-    selection = {"revision": 1, "scene": "daily", "slot": 0}
+    selection = {"revision": 1, "scene": "daily", "slot": 0, "generation": client.get("/api/deck/scene/active").json()["generation"]}
     assert client.post("/api/deck/run", json={**selection, "clipboard": "Sample"}).is_success
     assert client.post("/api/deck/run", json={**selection, "clipboard": "x" * 20001}).status_code == 422
     assert calls == [("mute", {}), ("clipboard", {"clipboard": "Sample"})]
@@ -184,7 +185,7 @@ def test_catalog_config_and_example_plugin_round_trip(deck, monkeypatch):
     assert saved.status_code == 200
     assert saved.json()["revision"] == 1
     assert client.put("/api/deck", json=update).status_code == 409
-    selection = {"revision": 1, "scene": "daily", "slot": 0}
+    selection = {"revision": 1, "scene": "daily", "slot": 0, "generation": client.get("/api/deck/scene/active").json()["generation"]}
     assert client.post("/api/deck/run", json=selection).json() == {"results": [{"value": {"count": 5}}]}
     assert client.post("/api/deck/run", json={**selection, "revision": 0}).status_code == 409
     assert client.post("/api/deck/feedback", json={"revision": 1, "scene": "daily", "slots": [0, 1]}).json() == {

@@ -63,7 +63,7 @@ export default function DownloadToast() {
   }, [notice, hovered, focused]);
 
   if (!notice) return null;
-  const { file_name: fileName, id, success } = notice;
+  const { file_name: fileName, id, path, success } = notice;
   const Icon = success ? CircleCheck : CircleX;
   const fileMarker = '\u0000';
   const message = success ? t('已保存到“下载”：{p1}', { p1: fileMarker }) : t('下载失败：{p1}', { p1: fileMarker });
@@ -78,9 +78,9 @@ export default function DownloadToast() {
       <span className="download-toast-label">{beforeName}<span title={fileName}>{fileName}</span>{afterName}</span>
     </div>
     <div className="download-toast-actions">
-      {success && id && invoke && <Button className="quiet-button" onClick={async () => {
+      {success && (id || path) && invoke && <Button className="quiet-button" onClick={async () => {
         setRevealError(null);
-        try { await invoke('reveal_download', { id }); }
+        try { await invoke('reveal_download', id ? { id } : { path }); }
         catch { setRevealError(notice); }
       }}>{t('在文件夹中显示')}</Button>}
       <IconButton label={t('关闭下载通知')} onClick={() => {

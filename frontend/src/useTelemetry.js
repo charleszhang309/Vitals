@@ -163,6 +163,7 @@ export function useTelemetry(enabled = true, { activeTelemetry = false } = {}) {
         attempts = 0;
         connect();
       } else if (!handledReturn && socket.readyState === WebSocket.OPEN) {
+        advertisedRevision = undefined;
         window.dispatchEvent(new Event('vitals-focus-reconcile'));
       }
       // A connecting socket's open GET also covers this return.

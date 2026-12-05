@@ -28,6 +28,8 @@ import useDeckScene from './useDeckScene.js';
 import { DeckAmbient, useDeckAmbient } from './DeckAmbient.jsx';
 
 const root = '/api/deck';
+const layoutLimit = 256 * 1024;
+const recordingPermission = '请给 Vitals 授予录屏权限，然后重启 Vitals。';
 const canceledAction = '目标或布局已更改，操作已取消。请重新选择按键。';
 const keyboardMessages = {
   disabled: '这台 Mac 未开启 Deck 键盘控制，请在这台 Mac 的 Vitals 中开启',
@@ -48,10 +50,23 @@ function selectedScene(layout, id) {
   return layout?.scenes.find((item) => item.id === id) ?? layout?.scenes.find((item) => !item.folder);
 }
 
+function layoutJson(layout) {
+  const json = JSON.stringify(layout);
+  if (new Blob([json]).size <= layoutLimit) return json;
+  // JavaScript expands e.g. 1e20. Match complete JSON strings to leave their contents untouched.
+  const compact = json.replace(/"(?:\\.|[^"\\])*"|-?\d+(?:\.\d+)?(?:e[+-]?\d+)?/gi, token => {
+    if (token.startsWith('"') || Number.isSafeInteger(Number(token))) return token;
+    const exponent = Number(token).toExponential().replace('e+', 'e');
+    return exponent.length < token.length ? exponent : token;
+  });
+  if (new Blob([compact]).size > layoutLimit) throw new Error(t('Deck 布局超过大小限制'));
+  return compact;
+}
+
 function stepBlockReason({ id, params }, { focus, blockReason, screenRecording, audio }) {
   if (id === 'focus' && !focus?.available) return '未同步';
   if (KEYBOARD_ACTIONS.has(id)) return keyboardMessages[blockReason];
-  if (id === 'screenshot' && screenRecording === false) return '请给 Vitals 授予录屏权限，然后重启 Vitals。';
+  if (id === 'screenshot' && screenRecording === false) return recordingPermission;
   if (!['mute', 'volume', 'audio_cycle', 'audio_device'].includes(id)) return null;
   const input = params?.direction === 'input';
   const devices = audio?.[input ? 'input_devices' : 'devices'];
@@ -534,7 +549,8 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
     setBusy(true);
     setMessage(null);
     try {
-      const value = await sendJson('PUT', profileUrl(profileRef.current), { revision: saved.revision, layout: draft });
+      const value = await request(profileUrl(profileRef.current), { method: 'PUT', headers: { 'Content-Type': 'application/json' },
+        body: '{"revision":' + saved.revision + ',"layout":' + layoutJson(draft) + '}' });
       install(value);
       setSyncConflict(false);
       setEditor(null);
@@ -545,7 +561,10 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
     } finally { setBusy(false); }
   }
   function exportLayout() {
-    const url = URL.createObjectURL(new Blob([JSON.stringify(layout)], { type: 'application/json' }));
+    let json;
+    try { json = layoutJson(layout); }
+    catch (error) { reportError(error.message); return; }
+    const url = URL.createObjectURL(new Blob([json], { type: 'application/json' }));
     const link = document.createElement('a');
     link.href = url;
     link.download = `vitals-deck-${fileSlug(target.name)}.json`;
@@ -555,9 +574,8 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
   async function importLayout(file) {
     if (!file) return;
     try {
-      if (file.size > 256 * 1024) throw new Error(t('Deck 布局超过大小限制'));
-      const layout = JSON.parse(await file.text());
-      setEditor(await sendJson('POST', `${root}/validate`, layout));
+      if (file.size > layoutLimit) throw new Error(t('Deck 布局超过大小限制'));
+      setEditor(await request(`${root}/validate`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: await file.text() }));
       navigate(null);
       setProfilesOpen(false);
       setZen(false);
@@ -701,13 +719,6 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
     let generation;
     try {
       checkEligibility();
-      const isLink = (step) => step.action.id === 'launcher' && catalog?.launchers?.some((item) => item.id === step.action.params.id && item.kind === 'url');
-      const directLink = tile.steps.length === 1 && isLink(tile.steps[0]) && !tile.steps[0].delay_ms;
-      if (directLink) {
-        const url = httpUrl(`/api/control/launchers/${encodeURIComponent(tile.steps[0].action.params.id)}/open`).href;
-        window.open(url, '_blank', 'noopener,noreferrer');
-        return;
-      }
       const { clipboard: clipboardRead, ...payload } = action;
       const clipboard = clipboardRead ? await clipboardRead : undefined;
       if (clipboardRead && typeof clipboard !== 'string') throw new Error(t('无法读取剪贴板，请允许访问后重试。'));
@@ -900,9 +911,9 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
                   const classes = 'deck-key';
                   const rich = Boolean(state.readings) || undefined;
                   const hasLed = tile && (tile.kind === 'toggle' || Boolean(tile.feedback));
-                  const blocked = !editing && keysBlocked && usesKeyboard(tile);
                   const warning = state.warning || undefined;
                   const reason = !editing && tileBlockReason(tile, eligibility);
+                  const blocked = (!editing && keysBlocked && usesKeyboard(tile)) || reason === recordingPermission;
                   const message = reason ? t(reason) : warning;
                   const title = message ? `${label} · ${message}` : label;
                   const content = <>

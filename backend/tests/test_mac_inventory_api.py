@@ -256,7 +256,7 @@ def test_remote_open_folder_failure_receipt_is_returned_as_http_409(tmp_path, mo
     layout = Layout.model_validate({"scenes": [{"id": "test", "title": "Test", "tiles": [
         {"steps": [{"action": {"id": "open_folder", "params": {"folder": "desktop"}}}]},
     ]}]})
-    store = SimpleNamespace(read=lambda _: {"revision": 0, "layout": layout})
+    store = SimpleNamespace(read=lambda _: {"revision": 0, "layout": layout, "source": "hub"})
     app = FastAPI()
     app.state.media_client = None
     app.include_router(agents_router(registry, require_agent_token(settings.agents)))
@@ -264,8 +264,9 @@ def test_remote_open_folder_failure_receipt_is_returned_as_http_409(tmp_path, mo
 
     async def exercise():
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://vitals.test") as client:
+            scene = await client.get("/api/deck/scene/active?target=mac")
             request = asyncio.create_task(client.post("/api/deck/run", json={
-                "target": "mac", "revision": 0, "scene": "test", "slot": 0,
+                "target": "mac", "revision": 0, "scene": "test", "slot": 0, "generation": scene.json()["generation"],
             }))
             command = await next_command(registry, "mac", device)
             assert command["action"] == "open_folder"

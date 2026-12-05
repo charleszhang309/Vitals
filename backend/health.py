@@ -875,6 +875,22 @@ class HealthStore:
         latest = max((datetime.fromisoformat(value) for value in (received_at, last_updated) if value), default=None)
         return latest.astimezone(self.zone) if latest else None
 
+    def next_sleep_boundary(self, now, day_end):
+        """Earliest stored sample that could change today's pending sleep."""
+        cutoff = iso(now)
+        earliest = None
+        with self.connect() as db:
+            for metric, finish in SLEEP_END_SQL.items():
+                rows = db.execute(f"""SELECT at,payload FROM health_samples INDEXED BY health_{metric}_end
+                                      WHERE metric='{metric}' AND {finish}>=? AND at<?""", (cutoff, day_end))
+                for at, raw in rows:
+                    sleep = json.loads(raw)
+                    ends = sleep.values() if metric == "sleep_segment" else (sleep["end"], sleep["in_bed_end"])
+                    for stamp in (at, *ends):
+                        if stamp and cutoff <= stamp < day_end and (earliest is None or stamp < earliest):
+                            earliest = stamp
+        return datetime.fromisoformat(earliest) if earliest else None
+
     def weekly_comparison(self, now: datetime | None = None) -> dict:
         today = (now or datetime.now(timezone.utc)).astimezone(self.zone).date()
         dates = [today - timedelta(days=offset) for offset in range(14, 0, -1)]

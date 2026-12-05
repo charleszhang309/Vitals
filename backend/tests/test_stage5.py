@@ -198,6 +198,11 @@ class BriefingTests(IsolatedAsyncioTestCase):
                 self.assertEqual(await briefing.get(client, state, now=later), received)
 
                 ingest_late_sleep(health)
+                # The record is already stored, but the early briefing still
+                # precedes wake time. No ingestion happens before the next GET.
+                self.assertEqual((await briefing.get(client, state, now=early))["content"], "简报 2")
+                with patch.object(health, "summary", side_effect=AssertionError("early cache miss")):
+                    self.assertEqual((await briefing.get(client, state, now=early + timedelta(minutes=1)))["content"], "简报 2")
                 updated, concurrent = await asyncio.gather(*(briefing.get(client, state, now=later) for _ in range(2)))
                 self.assertEqual(updated["content"], "简报 3")
                 self.assertEqual(updated, concurrent)

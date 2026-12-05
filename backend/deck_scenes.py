@@ -9,7 +9,7 @@ from uuid import UUID
 from fastapi import HTTPException
 
 from . import controls_windows
-from .control import SceneFanError
+from .control import SceneFanError, power_host_request
 from .agents import ReadSceneCommand, SceneDispatch, WriteSceneCommand
 from .media import SceneAudioChange, SceneMediaChange
 from mac_agent import scene_control
@@ -38,6 +38,7 @@ class ActiveScene:
 
     definition: object = None
     media_initial: dict = field(default_factory=dict)
+    host_power_undo: bool = False
 
     def record(self, setting, before, after):
         if setting.name == "media":
@@ -269,7 +270,15 @@ class SceneControls:
         for setting, (before, applied) in reversed(previous.changes.items()):
             row = {"field": setting.name, "app": setting.app or None}
             try:
-                observed = await self.write(setting, applied, before)
+                if setting.name == "power" and previous.host_power_undo:
+                    # Only restore this recorded snapshot, conditional on the live value still matching.
+                    token = power_host_request.set(True)
+                    try:
+                        observed = await self.write(setting, applied, before)
+                    finally:
+                        power_host_request.reset(token)
+                else:
+                    observed = await self.write(setting, applied, before)
                 if observed is None:
                     status = "skipped"
                 else:
