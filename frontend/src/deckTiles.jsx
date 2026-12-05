@@ -283,6 +283,7 @@ export const RICH_LIVE = new Set(['cpu', 'gpu', 'ai', 'system', 'memory', 'netwo
 
 export function tileState(tile, { sample, audio, media, focus, ai, feedback, peripherals, system }) {
   if (!tile) return {};
+  if (focus?.unsynced && (tile.live === 'focus' || tile.steps.some(step => step.action.id === 'focus'))) return { disabled: true, warning: t('未同步'), value: `${focusClock(focus.remaining)} · ${t('未同步')}` };
   const params = tile.steps[0]?.action.params;
   const action = tile.steps[0]?.action.id;
   if (tile.feedback) {

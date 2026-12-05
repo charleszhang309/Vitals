@@ -6,6 +6,7 @@ from time import monotonic
 
 from fastapi import HTTPException
 
+from .agents import AgentRegistry
 from .ai_usage import UsageLedger
 from .config import FinanceConfig, HealthConfig
 from .deck import DeckStore, MAX_LAYOUT_BYTES, MAX_PROFILES, seed_deck_profiles
@@ -131,8 +132,7 @@ def copy_portable_database(source, directory, *, exporting=False):
 
 
 def retain_local_plugin_settings(live_path, restored_path):
-    # Only this machine's database supplies these tables, read at restart so
-    # changes made after uploading a backup also survive.
+    # Read machine-local settings and device identities at restart, after staging.
     with closing(sqlite3.connect(restored_path.resolve().as_uri(), uri=True)) as db, db:
         db.execute("PRAGMA trusted_schema=OFF")
         db.execute("ATTACH DATABASE ? AS local", (live_path.resolve().as_uri() + "?mode=ro",))
@@ -141,3 +141,12 @@ def retain_local_plugin_settings(live_path, restored_path):
         for table, columns in LOCAL_PLUGIN_COLUMNS.items():
             if db.execute("SELECT 1 FROM local.sqlite_schema WHERE type='table' AND name=?", (table,)).fetchone():
                 db.execute(f"INSERT INTO main.{table} ({columns}) SELECT {columns} FROM local.{table}")
+        if "device_kind" in {row[1] for row in db.execute("PRAGMA local.table_info(agent_profiles)")}:
+            AgentRegistry.migrate_enrollment(db)
+            # A NULL hash with a kind is a revocation, including for IDs absent from the backup.
+            db.execute("""INSERT INTO main.agent_profiles(device_id,device_kind,device_name,device_token_hash)
+                          SELECT device_id,device_kind,device_name,device_token_hash FROM local.agent_profiles
+                          WHERE device_kind IS NOT NULL
+                          ON CONFLICT(device_id) DO UPDATE SET device_kind=excluded.device_kind,
+                              device_name=excluded.device_name, device_token_hash=excluded.device_token_hash""")
+            db.execute("UPDATE main.agent_profiles SET snapshot=NULL,last_seen=NULL WHERE device_kind='viewer'")

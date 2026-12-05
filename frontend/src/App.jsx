@@ -110,7 +110,7 @@ export default function App() {
     (view === 'today' && defaultDevice !== HUB_DEVICE_ID && (widgets.host !== false || widgets.media !== false));
   const info = useOverviewResource('/api/system/info', 60_000);
   const desktopInvoke = window.__TAURI__?.core?.invoke;
-  const hubDirect = info.data?.direct_host === true;
+  const hubDirect = info.data?.host_session === true;
   const directHost = hubDirect && (typeof desktopInvoke !== 'function' || desktopSession?.direct_host === true);
   const canRestart = directHost && typeof desktopInvoke === 'function' && desktopSession?.managed_hub === true;
   // Header for the next agents poll comes from the previous render's selection; an immediate reload follows any change.
@@ -152,7 +152,7 @@ export default function App() {
   const ai = useAiSettings();
   const media = useMedia(!deckOpen && ((view === 'control' && !device) ||
     (view === 'today' && !primaryDevice && !waitingForPrimary && widgets.media !== false)));
-  const focusTimer = useFocusTimer();
+  const focusTimer = useFocusTimer(telemetry.connection);
   const [chat, setChat] = useState(false);
   const reduced = useReducedMotion();
   const dark = appearance.theme === 'dark';
@@ -263,7 +263,7 @@ export default function App() {
 
   return (
     <MotionConfig reducedMotion="user">
-      <AppearanceFrame appearance={appearance}>
+      <AppearanceFrame appearance={appearance} systemInfo={info}>
         {!deckOpen && <>
         <header className="app-header" data-desktop={desktopPlatform} data-tauri-drag-region={desktopPlatform ? '' : undefined}
           onMouseDown={dragDesktop}>

@@ -7,11 +7,12 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from backend.tests.hostauth import HOST_DENIAL, host_client
 from backend.deck_plugin_manager import DeckPluginManager, deck_plugin_router
 from backend.deck_plugins import DeckPluginError, DeckPluginRegistry
-from backend.main import PrivateNetwork, http_origin
+from backend.host_session import host_router, is_host
+from backend.main import PrivateNetwork
 from backend.scratchpad import Scratchpad
-from backend.setup_api import direct_setup_request
 
 
 OFFICIAL = Path(__file__).resolve().parents[2] / "plugins"
@@ -36,11 +37,10 @@ def make_manager(store, legacy=None):
 def clients(manager):
     app = FastAPI()
     app.add_middleware(PrivateNetwork)
-    app.include_router(deck_plugin_router(
-        manager, lambda request: direct_setup_request(request.scope, request.headers, http_origin),
-    ))
+    app.include_router(host_router())
+    app.include_router(deck_plugin_router(manager, is_host))
     return (
-        TestClient(app, base_url="http://127.0.0.1:3993", client=("127.0.0.1", 50001)),
+        host_client(app),
         TestClient(app, base_url="https://100.64.0.1", client=("100.64.1.2", 50002)),
     )
 
@@ -53,17 +53,22 @@ def test_official_index_and_remote_admin_authorization(store):
     assert not inventory.json()["can_manage"]
     assert inventory.json()["installed"] == []
     assert {item["id"] for item in inventory.json()["catalog"]} == {"obs-studio", "davinci-resolve"}
-    assert remote.get(KEY).status_code == 403
-    assert local.get(KEY, headers={"X-Forwarded-For": "100.64.1.2"}).status_code == 403
-    assert remote.post(BASE + "/install", json={"plugin_id": "obs-studio"}).status_code == 403
-
     header = {"X-Vitals-Deck-Key": local.get(KEY).json()["key"]}
-    assert remote.get(BASE, headers=header).json()["can_manage"]
-    assert remote.post(BASE + "/install", json={"plugin_id": "obs-studio"},
-                       headers={**header, "Origin": "https://outsider.test"}).status_code == 403
-    assert remote.post(BASE + "/install", json={"plugin_id": "obs-studio"}, headers=header).status_code == 201
+    assert not remote.get(BASE, headers=header).json()["can_manage"]
+    install = BASE + "/install"
+    payload = {"plugin_id": "obs-studio"}
+    for denied in (
+        remote.get(KEY),
+        local.get(KEY, headers={"X-Forwarded-For": "100.64.1.2"}),
+        remote.post(install, json=payload),
+        remote.post(install, json=payload, headers=header),
+        remote.post(install, json=payload, headers={**header, "Origin": "https://outsider.test"}),
+    ):
+        assert denied.status_code == 403 and denied.json() == HOST_DENIAL
+    assert local.post(install, json=payload).status_code == 201
+    assert remote.get(BASE, headers=header).json()["installed"][0]["config"] == {}
 
-    listing = remote.get(BASE).json()
+    listing = local.get(BASE).json()
     plugin, = listing["installed"]
     assert plugin["id"] == "obs-studio" and plugin["enabled"] and plugin["managed"]
     assert plugin["config"] == {"host": "127.0.0.1", "port": 4455}

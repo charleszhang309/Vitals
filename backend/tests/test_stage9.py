@@ -16,6 +16,7 @@ import uvicorn
 from uvicorn.protocols.http.flow_control import FlowControl
 from uvicorn.protocols.http.h11_impl import RequestResponseCycle
 
+from backend.tests.hostauth import HOST_DENIAL, host_client
 from backend.agents import AgentRegistry, ButtonCommand, Heartbeat
 from backend.config import Settings
 from backend.deck import DeckStore
@@ -88,17 +89,26 @@ def test_delete_only_offline_devices_and_clear_profile(tmp_path, monkeypatch):
     now = 100
     monkeypatch.setattr("backend.agents.monotonic", lambda: now)
 
+    async def pair(api):
+        response = await api.post(AGENT + "/enroll", headers=AUTH, json={"kind": "agent", "name": "MacBook"})
+        return {"Authorization": "Bearer " + response.raise_for_status().json()["device_token"]}
+
     async def verify():
         nonlocal now
         app = agent_app(tmp_path)
         async with app.router.lifespan_context(app), client_for_app(app) as api:
-            (await api.post(AGENT + "/heartbeat", json=SNAPSHOT, headers=AUTH)).raise_for_status()
+            bearer = await pair(api)
+            (await api.post(AGENT + "/heartbeat", json=SNAPSHOT, headers=bearer)).raise_for_status()
             (await api.patch("/api/agents/aliases", json={"device_id": "macbook", "alias": "笔记本"})).raise_for_status()
             assert (await api.post(AGENT + "/command", json={"action": "media_next"})).status_code == 202
+            denied = await api.delete(AGENT)
+            assert denied.status_code == 403 and denied.json() == HOST_DENIAL
+            api.cookies.update(host_client(app).cookies)
             assert (await api.delete("/api/agents/hub")).status_code == 409
             assert (await api.delete(AGENT)).status_code == 409
             now += 16
-            assert (await api.delete(AGENT, headers={"Origin": "https://outside.example"})).status_code == 403
+            denied = await api.delete(AGENT, headers={"Origin": "https://outside.example"})
+            assert denied.status_code == 403 and denied.json() == HOST_DENIAL
             assert (await api.delete(AGENT)).status_code == 204
             assert (await api.delete(AGENT)).status_code == 404
             assert (await api.get(AGENT + "/artwork")).status_code == 404
@@ -107,7 +117,11 @@ def test_delete_only_offline_devices_and_clear_profile(tmp_path, monkeypatch):
         restarted = agent_app(tmp_path)
         async with restarted.router.lifespan_context(restarted), client_for_app(restarted) as api:
             assert (await api.get("/api/agents")).json()["devices"] == []
-            assert (await api.post(AGENT + "/heartbeat", json=SNAPSHOT, headers=AUTH)).json() == {"commands": []}
+            for rejected in (bearer, AUTH):
+                assert (await api.post(AGENT + "/heartbeat", json=SNAPSHOT, headers=rejected)).status_code == 401
+            renewed = await pair(api)
+            assert renewed != bearer
+            assert (await api.post(AGENT + "/heartbeat", json=SNAPSHOT, headers=renewed)).json() == {"commands": []}
             device = (await api.get("/api/agents")).json()["devices"][0]
             assert device["name"] == "MacBook" and device["online"]
 

@@ -5,6 +5,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from backend.tests.hostauth import HOST_DENIAL, host_client
 from backend.main import create_app
 from backend.updates import APP_VERSION, RELEASE_API, release_details
 
@@ -12,9 +13,11 @@ from backend.updates import APP_VERSION, RELEASE_API, release_details
 REPO = "https://github.com/charleszhang309/Vitals"
 
 
-def mock_client(tmp_path, handler):
+def mock_client(tmp_path, handler, *, host=False):
     app = create_app(data_dir=tmp_path / "data", config_path=tmp_path / "config.json", static_dir=tmp_path / "static")
     app.state.external_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    if host:
+        return host_client(app)
     return TestClient(app, base_url="http://127.0.0.1:3993", client=("127.0.0.1", 50000))
 
 
@@ -38,14 +41,15 @@ def test_city_search_returns_only_usable_candidates(tmp_path):
             {"name": "Invalid", "latitude": 200, "longitude": 1, "timezone": "Invalid/Zone"},
         ]})
 
-    client = mock_client(tmp_path, geocode)
+    client = mock_client(tmp_path, geocode, host=True)
     assert client.get("/api/setup/geocode", params={"q": " 多伦多 "}).json() == [
         {"id": 6167865, "name": "多伦多", "name_en": "Toronto", "name_zh": "多伦多", "admin1": "安大略",
          "country": "加拿大", "latitude": 43.7, "longitude": -79.4, "timezone": "America/Toronto"},
     ]
     assert client.get("/api/setup/geocode", params={"q": " "}).status_code == 422
-    assert client.get("/api/setup/geocode", params={"q": "多伦多"},
-                      headers={"X-Forwarded-For": "100.80.1.2"}).status_code == 403
+    denied = client.get("/api/setup/geocode", params={"q": "多伦多"},
+                        headers={"X-Forwarded-For": "100.80.1.2"})
+    assert denied.status_code == 403 and denied.json() == HOST_DENIAL
     assert calls == ["/v1/search", "/v1/get"]
 
 
@@ -55,7 +59,7 @@ def test_city_search_handles_no_matches_and_timeout(tmp_path):
             raise httpx.ReadTimeout("provider timed out")
         return httpx.Response(200, json={"generationtime_ms": 0.4})
 
-    client = mock_client(tmp_path, geocode)
+    client = mock_client(tmp_path, geocode, host=True)
     assert client.get("/api/setup/geocode", params={"q": "missing"}).json() == []
     assert client.get("/api/setup/geocode", params={"q": "unavailable"}).status_code == 502
 

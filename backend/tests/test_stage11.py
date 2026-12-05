@@ -7,18 +7,21 @@ from zipfile import ZipFile
 import httpx
 import pytest
 
+from backend.tests.hostauth import HOST_DENIAL, host_client
 from backend.config import Settings
 from backend.life import LifeStore
 from backend.main import create_app
 
 
 @asynccontextmanager
-async def live_client(data, config_path=None):
+async def live_client(data, config_path=None, *, host=False):
     app = create_app(Settings(), data, config_path=config_path)
     transport = httpx.ASGITransport(app=app)
     async with app.router.lifespan_context(app), httpx.AsyncClient(
         transport=transport, base_url="http://127.0.0.1"
     ) as client:
+        if host:
+            client.cookies.update(host_client(app, base_url=str(client.base_url)).cookies)
         yield client
 
 
@@ -35,7 +38,7 @@ def test_backup_online_round_trip_applies_on_restart(tmp_path):
         data = tmp_path / "data"
         config = tmp_path / "config.json"
         config.write_text('{"agents":{"token":"not-in-backup"}}', encoding="utf-8")
-        async with live_client(data, config) as api:
+        async with live_client(data, config, host=True) as api:
             note = (await api.post("/api/scratchpad/text", json={"text": "before backup"})).raise_for_status().json()
             blob = (await api.post("/api/scratchpad/file", files={"file": ("sample.bin", b"payload")})).raise_for_status().json()
             (await api.patch("/api/agents/aliases", json={"device_id": "hub", "alias": "Test Hub"})).raise_for_status()
@@ -73,13 +76,15 @@ def test_restore_rejects_unsafe_requests_and_preserves_live_database(tmp_path, m
     headers = {"Content-Type": "application/zip"}
 
     async def verify():
-        async with live_client(tmp_path / "data") as api:
+        async with live_client(tmp_path / "data", host=True) as api:
             assert (await api.post("/api/scratchpad/text", json={"text": "keep"})).status_code == 201
             external = {"Origin": "https://outside.example"}
-            assert (await api.get("/api/system/backup", headers=external)).status_code == 403
+            denied = await api.get("/api/system/backup", headers=external)
+            assert denied.status_code == 403 and denied.json() == HOST_DENIAL
             for body in (traversal, foreign):
                 assert (await api.post("/api/system/backup/restore", content=body, headers=headers)).status_code == 422
-            assert (await api.post("/api/system/backup/restore", content=foreign, headers=headers | external)).status_code == 403
+            denied = await api.post("/api/system/backup/restore", content=foreign, headers=headers | external)
+            assert denied.status_code == 403 and denied.json() == HOST_DENIAL
 
             monkeypatch.setattr("backend.backup.ARCHIVE_LIMIT", 64)
 
@@ -96,7 +101,7 @@ def test_restore_rejects_unsafe_requests_and_preserves_live_database(tmp_path, m
 def test_restore_keeps_previous_database_when_initialization_fails(tmp_path, monkeypatch):
     async def verify():
         data = tmp_path / "data"
-        async with live_client(data) as api:
+        async with live_client(data, host=True) as api:
             archive = (await api.get("/api/system/backup")).raise_for_status().content
             (await api.post("/api/scratchpad/text", json={"text": "keep"})).raise_for_status()
             result = await api.post("/api/system/backup/restore", content=archive, headers={"Content-Type": "application/zip"})

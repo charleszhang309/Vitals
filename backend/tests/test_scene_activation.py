@@ -11,7 +11,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
 from backend.agents import (SCENE_COMMAND_CAPABILITY, AgentRegistry, CommandResult, Heartbeat, ReadSceneCommand,
-                            SceneDispatch, SceneReading, agents_router)
+                            SceneDispatch, SceneReading, agents_router, require_agent_token)
 from backend.config import Settings
 from backend.deck import DeckStore, deck_router
 from backend.deck_actions import DeckActions
@@ -554,19 +554,22 @@ def test_active_query_stale_activation_and_indexed_continuations(tmp_path):
     body = {"scene": "work", "revision": 2, "expected_generation": initial["generation"]}
     entered = client.post("/api/deck/scene/activate", json=body).json()
     assert entered["generation"] != initial["generation"]
-    start = client.post("/api/deck/run", json={"scene": "work", "slot": 0, "step": 0, "revision": 2}).json()
-    assert start["generation"] == entered["generation"]
-    continuation = {"scene": "work", "slot": 0, "step": 1, "revision": 2, "generation": start["generation"]}
+    tile = {"scene": "work", "slot": 0, "step": 0, "revision": 2, "generation": entered["generation"]}
+    start = client.post("/api/deck/run", json=tile).json()
+    assert start["generation"] != entered["generation"]
+    stale = client.post("/api/deck/scene/activate", json=body)
+    assert (stale.status_code, stale.json()) == (409, {"detail": "stale"})
+    noop = client.post("/api/deck/scene/activate", json={**body, "expected_generation": entered["generation"]}).json()
+    assert noop["noop"] and noop["generation"] == entered["generation"]
+    continuation = {**tile, "step": 1, "generation": start["generation"]}
     assert client.post("/api/deck/run", json=continuation).json()["generation"] == start["generation"]
-    assert client.post("/api/deck/run", json={**continuation, "step": 0}).is_success
     assert client.post("/api/deck/scene/activate", json={**body, "scene": "home",
                                                         "expected_generation": entered["generation"]}).is_success
     assert client.get("/api/deck/scene/active").json()["scene"] == "home"
-    stale = client.post("/api/deck/scene/activate", json=body)
-    assert (stale.status_code, stale.json()) == (409, {"detail": "stale"})
-    stale = client.post("/api/deck/run", json=continuation)
-    assert (stale.status_code, stale.json()) == (409, {"detail": "stale"})
-    assert actions.invoke.await_count == 3
+    for payload in (tile, continuation):
+        stale = client.post("/api/deck/run", json=payload)
+        assert (stale.status_code, stale.json()) == (409, {"detail": "stale"})
+    assert [call.args[0].id for call in actions.invoke.await_args_list] == ["screenshot", "mute"]
 
 
 def test_activation_and_tile_runs_share_rate_limit_without_charging_noops(tmp_path, monkeypatch):
@@ -688,24 +691,31 @@ def test_scene_cold_launch_skips_slow_icon_sync_and_waits_for_receipts(tmp_path,
     asyncio.run(check())
 
 
-def test_scene_clock_is_advertised_and_deadline_is_fixed_at_issue(monkeypatch):
+def test_scene_clock_is_advertised_and_deadline_is_fixed_at_issue(tmp_path, monkeypatch):
     clock = Mock(return_value=100)
     monkeypatch.setattr("backend.agents.monotonic", clock)
     wall = Mock(return_value=2_000_000_000)
     monkeypatch.setattr("backend.agents.time", wall)
-    registry = AgentRegistry()
+    store = Scratchpad(tmp_path)
+    store.initialize()
+    registry = AgentRegistry(store.connect)
     assert AgentRegistry().scene_epoch != registry.scene_epoch
     app = FastAPI()
-    app.include_router(agents_router(registry, lambda: None))
+    auth = require_agent_token(Settings(agents={"token": "scene-pairing-key"}).agents)
+    app.include_router(agents_router(registry, auth))
     heartbeat = Heartbeat(name="Mac", os="macos", timestamp=datetime.now(timezone.utc),
                           capabilities=[SCENE_COMMAND_CAPABILITY, "scene_control_v2"])
 
-    async def finite_stream(_):
+    async def finite_stream(device_id, token_hash):
+        assert device_id == "mac" and token_hash == registry.enrollments["mac"].token_hash
         yield b": connected\n\n"
 
     monkeypatch.setattr(registry, "stream", finite_stream)
     with TestClient(app) as client:
         route = "/api/agents/mac"
+        enrolled = client.post(route + "/enroll", headers={"Authorization": "Bearer scene-pairing-key"},
+                               json={"kind": "agent", "name": "Mac"})
+        client.headers["Authorization"] = "Bearer " + enrolled.raise_for_status().json()["device_token"]
         body = heartbeat.model_dump(mode="json")
         first = client.post(route + "/heartbeat", json=body)
         assert first.json() == {"commands": []}

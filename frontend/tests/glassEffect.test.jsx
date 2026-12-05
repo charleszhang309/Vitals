@@ -120,6 +120,7 @@ it('shares the device preference between Personalization and Deck and persists i
 it('does not reload the app when the optional Glisse chunk fails to preload', async () => {
   const lazy = await import('../src/lazyWithRetry.js');
   const reload = vi.spyOn(lazy, 'reloadOnce').mockImplementation(() => {});
+  vi.doMock('react-dom/client', () => ({ createRoot: () => ({ render: vi.fn() }) }));
   await import('../src/main.jsx').catch(() => {});
   const glisse = new Event('vite:preloadError', { cancelable: true });
   glisse.payload = new Error('Failed to fetch dynamically imported module: /assets/GlisseGlass-abc.js');

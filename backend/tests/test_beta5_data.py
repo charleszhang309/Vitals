@@ -15,13 +15,14 @@ from fastapi.testclient import TestClient
 import pytest
 
 from backend import backup, scratchpad_receipts as receipts
+from backend.tests.hostauth import host_client
 from backend.agents import AgentRegistry
 from backend.config import Settings
 from backend.main import create_app
 from backend.scratchpad import Scratchpad
 
 
-AGENT_AUTH = {"Authorization": "Bearer paired-agent"}
+ENROLLMENT_AUTH = {"Authorization": "Bearer paired-agent"}
 
 
 @pytest.fixture
@@ -38,43 +39,52 @@ def paired_remote(store):
     forwarded = {"X-Forwarded-For": "100.100.0.7", "X-Forwarded-Proto": "https"}
     # Use an accepted private Host so the test does not depend on live MagicDNS discovery.
     remote = TestClient(app, base_url="https://100.100.0.1", client=peer, headers=forwarded)
+    bearers = {}
     for device in ("studio", "laptop"):
-        response = remote.post(f"/api/agents/{device}/heartbeat", headers=AGENT_AUTH,
+        enrolled = remote.post(f"/api/agents/{device}/enroll", headers=ENROLLMENT_AUTH,
+                               json={"kind": "agent", "name": device})
+        token = enrolled.raise_for_status().json()["device_token"]
+        bearers[device] = {"Authorization": "Bearer " + token}
+        response = remote.post(f"/api/agents/{device}/heartbeat", headers=bearers[device],
                                json={"os": "macos", "name": device, "timestamp": datetime.now(timezone.utc).isoformat()})
         response.raise_for_status()
-    return remote
+    return remote, bearers
 
 
 def test_receipt_code_requires_agent_bearer_and_known_device(paired_remote):
+    remote, bearers = paired_remote
     issue = "/api/agents/studio/receipt-code"
-    assert paired_remote.post(issue).status_code == 401
-    assert paired_remote.post(issue, headers={"Authorization": "Bearer wrong"}).status_code == 401
-    assert paired_remote.post("/api/agents/unknown/receipt-code", headers=AGENT_AUTH).status_code == 404
-    assert paired_remote.post("/api/agents/hub/receipt-code", headers=AGENT_AUTH).status_code == 422
+    for headers in ({}, {"Authorization": "Bearer wrong"}, bearers["laptop"], ENROLLMENT_AUTH):
+        assert remote.post(issue, headers=headers).status_code == 401
+    for device in ("unknown", "hub"):
+        assert remote.post(f"/api/agents/{device}/receipt-code", headers=bearers["studio"]).status_code == 401
+    assert remote.post("/api/agents/hub/enroll", headers=ENROLLMENT_AUTH,
+                       json={"kind": "agent", "name": "Hub"}).status_code == 422
 
 
 def test_receipt_code_per_device_limit_and_expiry(paired_remote, monkeypatch):
+    remote, bearers = paired_remote
     now = 1000
     monkeypatch.setattr("backend.agents.monotonic", lambda: now)
     issue = "/api/agents/studio/receipt-code"
     for _ in range(3):
-        assert paired_remote.post(issue, headers=AGENT_AUTH).status_code == 200
+        assert remote.post(issue, headers=bearers["studio"]).status_code == 200
     now += 59
-    assert paired_remote.post(issue, headers=AGENT_AUTH).status_code == 429
-    assert paired_remote.post("/api/agents/laptop/receipt-code", headers=AGENT_AUTH).status_code == 200
+    assert remote.post(issue, headers=bearers["studio"]).status_code == 429
+    assert remote.post("/api/agents/laptop/receipt-code", headers=bearers["laptop"]).status_code == 200
     now += 1
-    issued = paired_remote.post(issue, headers=AGENT_AUTH)
+    issued = remote.post(issue, headers=bearers["studio"])
     assert issued.status_code == 200
     now += 300
-    expired = paired_remote.post("/api/scratchpad/device-session", json={"target": "studio", "code": issued.json()["code"]})
+    expired = remote.post("/api/scratchpad/device-session", json={"target": "studio", "code": issued.json()["code"]})
     assert expired.status_code == 403
 
 
 def test_device_sessions_through_serve_and_same_address_isolation(store, paired_remote):
-    remote = paired_remote
+    remote, bearers = paired_remote
     peer = ("127.0.0.1", 1234)
-    local = TestClient(remote.app, base_url="http://127.0.0.1", client=peer,
-                       headers={"X-Vitals-Device-Id": "hub"})
+    local = host_client(remote.app)
+    local.headers["X-Vitals-Device-Id"] = "hub"
     stranger = TestClient(remote.app, base_url=str(remote.base_url), client=peer, headers=remote.headers)
     scratch = "/api/scratchpad"
     mac = {"X-Vitals-Device-Id": "studio"}
@@ -85,7 +95,7 @@ def test_device_sessions_through_serve_and_same_address_isolation(store, paired_
     anonymous = stranger.post(send, json={"target": "studio"})
     assert anonymous.status_code == 201 and anonymous.json() == {}
     assert "incoming" not in stranger.get(scratch, headers=mac).json()[0]
-    issued = remote.post("/api/agents/studio/receipt-code", headers=AGENT_AUTH)
+    issued = remote.post("/api/agents/studio/receipt-code", headers=bearers["studio"])
     assert issued.status_code == 200 and issued.headers["cache-control"] == "no-store"
     code = issued.json()["code"]
     assert re.fullmatch(r"[0-9a-f]{16}", code)

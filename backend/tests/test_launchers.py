@@ -6,6 +6,7 @@ import pytest
 from pydantic import ValidationError
 
 from backend import launchers
+from backend.tests.hostauth import HOST_DENIAL, host_client
 from backend.config import Launcher
 from backend.main import create_app
 
@@ -45,9 +46,10 @@ def test_only_local_setup_can_save_launchers_and_changes_apply_immediately(tmp_p
     path = tmp_path / "config.json"
     path.write_text('{"agents":{"token":"fixture-token"}}', encoding="utf-8")
     app = create_app(config_path=path, data_dir=tmp_path / "data", static_dir=tmp_path / "static")
-    local = TestClient(app, base_url="http://127.0.0.1:3993", client=("127.0.0.1", 45000))
+    local = host_client(app)
     remote = TestClient(app, base_url="https://100.64.0.1", client=("100.80.1.2", 45000))
-    assert remote.patch("/api/setup/config", json={"launchers": [APP]}).status_code == 403
+    denied = remote.patch("/api/setup/config", json={"launchers": [APP]})
+    assert denied.status_code == 403 and denied.json() == HOST_DENIAL
     response = local.patch("/api/setup/config", json={"launchers": [APP, LINK]})
     assert response.status_code == 200
     assert response.json()["launchers"] == [APP, LINK]

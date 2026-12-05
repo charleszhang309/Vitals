@@ -36,14 +36,14 @@ const change = (input, value) => fireEvent.change(input, { target: { value } });
 
 let writes;
 
-function mockHub(handle = () => undefined, { remote = false, config = hostConfig } = {}) {
+function mockHub(handle = () => undefined, { config = hostConfig } = {}) {
   const fetch = vi.fn(async (url, { method = 'GET', body }) => {
     const { pathname } = new URL(url);
     const payload = body ? JSON.parse(body) : null;
     if (method !== 'GET') writes.push([method, pathname, payload]);
     const response = handle(pathname, method, payload);
     if (response) return response;
-    if (pathname === setup) return remote ? json({ detail: '主机配置仅允许本机直连访问' }, 403) : json(config);
+    if (pathname === setup) return json(config);
     if (pathname === task) return json(taskConfig);
     if (pathname === rates) return json(ratesConfig);
     if (pathname === '/api/control/power/plans') return json(plans);
@@ -55,9 +55,9 @@ function mockHub(handle = () => undefined, { remote = false, config = hostConfig
   return fetch;
 }
 
-function openSettings(initialCategory, { directHost = true, canRestart = false } = {}) {
+function openSettings(initialCategory, { hostSession = true, canRestart = false } = {}) {
   return render(<I18nProvider><AppearanceDialog initialCategory={initialCategory} onClose={() => {}} telemetry={{}}
-    directHost={directHost} canRestart={canRestart}
+    systemInfo={{ direct_host: true, host_session: hostSession }} canRestart={canRestart}
     appearance={{ preferences: { widgets: readOverviewWidgets(null), cardOrder: defaultCardOrder, cardWidths: {} }, updates: {} }}
     deviceSettings={{ hub: { device_id: 'hub', platform: 'windows', name: 'Hub', online: true },
       devices: [], aliases: {}, defaultDevice: 'hub' }} /></I18nProvider>);
@@ -140,13 +140,11 @@ it('keeps the running port visible and puts the Serve conflict and next steps be
   expect(screen.queryByText('Some settings require a Vitals restart.')).toBeNull();
 });
 
-it('skips host requests in a non-direct loopback session and validates paired task thresholds before writing', async () => {
-  const fetch = mockHub((path, method, payload) => path === task && method === 'PATCH'
-    ? json({ ...taskConfig, ...payload }) : undefined, { remote: true });
-  openSettings('alerts', { directHost: false });
+it('validates paired task thresholds before saving from a host session', async () => {
+  mockHub((path, method, payload) => path === task && method === 'PATCH'
+    ? json({ ...taskConfig, ...payload }) : undefined);
+  openSettings('alerts');
   const detection = await form('Task detection');
-  expect(screen.queryByRole('tab', { name: 'Host configuration' })).toBeNull();
-  expect(screen.queryByRole('form', { name: 'Push notifications' })).toBeNull();
   change(detection.getByRole('spinbutton', { name: 'Low load' }), '80');
   expect(detection.getByRole('alert').textContent).toMatch(/must be below/);
   fireEvent.click(save(detection));
@@ -156,16 +154,24 @@ it('skips host requests in a non-direct loopback session and validates paired ta
   fireEvent.click(save(detection));
   expect(await detection.findByText('Saved')).toBeTruthy();
   expect(writes).toEqual([['PATCH', task, { low_percent: 80, high_percent: 90, source: 'gpu' }]]);
+});
 
+it('hides host-only settings and skips their requests on loopback without a host session', () => {
+  const fetch = mockHub();
+  openSettings('alerts', { hostSession: false });
+  expect(screen.getByText(/Some settings can only be changed on the host/)).toBeTruthy();
+  for (const name of ['Host configuration', 'Alerts', 'Scratchpad', 'Overview']) {
+    expect(screen.queryByRole('tab', { name })).toBeNull();
+  }
+  for (const name of ['Task detection', 'Push notifications', 'Upload limit', 'Exchange rates']) {
+    expect(screen.queryByRole('form', { name })).toBeNull();
+  }
   tab('System status');
   expect(screen.queryByRole('form', { name: 'Power and fans' })).toBeNull();
   expect(screen.queryByText('Hardware monitoring')).toBeNull();
-  expect(fetch.mock.calls.some(([url]) => url.pathname === '/api/control/power/plans')).toBe(false);
-  expect(fetch.mock.calls.some(([url]) => url.pathname === setup)).toBe(false);
-  tab('Scratchpad');
-  expect(screen.queryByRole('form', { name: 'Upload limit' })).toBeNull();
-  tab('Overview');
-  expect((await form('Exchange rates')).getByRole('textbox', { name: 'Base currency' }).value).toBe('CAD');
+  const paths = fetch.mock.calls.map(([url]) => new URL(url).pathname);
+  for (const path of [task, rates, setup, powerPlans]) expect(paths).not.toContain(path);
+  expect(writes).toEqual([]);
 });
 
 it('saves file limits and accepts a typed LHM sensor ID when the backend has no sensor list', async () => {
@@ -279,7 +285,7 @@ it('masks the configured Webhook URL, tests the saved destination with a cooldow
     ['PATCH', setup, { webhook: { kind: 'disabled', json_url: null } }]]);
 });
 
-it('saves the base and ordered targets from a remote session and attributes provider errors to the base', async () => {
+it('saves the base and ordered targets from a host session and attributes provider errors to the base', async () => {
   let rejected = false;
   mockHub((path, method, payload) => {
     if (path !== rates) return undefined;
@@ -289,8 +295,8 @@ it('saves the base and ordered targets from a remote session and attributes prov
       return json({ detail: '汇率服务不支持所选基准币种' }, 422);
     }
     return json({ ...ratesConfig, ...payload, restart_required: true });
-  }, { remote: true });
-  openSettings('overview', { directHost: false });
+  });
+  openSettings('overview');
   const exchange = await form('Exchange rates');
   const base = exchange.getByRole('combobox', { name: 'Base currency' });
   change(base, 'EUR');

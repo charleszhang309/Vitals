@@ -15,7 +15,6 @@ import sys
 from threading import Lock, Thread
 from time import monotonic
 from typing import Literal
-from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.staticfiles import StaticFiles
@@ -38,6 +37,7 @@ from .calendar_service import CalendarService, calendar_router
 from .config import ConfigChanged, ConfigModel, MIB, ROOT, SamplingMode, Settings, load_settings, update_settings_file
 from .deck import DeckStore, deck_router
 from .host_features import HostFeatures
+from .host_session import HostOnly, HostSessions, denied, direct, host_only_route, host_router, is_host, startup_sessions
 from .native_inventory import NativeInventory, inventory_router
 from .native_control import native_control_router
 from .deck_actions import DeckActions
@@ -54,10 +54,10 @@ from .media import MacMediaBridge, MediaBridge, media_router
 from .monitor import Monitor, host_identity
 from .notification_test import NotificationTest
 from .rates import RatePins, Rates, rates_router
-from .rate_history import RateHistory
+from .dated_rate_history import DatedRateHistory as RateHistory
 from .scratchpad import RECEIPT_COOKIE, Scratchpad, scratchpad_router
 from .scratchpad_clipboard import clipboard_router
-from .setup_api import (TAILSCALE_ERRORS, direct_setup_request, has_proxy_headers, loopback_host, setup_router,
+from .setup_api import (TAILSCALE_ERRORS, direct_setup_request, has_proxy_headers, http_origin, loopback_host, setup_router,
                         tailscale_candidates, tailscale_json)
 from .screenshot import screenshot_router
 from .streaming import HubServer
@@ -69,7 +69,6 @@ from .weather import Weather, weather_router
 TAILNET_V4 = ipaddress.ip_network("100.64.0.0/10")
 TAILNET_V6 = ipaddress.ip_network("fd7a:115c:a1e0::/48")
 DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
-HTTP_AUTHORITY = re.compile(r"(?:\[[^\[\]]+\]|[^:\[\]]+)(?::[0-9]+)?")
 DISCONNECT_ERRORS = (WebSocketDisconnect, RuntimeError, OSError, ConnectionClosed)
 logger = logging.getLogger("backend.main")
 
@@ -92,22 +91,6 @@ def local_address(value: str) -> bool:
     if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
         address = address.ipv4_mapped
     return address.is_loopback or address in TAILNET_V4 or address in TAILNET_V6
-
-
-def http_origin(value: str) -> tuple[str, str, int] | None:
-    if any(char.isspace() or ord(char) < 32 or char in "?#" for char in value):
-        return None
-    try:
-        authority = urlsplit(value)
-        hostname = authority.hostname
-        port = authority.port
-    except ValueError:
-        return None
-    if (authority.scheme not in {"http", "https"} or not hostname or authority.username is not None
-            or authority.path or not HTTP_AUTHORITY.fullmatch(authority.netloc) or port == 0):
-        return None
-    default_port = 443 if authority.scheme == "https" else 80
-    return authority.scheme, hostname, port or default_port
 
 
 def tailnet_dnsname():
@@ -212,6 +195,20 @@ class PrivateNetwork:
         peer = scope.get("client")
         headers = Headers(scope=scope)
         host = headers.get("host", "")
+        path = scope.get("path", "")
+        root_path = scope.get("root_path", "").rstrip("/")
+        if root_path and path.startswith(f"{root_path}/"):
+            path = path.removeprefix(root_path)
+        path = path.rstrip("/")
+        host_only = host_only_route(path, scope.get("method"))
+        if host_only or path in {"/api/setup/status", "/api/host/challenge", "/api/host/code", "/api/host/session"}:
+            if scope_type == "websocket":
+                await send({"type": "websocket.close", "code": 1008})
+            elif (is_host(Request(scope)) if host_only else direct_setup_request(scope, headers, http_origin)):
+                await self.app(scope, receive, send)
+            else:
+                await denied()(scope, receive, send)
+            return
         if self.local_only:
             authority = http_origin(f"http://{host}")
             if has_proxy_headers(headers) or (authority and authority[1].rstrip(".").endswith(".ts.net")):
@@ -221,20 +218,6 @@ class PrivateNetwork:
                     await JSONResponse({"detail": "仅本机模式下不允许通过代理访问。"}, 403,
                                        headers={"Cache-Control": "no-store"})(scope, receive, send)
                 return
-        path = scope.get("path", "")
-        root_path = scope.get("root_path", "").rstrip("/")
-        if root_path and path.startswith(f"{root_path}/"):
-            path = path.removeprefix(root_path)
-        if (path.startswith("/api/system/backup/") or path == "/api/setup" or path.startswith("/api/setup/")
-                or path in {"/api/control/power/slots", "/api/control/power/modes", "/api/control/webhook/test"}):
-            if scope_type == "http" and direct_setup_request(scope, headers, http_origin):
-                await self.app(scope, receive, send)
-            elif scope_type == "websocket":
-                await send({"type": "websocket.close", "code": 1008})
-            else:
-                await JSONResponse({"detail": "主机配置仅允许本机直连访问"}, 403,
-                                   headers={"Cache-Control": "no-store"})(scope, receive, send)
-            return
         allowed = bool(peer and local_address(peer[0]) and len(headers.getlist("host")) == 1
                        and await self.accepts_host(host))
         if allowed and (scope_type == "websocket" or path.startswith("/api/") or headers.get("origin") is not None):
@@ -345,6 +328,7 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
             app.state.stop_audio = stop_audio
         with backups.session(), media_session(), native_audio_session():
             await asyncio.to_thread(initialize_data)
+            app.state.host_sessions = startup_sessions(settings.host, settings.port, data_dir)
             monitor = Monitor(settings, identity, alert_store=store)
             app.state.monitor = monitor
             async with (httpx.AsyncClient(trust_env=False) as lhm_client, httpx.AsyncClient() as external_client,
@@ -352,6 +336,7 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
                 app.state.external_client = external_client
                 app.state.media_client = media_client
                 workers = [
+                    asyncio.create_task(life.timer.run(), name="focus-timer"),
                     asyncio.create_task(features.run(), name="host-capabilities"),
                     asyncio.create_task(inventory.poll_peripherals(), name="peripherals"),
                     asyncio.create_task(monitor.run(lhm_client, lambda: power.latest), name="metrics"),
@@ -397,6 +382,14 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
                     await asyncio.to_thread(agents.flush_profiles)
 
     app = FastAPI(title="Vitals", lifespan=lifespan, redoc_url=None)
+    app.state.host_sessions = HostSessions()
+    app.include_router(host_router())
+
+    @app.exception_handler(HostOnly)
+    async def host_denied(request: Request, error: HostOnly):
+        return denied()
+
+    agent_auth.install_error_handler(app)
     app.state.stream_shutdown = asyncio.Event()
     app.state.host_platform = identity["platform"]
     app.state.notification_test = NotificationTest()
@@ -424,7 +417,7 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
     def scratchpad_device(request):
         claimed = request.headers.get("X-Vitals-Device-Id")
         if claimed == "hub":
-            return "hub" if direct_setup_request(request.scope, request.headers, http_origin) else None
+            return "hub" if is_host(request) else None
         return agents.receipt_identity(claimed, request.cookies.get(RECEIPT_COOKIE))
 
     app.include_router(scratchpad_router(store, settings.upload_limit_mib * MIB, agents=agents,
@@ -451,7 +444,7 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
         if monitor is not None:
             monitor.note_local_request()
         return {**await features.info(), "foreground_app": deck.foreground.get("hub"),
-                "direct_host": config_path is not None and direct_setup_request(request.scope, request.headers, http_origin)}
+                "host_session": is_host(request), "direct_host": config_path is not None and direct(request)}
 
     app.include_router(inventory_router(inventory, agent_auth))
     app.include_router(native_control_router(deck_actions))
@@ -468,9 +461,7 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
     app.include_router(media_router(media, LyricsCache(store), agents))
     app.include_router(deck_router(deck, deck_actions))
     app.include_router(deck_icons_router(data_dir))
-    app.include_router(deck_plugin_router(
-        plugin_manager, lambda request: direct_setup_request(request.scope, request.headers, http_origin),
-    ))
+    app.include_router(deck_plugin_router(plugin_manager, is_host))
 
     sampling_write_lock = asyncio.Lock()
 
@@ -529,6 +520,7 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
 
         shutdown = asyncio.create_task(websocket.app.state.stream_shutdown.wait())
         tasks = [asyncio.create_task(send_snapshots()), asyncio.create_task(receive_client_states()), shutdown]
+        tasks.append(asyncio.create_task(life.timer.stream(websocket.send_json)))
         try:
             done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             results = await asyncio.gather(*done, return_exceptions=True)
@@ -562,11 +554,11 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
 def bound_sockets(host: str, port: int, desktop: bool = False):
     # 先占用端口，再启动数据库和后台任务。Windows 需要独占绑定以阻止通配地址与指定接口重复监听。
     addresses = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP)
-    if desktop:
-        bound_hosts = {address[0] for *_, address in addresses}
-        for loopback, wildcard in (("127.0.0.1", "0.0.0.0"), ("::1", "::")):
-            if not {loopback, wildcard} & bound_hosts:
-                addresses.extend(socket.getaddrinfo(loopback, port, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP))
+    bound_hosts = {address[0] for *_, address in addresses}
+    # A standalone hub bound to a specific tailnet interface also needs its local redemption origin.
+    for loopback, wildcard in (("127.0.0.1", "0.0.0.0"), ("::1", "::")):
+        if (desktop or (":" in host) == (":" in loopback)) and not {loopback, wildcard} & bound_hosts:
+            addresses.extend(socket.getaddrinfo(loopback, port, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP))
     with ExitStack() as resources:
         listeners = []
         for family, kind, protocol, _, address in addresses:

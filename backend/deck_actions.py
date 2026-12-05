@@ -15,7 +15,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from mac_agent.desktop_input import PRESETS, dispatch_input, parse_hotkey, text_units
-from mac_agent import macos
+from mac_agent import keyboard_policy, macos
 
 from .agents import (AudioDeviceCommand, ButtonCommand, ClipboardSetCommand, DeckKeyboardCommand,
                      KeepAwake, KeepAwakeCommand, MuteCommand, OpenUrl, OpenUrlCommand, VolumeCommand)
@@ -206,6 +206,32 @@ async def execute_macro(steps, invoke, sleep=asyncio.sleep):
     return results
 
 
+def execution_destination(action, entry, target):
+    if action == "launcher" and entry and entry.kind == "url":
+        return "browser"
+    if action in {"webhook", "launcher", "plugin", "focus", "power"} or target == "hub":
+        return "hub"
+    return "device"
+
+
+AUDIO_ACTIONS = {"mute", "volume", "audio_device", "audio_cycle"}
+
+
+def audio_unavailable(action, args, volume):
+    prefix = "input_" if args.direction == "input" else ""
+    if action in {"mute", "volume"}:
+        field = "muted" if action == "mute" else "percent"
+        if volume.get(prefix + field) is None:
+            return "音频设备暂不可用"
+    else:
+        devices = volume.get(prefix + "devices", [])
+        if action == "audio_cycle" and len(devices) < 2:
+            return "没有可切换的音频输出设备"
+        if action == "audio_device" and not any(d["id"] == args.device_id for d in devices):
+            return "音频设备暂不可用"
+    return None
+
+
 class DeckActions:
     def __init__(self, settings, config_path, platform, agents, power, media, plugins, inventory=None, host_features=None):
         self.settings, self.config_path, self.platform = settings, config_path, platform
@@ -213,6 +239,7 @@ class DeckActions:
         self.host_features = host_features
         self.inventory = inventory
         self.folder_results = deque(maxlen=128)
+        self.last_host_volume = None
         self.plugin_lock = asyncio.Lock()
         self.windows_awake = deck_windows.WindowsKeepAwake() if platform == "windows" else None
 
@@ -266,6 +293,8 @@ class DeckActions:
         name = (self.agents.aliases().get("hub") or (features.identity["name"] if features else "hub")) if local else device.get("name", target)
         checked = (features.checked_at if local and features else device.get("last_seen"))
         settings = None
+        permissions = None if local else snapshot.get("permissions") or {}
+        audio = self.last_host_volume if local else snapshot.get("volume") or {}
         rows = []
         for step in steps:
             action = step.action.id
@@ -273,6 +302,7 @@ class DeckActions:
                                      action == "open_folder" and step.action.params["folder"].startswith("custom:")):
                 settings = await asyncio.to_thread(self.settings_now)
             args, entry = self.resolve_action(step.action, settings)
+            destination = execution_destination(action, entry, target)
             label = BUILTINS[action][0] if action in BUILTINS else "插件"
             detail = None
             status = "available"
@@ -322,21 +352,24 @@ class DeckActions:
                 detail = declared["name"] if declared else None
                 if not declared or not plugin["enabled"]:
                     status = "unconfigured"
-            elif action == "audio_device" and not local:
-                key = "input_devices" if args.direction == "input" else "devices"
-                audio = snapshot.get("volume") or {}
-                output = next((d for d in audio.get(key, []) if d["id"] == args.device_id), None)
-                detail = output.get("name") if output else None
-                if not output:
+            elif action in AUDIO_ACTIONS:
+                if audio is None:
+                    status = "unknown"
+                elif audio_unavailable(action, args, audio):
                     status = "unavailable"
+                elif action == "audio_device":
+                    key = "input_devices" if args.direction == "input" else "devices"
+                    detail = next(d.get("name") for d in audio[key] if d["id"] == args.device_id)
             if action in {"text", "hotkey", "preset"} and platform == "macos":
-                permissions = snapshot.get("permissions") or {}
+                if permissions is None:
+                    permissions = await asyncio.to_thread(keyboard_policy.status)
                 if permissions.get("keyboard_control_enabled") is False or permissions.get("post_event") is False:
                     status = "unavailable"
             if (not local and not device.get("online") or cap and caps is not None and cap not in caps
                     or action == "power" and (not local or platform != "windows")):
                 status = "unavailable"
-            rows.append({"action": action, "name": label, "detail": detail, "status": status, "delay_ms": step.delay_ms})
+            rows.append({"action": action, "name": label, "detail": detail, "status": status,
+                         "destination": destination, "delay_ms": step.delay_ms})
         return {"device": name, "target": target, "checked_at": checked, "steps": rows}
 
     async def catalog(self):
@@ -367,12 +400,16 @@ class DeckActions:
         }
 
     async def audio(self, client, snapshot):
-        return (snapshot.get("volume") or {}) if snapshot is not None else await self.media.volume(client)
+        if snapshot is not None:
+            return snapshot.get("volume") or {}
+        self.last_host_volume = await self.media.volume(client)
+        return self.last_host_volume
 
     async def set_faders(self, target, client, changes):
         _, snapshot = self.target(target)
         if snapshot is None:
-            return await self.media.set_volume(client, VolumeChange(**changes))
+            self.last_host_volume = await self.media.set_volume(client, VolumeChange(**changes))
+            return self.last_host_volume
         volume = snapshot.get("volume") or {}
         if any(volume.get(key) is None for key in changes):
             raise HTTPException(409, "音频设备暂不可用")
@@ -431,7 +468,8 @@ class DeckActions:
         settings = await asyncio.to_thread(self.settings_now) if action_id in {"webhook", "launcher"} else None
         args, entry = self.resolve_action(action, settings)
         platform, remote = self.target(target)
-        is_remote = remote is not None
+        destination = execution_destination(action_id, entry, target)
+        is_remote = destination == "device"
 
         async def dispatch(command, *, wait=True):
             if scene is not None:
@@ -509,39 +547,34 @@ class DeckActions:
                 raise HTTPException(502, deck_webhooks.UNRESOLVED) from None
             except (httpx.HTTPError, OSError, TimeoutError):
                 raise HTTPException(502, "Deck Webhook 请求失败") from None
-        elif action_id in {"mute", "volume", "audio_device", "audio_cycle"}:
+        elif action_id in AUDIO_ACTIONS:
             prefix = "input_" if args.direction == "input" else ""
             volume = await self.audio(client, remote)
+            reason = audio_unavailable(action_id, args, volume)
+            if reason:
+                raise HTTPException(409, reason)
             if action_id == "mute":
                 current = volume.get(prefix + "muted")
-                if current is None:
-                    raise HTTPException(409, "音频设备暂不可用")
                 change = {"muted": not current}
                 command = MuteCommand(action=prefix + "volume_mute", payload=change) if is_remote else None
             elif action_id == "volume":
                 current = volume.get(prefix + "percent")
-                if current is None:
-                    raise HTTPException(409, "音频设备暂不可用")
                 change = {"percent": round(min(100, max(0, current + args.step)))}
                 command = VolumeCommand(action=prefix + "volume_set", payload=change) if is_remote else None
             else:
                 devices = [item["id"] for item in volume.get(prefix + "devices", [])]
                 if action_id == "audio_cycle":
-                    if len(devices) < 2:
-                        raise HTTPException(409, "没有可切换的音频输出设备")
                     current = volume.get(prefix + "device_id")
                     index = devices.index(current) + 1 if current in devices else 0
                     device_id = devices[index % len(devices)]
                 else:
                     device_id = args.device_id
-                if device_id not in devices:
-                    raise HTTPException(409, "音频设备暂不可用")
                 change = {"device_id": device_id}
                 command = AudioDeviceCommand(action=prefix + "audio_device_set", payload=change) if is_remote else None
             if is_remote:
                 await dispatch(command)
             else:
-                await self.media.set_volume(client, VolumeChange(**{prefix + key: value for key, value in change.items()}))
+                self.last_host_volume = await self.media.set_volume(client, VolumeChange(**{prefix + key: value for key, value in change.items()}))
         elif action_id == "media":
             if is_remote:
                 kind = {"toggle": "play_pause", "next": "next", "previous": "previous"}[args.action]
@@ -552,17 +585,17 @@ class DeckActions:
                     raise HTTPException(409, "没有活跃的媒体会话")
                 await self.media.action(client, MediaAction(session_id=session, action=args.action))
         elif action_id == "power":
-            if is_remote or platform != "windows":
+            if target != "hub" or platform != "windows":
                 raise HTTPException(409, "电源模式仅支持 Windows 主机")
             await asyncio.to_thread(self.power.set_power, args.mode)
         elif action_id == "launcher":
             if entry is None:
                 raise HTTPException(404, "找不到该启动项")
-            if entry.kind == "url":
+            if destination == "browser":
                 if on_enter:
                     raise HTTPException(422, "场景进入动作不能打开客户端链接")
                 return {"effect": "link", "id": entry.id}
-            if is_remote:
+            if target != "hub":
                 raise HTTPException(409, "应用启动项仅在主中心运行")
             await asyncio.to_thread(launch_app, entry, platform)
         elif action_id == "desktop":

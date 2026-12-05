@@ -14,6 +14,7 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 import pytest
 
+from backend.tests.hostauth import HOST_DENIAL, host_client
 from backend.config import ROOT, Settings, load_settings
 from backend import controls_windows, health
 from backend.health import HealthStore
@@ -25,7 +26,7 @@ from backend.scratchpad import Scratchpad
 
 def local_client(tmp_path, settings, config_path):
     app = create_app(settings, tmp_path / "store", static_dir=tmp_path / "static", config_path=config_path)
-    return TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 1234))
+    return host_client(app)
 
 
 def test_health_import_setup_keeps_token_private_and_checks_paths(tmp_path):
@@ -57,7 +58,7 @@ def test_health_import_setup_keeps_token_private_and_checks_paths(tmp_path):
     assert load_settings(path).health.export_dir_real is None
     assert not cleared["restart_required"]
     protected = client.get("/api/setup/health/imports", headers={"X-Forwarded-For": "100.64.0.5"})
-    assert protected.status_code == 403
+    assert protected.status_code == 403 and protected.json() == HOST_DENIAL
 
 
 def test_import_results_are_bounded_safe_and_keep_last_success(tmp_path, monkeypatch):
@@ -323,14 +324,18 @@ def test_startup_failure_exits_through_timestamped_logger(tmp_path):
 
 def test_todos_receives_reminders_status_and_focus_preserves_start(tmp_path):
     settings = Settings(agents={"token": "fixture-token"})
-    client = local_client(tmp_path, settings, None)
+    app = create_app(settings, tmp_path / "store", static_dir=tmp_path / "static")
+    client = TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 1234))
     scratch = Scratchpad(tmp_path / "store")
     scratch.initialize()
     LifeStore(scratch.connect, ZoneInfo("UTC")).initialize()
     assert "reminders" not in client.get("/api/todos").json()
     now = datetime.now(timezone.utc)
     status = {"list_name": "Work", "last_success_at": now.isoformat(), "last_error": "apple", "item_count": 3}
-    response = client.post("/api/agents/mac/heartbeat", headers={"Authorization": "Bearer fixture-token"}, json={
+    enrolled = client.post("/api/agents/mac/enroll", headers={"Authorization": "Bearer fixture-token"},
+                           json={"kind": "agent", "name": "Mac"})
+    bearer = {"Authorization": "Bearer " + enrolled.raise_for_status().json()["device_token"]}
+    response = client.post("/api/agents/mac/heartbeat", headers=bearer, json={
         "os": "macos", "name": "Mac", "timestamp": now.isoformat(), "reminders": {**status, "title": "private"},
     })
     assert response.status_code == 200

@@ -1,10 +1,20 @@
 #![cfg(windows)]
 
 // Exercise the same supervisor that receives native tray menu operations.
+#[path = "../src/enrollment.rs"]
+mod enrollment;
 #[path = "../src/settings.rs"]
 mod settings;
+
+// The supervisor passes a fresh secret to the sidecar. This harness has no webview to pair.
+mod host_session {
+    pub fn sidecar_secret(_: std::net::SocketAddr) -> String {
+        uuid::Uuid::new_v4().simple().to_string()
+    }
+}
+
 include!("../src/service.rs");
-use settings::{Selection, SettingsStore};
+use settings::Selection;
 
 #[test]
 fn version_mismatch_restarts_at_most_once() {
@@ -46,9 +56,7 @@ fn desktop_log_rotates_while_running_and_on_startup() {
     assert_eq!(fs::read(&path).unwrap(), b"qr");
 }
 
-fn remote_role(home: &Path) -> Role {
-    let (store, default) = SettingsStore::load(home);
-    assert!(default == Role::Hub);
+fn remote_role(store: &SettingsStore) -> Role {
     let (send, receive) = std::sync::mpsc::channel();
     store
         .apply(
@@ -66,6 +74,9 @@ fn remote_role(home: &Path) -> Role {
         panic!("configured remote role")
     };
     assert_eq!(remote.address().host_str(), Some("vitals.example.test"));
+    store
+        .save_device_token(remote, "viewer", "issued-viewer-token".to_owned())
+        .unwrap();
     active
 }
 
@@ -106,8 +117,11 @@ fn tray_owned_hub_lifecycle() {
     };
     let (send, receive) = std::sync::mpsc::channel();
     let (report, statuses) = std::sync::mpsc::channel();
+    let (settings, role) = SettingsStore::load(&home);
+    assert!(role == Role::Hub);
+    let supervisor = Supervisor::new(hub, role, home.clone(), settings.clone());
     let worker = std::thread::spawn(move || {
-        Supervisor::new(hub, Role::Hub, PathBuf::new()).run(receive, |_, status, url| {
+        supervisor.run(receive, |_, status, url| {
             let _ = report.send((status, url.clone()));
         })
     });
@@ -157,7 +171,7 @@ fn tray_owned_hub_lifecycle() {
     send.send(Operation::Start).unwrap();
     wait(Status::Starting);
     wait(Status::Running);
-    let remote = remote_role(&home);
+    let remote = remote_role(&settings);
     send.send(Operation::Configure(remote)).unwrap();
     wait(Status::Starting);
     wait(Status::Running);
@@ -189,11 +203,13 @@ fn remote_start_never_creates_hub_home() {
         starting: None,
         job: None,
     };
-    let remote = remote_role(directory.path());
+    let (settings, default) = SettingsStore::load(directory.path());
+    assert!(default == Role::Hub);
+    let remote = remote_role(&settings);
     let (send, receive) = std::sync::mpsc::channel();
     send.send(Operation::Quit).unwrap();
     let mut running = false;
-    Supervisor::new(hub, remote.clone(), directory.path().to_owned()).run(
+    Supervisor::new(hub, remote.clone(), directory.path().to_owned(), settings).run(
         receive,
         |role, status, _| {
             assert!(role == &remote);

@@ -73,7 +73,8 @@ function writeCheck(channel, value) {
 }
 
 export function useReleaseUpdates(enabled, channel, releaseIdentity) {
-  const { currentVersion: version, shown, local, identity, ready } = releaseIdentity;
+  const { currentVersion: version, shown, local, identity } = releaseIdentity;
+  const ready = Boolean(window.__VITALS_DESKTOP_PLATFORM__) && releaseIdentity.ready;
   const platform = shown?.platform ?? null;
   const hubPlatform = identity?.platform;
   const matchingInstaller = Boolean(platform && platform === hubPlatform);
@@ -168,7 +169,7 @@ export function AboutSettings({ updates, releaseIdentity, enabled, onToggle, cha
     </div>
     <a className="button about-repository" href={REPOSITORY} target="_blank" rel="noopener noreferrer">
       <ExternalLink size={16} />{t('GitHub 仓库')}</a>
-    <section className="settings-subsection about-updates">
+    {window.__VITALS_DESKTOP_PLATFORM__ && <section className="settings-subsection about-updates">
       <div className="settings-row">
         <h3>{t('更新')}</h3>
         <Button onClick={() => check()} disabled={busy || !ready}><RefreshCw size={16} />{busy ? t('正在查找…') : t('查找更新')}</Button>
@@ -197,6 +198,6 @@ export function AboutSettings({ updates, releaseIdentity, enabled, onToggle, cha
         {channel === 'stable' && betaVersion.test(currentVersion) ? t('当前运行的是测试版，正式版发布后会提示更新。')
           : release.latest_version ? t('已是最新版本') : t('GitHub 暂无公开发布版本')}
       </p>}
-    </section>
+    </section>}
   </div>;
 }

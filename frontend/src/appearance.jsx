@@ -1,6 +1,6 @@
 import { bytes } from './format.js';
 import { getLocale, t } from './i18n/messages.js';
-import { Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { Suspense, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { AnimatePresence } from 'framer-motion';
 import { Activity, ArrowDown, ArrowUp, BellRing, Download, ImagePlus, Inbox, Info, LayoutGrid, Palette, RotateCcw, ServerCog, Sparkles, Upload } from 'lucide-react';
 import { httpUrl, request, sendJson } from './api.js';
@@ -19,8 +19,8 @@ import PowerModeSettings from './PowerModeSettings.jsx';
 import AlertSettings from './AlertSettings.jsx';
 import { HardwareSettings, PowerFanSettings, UploadLimitSettings } from './HostConfigSettings.jsx';
 import { DeckConfigSettings, HealthImportSettings, HealthIngestToken, PeripheralSettings } from './HostDeviceSettings.jsx';
-import { NotificationSettings, RATES, RatesSettings, TaskSettings } from './PreferenceSettings.jsx';
-import { SettingsError, useSettingsResource } from './SettingsForm.jsx';
+import { DeckDisplaySettings, NotificationSettings, RATES, RatesSettings, TaskSettings } from './PreferenceSettings.jsx';
+import { SettingsError, SettingsSession, SettingsSessionContext, useSettingsResource } from './SettingsForm.jsx';
 import { GlassEffectProvider, GlassEffectSetting } from './glassEffect.jsx';
 
 const HostSetup = lazyWithRetry(() => import('./HostSetup.jsx'), 'HostSetup');
@@ -33,11 +33,12 @@ const themes = [{ value: 'system', get label() { return t('跟随系统'); } }, 
 const systemColorScheme = '(prefers-color-scheme: dark)';
 const materials = [{ value: 'glass', get label() { return t('液态玻璃'); } }, { value: 'acrylic', get label() { return t('亚克力'); } }];
 const baseCategories = [
-  { id: 'appearance', get label() { return t('外观'); }, Icon: Palette },
-  { id: 'overview', get label() { return t('今日概览'); }, Icon: LayoutGrid },
-  { id: 'scratchpad', get label() { return t('中转站'); }, Icon: Inbox },
-  { id: 'ai', get label() { return t('AI 助手'); }, Icon: Sparkles },
-  { id: 'alerts', get label() { return t('告警'); }, Icon: BellRing },
+  { id: 'appearance', get label() { return t('本设备显示'); }, Icon: Palette },
+  { id: 'wallpaper', get label() { return t('壁纸'); }, Icon: ImagePlus },
+  { id: 'overview', hostOnly: true, get label() { return t('今日概览'); }, Icon: LayoutGrid },
+  { id: 'scratchpad', hostOnly: true, get label() { return t('中转站'); }, Icon: Inbox },
+  { id: 'ai', hostOnly: true, get label() { return t('AI 助手'); }, Icon: Sparkles },
+  { id: 'alerts', hostOnly: true, get label() { return t('告警'); }, Icon: BellRing },
   { id: 'system', get label() { return t('系统状态'); }, Icon: Activity },
 ];
 
@@ -324,7 +325,7 @@ export function useAppearance(immersiveView, hubIdentity, hubIdentityReady) {
     releaseIdentity, selectUpdateChannel, moveCard, resetCardLayout };
 }
 
-export function AppearanceFrame({ appearance, children }) {
+export function AppearanceFrame({ appearance, systemInfo, children }) {
   const { preferences, wallpaper } = appearance;
   const { strength, material, opacity } = preferences;
   const acrylic = material === 'acrylic';
@@ -339,7 +340,9 @@ export function AppearanceFrame({ appearance, children }) {
     <div className={`app-frame${image ? ' has-wallpaper' : ''}`} style={properties}>
       {image && <div className="wallpaper" aria-hidden="true"><img key={image} src={image} alt="" /></div>}
       <div className="app-layer">
-        <GlassEffectProvider effect={preferences.glassEffect} update={appearance.update}>{children}</GlassEffectProvider>
+        <SettingsSession resource={systemInfo}>
+          <GlassEffectProvider effect={preferences.glassEffect} update={appearance.update}>{children}</GlassEffectProvider>
+        </SettingsSession>
       </div>
     </div>
   );
@@ -445,7 +448,7 @@ function SystemStatus({ telemetry, platform }) {
   </dl>;
 }
 
-function DeviceNameRow({ device, hubVersion, alias, busy, onRename, onRemove }) {
+function DeviceNameRow({ device, hubVersion, alias, busy, onRename, onRemove, hostSession }) {
   const [draft, setDraft] = useState(alias ?? '');
   useEffect(() => setDraft(alias ?? ''), [alias]);
   const isHub = device.device_id === HUB_DEVICE_ID;
@@ -474,12 +477,24 @@ function DeviceNameRow({ device, hubVersion, alias, busy, onRename, onRemove }) 
       <input aria-label={t('{p1} 的昵称', { p1: device.name })} maxLength={64} value={draft} placeholder={reportedName}
         onChange={(event) => setDraft(event.target.value)} />
       <Button type="submit" disabled={busy || draft.trim() === (alias ?? '')}>{t('保存')}</Button>
-      {!isHub && !device.online && <Button disabled={busy} onClick={() => onRemove(device)} aria-haspopup="dialog">{t('移除')}</Button>}
+      {hostSession && !isHub && !device.online && <Button disabled={busy} onClick={() => onRemove(device)} aria-haspopup="dialog">{t('移除')}</Button>}
     </div>
   </form>;
 }
 
-function DeviceSettings({ hub, hubVersion, devices, aliases, defaultDevice, error, onDefault, onRename, onRemove }) {
+function DefaultDeviceSetting({ entries, defaultDevice, onDefault }) {
+  return <label className="settings-row">
+    <span>{t('默认主控设备')}</span>
+    <select value={entries.some(({ device_id }) => device_id === defaultDevice) ? defaultDevice : HUB_DEVICE_ID}
+      onChange={(event) => onDefault(event.target.value)}>
+      {entries.map(({ device_id, name, online }) => <option key={device_id} value={device_id}>
+        {name}{device_id !== HUB_DEVICE_ID && !online ? t(' · 离线') : ''}
+      </option>)}
+    </select>
+  </label>;
+}
+
+function DeviceSettings({ hub, hubVersion, devices, aliases, error, onRename, onRemove, hostSession }) {
   const [pendingRemoval, setPendingRemoval] = useState(null);
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState('');
@@ -498,18 +513,9 @@ function DeviceSettings({ hub, hubVersion, devices, aliases, defaultDevice, erro
   }
   return <section className="settings-subsection">
     <h3>{t('设备管理')}</h3>
-    <label className="settings-row">
-      <span>{t('默认主控设备')}</span>
-      <select value={entries.some(({ device_id }) => device_id === defaultDevice) ? defaultDevice : HUB_DEVICE_ID}
-        onChange={(event) => onDefault(event.target.value)}>
-        {entries.map(({ device_id, name, online }) => <option key={device_id} value={device_id}>
-          {name}{device_id !== HUB_DEVICE_ID && !online ? t(' · 离线') : ''}
-        </option>)}
-      </select>
-    </label>
     <div className="settings-device-list">
       {entries.map((device) => <DeviceNameRow key={device.device_id} device={device} hubVersion={hubVersion} busy={busy}
-        alias={aliases[device.device_id]} onRename={(id, alias) => mutate(() => onRename(id, alias))}
+        hostSession={hostSession} alias={aliases[device.device_id]} onRename={(id, alias) => mutate(() => onRename(id, alias))}
         onRemove={(item) => { setFeedback(''); setPendingRemoval(item); }} />)}
     </div>
     {(error || (feedback && !pendingRemoval)) && <p className="feedback error" role="alert">{feedback || error}</p>}
@@ -542,7 +548,7 @@ export function BackupContents({ preview }) {
   </>;
 }
 
-function BackupSettings({ directHost }) {
+function BackupSettings() {
   const input = useRef(null);
   const [file, setFile] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -588,7 +594,7 @@ function BackupSettings({ directHost }) {
     <h3>{t('数据备份与迁移')}</h3>
     <div className="settings-backup-actions">
       <a className="button" href={httpUrl('/api/system/backup').href} download><Download size={16} />{t('导出数据备份 (.zip)')}</a>
-      {directHost && <Button disabled={busy} onClick={() => input.current?.click()}><Upload size={16} />{t('导入备份恢复')}</Button>}
+      <Button disabled={busy} onClick={() => input.current?.click()}><Upload size={16} />{t('导入备份恢复')}</Button>
     </div>
     <input type="file" ref={input} accept=".zip,application/zip" hidden onChange={(event) => {
       const selected = event.target.files[0];
@@ -640,22 +646,32 @@ function SettingsRestartBanner({ canRestart }) {
   </div>;
 }
 
-export function AppearanceDialog({ appearance, onClose, ai, telemetry, deviceSettings, initialCategory, onOpenWizard,
-  wizardOpen, onPowerSlotsSaved, directHost = false, canRestart = false }) {
+export function AppearanceDialog({ systemInfo, ...props }) {
+  const sessionInfo = useContext(SettingsSessionContext);
+  const info = systemInfo ?? sessionInfo;
+  const hostSession = info?.host_session === true;
+  const hostName = props.deviceSettings?.aliases?.[HUB_DEVICE_ID] || info?.name || props.deviceSettings?.hub?.name;
+  return <SettingsDialog key={String(hostSession)} {...props} hostSession={hostSession} hostName={hostName} />;
+}
+
+function SettingsDialog({ appearance, onClose, ai, telemetry, deviceSettings, initialCategory, onOpenWizard,
+  wizardOpen, onPowerSlotsSaved, canRestart = false, hostSession, hostName }) {
   const input = useRef(null);
   const hostWrites = useRef(Promise.resolve());
-  const [category, setCategory] = useState(initialCategory);
+  const [selected, setCategory] = useState(initialCategory);
   const [healthToken, setHealthToken] = useState('');
   const [tokenPending, setTokenPending] = useState(false);
-  const host = useSettingsResource(directHost && !wizardOpen ? '/api/setup/config' : null);
+  const host = useSettingsResource(hostSession && !wizardOpen ? '/api/setup/config' : null);
   const hostConfig = host.data;
   const [notificationCooldown, setNotificationCooldown] = useState(0);
-  const rates = useSettingsResource(RATES);
+  const rates = useSettingsResource(hostSession ? RATES : null);
   const categories = [
-    ...baseCategories,
-    ...(hostConfig ? [{ id: 'host', label: t('主机配置'), Icon: ServerCog }] : []),
+    ...baseCategories.filter(({ hostOnly }) => !hostOnly || hostSession),
+    ...(hostSession ? [{ id: 'host', label: t('主机配置'), Icon: ServerCog }] : []),
     { id: 'about', label: t('关于'), Icon: Info },
   ];
+  const category = categories.some(({ id }) => id === selected) ? selected : 'appearance';
+  const entries = deviceSettings ? [deviceSettings.hub, ...deviceSettings.devices] : [];
   const { preferences, busy, appearanceError, update, changeWallpaper } = appearance;
   function writeHost(method, path, payload, merge) {
     const operation = hostWrites.current.then(async () => {
@@ -699,24 +715,45 @@ export function AppearanceDialog({ appearance, onClose, ai, telemetry, deviceSet
 
   return (
     <Modal id="appearance" title={t('个性化设置')} className="detail-dialog settings-dialog" onClose={onClose}>
-      {(hostConfig?.restart_required || rates.data?.restart_required) && <SettingsRestartBanner canRestart={canRestart} />}
+      {!hostSession && <p className="settings-host-note">{t('部分设置只能在主机上更改')}{hostName && <> · <bdi>{hostName}</bdi></>}</p>}
+      {hostSession && (hostConfig?.restart_required || rates.data?.restart_required) && <SettingsRestartBanner canRestart={canRestart} />}
       <div className="settings-layout">
         <div className="settings-nav" role="tablist" aria-label={t('设置分类')} onKeyDown={changeTab}>
           {categories.map(({ id, label, Icon }) => <Button key={id} id={`settings-tab-${id}`} className="settings-category"
             role="tab" aria-selected={id === category} aria-controls={`settings-panel-${id}`}
             tabIndex={id === category ? 0 : -1} onClick={() => setCategory(id)}>
             <Icon size={17} aria-hidden="true" />{label}
-            {id === 'about' && appearance.updates.result?.has_update &&
+            {id === 'about' && window.__VITALS_DESKTOP_PLATFORM__ && appearance.updates.result?.has_update &&
               <span className="about-update-dot" role="img" aria-label={t('有新版本')} />}
           </Button>)}
         </div>
         <div key={category} className="settings-panel" id={`settings-panel-${category}`} role="tabpanel"
           aria-labelledby={`settings-tab-${category}`} tabIndex={0}>
           {category === 'appearance' && <div className="settings-fields">
+            <p className="muted">{t('这些设置只影响当前设备。')}</p>
             <LanguageSettings />
             <div className="settings-row theme-setting">
               <span>{t('外观')}</span><Segmented id="theme" label={t('外观')} options={themes} value={preferences.theme} onChange={(value) => update('theme', value)} />
             </div>
+            <Slider label={t('遮罩透明度')} value={preferences.opacity} onChange={(value) => update('opacity', value)} />
+            <div className="settings-row">
+              <span>{t('卡片质感')}</span><Segmented id="material" label={t('卡片质感')} options={materials} value={preferences.material} onChange={(value) => update('material', value)} />
+            </div>
+            <GlassEffectSetting />
+            <Slider label={t('玻璃强度')} value={preferences.strength} onChange={(value) => update('strength', value)} />
+            <label className="settings-row"><span>{t('表盘样式')}</span>
+              <select value={preferences.clockStyle} onChange={(event) => update('clockStyle', event.target.value)}>
+                {clockStyles.map(({ value, label }) => <option key={value} value={value}>{label}</option>)}
+              </select>
+            </label>
+            {deviceSettings && <DefaultDeviceSetting entries={entries} defaultDevice={deviceSettings.defaultDevice} onDefault={deviceSettings.onDefault} />}
+            <details className="config-settings-disclosure">
+              <summary>{t('今日概览')}</summary>
+              <OverviewSettings appearance={appearance} />
+            </details>
+            <DeckDisplaySettings devices={entries} />
+          </div>}
+          {category === 'wallpaper' && <div className="settings-fields">
             <div className="settings-wallpaper">
               <div className="settings-row">
                 <span>{t('壁纸')}</span>
@@ -730,24 +767,10 @@ export function AppearanceDialog({ appearance, onClose, ai, telemetry, deviceSet
               <p className="muted">{t('PNG、JPEG 或 WebP，最大 10 MiB。壁纸会同步到其他设备。')}</p>
               <Button disabled={busy || !appearance.wallpaper} onClick={() => changeWallpaper()}>
                 <RotateCcw size={16} />{t('恢复默认背景')}</Button>
+              {appearanceError && <p className="feedback error" role="alert">{appearanceError}</p>}
             </div>
-            <Slider label={t('遮罩透明度')} value={preferences.opacity} onChange={(value) => update('opacity', value)} />
-            <div className="settings-row">
-              <span>{t('卡片质感')}</span><Segmented id="material" label={t('卡片质感')} options={materials} value={preferences.material} onChange={(value) => update('material', value)} />
-            </div>
-            <GlassEffectSetting />
-            <Slider label={t('玻璃强度')} value={preferences.strength} onChange={(value) => update('strength', value)} />
-            <label className="settings-row"><span>{t('表盘样式')}</span>
-              <select value={preferences.clockStyle} onChange={(event) => update('clockStyle', event.target.value)}>
-                {clockStyles.map(({ value, label }) => <option key={value} value={value}>{label}</option>)}
-              </select>
-            </label>
-            {appearanceError && <p className="feedback error" role="alert">{appearanceError}</p>}
           </div>}
-          {category === 'overview' && <div className="settings-fields">
-            <OverviewSettings appearance={appearance} />
-            <RatesSettings resource={rates} />
-          </div>}
+          {category === 'overview' && <RatesSettings resource={rates} />}
           {category === 'scratchpad' && <div className="settings-fields">
             <CleanupSettings />
             {hostConfig && <UploadLimitSettings config={hostConfig} saveConfig={saveConfig} />}
@@ -770,9 +793,9 @@ export function AppearanceDialog({ appearance, onClose, ai, telemetry, deviceSet
             <SystemStatus telemetry={telemetry} platform={deviceSettings.hub.platform} />
             {hostConfig && deviceSettings.hub.platform === 'windows' &&
               <PeripheralSettings config={hostConfig} saveConfig={saveConfig} reload={host.reload} />}
-            <SamplingModeSettings />
-            <DeviceSettings {...deviceSettings} />
-            <BackupSettings directHost={directHost} />
+            {hostSession && <SamplingModeSettings />}
+            <DeviceSettings {...deviceSettings} hostSession={hostSession} />
+            {hostSession && <BackupSettings />}
           </div>}
           {category === 'host' && (hostConfig
             ? <SectionBoundary onBack={() => setCategory('appearance')}>
@@ -783,7 +806,7 @@ export function AppearanceDialog({ appearance, onClose, ai, telemetry, deviceSet
                 </HostSetup>
               </Suspense>
             </SectionBoundary>
-            : <p className="muted" role="status">{t('正在加载主机配置…')}</p>)}
+            : host.error ? <SettingsError>{host.error}</SettingsError> : <p className="muted" role="status">{t('正在加载主机配置…')}</p>)}
           {category === 'about' && <AboutSettings updates={appearance.updates} enabled={preferences.autoUpdateCheck}
             releaseIdentity={appearance.releaseIdentity} channel={appearance.updateChannel}
             onChannel={appearance.selectUpdateChannel} onToggle={(value) => update('autoUpdateCheck', value)} />}
@@ -802,7 +825,7 @@ export function AppearanceDialog({ appearance, onClose, ai, telemetry, deviceSet
           </div>}
         </div>
       </div>
-      {healthToken && <HealthIngestToken token={healthToken} onClose={() => setHealthToken('')} />}
+      {hostSession && healthToken && <HealthIngestToken token={healthToken} onClose={() => setHealthToken('')} />}
     </Modal>
   );
 }

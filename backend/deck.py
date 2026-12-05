@@ -3,7 +3,7 @@
 import asyncio
 import json
 import re
-from collections import deque
+from dataclasses import dataclass
 from time import monotonic
 from typing import Annotated, Literal
 from uuid import uuid4
@@ -31,6 +31,18 @@ AutoApp = Annotated[str, StringConstraints(min_length=1, max_length=128, pattern
 REVISION_CONFLICT = "Deck 已在另一台设备修改，请重新载入后再保存"
 MAX_PROFILES = 32
 MAX_LAYOUT_BYTES = 256 * 1024
+RUN_RESERVATION_SECONDS = 30
+
+
+@dataclass(frozen=True)
+class RunReservation:
+    generation: str
+    client_ip: str
+    revision: int
+    scene: str
+    slot: int
+    next_step: int
+    expires_at: float
 
 
 class PreviewRoute(APIRoute):
@@ -250,6 +262,11 @@ class Run(Selection):
     generation: Generation | None = None
 
 
+class CancelRun(Model):
+    target: DeviceKey
+    generation: Generation
+
+
 class Activate(Model):
     revision: int = Field(ge=0)
     device: DeviceKey | None = None
@@ -410,7 +427,7 @@ def deck_router(store: DeckStore, actions: DeckActions):
             return result
     # All mutations happen on the router's event loop, without intervening awaits.
     run_rates = {}
-    continuations = {}
+    reservations: dict[str, RunReservation] = {}
     next_sweep = 0
 
     def generation(target):
@@ -420,25 +437,24 @@ def deck_router(store: DeckStore, actions: DeckActions):
         client_ip = request.scope.get("vitals.client_ip") or (request.client.host if request.client else "local")
         return client_ip, target
 
-    def admit(client, *, continuation=None):
+    def reservation_for(target):
+        reservation = reservations.get(target)
+        if reservation and reservation.expires_at <= monotonic():
+            del reservations[target]
+            return None
+        return reservation
+
+    def admit(client):
         nonlocal next_sweep
         now = monotonic()
         if now >= next_sweep:
             for key, rate in list(run_rates.items()):
                 if not rate.timestamps or rate.timestamps[-1] <= now - 1:
                     del run_rates[key]
-            for key, deadlines in list(continuations.items()):
-                while deadlines and deadlines[0] <= now:
-                    deadlines.popleft()
-                if not deadlines:
-                    del continuations[key]
+            for target, reservation in list(reservations.items()):
+                if reservation.expires_at <= now:
+                    del reservations[target]
             next_sweep = now + 1
-        if continuation is not None:
-            deadlines = continuations.get(continuation)
-            while deadlines:
-                if deadlines.popleft() > now:
-                    return
-            raise HTTPException(409, "stale")
         if client not in run_rates:
             run_rates[client] = BurstLimit(60)
         run_rates[client].take(now)
@@ -581,13 +597,13 @@ def deck_router(store: DeckStore, actions: DeckActions):
                 return {**base, "generation": generation(target), "noop": True, "results": [], "restore": [],
                         "enter_error": previous.enter_error}
             if not duplicate:
-                if target in executing:
+                if target in executing or reservation_for(target):
                     raise HTTPException(409, "该设备正在执行 Deck 动作")
                 if not scene.allows_on_enter():
                     raise HTTPException(422, "场景进入动作不能包含客户端操作")
                 await check_launchers([scene])
                 # Reading launcher settings can yield to a tile run.
-                if target in executing:
+                if target in executing or reservation_for(target):
                     raise HTTPException(409, "该设备正在执行 Deck 动作")
                 if scene.on_enter or (previous and previous.changes):
                     admit(client_key(request, target))
@@ -626,42 +642,60 @@ def deck_router(store: DeckStore, actions: DeckActions):
 
     router.include_router(previews)
 
+    @router.post("/run/cancel", status_code=204)
+    async def cancel_run(payload: CancelRun, request: Request):
+        reservation = reservation_for(payload.target)
+        if (reservation and reservation.generation == payload.generation
+                and reservation.client_ip == client_key(request, payload.target)[0]):
+            del reservations[payload.target]
+        return Response(status_code=204)
+
     @router.post("/run")
     async def run(payload: Run, request: Request):
-        actions.target(payload.target)
-        run_generation = generation(payload.target)
+        target = payload.target
+        client = client_key(request, target)
+        reservation = reservation_for(target)
         continuation = payload.step is not None and payload.step > 0
-        if (payload.generation is not None or continuation) and payload.generation != run_generation:
+        if target in executing or (reservation and (
+                not continuation or payload.generation != reservation.generation or client[0] != reservation.client_ip)):
+            raise HTTPException(409, "busy")
+        if continuation:
+            if not reservation or (payload.revision, payload.scene, payload.slot, payload.step) != (
+                    reservation.revision, reservation.scene, reservation.slot, reservation.next_step):
+                raise HTTPException(409, "stale")
+            # Transfer ownership to the in-flight lock before the first await.
+            del reservations[target]
+        elif payload.generation is not None and payload.generation != generation(target):
             raise HTTPException(409, "stale")
-        if payload.target in executing:
-            raise HTTPException(409, "该设备正在执行 Deck 动作")
-        client_key_ = client_key(request, payload.target)
-        key = (*client_key_, payload.scene, payload.slot, payload.revision, run_generation)
-        admit(client_key_, continuation=(*key, payload.step) if continuation else None)
-        executing.add(payload.target)
+        executing.add(target)
         try:
+            actions.target(target)
+            if not continuation:
+                admit(client)
             tile = await asyncio.to_thread(selected_tile, payload.target, payload.revision, payload.scene, payload.slot)
             steps = tile.steps
             if not steps or (payload.step is not None and payload.step >= len(steps)):
                 raise HTTPException(422, "找不到该 Deck 动作")
             if payload.step is not None:
                 steps = [steps[payload.step]]
-            client = request.app.state.media_client
+            media_client = request.app.state.media_client
 
             def invoke(action):
                 if action.id == "clipboard":
-                    return actions.invoke(action, payload.target, client, clipboard=payload.clipboard)
-                return actions.invoke(action, payload.target, client)
+                    return actions.invoke(action, target, media_client, clipboard=payload.clipboard)
+                return actions.invoke(action, target, media_client)
 
             try:
                 result = await execute_macro(steps, invoke)
             except (ValueError, OSError, RuntimeError) as error:
                 raise HTTPException(409, str(error) if type(error) in {ValueError, RuntimeError} else "Deck 动作执行失败") from None
-            if payload.step is not None and payload.step + 1 < len(tile.steps):
-                # The client can wait for a UI effect (e.g. Screen Peek) before
-                # sending the next step. Match its 75-second request deadline.
-                continuations.setdefault((*key, payload.step + 1), deque()).append(monotonic() + 75)
-            return {"results": result, **({"generation": run_generation} if payload.step is not None else {})}
+            if payload.step is None:
+                return {"results": result}
+            run_generation = reservation.generation if continuation else uuid4().hex
+            if payload.step + 1 < len(tile.steps):
+                reservations[target] = RunReservation(run_generation, client[0], payload.revision, payload.scene,
+                                                      payload.slot, payload.step + 1, monotonic() + RUN_RESERVATION_SECONDS)
+            return {"results": result, "generation": run_generation}
         finally:
             executing.discard(payload.target)
 

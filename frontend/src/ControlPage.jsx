@@ -27,7 +27,7 @@ export function MediaCover({ track, compact = false, glisseBackdrop }) {
   const available = track?.artwork_version && failedVersion !== track.artwork_version;
   return <span className={`media-cover${compact ? ' media-cover-small' : ''}`} aria-hidden="true">
     {available ? <img key={track.artwork_version} src={artworkUrl(track)} alt="" data-glisse-backdrop={glisseBackdrop}
-      onError={() => setFailedVersion(track.artwork_version)} /> : <Music2 size={compact ? 18 : 35} />}
+      onError={() => setFailedVersion(track.artwork_version)} /> : <Music2 data-cover-glyph="" size={compact ? 18 : 35} />}
   </span>;
 }
 

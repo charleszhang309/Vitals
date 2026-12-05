@@ -19,6 +19,7 @@ from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Res
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field, IPvAnyAddress, StrictBool, StringConstraints, ValidationError
 from starlette.concurrency import run_in_threadpool
+from starlette.responses import JSONResponse
 
 from mac_agent.keyboard_policy import DISABLED, NOT_GRANTED
 from mac_agent.clipboard_transfer import TEXT_BYTES, checked_text
@@ -26,6 +27,7 @@ from mac_agent.scene_control import audio_level
 from .command_limits import BurstLimit
 from .control_models import DisplayList
 from .inventory_models import APPS_UPLOAD_VERSION, AgentPeripheral, live_peripherals
+from .host_session import require_host
 from .streaming import EventStreamResponse
 from mac_agent.deck_url import validate_url
 from .lyrics import metadata_track_id
@@ -74,16 +76,73 @@ bearer = HTTPBearer(auto_error=False)
 logger = logging.getLogger(__name__)
 
 
-def require_agent_token(config):
-    expected = config.token.get_secret_value() if config.token else ""
+class DeviceAccessError(HTTPException):
+    def __init__(self, status, detail, code):
+        super().__init__(status, detail, headers={"WWW-Authenticate": "Bearer"} if status == 401 else {})
+        self.code = code
 
-    def authenticate(credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)]):
-        if not expected:
+
+async def device_access_error(request, error):
+    return JSONResponse({"detail": error.detail, "code": error.code}, error.status_code,
+                        headers={"Cache-Control": "no-store", **error.headers})
+
+
+class AgentAuthentication:
+    def __init__(self, config):
+        self.shared = config.token.get_secret_value().encode() if config.token else b""
+        self.registry = None
+
+    def install_error_handler(self, app):
+        app.add_exception_handler(DeviceAccessError, device_access_error)
+
+    def __call__(self, request: Request, credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)]):
+        token = credentials.credentials.encode() if credentials else b""
+        shared = bool(self.shared and compare_digest(token, self.shared))
+        device_id = request.path_params.get("device_id")
+        route = request.scope["route"].path.rsplit("/", 1)[-1]
+        if route == "enroll":
+            if shared:
+                return
+        elif self.registry is not None:
+            digest = sha256(token).hexdigest()
+            with self.registry.lock:
+                profile = self.registry.enrollments.get(device_id)
+                if profile and profile.token_hash and compare_digest(digest, profile.token_hash):
+                    if profile.kind != "viewer" or route == "receipt-code":
+                        return profile.token_hash
+                    raise HTTPException(403, "无法确认本机设备身份")
+                # Reminders sync has no device ID or device-scoped resources in its payload.
+                if device_id is None and any(p.kind == "agent" and p.token_hash and compare_digest(digest, p.token_hash)
+                                             for p in self.registry.enrollments.values()):
+                    return
+                if shared and (profile or route == "receipt-code"):
+                    raise DeviceAccessError(401, "Agent token 无效", "device_token_required")
+                if shared:
+                    return
+        elif shared and route != "receipt-code":
+            return
+        if not self.shared:
             raise HTTPException(503, "尚未配置 Agent token")
-        if credentials is None or not compare_digest(credentials.credentials.encode(), expected.encode()):
-            raise HTTPException(401, "Agent token 无效", headers={"WWW-Authenticate": "Bearer"})
+        raise HTTPException(401, "Agent token 无效", headers={"WWW-Authenticate": "Bearer"})
 
-    return authenticate
+
+def require_agent_token(config):
+    return AgentAuthentication(config)
+
+
+class EnrollmentRequest(BaseModel):
+    kind: Literal["agent", "viewer"]
+    name: Label
+
+
+@dataclass
+class Enrollment:
+    kind: str
+    name: str
+    token_hash: str | None
+    receipt_session_hash: str | None = None
+    receipt_code: tuple[str, float] | None = None
+    receipt_code_rate: BurstLimit = field(default_factory=lambda: BurstLimit(3, window_seconds=60))
 
 
 class Battery(BaseModel):
@@ -404,8 +463,6 @@ class Device:
     last_seen: datetime
     heartbeat_at: float
     foreground_app: dict | None = None
-    receipt_code: tuple[str, float] | None = None
-    receipt_code_rate: BurstLimit = field(default_factory=lambda: BurstLimit(3, window_seconds=60))
     receipt_session_hash: str | None = None
     commands: dict[UUID, AgentCommand] = field(default_factory=dict)
     late_scene_commands: dict[UUID, AgentCommand] = field(default_factory=dict)
@@ -443,6 +500,7 @@ class AgentRegistry:
         self.scene_epoch = uuid4().hex
         self.epoch_origin = time() - monotonic()
         self.devices: dict[str, Device] = {}
+        self.enrollments: dict[str, Enrollment] = {}
         self._aliases: dict[str, str] = {}
         self.connect = connect
         self.lock = Lock()
@@ -454,11 +512,23 @@ class AgentRegistry:
     def scene_clock_headers(self):
         return {"X-Vitals-Scene-Epoch": self.scene_epoch, "X-Vitals-Hub-Time-Ms": str(self.hub_time_ms(monotonic()))}
 
+    @staticmethod
+    def migrate_enrollment(db):
+        columns = {row[1] for row in db.execute("PRAGMA main.table_info(agent_profiles)")}
+        for column in ("device_token_hash", "device_kind", "device_name"):
+            if column not in columns:
+                db.execute(f"ALTER TABLE agent_profiles ADD COLUMN {column} TEXT")
+
     def restore_profiles(self):
         with self.connect() as db:
-            rows = db.execute("SELECT device_id, alias, snapshot, last_seen, receipt_session_hash "
-                              "FROM agent_profiles ORDER BY last_seen DESC").fetchall()
+            self.migrate_enrollment(db)
+            rows = db.execute("SELECT * FROM agent_profiles ORDER BY last_seen DESC").fetchall()
         with self.lock:
+            self.enrollments = {
+                row["device_id"]: Enrollment(row["device_kind"], row["device_name"], row["device_token_hash"],
+                                             row["receipt_session_hash"])
+                for row in rows if row["device_kind"]
+            }
             self._aliases = {row["device_id"]: row["alias"] for row in rows if row["alias"]}
             for row in rows:
                 device_id = row["device_id"]
@@ -474,6 +544,62 @@ class AgentRegistry:
                 self.devices[device_id] = Device(snapshot, seen, float("-inf"), receipt_session_hash=row["receipt_session_hash"])
                 if len(self.devices) >= MAX_DEVICES:
                     break
+
+    def enroll(self, device_id, payload):
+        if device_id == HUB_DEVICE_ID:
+            raise HTTPException(422, "设备 ID hub 保留给本机")
+        token = token_urlsafe(32)
+        profile = Enrollment(payload.kind, payload.name, sha256(token.encode()).hexdigest())
+        with self.profile_lock, self.connect() as db, self.lock:
+            db.execute("BEGIN IMMEDIATE")
+            self.migrate_enrollment(db)
+            existed = device_id in self.enrollments
+            if (not existed or not self.enrollments[device_id].token_hash) and sum(
+                    p.token_hash is not None for p in self.enrollments.values()) >= MAX_DEVICES:
+                raise HTTPException(409, "Agent 设备数量已达上限")
+            db.execute("""INSERT INTO agent_profiles(device_id,device_kind,device_name,device_token_hash)
+                          VALUES(?,?,?,?) ON CONFLICT(device_id) DO UPDATE SET device_kind=excluded.device_kind,
+                          device_name=excluded.device_name,device_token_hash=excluded.device_token_hash,
+                          receipt_session_hash=NULL""", (device_id, profile.kind, profile.name, profile.token_hash))
+            if profile.kind == "viewer":
+                db.execute("UPDATE agent_profiles SET snapshot=NULL,last_seen=NULL WHERE device_id=?", (device_id,))
+            db.commit()
+            self.invalidate_sessions(device_id)
+            if profile.kind == "viewer":
+                self.devices.pop(device_id, None)
+            self.enrollments[device_id] = profile
+        logger.info("Device token %s for %s", "rotated" if existed else "issued", device_id)
+        return token
+
+    def invalidate_sessions(self, device_id):
+        # Called under the registry lock on rotation and revocation.
+        device = self.devices.get(device_id)
+        if device:
+            device.receipt_session_hash = None
+            if device.stream_wake is not None:
+                device.stream_loop.call_soon_threadsafe(device.stream_wake.set)
+                device.stream_wake = device.stream_loop = None
+
+    def revoke(self, device_id):
+        with self.profile_lock, self.connect() as db, self.lock:
+            profile = self.enrollments.get(device_id)
+            if profile is None:
+                raise HTTPException(404, "找不到该设备")
+            db.execute("UPDATE agent_profiles SET device_token_hash=NULL, receipt_session_hash=NULL WHERE device_id=?",
+                       (device_id,))
+            db.commit()
+            self.invalidate_sessions(device_id)
+            profile.token_hash = profile.receipt_code = profile.receipt_session_hash = None
+
+    def recipients(self):
+        with self.lock:
+            names = {key: device.snapshot["name"] for key, device in self.devices.items()}
+            for key, profile in self.enrollments.items():
+                if profile.token_hash:
+                    names.setdefault(key, profile.name)
+                else:
+                    names.pop(key, None)
+            return [{"device_id": key, "name": self._aliases.get(key, name)} for key, name in names.items()]
 
     @staticmethod
     def save_profile(db, device_id, snapshot, last_seen):
@@ -507,7 +633,8 @@ class AgentRegistry:
             with self.connect() as db:
                 if payload.alias is None:
                     db.execute("UPDATE agent_profiles SET alias=NULL WHERE device_id=?", (payload.device_id,))
-                    db.execute("DELETE FROM agent_profiles WHERE device_id=? AND snapshot IS NULL", (payload.device_id,))
+                    if payload.device_id not in self.enrollments:
+                        db.execute("DELETE FROM agent_profiles WHERE device_id=? AND snapshot IS NULL", (payload.device_id,))
                 else:
                     db.execute("""INSERT INTO agent_profiles(device_id,alias) VALUES(?,?)
                                   ON CONFLICT(device_id) DO UPDATE SET alias=excluded.alias""",
@@ -530,20 +657,25 @@ class AgentRegistry:
                     raise HTTPException(404, "找不到该设备")
                 if device.online(monotonic()):
                     raise HTTPException(409, "只能移除离线设备")
-                db.execute("DELETE FROM agent_profiles WHERE device_id=?", (device_id,))
+                if profile := self.enrollments.get(device_id):
+                    db.execute("""UPDATE agent_profiles SET alias=NULL,snapshot=NULL,last_seen=NULL,
+                                  device_token_hash=NULL,receipt_session_hash=NULL WHERE device_id=?""", (device_id,))
+                    profile.token_hash = profile.receipt_code = profile.receipt_session_hash = None
+                else:
+                    db.execute("DELETE FROM agent_profiles WHERE device_id=?", (device_id,))
                 db.commit()
                 self._aliases.pop(device_id, None)
                 del self.devices[device_id]
                 wake, device.stream_wake = device.stream_wake, None
                 return wake
 
-    def issue_receipt_code(self, device_id):
+    def issue_receipt_code(self, device_id, token_hash):
         if device_id == HUB_DEVICE_ID:
             raise HTTPException(422, "设备 ID hub 保留给本机")
         with self.profile_lock, self.lock:
-            device = self.devices.get(device_id)
-            if not device:
-                raise HTTPException(404, "找不到该设备")
+            device = self.enrollments.get(device_id)
+            if not device or not token_hash or device.token_hash != token_hash:
+                raise DeviceAccessError(401, "Agent token 无效", "device_token_required")
             now = monotonic()
             device.receipt_code_rate.take(now)
             code = token_hex(8)
@@ -553,15 +685,13 @@ class AgentRegistry:
     def redeem_receipt_code(self, device_id, code):
         with self.profile_lock:
             with self.lock:
-                device = self.devices.get(device_id)
+                device = self.enrollments.get(device_id)
                 grant = device.receipt_code if device else None
                 if not grant or monotonic() >= grant[1] or not compare_digest(grant[0].encode(), code.encode()):
                     raise HTTPException(403, "设备验证码无效或已过期")
-                snapshot, seen = device.snapshot, device.last_seen
             session = token_urlsafe(32)
             digest = sha256(session.encode()).hexdigest()
             with self.connect() as db:
-                self.save_profile(db, device_id, snapshot, seen)
                 db.execute("UPDATE agent_profiles SET receipt_session_hash=? WHERE device_id=?", (digest, device_id))
             with self.lock:
                 device.receipt_code = None
@@ -572,13 +702,13 @@ class AgentRegistry:
         if not session:
             return None
         with self.lock:
-            device = self.devices.get(device_id)
+            device = self.enrollments.get(device_id) or self.devices.get(device_id)
             if device and device.receipt_session_hash and compare_digest(
                     device.receipt_session_hash, sha256(session.encode()).hexdigest()):
                 return device_id
         return None
 
-    def heartbeat(self, device_id, snapshot, *, cadence_headers=None):
+    def heartbeat(self, device_id, snapshot, *, cadence_headers=None, token_hash=None):
         if device_id == HUB_DEVICE_ID:
             raise HTTPException(422, "设备 ID hub 保留给本机")
         network_info = snapshot.network_info
@@ -597,6 +727,9 @@ class AgentRegistry:
             media["artwork_version"] = None
         snapshot["top_processes"] = sorted(snapshot["top_processes"], key=lambda row: -row["rss_bytes"])[:5]
         with self.lock:
+            profile = self.enrollments.get(device_id)
+            if profile and (not token_hash or token_hash != profile.token_hash):
+                raise DeviceAccessError(401, "Agent token 无效", "device_token_required")
             now = monotonic()
             seen = datetime.now(timezone.utc)
             device = self.devices.get(device_id)
@@ -835,11 +968,12 @@ class AgentRegistry:
             history[command_id] = command
             return "unknown", None
 
-    async def stream(self, device_id):
+    async def stream(self, device_id, token_hash=None):
         wake = asyncio.Event()
         with self.lock:
             device = self.devices.get(device_id)
-            if device is None:
+            profile = self.enrollments.get(device_id)
+            if device is None or (profile and (not token_hash or token_hash != profile.token_hash)):
                 return
             if device.stream_wake is not None:
                 device.stream_wake.set()
@@ -939,6 +1073,8 @@ def agent_is_outdated(version: str | None) -> bool:
 
 
 def agents_router(registry, authenticate, on_peripherals=None, on_foreground=None):
+    if isinstance(authenticate, AgentAuthentication):
+        authenticate.registry = registry
     router = APIRouter(prefix="/api/agents", tags=["agents"])
 
     @router.get("")
@@ -964,20 +1100,31 @@ def agents_router(registry, authenticate, on_peripherals=None, on_foreground=Non
         if wake is not None:
             wake.set()
 
-    # Beta 5 uses the shared heartbeat bearer. Beta 6 plans per-device bearers.
-    @router.post("/{device_id}/receipt-code", dependencies=[Depends(authenticate)])
-    def receipt_code(device_id: DeviceId, response: Response):
+    @router.post("/{device_id}/enroll", dependencies=[Depends(authenticate)])
+    def enroll(device_id: DeviceId, payload: EnrollmentRequest, response: Response):
         response.headers["Cache-Control"] = "no-store"
-        return {"code": registry.issue_receipt_code(device_id)}
+        return {"device_token": registry.enroll(device_id, payload)}
 
-    @router.post("/{device_id}/heartbeat", dependencies=[Depends(authenticate)])
-    async def heartbeat(device_id: DeviceId, payload: Heartbeat, request: Request, response: Response):
+    @router.delete("/{device_id}/token", status_code=204, dependencies=[Depends(require_host)])
+    def revoke(device_id: DeviceId):
+        registry.revoke(device_id)
+
+    @router.post("/{device_id}/receipt-code")
+    def receipt_code(device_id: DeviceId, response: Response, token_hash=Depends(authenticate)):
+        response.headers["Cache-Control"] = "no-store"
+        return {"code": registry.issue_receipt_code(device_id, token_hash)}
+
+    @router.post("/{device_id}/heartbeat")
+    async def heartbeat(device_id: DeviceId, payload: Heartbeat, request: Request, response: Response,
+                        token_hash=Depends(authenticate)):
         adaptive = request.headers.get("X-Vitals-Adaptive") == "1"
         result = await run_in_threadpool(
-            registry.heartbeat, device_id, payload, cadence_headers=response.headers if adaptive else None)
+            registry.heartbeat, device_id, payload, cadence_headers=response.headers if adaptive else None,
+            token_hash=token_hash)
         if on_foreground:
             with registry.lock:
-                on_foreground(device_id, registry.devices[device_id].foreground_app)
+                device = registry.devices.get(device_id)
+                on_foreground(device_id, device.foreground_app if device else None)
         if on_peripherals is not None and payload.peripherals:
             await on_peripherals(device_id, payload.peripherals)
         response.headers.update(registry.scene_clock_headers())
@@ -1017,10 +1164,10 @@ def agents_router(registry, authenticate, on_peripherals=None, on_foreground=Non
     async def command(device_id: DeviceId, payload: Command):
         return registry.enqueue(device_id, payload)
 
-    @router.get("/{device_id}/commands/stream", dependencies=[Depends(authenticate)])
-    async def command_stream(device_id: DeviceId):
+    @router.get("/{device_id}/commands/stream")
+    async def command_stream(device_id: DeviceId, token_hash=Depends(authenticate)):
         registry.require_device(device_id)
-        return EventStreamResponse(registry.stream(device_id), media_type="text/event-stream",
+        return EventStreamResponse(registry.stream(device_id, token_hash), media_type="text/event-stream",
                                    headers={"Cache-Control": "no-store, no-transform", "X-Accel-Buffering": "no",
                                             **registry.scene_clock_headers()})
 

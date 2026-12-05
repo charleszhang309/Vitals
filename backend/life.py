@@ -5,10 +5,11 @@ from typing import Annotated
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from starlette.concurrency import run_in_threadpool
 
+from .focus_timer import FocusTimer, LegacyTimer, TimerAction, initialize_timer
 from .reminders import APPLE_REMINDERS, RemindersSync, migrate_reminders, sync_reminders, todo_revision
 
 Title = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
@@ -43,6 +44,7 @@ class LifeStore:
     def __init__(self, connect, zone: ZoneInfo):
         self.connect = connect
         self.zone = zone
+        self.timer = FocusTimer(self)
 
     def day(self, moment=None):
         return (moment or datetime.now(timezone.utc)).astimezone(self.zone).date().isoformat()
@@ -73,6 +75,7 @@ class LifeStore:
             if "started_at" not in {row[1] for row in db.execute("PRAGMA table_info(focus_sessions)")}:
                 db.execute("ALTER TABLE focus_sessions ADD COLUMN started_at TEXT")
             migrate_reminders(db, self.day())
+            initialize_timer(db)
 
     def tasks(self, kind):
         today = self.day()
@@ -167,9 +170,11 @@ class LifeStore:
             raise HTTPException(422, "专注开始时间必须包含时区，且不能晚于完成时间")
         started = started or completed - timedelta(minutes=payload.duration_minutes)
         with self.connect() as db:
-            db.execute("INSERT OR IGNORE INTO focus_sessions(id,duration_minutes,completed_at,day,started_at,label) VALUES (?,?,?,?,?,?)",
-                       (str(payload.session_id), payload.duration_minutes, completed.isoformat(), self.day(completed),
-                        started.astimezone(timezone.utc).isoformat(), payload.label))
+            self.insert_focus(db, str(payload.session_id), payload.duration_minutes, completed, started, payload.label)
+
+    def insert_focus(self, db, session_id, minutes, completed, started, label):
+        db.execute("INSERT OR IGNORE INTO focus_sessions(id,duration_minutes,completed_at,day,started_at,label) VALUES (?,?,?,?,?,?)",
+                   (session_id, minutes, completed.isoformat(), self.day(completed), started.astimezone(timezone.utc).isoformat(), label))
 
     def change_focus(self, session_id, minutes=None):
         with self.connect() as db:
@@ -234,6 +239,22 @@ def life_router(store, authenticate, agents=None):
     @router.delete("/countdowns/{item_id}", status_code=204)
     def remove_countdown(item_id: int):
         store.change_countdown(item_id)
+
+    @router.get("/focus/timer")
+    async def focus_timer(response: Response):
+        response.headers["Cache-Control"] = "no-store"
+        return await store.timer.update()
+
+    def timer_actor(request):
+        return request.scope.get("vitals.client_ip") or (request.client.host if request.client else "web")
+
+    @router.put("/focus/timer")
+    async def change_timer(payload: TimerAction, request: Request):
+        return await store.timer.update(payload, timer_actor(request))
+
+    @router.put("/focus/timer/migration")
+    async def migrate_timer(payload: LegacyTimer, request: Request):
+        return await store.timer.update(payload, timer_actor(request))
 
     @router.get("/focus")
     def focus(response: Response):

@@ -550,6 +550,11 @@ def scratchpad_router(store: Scratchpad, limit: int, *, agents=None, identify=la
             raise HTTPException(403, "无法确认本机设备身份")
         return device
 
+    @router.get("/recipients")
+    def recipients(response: Response):
+        response.headers["Cache-Control"] = "no-store"
+        return agents.recipients() if agents else []
+
     @router.post("/device-session", status_code=204)
     def device_session(payload: ReceiptLogin, request: Request):
         if agents is None:
@@ -566,7 +571,7 @@ def scratchpad_router(store: Scratchpad, limit: int, *, agents=None, identify=la
         # An empty sender is outside the device ID alphabet and has no outbox.
         sender = actor(request) if request.headers.get("X-Vitals-Device-Id") else ""
         if payload.target != "hub" and (agents is None or not any(
-                row["device_id"] == payload.target for row in agents.list())):
+                row["device_id"] == payload.target for row in agents.recipients())):
             raise HTTPException(404, "找不到该设备")
         result = await run_in_threadpool(scratchpad_receipts.send, store, id, sender, payload.target)
         on_change()

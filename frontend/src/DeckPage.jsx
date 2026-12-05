@@ -16,9 +16,9 @@ import { KeyIcon, labelFor, LiveReadout, tileState } from './deckTiles.jsx';
 import { APP_ICON_RE, useApps } from './deckApps.jsx';
 import DeckProfiles from './DeckProfiles.jsx';
 import { deckActionTile, deckSlots, fitsDeckGrid, grids } from './deckLayout.js';
-import { deckTarget, HUB_DEVICE_ID, keyboardBlockReason, reports, targetState, usesKeyboard } from './controlDevice.js';
+import { deckTarget, HUB_DEVICE_ID, KEYBOARD_ACTIONS, keyboardBlockReason, reports, targetState, usesKeyboard } from './controlDevice.js';
 import DeckPlugins from './DeckPlugins.jsx';
-import DeckTouchStrip, { useDeckFaders } from './DeckTouchStrip.jsx';
+import { TouchStrip as DeckTouchStrip, useDeckAudioGuard, useDeckFaders, usesCachedAudio } from './DeckTouchStrip.jsx';
 import ScreenshotControl from './ScreenshotControl.jsx';
 import { desktopPlatform } from './DesktopChrome.jsx';
 import './deck.css';
@@ -45,6 +45,30 @@ const enterDetails = { timeout: '执行超时', unknown: '未收到设备确认'
 
 function selectedScene(layout, id) {
   return layout?.scenes.find((item) => item.id === id) ?? layout?.scenes.find((item) => !item.folder);
+}
+
+function stepBlockReason({ id, params }, { focus, blockReason, screenRecording, audio }) {
+  if (id === 'focus' && !focus?.available) return '未同步';
+  if (KEYBOARD_ACTIONS.has(id)) return keyboardMessages[blockReason];
+  if (id === 'screenshot' && screenRecording === false) return '请给 Vitals 授予录屏权限，然后重启 Vitals。';
+  if (!['mute', 'volume', 'audio_cycle', 'audio_device'].includes(id)) return null;
+  const input = params?.direction === 'input';
+  const devices = audio?.[input ? 'input_devices' : 'devices'];
+  if (id === 'audio_cycle') return devices?.length >= 2 ? null : '音频设备暂不可用';
+  if (id === 'audio_device') return devices?.some(device => device.id === params.device_id) ? null : '音频设备暂不可用';
+  const field = id === 'mute' ? 'muted' : 'percent';
+  return audio?.[input ? 'input_' + field : field] == null || (!input && audio.available === false) ? '音频设备暂不可用' : null;
+}
+
+function tileBlockReason(tile, context) {
+  if (tile?.live === 'focus' && !context.focus?.available) return '未同步';
+  // The local freshness deadline gates execution while the hub preview stays valid.
+  if (context.audioUpdating && usesCachedAudio(tile)) return '更新中';
+  for (const step of tile?.steps ?? []) {
+    const reason = stepBlockReason(step.action, context);
+    if (reason) return reason;
+  }
+  return null;
 }
 
 const zenKey = 'vitals.deck.zen';
@@ -154,6 +178,7 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, h
   const savedRevision = saved?.revision;
   const editing = Boolean(draft);
   const audioTarget = target.device_id;
+  const audioUpdating = useDeckAudioGuard(audioTarget, target);
   const { activeScene, ready: sceneReady, failed: sceneFailed, activate, reconnect } = useDeckScene(
     audioTarget, layoutReady ? savedRevision : undefined,
     targetReady && !editing && savedRevision != null && savedRevision >= announcedRevision,
@@ -187,6 +212,12 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, h
   function reportError(text) { setMessage({ text, error: true }); }
   const faders = useDeckFaders(canRun ? audioTarget : null, localTarget ? hostAudio : target.snapshot?.volume, setHostAudio, refreshDevices, reportError);
   const audio = faders.values;
+  const eligibility = { focus, blockReason, audio, audioUpdating,
+    screenRecording: (target.snapshot?.permissions ?? target.permissions)?.screen_recording };
+  const execution = useRef(null);
+  useLayoutEffect(() => {
+    execution.current = { eligibility, scene, announcedRevision };
+  });
   const { data: ai } = useResource('/api/ai/usage', 60_000, Boolean(scene?.tiles.some((tile) => tile?.live === 'ai')));
   const system = targetState(target);
   const activeSceneId = scene?.id;
@@ -625,7 +656,7 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, h
       }
       return;
     }
-    if (!tile || busy || !canRun) return;
+    if (!tile || busy || !canRun || tileBlockReason(tile, eligibility)) return;
     if (tile.kind === 'folder') {
       setTrail([...trail.slice(-15), scene.id]);
       setScene(tile.page);
@@ -655,13 +686,21 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, h
       return;
     }
     if (sending.current || busy) return;
+    function checkEligibility() {
+      const latest = execution.current;
+      if (!alive.current || !deckActionTile(action, currentTarget.current,
+        Math.max(revision.current, latest.announcedRevision), latest.scene)) throw new Error(t(canceledAction));
+      const reason = tileBlockReason(tile, latest.eligibility);
+      if (reason) throw new Error(t(reason));
+    }
     const controller = new AbortController();
     sending.current = controller;
     setBusy(true);
     setMessage(null);
+    let generation;
     try {
+      checkEligibility();
       const isLink = (step) => step.action.id === 'launcher' && catalog?.launchers?.some((item) => item.id === step.action.params.id && item.kind === 'url');
-      const containsEffects = tile.steps.some((step) => ['focus', 'screenshot'].includes(step.action.id) || isLink(step));
       const directLink = tile.steps.length === 1 && isLink(tile.steps[0]) && !tile.steps[0].delay_ms;
       if (directLink) {
         const url = httpUrl(`/api/control/launchers/${encodeURIComponent(tile.steps[0].action.params.id)}/open`).href;
@@ -671,38 +710,50 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, h
       const { clipboard: clipboardRead, ...payload } = action;
       const clipboard = clipboardRead ? await clipboardRead : undefined;
       if (clipboardRead && typeof clipboard !== 'string') throw new Error(t('无法读取剪贴板，请允许访问后重试。'));
-      let generation;
       async function call(step) {
-        if (currentTarget.current !== action.target) throw new Error(t(canceledAction));
+        checkEligibility();
         const result = await request(`${root}/run`, { method: 'POST', timeoutMs: 75_000, signal: controller.signal,
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ ...payload, step, generation, ...(clipboard !== undefined ? { clipboard } : {}) }) });
-        generation = result.generation;
-        return applyEffects(result.results);
+        generation = step + 1 < tile.steps.length ? result.generation : undefined;
+        return applyEffects(result.results, checkEligibility);
       }
-      if (containsEffects && tile.steps.length > 1) {
+      if (tile.steps.length > 1) {
         for (const step of tile.steps.keys()) {
-          if (!(await call(step))) break;
+          if (!(await call(step))) return;
         }
       } else {
-        await call(undefined);
+        if (!(await call(undefined))) return;
       }
       if (alive.current) {
         refreshTarget();
         setMessage((current) => current ?? { text: t('动作已执行') });
       }
     } catch (error) {
-      if (!controller.signal.aborted) setMessage({ text: error.message, error: true });
+      if (!controller.signal.aborted) setMessage({
+        text: error.status === 409 && error.detail === 'busy' ? t('该设备正在执行 Deck 动作') : error.message, error: true,
+      });
     } finally {
+      if (generation) {
+        // A local guard or client effect stopped the chain between steps.
+        // If the hub is unreachable its reservation expires on its own.
+        await sendJson('POST', `${root}/run/cancel`, { target: action.target, generation },
+          { timeoutMs: 2000 }).catch(() => {});
+      }
       sending.current = null;
       if (alive.current) setBusy(false);
     }
   }
 
-  async function applyEffects(results = []) {
+  async function applyEffects(results = [], checkEligibility) {
     for (const effect of results) {
       if (!alive.current || currentTarget.current !== audioTarget) return false;
-      if (effect.effect === 'focus') focus.control(effect.action, effect.minutes);
+      checkEligibility?.();
+      if (effect.effect === 'focus') {
+        const timer = execution.current.eligibility.focus;
+        if (!timer?.available) throw new Error(t('未同步'));
+        await timer.control(effect.action, effect.minutes);
+      }
       if (effect.effect === 'screenshot' && !(await screenshot.current?.open())) {
         if (alive.current) reportError(t('未收到有效截图，请重试。'));
         return false;
@@ -844,7 +895,8 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, h
                   const hasLed = tile && (tile.kind === 'toggle' || Boolean(tile.feedback));
                   const blocked = !editing && keysBlocked && usesKeyboard(tile);
                   const warning = state.warning || undefined;
-                  const message = blocked ? t(keyboardMessages[blockReason]) : warning;
+                  const reason = !editing && tileBlockReason(tile, eligibility);
+                  const message = reason ? t(reason) : warning;
                   const title = message ? `${label} · ${message}` : label;
                   const content = <>
                     {blocked ? <span className="deck-key-led" data-tone="warm" data-permission="blocked" aria-hidden="true" />
@@ -866,7 +918,7 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, h
                     data-selected={editing && entry === index}>
                     {isButton ? <button type="button" className={classes} title={title}
                       data-deck-color={tile?.color || 'slate'} data-kind={tile?.kind} data-active={Boolean(state.active)} data-selected={editing && entry === index}
-                      data-empty={!tile} data-has-cover={hasCover} data-rich={rich} data-warning={Boolean(warning) || undefined} disabled={!editing && (busy || !canRun)} aria-pressed={tile?.kind === 'toggle' ? Boolean(state.active) : undefined}
+                      data-empty={!tile} data-has-cover={hasCover} data-rich={rich} data-warning={Boolean(warning) || undefined} disabled={!editing && (Boolean(reason) || busy || !canRun)} aria-pressed={tile?.kind === 'toggle' ? Boolean(state.active) : undefined}
                       {...previewGesture(index, tile)} onClick={(event) => {
                         const held = suppressTap.current;
                         suppressTap.current = null;
@@ -915,7 +967,7 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, h
       </> : sceneFailed ? <div className="deck-loading">
         <Button onClick={reconnect}>{t('无法确认当前场景，重试')}</Button>
       </div> : !message && <p className="deck-loading" role="status">{t('正在加载 Deck…')}</p>}
-      <DeckTouchStrip key={audioTarget} deviceId={audioTarget} target={target} track={targetTrack} faders={faders} reportError={reportError} disabled={!canRun}
+      <DeckTouchStrip key={audioTarget} deviceId={audioTarget} target={target} track={targetTrack} faders={faders} reportError={reportError} disabled={!canRun} updating={audioUpdating}
         onMediaChange={localTarget ? media.reload : refreshDevices} visible={!ambient} />
       {(message || restoreNotice) && <div className={`deck-toast ${message?.error ? 'is-error' : ''}`}>
         {message && <div className="deck-toast-line" role={message.error ? 'alert' : 'status'}>
@@ -931,7 +983,9 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, h
       <AnimatePresence>
         {previewTile && <DeckPreview
           selection={preview} draftTile={matchesSaved(preview) ? null : previewTile}
-          canRun={canRun && !busy} onClose={() => setPreview(null)}
+          eligibilityKey={JSON.stringify(previewTile.steps.filter(({ action }) => action.id !== 'focus')
+            .map(({ action }) => stepBlockReason(action, eligibility)))}
+          canRun={canRun && !busy && !tileBlockReason(previewTile, eligibility)} onClose={() => setPreview(null)}
           onRun={() => { setPreview(null); pressTile(preview.slot, savedTile(preview), true); }} />}
         {profilesOpen && <DeckProfiles key="profiles" close={() => setProfilesOpen(false)} device={target}
           ambientMinutes={ambientMinutes} onAmbientMinutes={onAmbientMinutes}

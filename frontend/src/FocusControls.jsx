@@ -1,5 +1,5 @@
 import { t } from './i18n/messages.js';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { AlertCircle } from 'lucide-react';
 import { Button, Segmented } from './ui.jsx';
 import { focusClock, presets, validFocusMinutes } from './useFocusTimer.js';
@@ -9,10 +9,11 @@ import { time } from './format.js';
 const focusChoices = [...presets.map((minutes) => ({ value: minutes, get label() { return t('{p1} 分钟', { p1: minutes }); } })),
   { value: 'custom', get label() { return t('自定义'); } }];
 
-function FocusHistory({ resource }) {
+function FocusHistory({ resource, offline }) {
   const [edit, setEdit] = useState(null);
   const [confirm, setConfirm] = useState(null);
-  const [busy, setBusy] = useState(false);
+  const [saving, setBusy] = useState(false);
+  const busy = saving || offline;
   const [error, setError] = useState('');
   const items = resource.data?.items ?? [];
   const valid = validFocusMinutes(Number(edit?.minutes)) && /^\d+$/.test(edit?.minutes);
@@ -80,17 +81,26 @@ export function calendarGap(calendar, now = Date.now()) {
 export function FocusDetails({ calendar, focus, resource }) {
   const [custom, setCustom] = useState(() => !presets.includes(focus.minutes));
   const [draft, setDraft] = useState(() => String(focus.minutes));
-  const locked = focus.running || focus.paused || focus.finishing;
-  const suggestion = !locked && calendarGap(calendar);
+  const active = focus.running || focus.paused || focus.finishing;
+  const unavailable = focus.unsynced || focus.busy || focus.finishing;
+  const locked = active || unavailable;
+  const suggestion = !active && calendarGap(calendar);
+  const showCustom = active ? !presets.includes(focus.minutes) : custom;
+  useEffect(() => {
+    if (active) {
+      setCustom(!presets.includes(focus.minutes));
+      setDraft(String(focus.minutes));
+    }
+  }, [active, focus.minutes]);
   const valid = validFocusMinutes(Number(draft)) && /^\d+$/.test(draft);
   return <div className="widget-detail-stack focus-detail">
-    <Segmented id="focus-presets" label={t('专注时长')} options={focusChoices} value={custom ? 'custom' : focus.minutes}
+    <Segmented id="focus-presets" label={t('专注时长')} options={focusChoices} value={showCustom ? 'custom' : focus.minutes}
       onChange={(choice) => {
         setCustom(choice === 'custom');
         if (choice === 'custom') setDraft(String(focus.minutes));
         else focus.reset(choice);
       }} disabled={locked} />
-    {suggestion && <Button className="quiet-button" onClick={() => {
+    {suggestion && <Button className="quiet-button" disabled={unavailable} onClick={() => {
       const gap = calendarGap(calendar);
       if (!gap) return;
       setCustom(!presets.includes(gap.minutes));
@@ -98,7 +108,7 @@ export function FocusDetails({ calendar, focus, resource }) {
       focus.control('start', gap.minutes, t('{title} 之前', { title: gap.title }));
     }}>{t('到下个日程前专注 · {N} 分钟', { N: suggestion.minutes })}</Button>}
     {focus.label && <p className="muted">{focus.label}</p>}
-    {custom && <div className="widget-form"><label>{t('自定义时长（分钟）')}<input type="number" className="numeric" min="1" max="180" step="1" inputMode="numeric" value={draft} disabled={locked}
+    {showCustom && <div className="widget-form"><label>{t('自定义时长（分钟）')}<input type="number" className="numeric" min="1" max="180" step="1" inputMode="numeric" value={active ? focus.minutes : draft} disabled={locked}
         aria-invalid={!valid} aria-describedby={!valid ? 'focus-duration-error' : undefined}
         onChange={(event) => {
           const value = event.target.value;
@@ -108,10 +118,15 @@ export function FocusDetails({ calendar, focus, resource }) {
       {!valid && <p className="feedback error" id="focus-duration-error">{t('请输入 1～180 分钟的整数。')}</p>}
     </div>}
     <div className="focus-clock numeric" aria-label={t('剩余时间')} role="timer">{focusClock(focus.remaining)}</div>
-    <div className="widget-actions"><Button disabled={focus.finishing || (custom && !valid)} onClick={focus.toggle}>{focus.running ? t('暂停') : focus.paused ? t('继续') : t('开始专注')}</Button>
-      <Button disabled={focus.finishing} onClick={() => { focus.reset(); setDraft(String(focus.minutes)); }}>{t('重置')}</Button></div>
+    {focus.unsynced && <p className="muted" role="status">{t('未同步')} <Button onClick={focus.retry}>{t('重试')}</Button></p>}
+    {focus.migrationPending && !focus.unsynced && <p role="status">
+      <Button className="quiet-button" onClick={focus.retryMigration}>{t('旧计时尚未同步 · 重试')}</Button>
+    </p>}
+    <div className="widget-actions"><Button disabled={unavailable || (!active && custom && !valid)} onClick={focus.toggle}>{focus.running ? t('暂停') : focus.paused ? t('继续') : t('开始专注')}</Button>
+      {active && <Button disabled={unavailable || focus.minutes > 175} onClick={() => focus.control('extend', 5)}>{t('延长 5 分钟')}</Button>}
+      <Button disabled={unavailable} onClick={() => { focus.reset(); setDraft(String(focus.minutes)); }}>{t('重置')}</Button></div>
     <p className="muted numeric">{t('今日累计')}{resource.data?.total_minutes ?? '—'}{t('分钟')}</p>
-    <FocusHistory resource={resource} />
+    <FocusHistory resource={resource} offline={focus.unsynced} />
     {resource.error && <p className="feedback error focus-feedback" role="alert"><AlertCircle size={16} />{resource.error}</p>}
   </div>;
 }

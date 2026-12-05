@@ -8,6 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend import setup_api
+from backend.tests.hostauth import HOST_DENIAL, host_client
 from backend.main import create_app
 
 
@@ -22,20 +23,32 @@ from backend.main import create_app
 ])
 def test_setup_requires_direct_loopback(tmp_path, peer, headers, expected):
     app = create_app(data_dir=tmp_path / "data", config_path=tmp_path / "config.json")
-    client = TestClient(app, client=(peer, 42000))
-    assert client.get("/api/setup/config", headers=headers).status_code == expected
+    authority = "[::1]" if peer == "::1" else "127.0.0.1"
+    url = f"http://{authority}:3993"
+    client = TestClient(app, base_url=url, client=(peer, 42000))
+    if peer in ("127.0.0.1", "::1"):
+        unpaired = client.get("/api/setup/config")
+        assert unpaired.status_code == 403 and unpaired.json() == HOST_DENIAL
+        client = host_client(app, base_url=url, peer=peer)
+    response = client.get("/api/setup/config", headers=headers)
+    assert response.status_code == expected
     if expected == 403:
-        assert client.post("/api/setup/agents/token", headers=headers, json={"regenerate": False}).status_code == 403
-        assert client.post("/api/setup/tailscale/serve", headers=headers, json={"enabled": False}).status_code == 403
-        assert client.get("/api/setup/wizard", headers=headers).status_code == 403
-        assert client.post("/api/setup/wizard/provision", headers=headers, json={}).status_code == 403
+        assert response.json() == HOST_DENIAL
+        for method, path, body in [
+            ("POST", "/api/setup/agents/token", {"regenerate": False}),
+            ("POST", "/api/setup/tailscale/serve", {"enabled": False}),
+            ("GET", "/api/setup/wizard", None),
+            ("POST", "/api/setup/wizard/provision", {}),
+        ]:
+            denied = client.request(method, path, headers=headers, json=body)
+            assert denied.status_code == 403 and denied.json() == HOST_DENIAL
 
 
 def setup_client(tmp_path, config):
     path = tmp_path / "config.json"
     path.write_text(json.dumps(config), encoding="utf-8")
     app = create_app(data_dir=tmp_path / "data", config_path=path)
-    return TestClient(app, base_url="http://127.0.0.1:3993", client=("127.0.0.1", 50000)), path
+    return host_client(app), path
 
 
 def test_config_patch_keeps_existing_secrets_and_rejects_partial_writes(tmp_path):

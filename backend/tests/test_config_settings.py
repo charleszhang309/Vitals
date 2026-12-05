@@ -15,6 +15,7 @@ import httpx
 import pytest
 
 from backend import config, control, main, notification_test, setup_api
+from backend.tests.hostauth import HOST_DENIAL, host_client
 from backend.config import Settings, load_settings, update_settings_file
 from backend.monitor import Monitor, utc_now
 
@@ -41,7 +42,9 @@ def hub(tmp_path, monkeypatch):
         path.write_text(json.dumps(config or {}), encoding="utf-8")
         running = running if running is not None else load_settings(path)
         app = main.create_app(running, data_dir=tmp_path / "state", config_path=path)
-        return TestClient(app, base_url=f"http://{peer}:3993", client=(peer, 50000)), path, running
+        client = (host_client(app) if peer == "127.0.0.1" else
+                  TestClient(app, base_url=f"http://{peer}:3993", client=(peer, 50000)))
+        return client, path, running
 
     return create
 
@@ -59,20 +62,24 @@ def test_new_host_settings_require_the_existing_direct_loopback_boundary(hub, pe
     original = path.read_bytes()
     response = client.get(SETUP, headers=headers)
     assert response.status_code == 403
-    assert response.json() == {"detail": "主机配置仅允许本机直连访问"}
+    assert response.json() == HOST_DENIAL
     for method, endpoint in [("PATCH", SETUP), ("POST", NOTIFICATIONS), ("POST", BARK_TEST),
                              ("POST", LEGACY_TEST), ("PUT", MODES), ("PUT", SLOTS)]:
-        assert client.request(method, endpoint, json={}, headers=headers).status_code == 403
+        response = client.request(method, endpoint, json={}, headers=headers)
+        assert response.status_code == 403 and response.json() == HOST_DENIAL
     assert path.read_bytes() == original
 
 
 def test_system_info_reports_direct_host_from_the_request(hub, monkeypatch):
     monkeypatch.setattr(main.HostFeatures, "info", AsyncMock(return_value={}))
     client, _, _ = hub()
-    assert client.get("/api/system/info").json()["direct_host"] is True
-    assert client.get("/api/system/info", headers={"X-Forwarded-Proto": "http"}).json()["direct_host"] is False
+    info = client.get("/api/system/info").json()
+    assert info["direct_host"] is True and info["host_session"] is True
+    forwarded = client.get("/api/system/info", headers={"X-Forwarded-Proto": "http"}).json()
+    assert forwarded["direct_host"] is False and forwarded["host_session"] is False
     remote, _, _ = hub(peer="100.80.1.2")
-    assert remote.get("/api/system/info").json()["direct_host"] is False
+    info = remote.get("/api/system/info").json()
+    assert info["direct_host"] is False and info["host_session"] is False
 
 
 def test_network_restart_reports_the_cli_port_and_preserves_hand_edit_ranges(hub):
@@ -310,7 +317,7 @@ def test_slow_serve_status_does_not_block_an_unrelated_config_write(hub, monkeyp
 
     async def patch_concurrently():
         transport = httpx.ASGITransport(app=client.app, client=("127.0.0.1", 50000))
-        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:3993") as session:
+        async with httpx.AsyncClient(transport=transport, base_url=client.base_url, cookies=client.cookies) as session:
             port_patch = asyncio.create_task(session.patch(SETUP, json={"port": 4242}))
             try:
                 assert await asyncio.to_thread(started.wait, 5)
@@ -587,8 +594,13 @@ def test_power_modes_keep_an_unchanged_legacy_relative_profile(hub, tmp_path):
     assert load_settings(path).power_modes["new"].fan_profile == profile
 
 
-def test_tailnet_task_partial_update_resets_timing_and_applies_the_merged_thresholds(hub):
-    client, path, running = hub(peer="100.80.1.2")
+def test_host_task_partial_update_resets_timing_and_applies_the_merged_thresholds(hub):
+    remote, path, running = hub(peer="100.80.1.2")
+    before = path.read_bytes()
+    for denied in (remote.get(TASK), remote.patch(TASK, json={"source": "gpu"})):
+        assert denied.status_code == 403 and denied.json() == HOST_DENIAL
+    assert path.read_bytes() == before
+    client = host_client(remote.app)
     monitor = client.app.state.monitor = Monitor(running, {"platform": "windows"})
     rules = monitor.rules
     assert client.get(TASK).json() == {**running.task.model_dump(), "restart_required": False,
@@ -723,8 +735,13 @@ def test_fancontrol_settings_reject_unsafe_paths_before_checking_files(hub, monk
     probe.assert_not_called()
 
 
-def test_tailnet_rates_save_validates_against_provider_catalog_and_requires_restart(hub):
-    client, path, running = hub(peer="100.80.1.2")
+def test_host_rates_save_validates_against_provider_catalog_and_requires_restart(hub):
+    remote, path, running = hub(peer="100.80.1.2")
+    before = path.read_bytes()
+    for denied in (remote.get(RATES), remote.patch(RATES, json={"base_currency": "AED"})):
+        assert denied.status_code == 403 and denied.json() == HOST_DENIAL
+    assert path.read_bytes() == before
+    client = host_client(remote.app)
     requests = []
 
     def currencies(request):

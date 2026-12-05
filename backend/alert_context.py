@@ -10,8 +10,7 @@ METRICS = {
     "disk_space": ("disk_free_gib", "GiB"), "peripheral_battery": ("peripheral_battery_percent", "%"),
 }
 POINT_LIMIT = 240
-HISTORY_WINDOW = """FROM alert_history WHERE device_id=? AND kind=? AND target=?
-                    AND created_at BETWEEN ? AND ?"""
+BATTERY_INTERVAL = 60  # NativeInventory and the Mac peripheral sampler cache reads for one minute.
 
 
 def evenly_spaced(size, limit):
@@ -23,10 +22,14 @@ def evenly_spaced(size, limit):
 
 
 def sample_history(db, event, bounds, live, unit):
-    params = (event["device_id"], event["kind"], event["target"], *bounds)
-    count = db.execute("SELECT COUNT(*) " + HISTORY_WINDOW, params).fetchone()[0]
+    targets = set(event["target"].split(", "))
+    window = """FROM alert_history INDEXED BY alert_history_created_at
+                WHERE device_id=? AND kind=? AND created_at BETWEEN ? AND ? AND matches_target(target)"""
+    db.create_function("matches_target", 1, lambda value: not targets.isdisjoint(value.split(", ")), deterministic=True)
+    params = (event["device_id"], event["kind"], *bounds)
+    count = db.execute("SELECT COUNT(*) " + window, params).fetchone()[0]
     positions = set(evenly_spaced(count, POINT_LIMIT))
-    rows = db.execute("SELECT id,created_at,sample_interval " + HISTORY_WINDOW + " ORDER BY created_at,id", params)
+    rows = db.execute("SELECT id,created_at,sample_interval " + window + " ORDER BY created_at,id", params)
     live_at = datetime.fromisoformat(live["at"]) if live else None
 
     def observations():
@@ -37,6 +40,8 @@ def sample_history(db, event, bounds, live, unit):
                 yield None, live["at"], live["interval"], live_at, False
                 pending = False
             if at != live_at:
+                if interval is None and event["kind"] == "peripheral_battery":
+                    interval = BATTERY_INTERVAL
                 yield row_id, stamp, interval, at, i in positions
         if pending:
             yield None, live["at"], live["interval"], live_at, False
@@ -78,15 +83,18 @@ def sample_history(db, event, bounds, live, unit):
         required[point[0]] = point
 
     ids = [point[1] for point in required.values() if point[1] is not None]
-    messages = dict(db.execute("SELECT id,message FROM alert_history WHERE id IN (%s)" %
-                               ",".join("?" for _ in ids), ids)) if ids else {}
+    messages = {key: (target, message) for key, target, message in db.execute(
+        "SELECT id,target,message FROM alert_history WHERE id IN (%s)" % ",".join("?" for _ in ids), ids
+    )} if ids else {}
     pattern = re.compile(r"(-?\d+(?:\.\d+)?)\s*" + re.escape(unit) + r"(?=，|$)")
     points = []
     for _, row_id, stamp, interval, segment in sorted(required.values()):
         if row_id is None:
             value = live["value"]
         else:
-            values = [float(match[1]) for match in pattern.finditer(messages[row_id])]
+            row_target, message = messages[row_id]
+            values = [float(match[1]) for key, match in zip(row_target.split(", "), pattern.finditer(message))
+                      if key in targets]
             if not values:
                 continue
             value = (max if unit == "°C" else min)(values)
@@ -110,7 +118,7 @@ def snapshot_reading(sample, kind, target):
     values = [v for v in values if isinstance(v, (int, float))]
     if at and values:
         return {"at": at, "value": (min if kind in {"disk_space", "peripheral_battery"} else max)(values),
-                "interval": sample.get("sampling_interval_seconds") if kind != "peripheral_battery" else None}
+                "interval": BATTERY_INTERVAL if kind == "peripheral_battery" else sample.get("sampling_interval_seconds")}
 
 
 def alert_context(store, alert_id, settings, latest=None):

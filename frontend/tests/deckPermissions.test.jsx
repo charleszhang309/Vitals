@@ -83,9 +83,11 @@ describe('Deck keyboard permission status', () => {
       const key = screen.getByRole('button', { name: new RegExp(name) });
       expect(key.querySelector('[data-permission="blocked"]')).not.toBeNull();
       expect(key.title).toMatch(/hasn't allowed Vitals to send keystrokes/);
-      expect(key.disabled).toBe(false);
+      expect(key.disabled).toBe(true);
     }
-    expect(screen.getByRole('button', { name: 'Lock' }).querySelector('[data-permission]')).toBeNull();
+    const lock = screen.getByRole('button', { name: 'Lock' });
+    expect(lock.disabled).toBe(false);
+    expect(lock.querySelector('[data-permission]')).toBeNull();
     expect(screen.getAllByText(notice)).toHaveLength(1);
   });
 

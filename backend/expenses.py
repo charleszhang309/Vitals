@@ -136,6 +136,20 @@ def amount_text(amount_minor, currency):
     return format(amount_from_minor(amount_minor, currency), "f")
 
 
+def covered_spending(base, totals, quotes):
+    total = Decimal(0)
+    missing = []
+    for currency, minor in totals.items():
+        rate = 1 if currency == base else quotes.get(currency, {}).get("rate")
+        if rate is None:
+            missing.append(currency)
+        else:
+            total += amount_from_minor(minor, currency) / Decimal(str(rate))
+    converted = None if totals and len(totals) == len(missing) else total.quantize(
+        Decimal(1).scaleb(-precision(base)), rounding=ROUND_HALF_UP)
+    return converted, sorted(missing)
+
+
 def stamp(moment):
     return moment.astimezone(timezone.utc).isoformat(timespec="microseconds")
 
@@ -401,37 +415,41 @@ class ExpenseStore:
             base = self._base_currency(db)
             budget = self._budget(db, base)["amount"]
             rates = self.rates.cache.copy()
-            checked = set()
-            snapshots = db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='rate_snapshots'").fetchone()
+            historical_quotes = {}
+            snapshot_columns = {r["name"] for r in db.execute("PRAGMA table_info(rate_snapshots)")}
             unit = Decimal(1).scaleb(-precision(base))
 
-            def estimate(minor, currency, *, rounded=True):
+            def estimate(minor, currency):
                 amount = amount_from_minor(minor, currency)
                 if currency == base:
                     return amount, None
                 key = (base, currency)
-                if snapshots and key not in checked and not rates.get(key, {}).get("rate"):
-                    checked.add(key)
-                    row = db.execute("""SELECT rate,hour FROM rate_snapshots WHERE base=? AND target=?
-                        ORDER BY hour DESC LIMIT 1""", key).fetchone()
-                    if row:
-                        rates[key] = {"rate": row["rate"], "date": datetime.fromtimestamp(
-                            row["hour"], timezone.utc).date().isoformat()}
                 quote = rates.get(key, {})
+                if snapshot_columns and key not in historical_quotes and not quote.get("rate"):
+                    date_column = "rate_date" if "rate_date" in snapshot_columns else "NULL"
+                    row = db.execute(f"""SELECT rate,{date_column} AS rate_date FROM rate_snapshots WHERE base=? AND target=?
+                        ORDER BY hour DESC LIMIT 1""", key).fetchone()
+                    historical_quotes[key] = {"rate": row["rate"], "date": row["rate_date"]} if row else {}
+                quote = historical_quotes.get(key, quote)
                 if not quote.get("rate"):
                     return None, None
                 value = amount / Decimal(str(quote["rate"]))
-                return value.quantize(unit, rounding=ROUND_HALF_UP) if rounded else value, quote.get("date")
+                return value.quantize(unit, rounding=ROUND_HALF_UP), quote.get("date")
 
             # Sum individually rounded estimates exactly, with constant aggregate state.
+            missing_renewals = set()
+
             class ForecastSum:
                 def __init__(self):
                     self.total = Decimal(0)
 
                 def step(self, minor, currency):
-                    if self.total is not None:
-                        value, _ = estimate(minor, currency)
-                        self.total = self.total + value if value is not None else None
+                    value, _ = estimate(minor, currency)
+                    if value is None:
+                        missing_renewals.add(currency)
+                        self.total = None
+                    elif self.total is not None:
+                        self.total += value
 
                 def finalize(self):
                     return format(self.total, "f") if self.total is not None else None
@@ -449,21 +467,18 @@ class ExpenseStore:
                        forecast_sum(amount_minor,currency) FILTER (WHERE :has_budget AND due <= :month_end)
                 FROM ({FORECAST_RENEWALS})""", params).fetchone()
             remaining = None
-            if budget is not None and (not month_count or monthly is not None):
-                remaining = Decimal(budget) - Decimal(monthly or 0)
+            missing = []
+            if budget is not None:
                 start_month = datetime.combine(today.replace(day=1), time.min, self.zone)
                 next_month = datetime.combine(month_end + timedelta(days=1), time.min, self.zone)
                 spent = db.execute("""SELECT currency,SUM(amount_minor) FROM expenses
                     WHERE occurred_at >= ? AND occurred_at < ? GROUP BY currency""", (stamp(start_month), stamp(next_month)))
-                recorded = Decimal(0)
-                for currency, minor in spent:
-                    value, _ = estimate(minor, currency, rounded=False)
-                    if value is None:
-                        remaining = None
-                        break
-                    recorded += value
-                else:
-                    remaining -= recorded.quantize(unit, rounding=ROUND_HALF_UP)
+                # Summary prices recorded receipts from the expense quote cache only.
+                totals = dict(spent)
+                recorded, missing = covered_spending(base, totals, {
+                    code: rates.get((base, code), {}) for code in totals})
+                if recorded is not None and (not month_count or monthly is not None):
+                    remaining = Decimal(budget) - recorded - Decimal(monthly or 0)
 
             page = db.execute(f"""SELECT * FROM ({FORECAST_RENEWALS}) WHERE due < :end
                 AND (due,id) > (:after_date,:after_id) ORDER BY due,id LIMIT :page_size""", params).fetchall()
@@ -477,6 +492,7 @@ class ExpenseStore:
         cursor = {"after_date": items[-1]["date"], "after_id": items[-1]["id"]} if len(page) > limit else None
         return {"base_currency": base, "items": items, "next_cursor": cursor,
                 "total": total if count else "0", "has_budget": budget is not None,
+                "missing_rates": sorted(set(missing) | missing_renewals),
                 "month_end_remaining": format(remaining, "f") if remaining is not None else None}
 
     async def summary(self, client):
@@ -485,16 +501,7 @@ class ExpenseStore:
         base, budget_amount = settings["currency"], settings["amount"]
         targets = set(totals) - {base}
         quotes = await self.rates.expense_quotes(client, base, targets) if targets else {}
-        total = amount_from_minor(totals.get(base, 0), base)
-        missing = []
-        for currency in sorted(set(totals) - {base}):
-            rate = quotes.get(currency, {}).get("rate")
-            if rate is None:
-                missing.append(currency)
-            else:
-                total += amount_from_minor(totals[currency], currency) / Decimal(str(rate))
-        converted = None if totals and len(totals) == len(missing) else total.quantize(
-            Decimal(1).scaleb(-precision(base)), rounding=ROUND_HALF_UP)
+        converted, missing = covered_spending(base, totals, quotes)
         budget = None
         if budget_amount is not None:
             limit = Decimal(budget_amount)

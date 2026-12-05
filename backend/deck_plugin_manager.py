@@ -124,12 +124,14 @@ class DeckPluginManager:
             installed = []
             for plugin in self.registry.inventory():
                 manifest = plugin.manifest
-                public = {field.id: plugin.settings.get(field.id, field.default) for field in manifest.config_schema if not field.secret}
+                public = {field.id: plugin.settings.get(field.id, field.default) for field in manifest.config_schema
+                          if can_manage and not field.secret}
                 installed.append({
                     "id": manifest.id, "name": manifest.name, "version": manifest.version, "enabled": plugin.enabled,
                     "managed": plugin.directory.parent == self.root, "config": public,
                     "config_schema": [field.model_dump(exclude_none=True) for field in manifest.config_schema],
-                    "configured_secrets": [field.id for field in manifest.config_schema if field.secret and plugin.settings.get(field.id)],
+                    "configured_secrets": [field.id for field in manifest.config_schema
+                                           if can_manage and field.secret and plugin.settings.get(field.id)],
                 })
             ids = {plugin["id"] for plugin in installed}
             catalog = []
@@ -257,7 +259,7 @@ def deck_plugin_router(manager, local_request):
     install_slot = asyncio.Lock()
 
     def can_manage(request):
-        return local_request(request) or manager.authorized(request.headers.get("x-vitals-deck-key"))
+        return local_request(request)
 
     async def require_management(request):
         if not await asyncio.to_thread(can_manage, request):

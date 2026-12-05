@@ -10,6 +10,15 @@ export function timelineSegments(data, history) {
   const readings = new Map(data.points.map((p) => [Date.parse(p.at), p]));
   const targets = data.target.split(', ');
   for (const sample of data.device === 'hub' ? history : []) {
+    if (data.metric === 'peripheral_battery') {
+      for (const device of sample.peripherals ?? []) {
+        const at = Date.parse(device.updated_at);
+        if (targets.includes(device.id) && Number.isFinite(device.battery) && at >= start && at <= end && !readings.has(at)) {
+          readings.set(at, { value: device.battery, interval: 60 });
+        }
+      }
+      continue;
+    }
     const at = Date.parse(sample.timestamp);
     if (!(at >= start && at <= end)) continue;
     let values = [];

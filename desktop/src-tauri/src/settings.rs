@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tauri::Url;
 use uuid::Uuid;
 
@@ -50,7 +50,7 @@ pub struct Remote {
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct MacAgentPreferences {
-    device_name: String,
+    pub device_name: String,
     reminders_list: String,
 }
 
@@ -88,12 +88,20 @@ impl Remote {
     }
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 struct Settings {
     role: Selection,
     remote: Option<Remote>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    device_credential: Option<DeviceCredential>,
     #[serde(default)]
     mac_agent: MacAgentPreferences,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct DeviceCredential {
+    pub kind: String,
+    pub device_token: String,
 }
 
 impl Settings {
@@ -126,9 +134,11 @@ pub struct DesktopModeView {
     device_id: Option<String>,
 }
 
+#[derive(Clone)]
 pub struct SettingsStore {
     path: PathBuf,
-    settings: Mutex<Option<Settings>>,
+    settings: Arc<Mutex<Option<Settings>>>,
+    pub enrollment_lock: Arc<Mutex<()>>,
 }
 
 impl SettingsStore {
@@ -137,7 +147,32 @@ impl SettingsStore {
         let settings = settings.as_ref()?;
         let remote = settings.remote.as_ref()?;
         (settings.role == Selection::Remote && remote.address().origin() == page.origin())
-            .then(|| remote.clone())
+            .then(|| Remote { mac_agent: settings.mac_agent.clone(), ..remote.clone() })
+    }
+
+    pub fn device_token(&self, remote: &Remote, kind: &str) -> Result<Option<String>, ()> {
+        let current = self.settings.lock().unwrap();
+        let settings = current.as_ref().ok_or(())?;
+        if settings.role() != Role::Remote(remote.clone()) {
+            return Err(());
+        }
+        Ok(settings.device_credential.as_ref().filter(|cred| cred.kind == kind)
+            .map(|cred| cred.device_token.clone()))
+    }
+
+    pub fn save_device_token(&self, remote: &Remote, kind: &str, token: String) -> Result<(), ()> {
+        let mut current = self.settings.lock().unwrap();
+        let settings = current.as_ref().ok_or(())?;
+        if settings.role() != Role::Remote(remote.clone()) || !valid_token(&token) {
+            return Err(());
+        }
+        let next = Settings {
+            device_credential: Some(DeviceCredential { kind: kind.to_owned(), device_token: token }),
+            ..settings.clone()
+        };
+        save_json(&self.path, &next).map_err(|_| ())?;
+        *current = Some(next);
+        Ok(())
     }
 
     pub fn load(home: &Path) -> (Self, Role) {
@@ -160,7 +195,8 @@ impl SettingsStore {
         (
             Self {
                 path,
-                settings: Mutex::new(settings),
+                settings: Arc::new(Mutex::new(settings)),
+                enrollment_lock: Arc::default(),
             },
             role,
         )
@@ -247,6 +283,8 @@ impl SettingsStore {
             });
         let settings = Settings {
             role,
+            device_credential: current.as_ref().filter(|s| s.remote == remote)
+                .and_then(|s| s.device_credential.clone()),
             remote,
             mac_agent,
         };
@@ -272,6 +310,7 @@ impl SettingsStore {
             let next = Settings {
                 role: settings.role,
                 remote: settings.remote.clone(),
+                device_credential: settings.device_credential.clone(),
                 mac_agent: preferences.clone(),
             };
             save_json(&self.path, &next).map_err(|_| SAVE_FAILED)?;
@@ -317,6 +356,9 @@ fn read_settings(file: File) -> Result<Settings, &'static str> {
     let mut settings: Settings = serde_json::from_reader(file).map_err(|_| "invalid JSON")?;
     settings.mac_agent = settings.mac_agent.normalized()?;
     if let Some(remote) = &mut settings.remote {
+        if settings.device_credential.as_ref().is_some_and(|cred| !valid_token(&cred.device_token)) {
+            settings.device_credential = None;
+        }
         remote.url = primary_url(&remote.url)?;
         if !valid_token(&remote.token)
             || !remote

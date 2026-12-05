@@ -99,6 +99,7 @@ export function useTelemetry(enabled = true, { activeTelemetry = false } = {}) {
         } catch {
           return;
         }
+        if (sample?.type === 'focus_timer') { window.dispatchEvent(new CustomEvent('vitals-focus-timer', { detail: sample })); return; }
         if (sample?.type === 'scratchpad_changed') {
           window.dispatchEvent(new Event('vitals-scratchpad-change'));
           return;

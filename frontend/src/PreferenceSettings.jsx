@@ -9,6 +9,38 @@ import { numberError, SettingsError, SettingsField, SettingsForm, SettingsLoad, 
 const TASK = '/api/alerts/task';
 export const RATES = '/api/rates/settings';
 
+function DeckDisplaySwitch({ storageKey, label }) {
+  const [checked, setChecked] = useState(() => {
+    try { return localStorage.getItem(storageKey) === '1'; } catch { return false; }
+  });
+  const [error, setError] = useState('');
+  function change(value) {
+    try {
+      localStorage.setItem(storageKey, value ? '1' : '0');
+      setChecked(value);
+      setError('');
+    } catch {
+      setError(t('无法保存到本设备。'));
+    }
+  }
+  return <>
+    <label className="settings-row"><span>{label}</span>
+      <input className="toggle-switch" type="checkbox" role="switch" checked={checked}
+        onChange={(event) => change(event.target.checked)} />
+    </label>
+    <SettingsError>{error}</SettingsError>
+  </>;
+}
+
+export function DeckDisplaySettings({ devices }) {
+  return <section className="settings-subsection">
+    <h3>{t('Deck 显示')}</h3>
+    <DeckDisplaySwitch storageKey="vitals.deck.zen" label={t('沉浸模式')} />
+    {devices.map(({ device_id, name }) => <DeckDisplaySwitch key={device_id}
+      storageKey={`vitals.deck.pauseAutoSwitch.${device_id}`} label={t('暂停 {p1} 的自动场景切换', { p1: name })} />)}
+  </section>;
+}
+
 export function TaskSettings() {
   const resource = useSettingsResource(TASK);
   return <SettingsLoad resource={resource}>

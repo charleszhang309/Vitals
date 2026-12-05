@@ -30,6 +30,7 @@ from .weather import location_by_id, search_locations
 
 
 LOOPBACK = {"127.0.0.1", "::1"}
+HTTP_AUTHORITY = re.compile(r"(?:\[[^\[\]]+\]|[^:\[\]]+)(?::[0-9]+)?")
 LISTENER_HOSTS = LOOPBACK | {"0.0.0.0", "::"}
 PRIVATE = {"Cache-Control": "no-store", "Pragma": "no-cache"}
 MACOS_TAILSCALE_IDS = ("io.tailscale.ipn.macos", "io.tailscale.ipn.macsys")
@@ -69,6 +70,22 @@ def loopback_host(host):
 def has_proxy_headers(headers):
     return any(name in {"forwarded", "via", "x-real-ip"} or name.startswith(("x-forwarded-", "tailscale-"))
                for name in headers.keys())
+
+
+def http_origin(value: str) -> tuple[str, str, int] | None:
+    if any(char.isspace() or ord(char) < 32 or char in "?#" for char in value):
+        return None
+    try:
+        authority = urlsplit(value)
+        hostname = authority.hostname
+        port = authority.port
+    except ValueError:
+        return None
+    if (authority.scheme not in {"http", "https"} or not hostname or authority.username is not None
+            or authority.path or not HTTP_AUTHORITY.fullmatch(authority.netloc) or port == 0):
+        return None
+    default_port = 443 if authority.scheme == "https" else 80
+    return authority.scheme, hostname, port or default_port
 
 
 def direct_setup_request(scope, headers, parse_origin):

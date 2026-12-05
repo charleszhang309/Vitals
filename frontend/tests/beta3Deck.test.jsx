@@ -65,8 +65,10 @@ beforeEach(() => {
       const device = url.searchParams.get('device') ?? 'hub';
       return Response.json({ device, source: layoutRevision === 1 ? 'hub' : device, revision: layoutRevision, layout: { scenes: layout } });
     }
+    if (path === '/api/deck/audio') return Response.json({ available: true, muted: false, percent: 45 });
     if (path === '/api/deck/preview') return Response.json({ device: 'Hub', checked_at: null,
-      steps: [{ action: 'screenshot', name: 'Screen Peek', status: 'available', delay_ms: 0 }] });
+      steps: [{ action: 'screenshot', name: 'Screen Peek', status: 'available', delay_ms: 0 },
+        { action: 'mute', name: '静音', status: 'available', delay_ms: 0 }] });
     if (path === '/api/deck/catalog') return Response.json({ actions: [], launchers: [], plugins: [] });
     if (path === '/api/deck/scene/active') {
       return Response.json({ revision: layoutRevision, target: url.searchParams.get('target'), ...active });
@@ -253,8 +255,11 @@ it.each(['context', 'touch'])('opens the macro preview on %s without executing t
     vi.useRealTimers();
   }
   const dialog = within(await screen.findByRole('dialog', { name: 'Preview' }));
+  await dialog.findByText('2. Mute');
   expect(actions('run')).toHaveLength(0);
-  fireEvent.click(await dialog.findByRole('button', { name: 'Run' }));
+  const run = dialog.getByRole('button', { name: 'Run' });
+  expect(run.disabled).toBe(false);
+  fireEvent.click(run);
   await waitFor(() => expect(actions('run')).toHaveLength(2));
 });
 
@@ -355,7 +360,13 @@ it('activates the displayed single page only on a deliberate tap and allows a ra
 
 it('continues a Screen Peek → mute macro with the previous step generation', async () => {
   renderDeck();
-  fireEvent.click(await screen.findByRole('button', { name: 'Peek then mute' }));
+  const key = await screen.findByRole('button', { name: 'Peek then mute' });
+  expect(key.disabled).toBe(false);
+  fireEvent.pointerDown(key);
+  fireEvent.pointerUp(key);
+  fireEvent.click(key, { detail: 1 });
+  expect(actions('run')).toHaveLength(1);
+  expect(actions('preview')).toHaveLength(0);
   await screen.findByText('Action complete');
   expect(peek).toHaveBeenCalledTimes(1);
   expect(actions('run')).toEqual([

@@ -11,6 +11,7 @@ from unittest.mock import patch
 import httpx
 import pytest
 
+from backend.tests.hostauth import HOST_DENIAL, host_client
 from backend.ai import ChatHistory
 from backend.config import HealthConfig, Settings
 from backend.health import HealthStore
@@ -18,8 +19,10 @@ from backend.main import create_app
 from backend.scratchpad import PREVIEW_LIMIT, Scratchpad
 
 
-def local_client(app):
-    return httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://localhost")
+def local_client(app, *, host=False):
+    url = "http://127.0.0.1" if host else "http://localhost"
+    cookies = host_client(app, base_url=url).cookies if host else None
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url=url, cookies=cookies)
 
 
 class PreviewTests(unittest.IsolatedAsyncioTestCase):
@@ -63,7 +66,7 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
                                             "model": "gpt-6-luna", "enabled": False}}
             path.write_text(json.dumps(initial), encoding="utf-8")
             app = create_app(data_dir=root, config_path=path)
-            async with local_client(app) as client:
+            async with local_client(app, host=True) as client:
                 before = await client.get("/api/ai/settings")
                 self.assertEqual(before.json(), {"enabled": False, "include_vitals_context": True, "configured": True})
                 result = await client.patch("/api/ai/settings", json={"enabled": True, "include_vitals_context": False})
@@ -201,14 +204,15 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
             route = "/api/ai/instructions"
             defaults = {"content": default, "customized": False, "default_content": default, "max_bytes": 32 * 1024}
             with patch("backend.ai_instructions.AGENT_PATH", default_file):
-                async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as external, local_client(app) as client:
+                async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as external, local_client(app, host=True) as client:
                     app.state.external_client = external
                     self.assertEqual((await client.get(route)).json(), defaults)
                     await client.post("/api/ai/chat", json={"message": "Hello"})
                     self.assertIn(default.strip(), prompts[-1])
                     custom = "自定义指令\r\n"
                     cross_site = {"Origin": "https://elsewhere.test", "Sec-Fetch-Site": "cross-site"}
-                    self.assertEqual((await client.put(route, json={"content": custom}, headers=cross_site)).status_code, 403)
+                    denied = await client.put(route, json={"content": custom}, headers=cross_site)
+                    self.assertEqual((denied.status_code, denied.json()), (403, HOST_DENIAL))
                     saved = {**defaults, "content": custom, "customized": True}
                     self.assertEqual((await client.put(route, json={"content": custom})).json(), saved)
                     self.assertEqual((await client.get(route)).json(), saved)
@@ -227,7 +231,7 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
             Scratchpad(root).initialize()
             app = create_app(Settings(), root)
             route = "/api/ai/instructions"
-            async with local_client(app) as client:
+            async with local_client(app, host=True) as client:
                 max_bytes = (await client.get(route)).json()["max_bytes"]
                 limit = "睡" * (max_bytes // 3) + "a" * (max_bytes % 3)
                 saved = await client.put(route, json={"content": limit})
@@ -244,7 +248,7 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
             Scratchpad(root).initialize()
             settings = Settings(ai={"enabled": True, "api_key": "test-key", "include_vitals_context": False})
             app = create_app(settings, root)
-            async with local_client(app) as client, httpx.AsyncClient(
+            async with local_client(app, host=True) as client, httpx.AsyncClient(
                 transport=httpx.MockTransport(lambda _: httpx.Response(429, text="secret test-key")),
             ) as external:
                 app.state.external_client = external

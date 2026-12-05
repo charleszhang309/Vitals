@@ -14,6 +14,7 @@ from unittest.mock import Mock, patch
 from fastapi import HTTPException
 import httpx
 
+from backend.tests.hostauth import host_client
 from backend.ai import execute_command
 from backend.config import HealthConfig, Settings, WeatherConfig
 from backend.control import PowerControl
@@ -23,8 +24,10 @@ from backend.scratchpad import Scratchpad
 from backend.weather import FRESH_SECONDS, RETRY_SECONDS, Weather
 
 
-def api_client(app):
-    return httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://localhost")
+def api_client(app, *, host=False):
+    url = "http://127.0.0.1" if host else "http://localhost"
+    cookies = host_client(app, base_url=url).cookies if host else None
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url=url, cookies=cookies)
 
 
 class TransitTests(unittest.IsolatedAsyncioTestCase):
@@ -42,7 +45,7 @@ class TransitTests(unittest.IsolatedAsyncioTestCase):
             with store.connect() as db:
                 db.execute("UPDATE scratchpad SET created_at = ? WHERE id = ?", ("2025-01-01T00:00:00.000+00:00", old_file["id"]))
             app = create_app(Settings(), root)
-            async with api_client(app) as client:
+            async with api_client(app, host=True) as client:
                 self.assertIsNone((await client.get("/api/scratchpad/settings")).json()["retention_days"])
                 self.assertFalse(store.list_items()[-1]["pinned"])
                 self.assertEqual(store.cleanup(), 0)

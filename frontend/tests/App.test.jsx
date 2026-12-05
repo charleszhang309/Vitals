@@ -18,7 +18,7 @@ vi.mock('../src/appearance.jsx', () => ({
 }));
 vi.mock('../src/Clock.jsx', () => ({ HeaderClock: () => null, FocusNotice: () => null, ClockDialog: () => null }));
 vi.mock('../src/useOverviewResource.js', () => ({
-  default: (path) => ({ read: session.read, data: path === '/api/system/info' ? { direct_host: session.serverDirect } : null }),
+  default: (path) => ({ read: session.read, data: path === '/api/system/info' ? { direct_host: true, host_session: session.serverDirect } : null }),
 }));
 vi.mock('../src/useTelemetry.js', () => ({ useTelemetry: () => ({}) }));
 vi.mock('../src/useMedia.js', () => ({ useMedia: () => ({}) }));

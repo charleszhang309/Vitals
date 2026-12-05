@@ -121,8 +121,12 @@ export function ClockDialog({ calendar, style, focus, onClose }) {
   const [panel, setPanel] = useState(false);
   const [showFocus, setShowFocus] = useState(true);
   const totals = useResource('/api/focus', 20_000, panel);
-  const { replace } = totals;
-  useEffect(() => { if (focus.record) replace(focus.record); }, [focus.record, replace]);
+  const { read } = totals;
+  const lastCompletion = useRef(focus.completion);
+  useEffect(() => {
+    if (panel && lastCompletion.current !== focus.completion) read();
+    lastCompletion.current = focus.completion;
+  }, [focus.completion, panel, read]);
   const active = focus.running || focus.paused || focus.finishing;
   const showing = active && showFocus;
   const actions = <>
@@ -136,7 +140,7 @@ export function ClockDialog({ calendar, style, focus, onClose }) {
     {showing ? <div className="clock-reading clock-focus-reading">
       <div className="clock-digits numeric" role="timer" aria-label={t('专注剩余时间')}>{focusClock(focus.remaining)}</div>
       <p className="clock-date">{focus.finishing ? t('正在记录专注') : focus.paused ? t('专注已暂停') : t('专注中')}
-        {focus.label && <> · {focus.label}</>}</p>
+        {focus.label && <> · {focus.label}</>}{focus.unsynced && <> · {t('未同步')}</>}</p>
     </div> : <ClockReading style={style} />}
     {focus.notice && <p className="clock-notice" role="status">{focus.notice}</p>}
     {panel && <section className="clock-focus-panel" id="clock-focus-panel" aria-label={t('专注计时设置')}>

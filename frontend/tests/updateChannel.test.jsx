@@ -16,6 +16,7 @@ function Settings({ hub, hubReady = true }) {
 }
 
 beforeEach(() => {
+  vi.stubGlobal('__VITALS_DESKTOP_PLATFORM__', 'windows');
   localStorage.clear();
   setLocale('en-US');
 });

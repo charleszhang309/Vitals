@@ -148,19 +148,35 @@ function BrightnessFader({ target, disabled, reportError }) {
   </div>;
 }
 
-export default function DeckTouchStrip({ deviceId, target, track, faders, onMediaChange, reportError, disabled, visible = true }) {
-  const stamp = target?.snapshot?.volume_checked_at ?? target?.last_seen;
-  const [subscribed] = useState(Date.now);
-  const [initialStamp] = useState(stamp);
-  const [timedOut, setTimedOut] = useState(false);
-  const [staleOnOpen] = useState(() => target?.os === 'macos' &&
-    (subscribed - Date.parse(stamp) > 25000 || (!target.snapshot?.volume && Boolean(stamp))));
-  const updating = staleOnOpen && !timedOut && !(stamp !== initialStamp && target.snapshot?.volume);
+export function useDeckAudioGuard(deviceId, target) {
+  const [watch, setWatch] = useState(() => ({ deviceId, opened: Date.now(), done: false }));
+  if (watch.deviceId !== deviceId) setWatch({ deviceId, opened: Date.now(), done: false });
+  const mac = deviceId !== 'hub' && target?.os === 'macos';
+  const stamp = Date.parse(target?.snapshot?.volume_checked_at);
+  const now = Date.now();
+  const fresh = mac && target.snapshot?.volume && stamp >= now - 25000;
+  const deadline = watch.opened + 3000;
+  const updating = mac && !watch.done && !fresh && now < deadline;
   useEffect(() => {
-    if (!updating) return;
-    const timer = setTimeout(() => setTimedOut(true), Math.max(0, subscribed + 3000 - Date.now()));
+    if (!mac || watch.done) return;
+    const finish = () => setWatch(current => current === watch ? { ...watch, done: true } : current);
+    if (!updating) { finish(); return; }
+    const timer = setTimeout(finish, Math.max(0, deadline - Date.now()));
     return () => clearTimeout(timer);
-  }, [updating, subscribed]);
+  }, [watch, mac, updating, deadline]);
+  return Boolean(updating);
+}
+
+export function usesCachedAudio(tile) {
+  return tile?.steps?.some(({ action }) => ['mute', 'volume', 'audio_cycle', 'audio_device'].includes(action.id));
+}
+
+export default function DeckTouchStrip(props) {
+  const updating = useDeckAudioGuard(props.deviceId, props.target);
+  return <TouchStrip {...props} updating={updating} />;
+}
+
+export function TouchStrip({ deviceId, target, track, faders, onMediaChange, reportError, disabled, updating, visible = true }) {
   const mixerId = useId();
   const Glass = useRefractiveGlass(visible);
   const [mixerOpen, setMixerOpen] = useState(false);

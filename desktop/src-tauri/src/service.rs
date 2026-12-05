@@ -1,6 +1,6 @@
 #[cfg(target_os = "macos")]
 use crate::settings::Remote;
-use crate::settings::Role;
+use crate::settings::{Role, SettingsStore};
 use serde_json::Value;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -499,6 +499,7 @@ impl Hub {
             .arg("--port")
             .arg(self.address.port().to_string())
             .arg("--desktop-stdio")
+            .env("VITALS_HOST_SECRET", crate::host_session::sidecar_secret(self.address))
             .env("VITALS_DESKTOP_INSTANCE", instance)
             .spawn()?;
         #[cfg(windows)]
@@ -654,9 +655,32 @@ fn stop_child(child: &mut Option<Child>) {
     let _ = child.wait();
 }
 
+#[derive(Default)]
+struct EnrollmentRetry {
+    delay: Duration,
+    deadline: Option<Instant>,
+}
+
+impl EnrollmentRetry {
+    fn after_error(&mut self, kind: &str, error: crate::enrollment::EnrollmentError) -> Status {
+        if kind == "agent" && error == crate::enrollment::EnrollmentError::Transient {
+            self.delay = (self.delay * 2).clamp(Duration::from_secs(5), Duration::from_secs(300));
+            self.deadline = Some(Instant::now() + self.delay);
+            Status::Starting
+        } else {
+            *self = Self::default();
+            Status::Failed
+        }
+    }
+}
+
 pub struct Supervisor {
     hub: Hub,
     role: Role,
+    settings: SettingsStore,
+    enrollment_retry: EnrollmentRetry,
+    #[cfg(target_os = "macos")]
+    agent_token: Option<String>,
     #[cfg(target_os = "macos")]
     home: PathBuf,
     #[cfg(target_os = "macos")]
@@ -664,10 +688,14 @@ pub struct Supervisor {
 }
 
 impl Supervisor {
-    pub fn new(hub: Hub, role: Role, _home: PathBuf) -> Self {
+    pub fn new(hub: Hub, role: Role, _home: PathBuf, settings: SettingsStore) -> Self {
         Self {
             hub,
             role,
+            settings,
+            enrollment_retry: EnrollmentRetry::default(),
+            #[cfg(target_os = "macos")]
+            agent_token: None,
             #[cfg(target_os = "macos")]
             home: _home,
             #[cfg(target_os = "macos")]
@@ -676,8 +704,9 @@ impl Supervisor {
     }
 
     #[cfg(target_os = "macos")]
-    fn spawn_agent(&self, remote: &Remote) -> io::Result<Child> {
-        let input = serde_json::to_vec(&remote.agent_payload())?;
+    fn spawn_agent(&self, remote: &Remote, token: &str) -> io::Result<Child> {
+        let enrolled = Remote { token: token.to_owned(), ..remote.clone() };
+        let input = serde_json::to_vec(&enrolled.agent_payload())?;
         let mut child = Some(
             self.hub
                 .command(
@@ -708,35 +737,63 @@ impl Supervisor {
     fn start(&mut self) -> Status {
         match &self.role {
             Role::Hub => self.hub.start(),
-            #[cfg(target_os = "macos")]
-            Role::Remote(remote) => match self.spawn_agent(remote) {
-                Ok(child) => {
-                    self.agent = Some(child);
-                    Status::Running
+            Role::Remote(remote) => {
+                let kind = crate::enrollment::service_kind();
+                #[cfg(target_os = "macos")]
+                let rejected = self.agent_token.as_deref();
+                #[cfg(not(target_os = "macos"))]
+                let rejected = None;
+                let token = match crate::enrollment::enroll_device(&self.settings, remote, kind, rejected) {
+                    Ok(token) => token,
+                    Err(error) => return self.enrollment_retry.after_error(kind, error),
+                };
+                self.enrollment_retry = EnrollmentRetry::default();
+                #[cfg(target_os = "macos")]
+                match self.spawn_agent(remote, &token) {
+                    Ok(child) => {
+                        self.agent = Some(child);
+                        self.agent_token = Some(token);
+                    }
+                    Err(error) => {
+                        eprintln!("Could not start Vitals Mac agent: {error}");
+                        self.agent_token = None;
+                        return Status::Failed;
+                    }
                 }
-                Err(error) => {
-                    eprintln!("Could not start Vitals Mac agent: {error}");
-                    Status::Failed
-                }
-            },
-            #[cfg(not(target_os = "macos"))]
-            Role::Remote(_) => Status::Running,
+                #[cfg(not(target_os = "macos"))]
+                drop(token);
+                Status::Running
+            }
             Role::Unconfigured => Status::Unconfigured,
         }
     }
 
     fn stop(&mut self) {
+        self.enrollment_retry = EnrollmentRetry::default();
         self.hub.stop();
         #[cfg(target_os = "macos")]
-        stop_child(&mut self.agent);
+        {
+            stop_child(&mut self.agent);
+            self.agent_token = None;
+        }
     }
 
     fn poll(&mut self, status: Status) -> Status {
         match self.role {
             Role::Hub => self.hub.poll(status),
+            Role::Remote(_) if status == Status::Starting && self.enrollment_retry.deadline.is_some() => {
+                self.start()
+            }
             #[cfg(target_os = "macos")]
             Role::Remote(_) if status == Status::Running && !child_running(&mut self.agent) => {
+                let rejected = self.agent.as_mut().and_then(|child| child.try_wait().ok().flatten())
+                    .and_then(|exit| exit.code()) == Some(77);
                 stop_child(&mut self.agent);
+                if rejected {
+                    return self.start();
+                }
+                // An ordinary exit does not invalidate the saved agent credential.
+                self.agent_token = None;
                 Status::Failed
             }
             _ => status,
@@ -757,7 +814,9 @@ impl Supervisor {
         }
         loop {
             let refresh = if status == Status::Starting {
-                Duration::from_millis(180)
+                self.enrollment_retry.deadline.map_or(Duration::from_millis(180), |deadline| {
+                    deadline.saturating_duration_since(Instant::now())
+                })
             } else {
                 Duration::from_secs(2)
             };
@@ -802,6 +861,10 @@ impl Supervisor {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "test_beta6_fix_devices.rs"]
+mod beta6_fix_devices;
 
 #[cfg(test)]
 mod hub_address_tests {

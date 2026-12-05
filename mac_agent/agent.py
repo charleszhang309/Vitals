@@ -4,6 +4,7 @@ import argparse
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, nullcontext
+from dataclasses import replace
 from datetime import datetime, timezone
 import json
 import logging
@@ -26,7 +27,7 @@ import psutil
 if __package__ in ("", None):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from mac_agent.api import CONFIG_PATH, Config
+from mac_agent.api import CONFIG_PATH, Config, DesktopAuth
 from mac_agent import clipboard_transfer, keyboard_policy, screenshot, native_bridge, scene_control
 from mac_agent.clipboard import notify, push
 from mac_agent.macos import Caffeinate, Sampler, execute_command
@@ -354,7 +355,7 @@ def listen_commands(config, stopped, inbox, refresh_hint=None):
                         logger.debug("SSE 收到指令 %s", command.get("id"))
                         inbox.put_nowait([command])
                         retry = 0
-            except (httpx.HTTPError, ValueError) as exc:
+            except (httpx.HTTPError, OSError, ValueError) as exc:
                 # Older or restarting centers continue dispatching via heartbeat.
                 logger.debug("指令流暂不可用（%s）", type(exc).__name__)
             if refresh_hint is not None:
@@ -858,9 +859,18 @@ def main() -> int:
                 for signal_type in (signal.SIGTERM, signal.SIGINT):
                     signal.signal(signal_type, lambda *_: stopped.set())
                 if args.desktop_stdio:
+                    rejected = Event()
+
+                    def request_enrollment():
+                        rejected.set()
+                        stopped.set()
+
+                    config = replace(config, auth=DesktopAuth(config.token, request_enrollment))
                     Thread(target=watch_desktop, args=(sys.stdin.buffer, stopped), daemon=True).start()
                 logger.info("Vitals Mac agent 已启动 (%s)", config.device_id)
                 run_agent(config, directory, stopped)
+                if args.desktop_stdio and rejected.is_set():
+                    return 77  # Desktop supervisor refreshes the credential before relaunch.
     except FAILURES as exc:
         logger.error("%s", exc)
         return 1

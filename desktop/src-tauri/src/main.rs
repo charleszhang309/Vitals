@@ -4,10 +4,12 @@ mod autostart;
 #[cfg(any(test, target_os = "macos"))]
 mod dock;
 mod downloads;
+mod host_session;
 #[cfg(target_os = "macos")]
 mod keyboard;
 mod language;
 mod receipt_pairing;
+mod enrollment;
 #[cfg(any(test, target_os = "macos"))]
 mod mac_controls;
 mod service;
@@ -454,7 +456,8 @@ async fn request_receipt_code(
     {
         return Err(());
     }
-    tauri::async_runtime::spawn_blocking(move || attempt.issue())
+    let settings = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || attempt.issue(&settings))
         .await
         .map_err(|_| ())?
 }
@@ -1108,6 +1111,7 @@ fn build_main_window(app: &AppHandle, url: WebviewUrl) -> tauri::Result<WebviewW
         .min_inner_size(900.0, 640.0)
         .visible(false)
         .on_page_load(|window, load| {
+            host_session::on_load(&window, &load);
             let pairing = window.state::<Arc<Mutex<receipt_pairing::Pairing>>>();
             if matches!(load.event(), tauri::webview::PageLoadEvent::Started) {
                 pairing.lock().unwrap().new_load();
@@ -1186,6 +1190,7 @@ fn build_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let hub = Hub::new(app.handle())?;
     let hub_url = hub.url();
     let home = desktop_home(app.path().app_local_data_dir()?)?;
+    let external_host_secret = host_session::external_secret_path(&home)?;
     let (store, role) = SettingsStore::load(&home);
     app.manage(store);
     app.manage(Arc::new(Mutex::new(receipt_pairing::Pairing::default())));
@@ -1311,9 +1316,13 @@ fn build_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         let navigation = app.state::<Mutex<DashboardNavigation>>();
         let hub_session = app.state::<Mutex<HubSession>>();
         let pairing = app.state::<Arc<Mutex<receipt_pairing::Pairing>>>();
-        Supervisor::new(hub, role, home).run(receive, |role, state, hub_url| {
+        Supervisor::new(hub, role, home, app.state::<SettingsStore>().inner().clone()).run(receive, |role, state, hub_url| {
             pairing.lock().unwrap().service_changed(role, state);
-            *hub_session.lock().unwrap() = HubSession::from_status(role, state);
+            let session = HubSession::from_status(role, state);
+            if session == HubSession::External {
+                host_session::attach_external(hub_url, &external_host_secret);
+            }
+            *hub_session.lock().unwrap() = session;
             let menu_app = app.clone();
             let menu_role = role.clone();
             let _ = app.run_on_main_thread(move || {
@@ -1365,6 +1374,7 @@ fn main() {
             open_keyboard_settings,
             get_desktop_mode,
             request_receipt_code,
+            host_session::request_host_code,
             set_desktop_mode,
             restart_desktop_hub,
             get_launch_at_login,

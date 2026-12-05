@@ -72,6 +72,8 @@ export function runPlayerTransition({ dialog, opener, origin, opening, reduced, 
   // On a release these are the actual dragged bounds, including any spring-back in flight.
   const flying = dialog.querySelector('.now-flying-cover');
   const artwork = !reduced && origin === 'control' && rectOf(flying ?? art);
+  const glyphRect = artwork && rectOf((flying ?? art).querySelector('[data-cover-glyph]'));
+  const homeGlyph = glyphRect && rectOf(target?.querySelector('[data-cover-glyph]'));
   const currentBody = getComputedStyle(body);
   const startTransform = currentBody.transform === 'none' ? identity : currentBody.transform || identity;
   const startClip = currentBody.clipPath === 'none' ? fullClip : currentBody.clipPath || fullClip;
@@ -132,6 +134,8 @@ export function runPlayerTransition({ dialog, opener, origin, opening, reduced, 
     clone.className = 'now-flying-cover';
     clone.setAttribute('aria-hidden', 'true');
     const image = art.cloneNode(true);
+    const glyph = image.querySelector('[data-cover-glyph]');
+    if (glyph && glyphRect) Object.assign(glyph.style, { width: glyphRect.width + 'px', height: glyphRect.height + 'px' });
     image.querySelector('[data-glisse-backdrop]')?.removeAttribute('data-glisse-backdrop');
     Object.assign(image.style, { background: artPaint.background, color: artPaint.color, opacity: '1' });
     clone.appendChild(image);
@@ -142,6 +146,8 @@ export function runPlayerTransition({ dialog, opener, origin, opening, reduced, 
     hide(target);
     hide(art);
     const lift = opening ? 1.03 : 1;
+    const glyphWidthRatio = homeGlyph ? homeGlyph.width / glyphRect.width : 1;
+    const glyphHeightRatio = homeGlyph ? homeGlyph.height / glyphRect.height : 1;
     function flip(progress, press = lift) {
       const width = mix(artwork.width, home.width * press, progress);
       const height = mix(artwork.height, home.height * press, progress);
@@ -150,12 +156,14 @@ export function runPlayerTransition({ dialog, opener, origin, opening, reduced, 
       const sx = width / artwork.width, sy = height / artwork.height;
       const r = mix(artRadius, homeRadius * press, progress);
       return { transform: `translate(${x}px,${y}px) scale(${sx},${sy})`,
+        glyphTransform: glyph && `scale(${mix(1, glyphWidthRatio, progress) / sx},${mix(1, glyphHeightRatio, progress) / sy})`,
         clipPath: `inset(0px round ${r / sx}px / ${r / sy}px)` };
     }
     const feedback = opening ? 80 : 0;
     function fly(frames, time, delay, easing, fill) {
       play(clone, frames.map(({ transform }) => ({ transform })), time, delay, easing, fill);
       play(image, frames.map(({ clipPath }) => ({ clipPath })), time, delay, easing, fill);
+      if (glyph) play(glyph, frames.map(({ glyphTransform }) => ({ transform: glyphTransform })), time, delay, easing, fill);
     }
     if (opening) fly([flip(1, 1), flip(1)], feedback, 0, ease, 'both');
     fly(springFrames(duration - feedback, p => flip(opening ? 1 - p : p)),

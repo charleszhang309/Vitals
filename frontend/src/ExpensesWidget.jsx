@@ -1,5 +1,5 @@
 import { getLocale, localizedDate, localizedNumber, t } from './i18n/messages.js';
-import { useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Pencil, Plus, Trash2 } from 'lucide-react';
 import { request, sendJson } from './api.js';
 import { useI18n } from './i18n/index.jsx';
@@ -322,11 +322,15 @@ export function BillForecast({ forecast, onPrevious, onNext }) {
             <div><small className="muted"><span className="bills-projection-tag">{t('预计')}</span> · {dueDate.format(new Date(bill.date))}</small><strong>{bill.name}</strong></div>
             <div className="numeric">{displayAmount(bill.amount)} {bill.currency}
               {bill.currency !== data.base_currency && <small>{bill.estimate == null ? t('缺少缓存汇率')
-                : t('约 {amount} {currency}（汇率日期 {date}）', { amount: displayAmount(bill.estimate), currency: data.base_currency, date: bill.rate_date ?? '—' })}</small>}
+                : bill.rate_date ? t('约 {amount} {currency}（汇率日期 {date}）', { amount: displayAmount(bill.estimate), currency: data.base_currency, date: bill.rate_date })
+                  : t('约 {amount} {currency}（汇率日期未知）', { amount: displayAmount(bill.estimate), currency: data.base_currency })}</small>}
             </div>
           </li>)}</ul> : <p className="section-empty">{t('未来 30 天没有预计续费')}</p>}
         <div className="settings-row"><span>{t('预计合计')}</span><strong>{displayAmount(data.total)} {data.base_currency}</strong></div>
         {data.has_budget && <div className="settings-row"><span>{t('预计月底预算剩余')}</span><strong>{displayAmount(data.month_end_remaining)} {data.base_currency}</strong></div>}
+        {data.missing_rates?.length > 0 && <small className="bills-missing">{t('缺少汇率：{currencies}', {
+          currencies: new Intl.ListFormat(getLocale()).format(data.missing_rates),
+        })}</small>}
       </>}
     {(onPrevious || (!error && data?.next_cursor)) && <div className="widget-actions">
       <Button disabled={!onPrevious} onClick={onPrevious}>{t('上一页')}</Button>
@@ -344,17 +348,22 @@ export function ExpensesDetails({ resource }) {
   const [forecastPages, setForecastPages] = useState([]);
   const cursor = forecastPages.at(-1);
   const forecast = useResource('/api/expenses/forecast' + (cursor ? '?' + new URLSearchParams(cursor) : ''), null);
+  const summaryKey = useMemo(() => data && JSON.stringify([data.date, data.base_currency, data.monthly_budget,
+    data.month_total, data.monthly_count, data.totals_by_currency, data.missing_rates, data.upcoming_bills]), [data]);
+  const previousSummary = useRef(summaryKey);
+  const refreshForecast = forecast.retry;
+  useEffect(() => {
+    if (!summaryKey || previousSummary.current === summaryKey) return;
+    previousSummary.current = summaryKey;
+    if (cursor) changeForecastPage([]);
+    else refreshForecast();
+  }, [summaryKey, cursor, refreshForecast]);
   function changeForecastPage(pages) {
     forecast.setData(null);
     setForecastPages(pages);
   }
-  function refreshBills() {
-    retry();
-    if (cursor) changeForecastPage([]);
-    else forecast.retry();
-  }
   function refreshCurrency() {
-    refreshBills();
+    retry();
     receipts.retry();
     subscriptions.retry();
   }
@@ -365,7 +374,7 @@ export function ExpensesDetails({ resource }) {
       {data.missing_rates.length > 0 && <p className="bills-missing">{t('未计入 {p1}', { p1: new Intl.ListFormat(getLocale(), { type: 'unit', style: 'short' })
         .format(data.missing_rates.map((code) => `${displayAmount(data.totals_by_currency[code])} ${code}`)) })}
       </p>}
-      <BudgetEditor key={`budget-${data.base_currency}`} amount={data.monthly_budget?.amount} currency={data.base_currency} refresh={refreshBills} />
+      <BudgetEditor key={`budget-${data.base_currency}`} amount={data.monthly_budget?.amount} currency={data.base_currency} refresh={retry} />
     </section>}
     {error && <p className="feedback error" role="alert">{t('本月汇总暂不可用')}<button className="text-link" type="button" onClick={retry}>{t('重试')}</button></p>}
     <BillForecast forecast={forecast}
@@ -373,7 +382,7 @@ export function ExpensesDetails({ resource }) {
       onNext={(next) => changeForecastPage([...forecastPages, next])} />
     <Segmented id="bills-tab" label={t('账单与订阅')} options={tabs} value={tab} onChange={setTab} tabs />
     <div role="tabpanel" id={`panel-${tab}`} aria-labelledby={`tab-${tab}`}>
-      <BillingList key={tab} resource={isSubscriptions ? subscriptions : receipts} summary={{ retry: refreshBills }} subscription={isSubscriptions} />
+      <BillingList key={tab} resource={isSubscriptions ? subscriptions : receipts} summary={resource} subscription={isSubscriptions} />
     </div>
   </div>;
 }

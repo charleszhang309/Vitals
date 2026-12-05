@@ -1,21 +1,46 @@
-import { randomId } from './randomId.js';
-import { t } from './i18n/messages.js';
 import { useEffect, useRef, useState } from 'react';
-import { postJson } from './api.js';
+import { request, sendJson } from './api.js';
+import { t } from './i18n/messages.js';
 
-const storageKey = 'vitals-focus-timer';
+const path = '/api/focus/timer';
+const legacyKey = 'vitals-focus-timer';
+const cacheKey = 'vitals-focus-snapshot';
+const migrationBackoffMs = 1000;
+const empty = { state: 'idle', duration_s: 1800, remaining_s: 1800, revision: 0, label: null };
 export const presets = [15, 30, 45];
 export const validFocusMinutes = (minutes) => Number.isInteger(minutes) && minutes >= 1 && minutes <= 180;
-const initial = (minutes = 30) => ({ minutes, remaining: minutes * 60_000, deadline: null, id: null });
+
+function read(key) {
+  try { return JSON.parse(localStorage.getItem(key)); } catch { return null; }
+}
+
+function clearLegacy(id) {
+  try {
+    if (read(legacyKey)?.id === id) localStorage.removeItem(legacyKey);
+  } catch { /* Storage may be unavailable. */ }
+}
+
+function valid(value) {
+  return ['idle', 'paused', 'running'].includes(value?.state) && Number.isInteger(value.revision)
+    && Number.isFinite(value.remaining_s) && Number.isFinite(value.duration_s);
+}
+
+function legacyPayload(saved) {
+  if (!validFocusMinutes(saved?.minutes) || !Number.isFinite(saved.deadline)
+      || !/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(saved.id)) return null;
+  const duration = saved.minutes * 60;
+  const start = new Date(saved.started ?? (saved.deadline - duration * 1000));
+  const end = new Date(saved.deadline);
+  if (!Number.isFinite(start.getTime()) || !Number.isFinite(end.getTime())) return null;
+  return { session_id: saved.id, started_at: start.toISOString(), deadline: end.toISOString(),
+    duration_s: duration, label: saved.label ?? null };
+}
 
 function restore() {
-  try {
-    const saved = JSON.parse(localStorage.getItem(storageKey));
-    if (validFocusMinutes(saved?.minutes) && Number.isFinite(saved.remaining) && saved.remaining >= 0
-      && saved.remaining <= saved.minutes * 60_000 && (saved.deadline === null || Number.isFinite(saved.deadline))
-      && (saved.deadline === null || /^[a-f0-9-]{36}$/i.test(saved.id))) return saved;
-  } catch { /* 当前会话内仍可使用。 */ }
-  return initial();
+  const cached = read(cacheKey);
+  if (valid(cached) && (cached.state !== 'running' || Number.isFinite(cached.deadline))) return cached;
+  const saved = legacyPayload(read(legacyKey));
+  return saved ? { ...empty, ...saved, state: 'running', deadline: Date.parse(saved.deadline) } : empty;
 }
 
 export function focusClock(milliseconds) {
@@ -23,90 +48,224 @@ export function focusClock(milliseconds) {
   return `${String(Math.floor(seconds / 60)).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`;
 }
 
-export function useFocusTimer(enabled = true) {
+function localSnapshot(value) {
+  return { ...value, deadline: value.state === 'running' ? Date.now() + value.remaining_s * 1000 : null };
+}
+
+function preview(current, action, seconds, label) {
+  if (action === 'start') return localSnapshot({ ...current, state: 'running', duration_s: seconds, remaining_s: seconds, label });
+  if (action === 'resume') return localSnapshot({ ...current, state: 'running' });
+  if (action === 'pause') return localSnapshot({ ...current, state: 'paused', remaining_s: Math.max(0, current.deadline - Date.now()) / 1000 });
+  if (action === 'extend') return { ...current, duration_s: current.duration_s + seconds,
+    remaining_s: current.remaining_s + seconds, deadline: current.deadline && current.deadline + seconds * 1000 };
+  return localSnapshot({ ...current, state: 'idle', label: null, remaining_s: current.duration_s });
+}
+
+export function useFocusTimer(connection) {
   const [timer, setTimer] = useState(restore);
+  const [ready, setReady] = useState(false);
+  const [busy, setBusy] = useState(false);
   const [now, setNow] = useState(Date.now);
+  const [choice, setChoice] = useState(null);
   const [notice, setNotice] = useState('');
-  const [record, setRecord] = useState(null);
-  const writing = useRef(false);
-  const { deadline } = timer;
-  const remaining = deadline ? Math.max(0, deadline - now) : timer.remaining;
-  const finishing = Boolean(deadline && remaining === 0);
+  const [completion, setCompletion] = useState(null);
+  const [attempt, setAttempt] = useState(0);
+  const [migrationPending, setMigrationPending] = useState(false);
+  const session = useRef(null);
+  const synced = connection === 'online' && ready;
 
   useEffect(() => {
-    try { localStorage.setItem(storageKey, JSON.stringify(timer)); } catch { /* 可继续计时。 */ }
-  }, [timer]);
+    setReady(false);
+    setBusy(false);
+    if (connection !== 'online') return undefined;
+    const controller = new AbortController();
+    const options = { signal: controller.signal };
+    const channel = { current: null, confirmed: null, ready: false, pending: false };
+    session.current = channel;
+    let pendingLegacy = null;
+    let migrating = false;
+    let attemptedRevision = -1;
+    let retryAfter = null;
+    let idleRetry;
 
-  useEffect(() => {
-    if (!enabled || !deadline) return undefined;
-    const tick = () => setNow(Date.now());
-    tick();
-    const interval = window.setInterval(tick, 250);
-    document.addEventListener('visibilitychange', tick);
-    return () => { window.clearInterval(interval); document.removeEventListener('visibilitychange', tick); };
-  }, [enabled, deadline]);
+    function markReady() {
+      channel.ready = true;
+      setReady(true);
+    }
 
-  useEffect(() => {
-    if (!enabled || !finishing) return undefined;
-    const { id, minutes, deadline: completed, started } = timer;
-    let active = true;
-    async function submit() {
-      if (writing.current) return;
-      writing.current = true;
-      try {
-        const stats = await postJson('/api/focus', { session_id: id, duration_minutes: minutes,
-          ...(timer.label && { label: timer.label }),
-          completed_at: new Date(completed).toISOString(),
-          ...(Number.isFinite(started) && { started_at: new Date(started).toISOString() }) });
-        if (active) {
-          setRecord(stats);
+    function retryWhenIdle() {
+      if (!pendingLegacy || migrating || channel.current.state !== 'idle') return;
+      if (channel.current.revision > attemptedRevision) {
+        void migrate();
+      } else if (retryAfter !== null) {
+        // Coalesce idle pushes during backoff. A failure alone never arms a timer.
+        const delay = retryAfter - Date.now();
+        if (delay <= 0) void migrate();
+        else if (idleRetry === undefined) idleRetry = setTimeout(() => {
+          idleRetry = undefined;
+          retryWhenIdle();
+        }, delay);
+      }
+    }
+
+    function accept(value) {
+      if (controller.signal.aborted || !valid(value)) return;
+      if (channel.current && value.revision < channel.current.revision) return;
+      channel.confirmed = value;
+      if (channel.current?.revision !== value.revision) {
+        if (channel.current && value.state === 'idle' && value.updated_by === 'timer') {
           setNotice(t('专注完成，已计入今日统计。'));
-          setTimer(initial(minutes));
+          setCompletion(value.revision);
         }
-      } catch {
-        if (active) setNotice(t('专注完成，等待同步记录。'));
-      } finally {
-        writing.current = false;
+        if (value.state !== 'idle') setChoice(null);
+        channel.current = localSnapshot(value);
+        try { localStorage.setItem(cacheKey, JSON.stringify(channel.current)); } catch { /* Memory still works. */ }
       }
+      setTimer(channel.current);
+      setNow(Date.now());
+      retryWhenIdle();
     }
-    submit();
-    const interval = window.setInterval(submit, 10_000);
-    window.addEventListener('online', submit);
-    return () => { active = false; window.clearInterval(interval); window.removeEventListener('online', submit); };
-  }, [enabled, finishing, timer]);
+    channel.accept = accept;
+    channel.options = options;
+    function pushed(event) { accept(event.detail); }
 
-  function reset(minutes = timer.minutes) {
-    if (!validFocusMinutes(minutes)) return;
+    async function migrate() {
+      if (migrating || !pendingLegacy) return;
+      const legacy = pendingLegacy;
+      migrating = true;
+      clearTimeout(idleRetry);
+      idleRetry = undefined;
+      retryAfter = null;
+      attemptedRevision = channel.current.revision;
+      try {
+        const imported = await sendJson('PUT', path + '/migration', { ...legacy, revision: attemptedRevision }, options);
+        if (controller.signal.aborted) return;
+        if (!valid(imported)) {
+          retryAfter = Date.now() + migrationBackoffMs;
+          return;
+        }
+        acknowledgeLegacy();
+        accept(imported);
+      } catch (error) {
+        if (controller.signal.aborted) return;
+        if (error.status !== 409) retryAfter = Date.now() + migrationBackoffMs;
+        if (!valid(error.detail)) return;
+        const { imported_session_id, ...winner } = error.detail;
+        accept(winner);
+        if (error.status !== 409) return;
+        if (imported_session_id === legacy.session_id.toLowerCase()) acknowledgeLegacy();
+      } finally {
+        migrating = false;
+        // A newer idle frame may have arrived while the PUT was in flight.
+        if (!controller.signal.aborted && channel.current.revision > attemptedRevision) retryWhenIdle();
+      }
+      markReady();
+    }
+    function acknowledgeLegacy() {
+      clearLegacy(pendingLegacy.session_id);
+      pendingLegacy = null;
+      setMigrationPending(false);
+    }
+    channel.retryMigration = migrate;
+
+    async function load() {
+      try {
+        const value = await request(path, options);
+        if (controller.signal.aborted || !valid(value)) return;
+        accept(value);
+        pendingLegacy = legacyPayload(read(legacyKey));
+        setMigrationPending(Boolean(pendingLegacy));
+        if (pendingLegacy) await migrate();
+        else markReady();
+      } catch { /* The next connection or manual retry refreshes the snapshot. */ }
+    }
+    window.addEventListener('vitals-focus-timer', pushed);
+    void load();
+    return () => {
+      controller.abort();
+      clearTimeout(idleRetry);
+      session.current = null;
+      if (channel.current) setTimer(channel.current);
+      window.removeEventListener('vitals-focus-timer', pushed);
+    };
+  }, [connection, attempt]);
+
+  useEffect(() => {
+    if (!timer.deadline) return undefined;
+    let timeout;
+    function tick() {
+      clearTimeout(timeout);
+      if (document.hidden) return;
+      const current = Date.now();
+      setNow(current);
+      const left = timer.deadline - current;
+      if (left > 0) timeout = setTimeout(tick, left % 1000 || 1000);
+    }
+    tick();
+    document.addEventListener('visibilitychange', tick);
+    return () => { clearTimeout(timeout); document.removeEventListener('visibilitychange', tick); };
+  }, [timer.deadline]);
+
+  async function change(channel, action, seconds, label) {
+    channel.pending = true;
+    setBusy(true);
     setNotice('');
-    setTimer(initial(minutes));
-  }
-  function toggle() {
-    const current = Date.now();
-    setNow(current);
-    setNotice('');
-    if (deadline) {
-      if (deadline > current) setTimer({ ...timer, remaining: deadline - current, deadline: null });
-    } else {
-      setTimer({ ...timer, deadline: current + timer.remaining, id: timer.id ?? randomId(), started: timer.started ?? current });
+    const current = channel.current;
+    setNow(Date.now());
+    setTimer(preview(current, action, seconds, label));
+    try {
+      const value = await sendJson('PUT', path, { action, revision: current.revision, duration_s: seconds, label }, channel.options);
+      if (session.current !== channel || !valid(value)) throw new Error(t('暂不可用'));
+      channel.accept(value);
+      return channel.confirmed;
+    } catch (error) {
+      if (session.current === channel) {
+        if ((error.status === 409 || error.status === 422) && valid(error.detail)) channel.accept(error.detail);
+        else {
+          channel.ready = false;
+          setTimer(channel.current);
+          setReady(false);
+        }
+      }
+      throw error;
+    } finally {
+      channel.pending = false;
+      if (session.current === channel) setBusy(false);
     }
   }
-  function control(action, minutes = timer.minutes, label) {
-    if (!validFocusMinutes(minutes)) return;
-    const current = Date.now();
-    setNow(current);
-    setNotice('');
-    const id = randomId();
-    setTimer((previous) => {
-      if (action === 'reset') return initial(minutes);
-      if (previous.deadline) {
-        if (previous.deadline <= current || action === 'start') return previous;
-        return { ...previous, deadline: null, remaining: previous.deadline - current };
-      }
-      if (action === 'pause') return previous;
-      const next = previous.id && previous.minutes === minutes ? previous : initial(minutes);
-      return { ...next, ...(label && { label }), id: next.id ?? id, deadline: current + next.remaining, started: next.started ?? current };
-    });
+
+  const minutes = timer.state === 'idle' && choice !== null ? choice : timer.duration_s / 60;
+  const remaining = timer.state === 'idle' ? minutes * 60000
+    : timer.state === 'running' ? Math.max(0, timer.deadline - now) : timer.remaining_s * 1000;
+  const finishing = timer.state === 'running' && remaining === 0;
+  async function mutate(channel, action, duration, label) {
+    if (!channel?.ready || channel.pending) throw new Error(t('暂不可用'));
+    const current = channel.confirmed;
+    const selected = duration ?? ((current.state === 'idle' ? choice : null) ?? current.duration_s / 60);
+    const seconds = Math.round(selected * 60);
+    if (action === 'reset' && Number.isFinite(selected)) {
+      setChoice(selected);
+      setNotice('');
+      if (current.state === 'idle') return current;
+      return change(channel, 'stop');
+    }
+    if (action === 'extend' && current.state !== 'idle') return change(channel, 'extend', seconds);
+    if (current.state === 'running' && (action === 'toggle' || action === 'pause')) return change(channel, 'pause');
+    if ((action === 'toggle' || action === 'start') && current.state !== 'running') {
+      if (current.state === 'paused' && (action === 'toggle' || seconds === current.duration_s)) return change(channel, 'resume');
+      if (seconds >= 1 && seconds <= 10800) return change(channel, 'start', seconds, label);
+    }
+    throw new Error(t('暂不可用'));
   }
-  return { label: timer.label, minutes: timer.minutes, running: Boolean(deadline) && !finishing, finishing, remaining,
-    paused: !deadline && timer.id !== null, notice, record, reset, toggle, control };
+  function control(action, duration, label) {
+    const channel = session.current;
+    const promise = mutate(channel, action, duration, label);
+    // Button handlers can ignore the promise. Deck callers await the original rejection.
+    promise.catch(error => { if (channel && session.current === channel) setNotice(error.message); });
+    return promise;
+  }
+  return { minutes, remaining, finishing, label: timer.label, running: timer.state === 'running' && !finishing,
+    paused: timer.state === 'paused', notice, completion, available: synced, unsynced: !synced, busy,
+    migrationPending, retryMigration: () => session.current?.retryMigration(),
+    retry: () => setAttempt(n => n + 1), reset: next => control('reset', next), control, toggle: () => control('toggle') };
 }

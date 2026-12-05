@@ -1279,4 +1279,22 @@ export default {
   "设备验证码无效或已过期": "The device code is invalid or has expired",
   "备份暂存目录正在使用，请稍后重试": "Backup preview files are in use. Try again shortly.",
   "备份暂存空间不足": "There is not enough disk space to stage this backup",
+  // beta6 focus
+  "未同步": "Not synced",
+  "延长 5 分钟": "Extend by 5 minutes",
+  // beta6 host
+  "只能在主机上更改": "This can only be changed on the host.",
+  // beta6 settings
+  "部分设置只能在主机上更改": "Some settings can only be changed on the host",
+  "这些设置只影响当前设备。": "These settings affect only this device.",
+  "Deck 显示": "Deck display",
+  "暂停 {p1} 的自动场景切换": "Pause automatic scene switching for {p1}",
+  "无法保存到本设备。": "Couldn’t save to this device.",
+  // beta6 polish
+  "当前浏览器": "This browser",
+  "Vitals 主中心": "Vitals hub",
+  "约 {amount} {currency}（汇率日期未知）": "≈ {amount} {currency} (rate date unknown)",
+  "缺少汇率：{currencies}": "Missing exchange rates: {currencies}",
+  // beta6 focus-4
+  "旧计时尚未同步 · 重试": "Earlier timer not synced · Retry",
 };

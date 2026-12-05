@@ -1,8 +1,7 @@
+use crate::enrollment;
 use crate::service::Status;
-use crate::settings::{Remote, Role};
-use serde::{Deserialize, Serialize};
-use std::io::Write;
-use std::process::{Command, Stdio};
+use crate::settings::{Remote, Role, SettingsStore};
+use serde::Serialize;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::Url;
@@ -10,6 +9,7 @@ use tauri::Url;
 #[derive(Default)]
 pub struct Pairing {
     agent: Option<Remote>,
+    viewer: bool,
     attempts: u8,
     in_flight: bool,
     retry_at: Option<Instant>,
@@ -18,7 +18,8 @@ pub struct Pairing {
 impl Pairing {
     pub fn service_changed(&mut self, role: &Role, status: Status) {
         self.agent = match role {
-            Role::Remote(remote) if cfg!(target_os = "macos") && status == Status::Running => {
+            Role::Remote(remote) if matches!(status, Status::Running | Status::Failed) => {
+                self.viewer = enrollment::service_kind() == "viewer";
                 Some(remote.clone())
             }
             _ => None,
@@ -41,6 +42,7 @@ impl Pairing {
 pub struct Attempt {
     pairing: Arc<Mutex<Pairing>>,
     pub remote: Remote,
+    viewer: bool,
 }
 
 impl Attempt {
@@ -55,11 +57,33 @@ impl Attempt {
         Some(Self {
             pairing: Arc::clone(pairing),
             remote,
+            viewer: state.viewer,
         })
     }
 
-    pub fn issue(self) -> Result<Grant, ()> {
-        issue(&self.remote)
+    pub fn issue(self, store: &SettingsStore) -> Result<Grant, ()> {
+        let remote = &self.remote;
+        let kind = if self.viewer { "viewer" } else { "agent" };
+        let token = enrollment::device_token(store, remote, kind, None)?;
+        let issue = |token: &str| enrollment::post(remote, "receipt-code", token, None);
+        let reply = match issue(&token) {
+            Err(401) => issue(&enrollment::device_token(
+                store,
+                remote,
+                kind,
+                Some(&token),
+            )?),
+            other => other,
+        }
+        .map_err(|_| ())?;
+        let code = reply["code"].as_str().ok_or(())?;
+        if code.len() != 16 || !code.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(());
+        }
+        Ok(Grant {
+            target: remote.device_id.clone(),
+            code: code.to_owned(),
+        })
     }
 }
 
@@ -79,64 +103,6 @@ impl Drop for Attempt {
 pub struct Grant {
     target: String,
     code: String,
-}
-
-fn request_parts(remote: &Remote) -> (Url, String) {
-    let mut url = remote.address();
-    url.path_segments_mut()
-        .expect("validated HTTPS hub")
-        .clear()
-        .extend(["api", "agents", &remote.device_id, "receipt-code"]);
-    (url, format!("Authorization: Bearer {}\n", remote.token))
-}
-
-fn issue(remote: &Remote) -> Result<Grant, ()> {
-    #[derive(Deserialize)]
-    struct Reply {
-        code: String,
-    }
-    let (url, authorization) = request_parts(remote);
-    // Disable curlrc and redirects. Credentials go through stdin, never argv.
-    let mut child = Command::new("/usr/bin/curl")
-        .args([
-            "--disable",
-            "--silent",
-            "--fail",
-            "--proto",
-            "=https",
-            "--max-time",
-            "5",
-            "--max-filesize",
-            "1024",
-            "--header",
-            "@-",
-            "--data",
-            "",
-            "--",
-        ])
-        .arg(url.as_str())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| ())?;
-    let written = child
-        .stdin
-        .take()
-        .ok_or(())?
-        .write_all(authorization.as_bytes());
-    let reply = child.wait_with_output().map_err(|_| ())?;
-    if written.is_err() || !reply.status.success() {
-        return Err(());
-    }
-    let Reply { code } = serde_json::from_slice(&reply.stdout).map_err(|_| ())?;
-    if code.len() != 16 || !code.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(());
-    }
-    Ok(Grant {
-        target: remote.device_id.clone(),
-        code,
-    })
 }
 
 #[cfg(test)]
@@ -192,25 +158,27 @@ mod tests {
     }
 
     #[test]
-    fn remote_pairing_requires_a_running_packaged_agent() {
-        let pairing = Arc::new(Mutex::new(Pairing::default()));
+    fn remote_pairing_includes_receipt_only_desktops() {
         let page = remote().address();
         let role = Role::Remote(remote());
         for status in [Status::Starting, Status::Running, Status::Failed] {
-            let eligible = cfg!(target_os = "macos") && status == Status::Running;
+            let pairing = Arc::new(Mutex::new(Pairing::default()));
+            let eligible = matches!(status, Status::Running | Status::Failed);
             pairing.lock().unwrap().service_changed(&role, status);
             assert_eq!(pairing.lock().unwrap().has_agent_for(&page), eligible);
-            assert_eq!(Attempt::try_begin(&pairing, Instant::now()).is_some(), eligible);
+            assert_eq!(
+                Attempt::try_begin(&pairing, Instant::now()).is_some(),
+                eligible
+            );
         }
     }
 
     #[test]
-    fn receipt_request_uses_saved_origin_device_and_private_header() {
-        let (url, authorization) = request_parts(&remote());
+    fn receipt_request_uses_saved_origin_and_device() {
+        let url = enrollment::endpoint(&remote(), "receipt-code");
         assert_eq!(
             url.as_str(),
             "https://hub.test:8443/api/agents/mac-123/receipt-code"
         );
-        assert_eq!(authorization, "Authorization: Bearer private-token\n");
     }
 }

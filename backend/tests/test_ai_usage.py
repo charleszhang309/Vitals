@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 import httpx
 import pytest
 
+from backend.tests.hostauth import host_client
 from backend.ai import AiState, DailyBriefing, complete_text
 from backend.ai_log_usage import LogUsage
 from backend.ai_usage import AiUsage, UsageLedger, usage_router
@@ -214,7 +215,7 @@ def test_setup_keeps_optional_usage_keys_private_and_preserves_blank(tmp_path):
     path = tmp_path / "config.json"
     path.write_text('{"ai_usage":{"openai_admin_key":"fixture-private-admin"}}', encoding="utf-8")
     app = create_app(config_path=path, data_dir=tmp_path / "data")
-    client = TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 40000))
+    client = host_client(app)
     response = client.patch("/api/setup/config", json={"ai_usage": {
         "openai_admin_key": "", "deepseek_api_key": "fixture-private-balance",
     }})

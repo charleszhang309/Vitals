@@ -262,7 +262,20 @@ export default memo(function ScratchpadPage({ aiEnabled = false, directHost = fa
     setIdentifiedId(null);
     window.dispatchEvent(new Event('vitals-receipt-rejected'));
   }, [nativeId]);
-  const targets = useMemo(() => [hub, ...devices].filter(Boolean), [hub, devices]);
+  const [recipients, setRecipients] = useState(null);
+  useEffect(() => {
+    if (!sendItem) return;
+    const controller = new AbortController();
+    request(`${SCRATCHPAD}/recipients`, { signal: controller.signal })
+      .then((rows) => {
+        if (!controller.signal.aborted && Array.isArray(rows) && rows.every((row) => row?.device_id && row.name)) {
+          setRecipients(rows);
+        }
+      })
+      .catch((error) => { if (!controller.signal.aborted) setDeliveryError(error.message); });
+    return () => controller.abort();
+  }, [sendItem]);
+  const targets = useMemo(() => [hub, ...(recipients ?? devices)].filter(Boolean), [hub, recipients, devices]);
   // Telemetry snapshots change much more often than device names.
   const labels = JSON.stringify(targets.map(({ device_id, name }) => [device_id, name]));
   const names = useMemo(() => new Map(JSON.parse(labels)), [labels]);

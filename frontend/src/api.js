@@ -29,6 +29,7 @@ export async function request(path, options = {}, read = (response) => response.
     }
     if (!response.ok) {
       const body = await response.json().catch(() => null);
+      if (response.status === 403 && body?.code === 'host_only' && init.method && init.method !== 'GET') window.dispatchEvent(new Event('vitals:host-only'));
       const detail = typeof body?.detail === 'string' ? t(body.detail) : t('请求失败（{p1}）', { p1: response.status });
       throw Object.assign(new Error(detail), { status: response.status, detail: body?.detail, code: body?.code });
     }

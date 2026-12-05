@@ -12,6 +12,7 @@ import httpx
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from backend.tests.hostauth import host_client
 from backend.ai import AiState, DailyBriefing
 from backend.config import HealthConfig, Settings, WebhookConfig
 from backend.health import HealthStore, health_router
@@ -20,8 +21,10 @@ from backend.monitor import Rules, send_webhook
 from backend.scratchpad import Scratchpad
 
 
-def client_for(app, *, base_url="http://localhost"):
-    return httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url=base_url)
+def client_for(app, *, host=False):
+    base_url = "http://127.0.0.1" if host else "http://localhost"
+    cookies = host_client(app, base_url=base_url).cookies if host else None
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url=base_url, cookies=cookies)
 
 
 def data(metric, units, *samples):
@@ -294,7 +297,7 @@ class BriefingTests(IsolatedAsyncioTestCase):
                 return httpx.Response(200, json={"choices": [{"message": {"content": f"简报 {len(contexts)}"}}]})
 
             with patch("backend.ai.datetime", Clock), patch.object(Clock, "instant", Clock.instant):
-                async with client_for(app) as client, httpx.AsyncClient(transport=httpx.MockTransport(provider)) as external:
+                async with client_for(app, host=True) as client, httpx.AsyncClient(transport=httpx.MockTransport(provider)) as external:
                     app.state.external_client = external
                     first, concurrent = await asyncio.gather(client.get("/api/ai/briefing"), client.get("/api/ai/briefing"))
                     self.assertEqual(first.json(), concurrent.json())
@@ -377,7 +380,7 @@ class BarkTests(IsolatedAsyncioTestCase):
 
             now = [100.0]
             self.enterContext(patch("backend.notification_test.monotonic", side_effect=lambda: now[0]))
-            async with (client_for(app, base_url="http://127.0.0.1") as client,
+            async with (client_for(app, host=True) as client,
                         httpx.AsyncClient(transport=httpx.MockTransport(provider)) as external):
                 app.state.external_client = external
                 response = await client.post("/api/control/webhook/test")
@@ -402,7 +405,7 @@ class BarkTests(IsolatedAsyncioTestCase):
                 for event in events:
                     await send_webhook(external, settings.webhook, event)
                 self.assertEqual(set(calls[2:]), {"CPU 温度告警", "GPU 温度告警", "磁盘空间告警", "任务已完工"})
-            async with client_for(create_app(Settings(), root), base_url="http://127.0.0.1") as client:
+            async with client_for(create_app(Settings(), root), host=True) as client:
                 self.assertEqual((await client.post("/api/control/webhook/test")).status_code, 409)
 
 

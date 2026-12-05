@@ -170,12 +170,12 @@ def test_deck_limits_macro_starts_per_ip_and_target(monkeypatch):
     other = TestClient(app, client=("127.0.0.2", 102))
     def run(client=first, **fields):
         return client.post("/api/deck/run", json={"revision": 0, "scene": "test", "slot": 0, **fields})
-    generation = first.get("/api/deck/scene/active").json()["generation"]
     for _ in range(56):
         assert run().is_success
     for _ in range(4):
-        for step in range(8):
-            assert run(step=step, generation=generation).is_success
+        generation = run(step=0).json()["generation"]
+        for step in range(1, 8):
+            assert run(step=step, generation=generation).json()["generation"] == generation
     assert run(step=0).status_code == 429
     assert run(step=7, generation=generation).status_code == 409
     assert run(other).is_success
@@ -183,20 +183,27 @@ def test_deck_limits_macro_starts_per_ip_and_target(monkeypatch):
     now[0] += 1
     assert run().is_success
 
-    assert run(step=0).is_success
+    generation = run(step=0).json()["generation"]
     assert run(step=7, generation=generation).status_code == 409
     assert run(step=2, generation=generation).status_code == 409
-    now[0] += 76
+    now[0] += deck.RUN_RESERVATION_SECONDS
     assert run(step=1, generation=generation).status_code == 409  # Expired continuation.
 
     now[0] += 1
     for _ in range(58):
         assert run().is_success
-    # Two tabs on the same device can start the same tile independently.
-    for step in range(8):
+    # Tabs share the IP budget. A busy start spends none of it.
+    tab = TestClient(app, client=("127.0.0.1", 103))
+    generation = run(step=0).json()["generation"]
+    busy = run(tab, step=0)
+    assert (busy.status_code, busy.json()) == (409, {"detail": "busy"})
+    for step in range(1, 8):
         assert run(step=step, generation=generation).is_success
-        assert run(step=step, generation=generation).is_success
+    generation = run(tab, step=0).json()["generation"]
+    for step in range(1, 8):
+        assert run(tab, step=step, generation=generation).is_success
     assert run(step=1, generation=generation).status_code == 409
+    assert run(tab, step=0).status_code == 429
 
 
 def test_host_origin_and_cors_guard(monkeypatch):

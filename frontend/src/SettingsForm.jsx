@@ -1,7 +1,45 @@
-import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { createContext, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { request } from './api.js';
 import { t } from './i18n/messages.js';
 import { Button } from './ui.jsx';
+
+export const SettingsSessionContext = createContext(null);
+
+function HostOnlyToast() {
+  const [dialog, setDialog] = useState(null);
+  useLayoutEffect(() => {
+    const sync = () => setDialog([...document.querySelectorAll('dialog[open]:not([data-closing])')].at(-1) ?? null);
+    sync();
+    const observer = new MutationObserver(sync);
+    observer.observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ['open', 'data-closing'] });
+    return () => observer.disconnect();
+  }, []);
+  return createPortal(<div role="alert" className="surface settings-host-toast">{t('只能在主机上更改')}</div>, dialog ?? document.body);
+}
+
+export function SettingsSession({ resource, children }) {
+  const [denied, setDenied] = useState(false);
+  const replace = resource?.replace;
+  useEffect(() => {
+    let timeout;
+    function handleDenied() {
+      setDenied(true);
+      replace?.(null); // Drop stale privileges and restart the existing system/info request.
+      clearTimeout(timeout);
+      timeout = setTimeout(() => setDenied(false), 6000);
+    }
+    window.addEventListener('vitals:host-only', handleDenied);
+    return () => {
+      window.removeEventListener('vitals:host-only', handleDenied);
+      clearTimeout(timeout);
+    };
+  }, [replace]);
+  return <SettingsSessionContext.Provider value={resource?.data ?? null}>
+    {children}
+    {denied && <HostOnlyToast />}
+  </SettingsSessionContext.Provider>;
+}
 
 export function useSettingsResource(path) {
   const [snapshot, setSnapshot] = useState(null);
