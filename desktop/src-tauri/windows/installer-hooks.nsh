@@ -26,6 +26,9 @@ LangString VitalsCloseForSetup 2052 "关闭已安装的 Vitals 桌面端和主�
   Pop $R9
 !macroend
 
+; Resolve the bundled script relative to this include, before the hooks expand.
+!define VITALS_STOP_SCRIPT "${__FILEDIR__}\vitals-stop.ps1"
+
 !macro VitalsStopInstalledProcesses
   ; The hooks run before Tauri's check. Give interactive users its normal
   ; prompt before stopping the desktop or its hub.
@@ -67,15 +70,9 @@ LangString VitalsCloseForSetup 2052 "关闭已安装的 Vitals 桌面端和主�
     ${EndIf}
     Abort "$(VitalsSaveLaunchedApps)"
   ${EndIf}
-  nsExec::ExecToLog `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "& { try { \
-    $$desktop = Join-Path $$env:VITALS_NSIS_INSTALL_DIR 'vitals-desktop.exe'; \
-    $$hub = Join-Path $$env:VITALS_NSIS_INSTALL_DIR 'vitals-hub.exe'; \
-    $$filter = 'Name = ''vitals-desktop.exe'' OR Name = ''vitals-hub.exe'''; \
-    $$installed = { Get-CimInstance Win32_Process -Filter $$filter -ErrorAction Stop | Where-Object { $$_.ExecutablePath -eq $$desktop -or $$_.ExecutablePath -eq $$hub } }; \
-    & $$installed | Sort-Object Name | ForEach-Object { $$p = Get-Process -Id $$_.ProcessId -ErrorAction SilentlyContinue; if ($$p) { try { $$null = $$p.Handle; if ($$p.Path -eq $$desktop -or $$p.Path -eq $$hub) { $$p.Kill() } } finally { $$p.Dispose() } } }; \
-    Start-Sleep -Milliseconds 800; \
-    if (& $$installed) { throw 'Vitals is still running in the install directory.' }; \
-    exit 0 } catch { Write-Output $$_.Exception.Message; exit 1 } }"`
+  InitPluginsDir
+  File "/oname=$PLUGINSDIR\vitals-stop.ps1" "${VITALS_STOP_SCRIPT}"
+  nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\vitals-stop.ps1"'
   Pop $R9
   System::Call 'kernel32::SetEnvironmentVariableW(w "VITALS_NSIS_INSTALL_DIR", p 0)'
   ${If} $R9 != 0
