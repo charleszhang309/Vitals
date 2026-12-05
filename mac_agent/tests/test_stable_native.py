@@ -166,11 +166,18 @@ def test_release_scripts_stage_license_and_test_frozen_import():
 
 def test_installer_only_targets_vitals_binaries():
     project = Path(__file__).resolve().parents[2]
-    script = (project / "desktop/src-tauri/windows/installer-hooks.nsh").read_text(encoding="utf-8")
-    assert "/T /PID" not in script
-    assert "ExecutablePath -eq" in script
-    assert script.index("ProductVersion") < script.index("$p.Kill()")
-    assert "CheckIfAppIsRunning" not in script
+    windows = project / "desktop/src-tauri/windows"
+    hook = (windows / "installer-hooks.nsh").read_text(encoding="utf-8")
+    assert "/T /PID" not in hook
+    assert "CheckIfAppIsRunning" not in hook
+    assert "ExecutablePath -eq" in hook
+    version_gate = "GetVersionInfo($$desktop).ProductVersion"
+    assert hook.index(version_gate) < hook.index(r'-File "$PLUGINSDIR\vitals-stop.ps1"')
+
+    stop = (windows / "vitals-stop.ps1").read_text(encoding="utf-8")
+    assert "/T /PID" not in stop
+    path_check = "if ($path -eq $desktop -or $path -eq $hub)"
+    assert stop.index(").ExecutablePath") < stop.index(path_check) < stop.index("$p.Kill()")
 
 
 def test_live_playback_burst_keeps_only_one_trailing_read():

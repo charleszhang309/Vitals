@@ -83,11 +83,21 @@ SectionEnd
     assert "ExecutablePath -eq $$desktop" in check
     assert check.index("$PassiveMode != 1") < check.index("MessageBox") < check.index("Quit")
     commands = re.findall(r'-Command "(.*?)"`', header, re.S)
-    assert len(commands) == 3
+    assert len(commands) == 2
+    stop = header.split("!macro VitalsStopInstalledProcesses", 1)[1].split("!macroend", 1)[0]
+    extract = re.search(r'^\s*File "/oname=\$PLUGINSDIR\\vitals-stop\.ps1"', stop, re.M)
+    run = re.search(r'^\s*nsExec::\w+ .*powershell\.exe".* -File "\$PLUGINSDIR\\vitals-stop\.ps1"', stop, re.M)
+    assert extract and run and extract.end() < run.start()
+
+    for argument in re.findall(r"^\s*nsExec::\w+ `([^`]*)`", header, re.M):
+        assert len(argument.replace("$$", "$").replace("\\\n", " ")) < 1024  # NSIS_MAX_STRLEN
+
+    scripts = [HOOK.with_name("vitals-stop.ps1").read_text(encoding="utf-8")]
     for command in commands:
         # NSIS must pass every PowerShell dollar sign literally.
         assert "$" not in command.replace("$$", "")
-        script = command.replace("$$", "$").replace("\\\n", " ")
+        scripts.append(command.replace("$$", "$").replace("\\\n", " "))
+    for script in scripts:
         result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
             "$errors=$null; [void][Management.Automation.Language.Parser]::ParseInput("
             "[Console]::In.ReadToEnd(),[ref]$null,[ref]$errors); exit $errors.Count"],
