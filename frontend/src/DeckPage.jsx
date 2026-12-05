@@ -5,6 +5,7 @@ import {
 } from 'lucide-react';
 import { AnimatePresence } from 'framer-motion';
 import { DeckPreview } from './DeckPreview.jsx';
+import { readDeckJson, stringifyDeck } from './deckJson.js';
 import { CUSTOM_ICON_RE } from './deckIcons.js';
 import { Button, IconButton, Modal } from './ui.jsx';
 import { httpUrl, request, sendJson } from './api.js';
@@ -51,22 +52,16 @@ function selectedScene(layout, id) {
 }
 
 function layoutJson(layout) {
-  const json = JSON.stringify(layout);
-  if (new Blob([json]).size <= layoutLimit) return json;
-  // JavaScript expands e.g. 1e20. Match complete JSON strings to leave their contents untouched.
-  const compact = json.replace(/"(?:\\.|[^"\\])*"|-?\d+(?:\.\d+)?(?:e[+-]?\d+)?/gi, token => {
-    if (token.startsWith('"') || Number.isSafeInteger(Number(token))) return token;
-    const exponent = Number(token).toExponential().replace('e+', 'e');
-    return exponent.length < token.length ? exponent : token;
-  });
-  if (new Blob([compact]).size > layoutLimit) throw new Error(t('Deck 布局超过大小限制'));
-  return compact;
+  const json = stringifyDeck(layout);
+  if (new Blob([json]).size > layoutLimit) throw new Error(t('Deck 布局超过大小限制'));
+  return json;
 }
 
-function stepBlockReason({ id, params }, { focus, blockReason, screenRecording, audio }) {
+function stepBlockReason({ id, params }, { focus, blockReason, screenRecording, audio, relativeAudio }) {
   if (id === 'focus' && !focus?.available) return '未同步';
   if (KEYBOARD_ACTIONS.has(id)) return keyboardMessages[blockReason];
   if (id === 'screenshot' && screenRecording === false) return recordingPermission;
+  if ((id === 'mute' || id === 'volume') && !relativeAudio) return '请更新 Mac Agent 以使用 Deck 相对音量和静音控制。';
   if (!['mute', 'volume', 'audio_cycle', 'audio_device'].includes(id)) return null;
   const input = params?.direction === 'input';
   const devices = audio?.[input ? 'input_devices' : 'devices'];
@@ -88,6 +83,7 @@ function tileBlockReason(tile, context) {
 }
 
 const profileUrl = (device) => `${root}?device=${encodeURIComponent(device)}`;
+const revisionReset = (previous, next) => previous >= Number.MAX_SAFE_INTEGER - 1 && next >= 0 && next < previous;
 const fileSlug = (name) => String(name).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'device';
 
 /** Scene switcher with a container-local sliding highlight (same technique as Segmented). */
@@ -220,6 +216,7 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
   const faders = useDeckFaders(canRun ? audioTarget : null, localTarget ? hostAudio : target.snapshot?.volume, setHostAudio, refreshDevices, reportError);
   const audio = audioUpdating ? null : faders.values;
   const eligibility = { focus, blockReason, audio: target.snapshot?.audio_refresh_pending ? null : faders.values, audioUpdating,
+    relativeAudio: localTarget || target.snapshot?.capabilities?.includes('scene_control_v2'),
     screenRecording: (target.snapshot?.permissions ?? target.permissions)?.screen_recording };
   const execution = useRef(null);
   useLayoutEffect(() => {
@@ -243,6 +240,11 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
     saved?.layout.scenes.find((s) => s.id === scene?.id));
   const matchesSaved = (action) => Boolean(savedTile(action)) && JSON.stringify(savedTile(action).steps) === JSON.stringify(scene?.tiles[action.slot]?.steps);
   const confirmedTile = canRun && (!editing || (confirm?.fromPreview && matchesSaved(confirm.action))) && deckActionTile(confirm?.action, audioTarget, Math.max(savedRevision ?? -1, announcedRevision), scene);
+  const linkCurrent = !message?.link || (canRun && !editing && message.selection.generation_token === sceneGeneration &&
+    deckActionTile(message.selection, audioTarget, savedRevision, scene));
+  useEffect(() => {
+    if (!linkCurrent) setMessage(null);
+  }, [linkCurrent]);
   const navigate = useCallback((id) => {
     setScene(id);
     setTrail([]);
@@ -266,7 +268,8 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
   }, [confirm, confirmedTile]);
 
   function install(document) {
-    if (document.revision < revision.current && (document.device ?? null) === savedDevice.current) return;
+    if (revisionReset(revision.current, document.revision)) setAnnouncedRevision(document.revision);
+    else if (document.revision < revision.current && (document.device ?? null) === savedDevice.current) return;
     revision.current = document.revision;
     savedDevice.current = document.device ?? null;
     setSaved(document);
@@ -276,7 +279,12 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
     alive.current = true;
     region.current?.focus({ preventScroll: true });
     let pending;
-    async function load(next) {
+    async function load(next, reset = false) {
+      if (reset) {
+        pending?.controller.abort();
+        pending = null;
+        revision.current = -1;
+      }
       if (next <= revision.current) return;
       if (draftRef.current) {
         setSyncConflict(true);
@@ -292,7 +300,7 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
       pending = read;
       const { signal } = read.controller;
       try {
-        const value = await request(profileUrl(device), { signal });
+        const value = await request(profileUrl(device), { signal }, readDeckJson);
         if (signal.aborted || device !== profileRef.current) return;
         if (value.revision < revision.current && (value.device ?? null) === savedDevice.current) return;
         if (draftRef.current) setSyncConflict(value.revision > revision.current);
@@ -356,8 +364,9 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
     stream.onmessage = (event) => {
       const next = Number(event.data);
       if (!Number.isSafeInteger(next)) return;
-      setAnnouncedRevision((previous) => Math.max(previous, next));
-      loader.current?.(next);
+      const reset = revisionReset(revision.current, next);
+      setAnnouncedRevision((previous) => revisionReset(previous, next) ? next : Math.max(previous, next));
+      loader.current?.(next, reset);
     };
     return () => stream.close();
   }, [audioTarget, reconnect]);
@@ -534,7 +543,7 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
   }
 
   async function loadLatest() {
-    const value = await request(profileUrl(profileRef.current));
+    const value = await request(profileUrl(profileRef.current), {}, readDeckJson);
     install(value);
     setSyncConflict(false);
   }
@@ -550,7 +559,7 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
     setMessage(null);
     try {
       const value = await request(profileUrl(profileRef.current), { method: 'PUT', headers: { 'Content-Type': 'application/json' },
-        body: '{"revision":' + saved.revision + ',"layout":' + layoutJson(draft) + '}' });
+        body: '{"revision":' + saved.revision + ',"layout":' + layoutJson(draft) + '}' }, readDeckJson);
       install(value);
       setSyncConflict(false);
       setEditor(null);
@@ -575,7 +584,7 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
     if (!file) return;
     try {
       if (file.size > layoutLimit) throw new Error(t('Deck 布局超过大小限制'));
-      setEditor(await request(`${root}/validate`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: await file.text() }));
+      setEditor(await request(`${root}/validate`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: await file.text() }, readDeckJson));
       navigate(null);
       setProfilesOpen(false);
       setZen(false);
@@ -589,8 +598,8 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
     if (busy) return;
     setBusy(true);
     try {
-      const value = await request(profileUrl(device));
-      setEditor(structuredClone(value.layout));
+      const value = await request(profileUrl(device), {}, readDeckJson);
+      setEditor(value.layout);
       navigate(null);
       setProfilesOpen(false);
       setZen(false);
@@ -616,7 +625,7 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
   function startEditing() {
     setMessage(null);
     setZen(false);
-    setEditor(structuredClone(saved.layout));
+    setEditor(saved.layout);
   }
 
   function clearHold() {
@@ -729,7 +738,7 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ ...payload, step, generation: generation ?? sceneGeneration, ...(clipboard !== undefined ? { clipboard } : {}) }) });
         generation = step + 1 < tile.steps.length ? result.generation : undefined;
-        return applyEffects(result.results, checkEligibility);
+        return applyEffects(result.results, checkEligibility, { ...payload, generation_token: sceneGeneration });
       }
       if (tile.steps.length > 1) {
         for (const step of tile.steps.keys()) {
@@ -763,7 +772,7 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
     }
   }
 
-  async function applyEffects(results = [], checkEligibility) {
+  async function applyEffects(results = [], checkEligibility, selection) {
     for (const effect of results) {
       if (!alive.current || currentTarget.current !== audioTarget) return false;
       checkEligibility?.();
@@ -776,7 +785,7 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
         if (alive.current) reportError(t('未收到有效截图，请重试。'));
         return false;
       }
-      if (effect.effect === 'link') setMessage({ text: t('打开启动链接'), link: effect.id });
+      if (effect.effect === 'link' && selection) setMessage({ text: t('打开启动链接'), link: effect.id, selection });
       if (effect.effect === 'opened') setMessage({ text: t('已在 {p1} 上打开', { p1: target.name }) });
     }
     return true;
@@ -987,10 +996,10 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
       </div> : !message && <p className="deck-loading" role="status">{t('正在加载 Deck…')}</p>}
       <DeckTouchStrip key={audioTarget} deviceId={audioTarget} target={target} track={targetTrack} faders={faders} reportError={reportError} disabled={!canRun} updating={audioUpdating}
         onMediaChange={localTarget ? media.reload : refreshDevices} visible={!ambient} />
-      {(message || restoreNotice) && <div className={`deck-toast ${message?.error ? 'is-error' : ''}`}>
-        {message && <div className="deck-toast-line" role={message.error ? 'alert' : 'status'}>
+      {((message && linkCurrent) || restoreNotice) && <div className={`deck-toast ${message?.error ? 'is-error' : ''}`}>
+        {message && linkCurrent && <div className="deck-toast-line" role={message.error ? 'alert' : 'status'}>
         {!message.error && <Check size={14} aria-hidden="true" />}
-        {message.link ? <a href={httpUrl(`/api/control/launchers/${encodeURIComponent(message.link)}/open`).href}
+        {message.link ? <a href={httpUrl(`${root}/launchers/${encodeURIComponent(message.link)}/open?${new URLSearchParams(message.selection)}`).href}
           target="_blank" rel="noreferrer">{message.text}</a> : <span>{message.text}</span>}
         </div>}
         {restoreNotice && <span className="muted" role="status">{restoreNotice}</span>}

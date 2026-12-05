@@ -39,7 +39,7 @@ def test_reminder_conflicts_do_not_block_unrelated_acknowledgements(tmp_path):
     reply = sync_reminders(store, RemindersSync(acknowledgements=[
         ack(1, "restored", 2), ack(2, "list-b", 1), ack(3, "other", 1), ack(4, "foreign", 2),
     ]))
-    assert [item["reason"] for item in reply["conflicts"]] == ["restored_revision", "mapping_changed", "unverified_revision"]
+    assert [item["reason"] for item in reply["conflicts"]] == ["restored_revision", "stale_ack", "unverified_revision"]
     assert [(row["local_id"], row["action"]) for row in reply["changes"]] == [(1, "update"), (2, "update"), (4, "create")]
     assert reply["changes"][2]["external_id"] is None
     reply = sync_reminders(store, RemindersSync(acknowledgements=[ack(1, "restored", 1), ack(2, "list-a", 1), ack(4, "fresh", 1)]))

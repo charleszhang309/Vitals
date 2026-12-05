@@ -10,14 +10,15 @@ export function metricsUrl() {
 }
 
 let pairedProof;
+// URL.hostname has already canonicalized numeric IPv4 and IPv6 literals.
+export function isLoopbackHostname(hostname) {
+  return hostname === '[::1]' || /^127(?:\.\d{1,3}){3}$/.test(hostname);
+}
 const proofKey = 'vitals.hostProof';
 function proofStorageChanged(event) {
   if (event.key !== proofKey || !event.newValue || event.url && new URL(event.url).origin !== pairedProof.origin) return;
-  try {
-    if (event.storageArea !== localStorage || localStorage.getItem(proofKey) !== event.newValue) return;
-  } catch { return; }
-  pairedProof = { origin: pairedProof.origin, proof: event.newValue, persisted: true };
-  window.removeEventListener('storage', proofStorageChanged);
+  // Verify the event against local storage on the next readable request.
+  pairedProof.replacement = event;
 }
 export function rememberHostProof(origin, proof) {
   window.removeEventListener('storage', proofStorageChanged);
@@ -53,15 +54,19 @@ export async function request(path, options = {}, read = (response) => response.
     try {
       const url = httpUrl(path);
       let proof;
-      if (url.origin === window.location.origin && ['127.0.0.1', '[::1]'].includes(url.hostname)) {
+      if (url.origin === window.location.origin && isLoopbackHostname(url.hostname)) {
         const paired = pairedProof?.origin === url.origin ? pairedProof : null;
         proof = paired?.proof;
         try {
           const stored = localStorage.getItem(proofKey);
           if (!paired || paired.persisted) proof = stored;
-          else if (stored && paired.previous !== undefined && stored !== paired.previous) {
+          else if (stored && ((paired.previous !== undefined && stored !== paired.previous)
+              || (paired.replacement?.storageArea === localStorage && paired.replacement.newValue === stored))) {
             proof = stored;
             pairedProof = { origin: url.origin, proof, persisted: true };
+            window.removeEventListener('storage', proofStorageChanged);
+          } else if (paired.previous === undefined) {
+            paired.previous = stored;
           }
         } catch { /* Keep the in-memory proof. */ }
       }

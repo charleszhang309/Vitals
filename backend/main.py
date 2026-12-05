@@ -203,7 +203,7 @@ class PrivateNetwork:
         proxied = has_proxy_headers(headers)
         if not proxied and ipaddress.ip_address(peer).is_loopback:
             authority = http_origin(f"http://{host}")
-            return bool(authority and authority[1] in {"localhost", "127.0.0.1", "::1"})
+            return bool(authority and loopback_host(authority[1]))
         local = scope.get("server")
         if self.local_only or not local or local[1] != self.port:
             return False

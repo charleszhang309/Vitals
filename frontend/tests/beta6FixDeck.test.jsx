@@ -9,7 +9,7 @@ const focusStep = action => step('focus', { action, minutes: 25 });
 const timer = (state, revision) => ({ state, revision, duration_s: 1500, remaining_s: 1500, label: null });
 const mac = (devices = ['speaker', 'headphones'], permissions = { post_event: true }) => ({
   device_id: 'mac', name: 'Studio', os: 'macos', online: true,
-  snapshot: { permissions, volume_checked_at: new Date().toISOString(),
+  snapshot: { permissions, capabilities: ['scene_control_v2'], volume_checked_at: new Date().toISOString(),
     volume: { devices: devices.map(id => ({ id, name: id })), percent: 50, muted: false } },
 });
 
@@ -23,6 +23,7 @@ function serve(steps) {
   const tile = { title: 'Test macro', kind: 'macro', color: 'slate', steps };
   const scene = { id: 'main', title: 'Home', grid: '3x2', tiles: [tile] };
   const api = {
+    scenes: [scene],
     put: vi.fn(),
     launchers: [],
     run: vi.fn(({ step: index = 0 }) => {
@@ -36,7 +37,8 @@ function serve(steps) {
   vi.stubGlobal('fetch', vi.fn(async (url, options) => {
     const body = options.body && JSON.parse(options.body);
     switch (url.pathname) {
-      case '/api/deck': return Response.json({ revision: 1, device: 'mac', layout: { scenes: [scene] } });
+      case '/api/deck': return Response.json({ revision: 1, device: 'mac', layout: { scenes: api.scenes } });
+      case '/api/deck/scene/activate': return Response.json({ ...body, generation: 'next', results: [] });
       case '/api/deck/scene/active': return Response.json({ target: 'mac', revision: 1, scene: 'main', generation: 'initial' });
       case '/api/deck/catalog': return Response.json({ actions: [], launchers: api.launchers, plugins: [] });
       case '/api/deck/run': return Response.json(await api.run(body));
@@ -189,6 +191,7 @@ it('makes the Screen Peek permission explanation reachable without taking a scre
 it('exposes a URL launcher only after the hub accepts the selected generation', async () => {
   const api = serve([step('launcher', { id: 'link' })]);
   api.launchers = [{ id: 'link', kind: 'url' }];
+  api.scenes.push({ id: 'work', title: 'Work', grid: '3x2', tiles: [] });
   const pending = deferred();
   api.run.mockReturnValueOnce(pending.promise);
   const open = vi.spyOn(window, 'open').mockImplementation(() => {});
@@ -199,8 +202,23 @@ it('exposes a URL launcher only after the hub accepts the selected generation', 
     expect(open).not.toHaveBeenCalled();
     expect(document.querySelector('a[href*="/launchers/link/open"]')).toBeNull();
     await act(async () => pending.resolve({ results: [{ effect: 'link', id: 'link' }] }));
-    expect(document.querySelector('a[href*="/launchers/link/open"]')).toBeTruthy();
+    const link = new URL(document.querySelector('a[href*="/launchers/link/open"]').href);
+    expect(link.pathname).toBe('/api/deck/launchers/link/open');
+    expect(link.searchParams.get('generation_token')).toBe('initial');
+    fireEvent.click(screen.getByRole('button', { name: 'Work' }));
+    await waitFor(() => expect(document.querySelector('a[href*="/launchers/link/open"]')).toBeNull());
   } finally { open.mockRestore(); }
+});
+
+it('blocks Lock followed by relative volume on an older Mac before dispatch', async () => {
+  const api = serve([step('desktop', { action: 'lock' }), step('volume', { step: 10 })]);
+  const device = mac();
+  device.snapshot.capabilities = [];
+  render(<Deck device={device} />);
+  fireEvent.click(await key());
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(api.run).not.toHaveBeenCalled();
+  expect((await openPreview()).disabled).toBe(true);
 });
 
 it('rechecks permission after a native step before dispatching the next one', async () => {

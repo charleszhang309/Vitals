@@ -480,7 +480,10 @@ export default memo(function ScratchpadPage({ aiEnabled = false, directHost = fa
         headers: { 'Content-Type': 'application/json', 'X-Scratchpad-Generation': clearDialog.preview.generation }, body: JSON.stringify(clearDialog.preview.ids) });
       setClearDialog(null);
       return { text: t('已清理 {p1} 张卡片', { p1: deleted }), transient: true };
-    }, null, (error) => setClearDialog((current) => ({ ...current, error: error.message })));
+    }, null, (error) => setClearDialog((current) => ({
+      preview: error.status === 409 && error.detail === '中转站已重新载入，请重新预览清理内容。' ? null : current.preview,
+      error: error.message,
+    })));
   }
 
   function saveText(event) {

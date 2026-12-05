@@ -13,8 +13,9 @@ from fastapi import HTTPException
 
 from .agents import AgentRegistry, DEVICE_PATTERN
 from .ai_usage import UsageLedger
+from .calendar_schema import initialize_create_targets
 from .config import FinanceConfig, HealthConfig
-from .deck import DeckStore, Layout, MAX_LAYOUT_BYTES, MAX_PROFILES, seed_deck_profiles
+from .deck import DeckStore, Layout, MAX_LAYOUT_BYTES, MAX_PROFILES, next_deck_revision, seed_deck_profiles
 from .deck_plugin_manager import initialize_plugin_tables
 from .expenses import ExpenseStore
 from .health import HealthStore, SLEEP_PHASES
@@ -54,6 +55,7 @@ PORTABLE_COLUMNS = {
     "rate_snapshots": "base target hour rate rate_date",
     "deck_layout": "id revision document",
     "deck_profiles": "device_id document",
+    "calendar_create_targets": "source operation child",
 }
 REQUIRED_COLUMNS = {
     "scratchpad": set("id kind text filename size_bytes mime_type storage_key created_at".split()),
@@ -191,6 +193,7 @@ def copy_portable_database(source, directory, *, exporting=False):
 
     with closing(sqlite3.connect(store.database.resolve().as_uri(), uri=True)) as db, db:
         db.execute("PRAGMA journal_mode=DELETE")
+        initialize_create_targets(db)
         AgentRegistry.migrate_enrollment(db, adopt_legacy=False)
         db.execute("PRAGMA trusted_schema=OFF")
         db.execute("ATTACH DATABASE ? AS incoming", (source.resolve().as_uri() + "?mode=ro",))
@@ -237,12 +240,10 @@ def copy_portable_database(source, directory, *, exporting=False):
                 except ValueError:
                     raise ValueError("Deck 场景配置无效") from None
             revision, = db.execute("SELECT revision FROM deck_layout WHERE id=1").fetchone()
-            # Export preserves the revision. Staging needs one further JS-safe integer.
-            ceiling = 2**53 - 1 if exporting else 2**53 - 2
-            if type(revision) is not int or not 0 <= revision <= ceiling:
+            if type(revision) is not int or revision < 0:
                 raise ValueError("Deck 布局版本无效")
             if not exporting:
-                db.execute("UPDATE deck_layout SET revision=revision+1 WHERE id=1")
+                db.execute("UPDATE deck_layout SET revision=? WHERE id=1", (next_deck_revision(revision),))
             db.execute("UPDATE deck_layout SET document=(SELECT document FROM deck_profiles WHERE device_id='hub') WHERE id=1")
             if "sqlite_sequence" in tables:
                 for table in AUTOINCREMENT_TABLES:
@@ -267,13 +268,13 @@ def retain_local_plugin_settings(live_path, restored_path):
         db.execute("BEGIN")
         if db.execute("SELECT 1 FROM local.sqlite_schema WHERE type='table' AND name='deck_layout'").fetchone():
             live = db.execute("SELECT revision FROM local.deck_layout WHERE id=1").fetchone()
-            if live and live[0] >= 2**53 - 1:
-                raise ValueError("Deck 布局版本无效")
-            db.execute("""UPDATE main.deck_layout SET revision=max(revision, coalesce(
-                          (SELECT revision FROM local.deck_layout WHERE id=1), 0)+1) WHERE id=1""")
+            if live:
+                successor = next_deck_revision(live[0])
+                # The staged revision can equal the destination revision at rollover.
+                db.execute("""UPDATE main.deck_layout SET revision=CASE WHEN revision=?
+                              THEN ? ELSE max(revision,?) END WHERE id=1""", (live[0], successor, successor))
         initialize_plugin_tables(db)
         if db.execute("SELECT 1 FROM local.sqlite_schema WHERE type='table' AND name='calendar_create_targets'").fetchone():
-            from .calendar_sources import initialize_create_targets
             initialize_create_targets(db)
             db.execute("""INSERT OR REPLACE INTO main.calendar_create_targets(source,operation,child)
                           SELECT source,operation,child FROM local.calendar_create_targets""")

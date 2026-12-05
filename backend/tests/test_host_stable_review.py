@@ -188,6 +188,7 @@ def test_idle_samples_reuse_plan_enumeration(monkeypatch):
     guid = "381b4222-f694-41f0-9685-ff5bb260df2e"
     monkeypatch.setattr(control, "powercfg", lambda *_: f"Power Scheme GUID: {guid} (Balanced)")
     monkeypatch.setattr(control, "overlay_state", lambda: ({"supported": True, "active": "balanced"}, None))
+    monkeypatch.setattr(control, "power_scheme_revision", lambda: 1)
     plans = Mock(return_value=[{"guid": guid, "name": "Balanced"}])
     monkeypatch.setattr(control, "power_plans", plans)
     power = control.PowerControl(config.Settings())

@@ -11,12 +11,14 @@ from backend.deck import Step
 from backend.deck_actions import DeckActions
 
 
-def test_deck_waits_for_native_audio_after_viewing_an_idle_mac():
+@pytest.mark.parametrize("relative_audio", [True, False], ids=["current", "legacy"])
+def test_deck_waits_for_native_audio_after_viewing_an_idle_mac(relative_audio):
     registry = AgentRegistry()
     engine = DeckActions(Settings(), None, "windows", registry, None, None, None)
     engine.remote = Mock(side_effect=AssertionError("queued a command from an idle snapshot"))
     now = datetime.now(timezone.utc)
     beat = Heartbeat(name="Mac", os="macos", timestamp=now, volume_checked_at=now,
+                     capabilities=["scene_control_v2"] if relative_audio else [],
                      volume={"percent": 71, "muted": True, "device_id": "old"})
     steps = [Step(action={"id": "mute"}), Step(action={"id": "volume", "params": {"step": 5}})]
     headers = {}
@@ -25,7 +27,8 @@ def test_deck_waits_for_native_audio_after_viewing_an_idle_mac():
     assert registry.list(viewed_target="mac")[0]["snapshot"]["audio_refresh_pending"]
     registry.heartbeat("mac", beat, cadence_headers=headers)
     assert headers["X-Vitals-Sample-Detail"] == "live"
-    assert [row["status"] for row in asyncio.run(engine.preview(steps, "mac"))["steps"]] == ["unknown"] * 2
+    pending_status = "unknown" if relative_audio else "unavailable"
+    assert [row["status"] for row in asyncio.run(engine.preview(steps, "mac"))["steps"]] == [pending_status] * 2
     for step in steps:
         with pytest.raises(HTTPException) as denied:
             asyncio.run(engine.invoke(step.action, "mac", None))
@@ -40,7 +43,8 @@ def test_deck_waits_for_native_audio_after_viewing_an_idle_mac():
     beat.volume.device_id, beat.volume.percent = "new", 12
     registry.heartbeat("mac", beat, cadence_headers=headers)
     assert "audio_refresh_pending" not in registry.list()[0]["snapshot"]
-    assert [row["status"] for row in asyncio.run(engine.preview(steps, "mac"))["steps"]] == ["available"] * 2
+    refreshed_status = "available" if relative_audio else "unavailable"
+    assert [row["status"] for row in asyncio.run(engine.preview(steps, "mac"))["steps"]] == [refreshed_status] * 2
 
 
 def test_legacy_mac_can_leave_adaptive_sampling_without_an_audio_timestamp():

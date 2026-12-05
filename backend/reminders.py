@@ -1,6 +1,7 @@
 """Apple 提醒事项同步。中心端保留删除标记与已确认的版本。"""
 
 from datetime import datetime, timedelta, timezone
+import re
 from typing import Annotated
 
 from fastapi import HTTPException
@@ -9,6 +10,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictBool, St
 
 APPLE_REMINDERS = "apple_reminders"
 MAX_CHANGES = 500
+CREATE_MARKER = re.compile(r"vitals-[0-9a-f]{20}-([1-9][0-9]{0,18})(?:-[0-9a-f]{32})?")
 ExternalId = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=256)]
 Title = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
 LocalId = Annotated[int, Field(gt=0, le=2**63 - 1, strict=True)]
@@ -62,6 +64,9 @@ def migrate_reminders(db, today):
         "updated_at": "TEXT",
         "deleted": "INTEGER NOT NULL DEFAULT 0",
         "reminders_synced_at": "TEXT",
+        # Local evidence that an unmapped create was issued before a later edit.
+        # Portable restores deliberately start without this evidence.
+        "reminders_first_export": "TEXT",
     }.items():
         if name not in columns:
             db.execute(f"ALTER TABLE todos ADD COLUMN {name} {spec}")
@@ -74,17 +79,17 @@ def migrate_reminders(db, today):
 
 def acknowledge(db, ack):
     row = db.execute("SELECT * FROM todos WHERE id=?", (ack.local_id,)).fetchone()
-    if row is None:
-        return "missing"
-    revision = stamp(ack.updated_at)
-    if row["external_id"] and row["external_id"] != ack.external_id:
-        return "mapping_changed"
     if db.execute("SELECT 1 FROM todos WHERE external_source=? AND external_id=? AND id<>?",
                   (APPLE_REMINDERS, ack.external_id, ack.local_id)).fetchone():
-        return "mapping_changed"
+        return "stale_ack"
+    if row is None:
+        return "missing"
+    if row["external_id"] and row["external_id"] != ack.external_id:
+        return "stale_ack"
+    revision = stamp(ack.updated_at)
+    if row["external_id"] is None and revision not in (row["updated_at"], row["reminders_first_export"]):
+        return "unverified_revision"
     if revision > row["updated_at"]:
-        if row["external_id"] is None:
-            return "unverified_revision"
         db.execute("UPDATE todos SET reminders_synced_at=NULL WHERE id=?", (ack.local_id,))
         return "restored_revision"
     db.execute("UPDATE todos SET external_source=?,external_id=?,reminders_synced_at=? WHERE id=?",
@@ -97,6 +102,12 @@ def merge_item(db, item, day_for):
                      (APPLE_REMINDERS, item.external_id)).fetchone()
     day = day_for(item.updated_at)
     if row is None:
+        # A second Mac list can hold a copy of the same outbound create.
+        # Only suppress that copy after checking for an actual external owner.
+        marker = CREATE_MARKER.fullmatch(item.external_id)
+        if marker and db.execute("SELECT 1 FROM todos WHERE id=? AND external_id IS NOT NULL",
+                                 (marker[1],)).fetchone():
+            return
         db.execute("""INSERT INTO todos(title,day,done,external_source,external_id,updated_at,deleted,reminders_synced_at)
                       VALUES (?,?,?,?,?,?,?,?)""",
                    (item.title or "", day, item.done, APPLE_REMINDERS, item.external_id, revision, item.deleted, revision))
@@ -119,12 +130,9 @@ def sync_reminders(store, payload):
         for ack in payload.acknowledgements:
             if reason := acknowledge(db, ack):
                 conflicts.append({"local_id": ack.local_id, "external_id": ack.external_id, "reason": reason})
-        conflicted_ids = {conflict["external_id"] for conflict in conflicts
-                          if conflict["reason"] in {"mapping_changed", "unverified_revision"}}
         for item in payload.items:
-            if item.external_id not in conflicted_ids:
-                merge_item(db, item, store.day)
-        rows = db.execute("""SELECT id,title,done,external_id,updated_at,deleted FROM todos
+            merge_item(db, item, store.day)
+        rows = db.execute("""SELECT id,title,done,external_id,updated_at,deleted,reminders_first_export FROM todos
                              WHERE ((external_source=? AND (reminders_synced_at IS NULL OR updated_at>reminders_synced_at))
                                  OR (external_source IS NULL AND deleted=0 AND reminders_synced_at IS NULL))
                              ORDER BY id LIMIT ?""", (APPLE_REMINDERS, MAX_CHANGES + 1)).fetchall()
@@ -134,4 +142,8 @@ def sync_reminders(store, payload):
              "done": bool(row["done"]), "updated_at": row["updated_at"], "deleted": bool(row["deleted"])}
             for row in rows[:MAX_CHANGES]
         ]
+        first_exports = [(row["updated_at"], row["id"]) for row in rows[:MAX_CHANGES]
+                         if row["external_id"] is None and row["reminders_first_export"] is None]
+        if first_exports:
+            db.executemany("UPDATE todos SET reminders_first_export=? WHERE id=?", first_exports)
         return {"changes": changes, "has_more": len(rows) > MAX_CHANGES, **({"conflicts": conflicts} if conflicts else {})}

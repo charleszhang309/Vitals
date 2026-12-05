@@ -349,6 +349,45 @@ def test_refresh_scan_uses_its_own_worker_deadline(monkeypatch):
     asyncio.run(refresh())
 
 
+def test_denied_child_falls_back_and_retry_after_zip_restore_uses_same_child(tmp_path, monkeypatch):
+    from pathlib import Path
+    from threading import Lock
+    from backend.backup import Backups
+    from backend.tests.test_backup_portability import fixture_hub
+
+    hub = fixture_hub(tmp_path / "source")
+    config = CalendarSource(id="apple", name="iCloud", type="icloud")
+    zone = ZoneInfo("UTC")
+    now = datetime.now(zone)
+    fields = dict(title="Meeting", start=now, end=now + timedelta(hours=1),
+                  operation_id=uuid4(), all_day=False, location="", notes="")
+    first, second = Mock(), Mock()
+    first.save_event.side_effect = dav_error.AuthorizationError("denied")
+    children = [EventCalendar(first, "first", True, True), EventCalendar(second, "second", True, True)]
+    monkeypatch.setattr(CalDAVSource, "calendars", lambda self: nullcontext(children))
+    saved = CalDAVSource(config, zone, hub.store.connect).create_sync(fields)
+    first.save_event.assert_called_once()
+    second.save_event.assert_called_once()
+
+    fresh = Backups(Scratchpad(tmp_path / "fresh"), tmp_path / "fresh", Lock())
+    response = hub.export()
+    try:
+        with Path(response.path).open("rb") as stream:
+            fresh.stage(stream)
+    finally:
+        response.directory.cleanup()
+    # The previously denied child now permits creation. A retry must still find
+    # the event in the second child, even on another hub.
+    first.save_event.side_effect = None
+    ical = second.save_event.call_args.args[0]
+    second.save_event.side_effect = dav_error.ConsistencyError("exists")
+    second.event_by_uid.return_value.data = f"BEGIN:VCALENDAR\r\nVERSION:2.0\r\n{ical}END:VCALENDAR\r\n"
+    with fresh.restore_on_startup():
+        assert CalDAVSource(config, zone, fresh.store.connect).create_sync(fields)["id"] == saved["id"]
+    first.save_event.assert_called_once()
+    second.event_by_uid.assert_called_once_with(str(fields["operation_id"]))
+
+
 @pytest.mark.parametrize("persistent", [True, False])
 def test_calendar_target_binding_survives_changed_discovery_order(tmp_path, persistent):
     source = CalDAVSource(CalendarSource(id="apple", name="iCloud", type="icloud"), ZoneInfo("UTC"),
@@ -360,6 +399,33 @@ def test_calendar_target_binding_survives_changed_discovery_order(tmp_path, pers
     assert source.create_target(operation, [second]) == "first"
     assert source.create_target(operation, []) == "first"
     assert source.create_target(uuid4(), [second, first]) == "second"
+
+
+@pytest.mark.parametrize("prior_result", ["exists", "absent", "unknown"])
+def test_caldav_retry_when_bound_child_becomes_read_only(monkeypatch, prior_result):
+    source = CalDAVSource(CalendarSource(id="apple", name="iCloud", type="icloud"), ZoneInfo("UTC"))
+    first, second = Mock(), Mock()
+    children = [EventCalendar(first, "first", True, True), EventCalendar(second, "second", True, True)]
+    monkeypatch.setattr(source, "calendars", lambda: nullcontext(children))
+    now = datetime.now(timezone.utc)
+    fields = dict(title="Meeting", start=now, end=now + timedelta(hours=1), operation_id=uuid4())
+    first.save_event.side_effect = OSError("reply lost")
+    with pytest.raises(OSError):
+        source.create_sync(fields)
+    children[0] = EventCalendar(first, "first", False, False)
+    if prior_result == "unknown":
+        first.event_by_uid.side_effect = dav_error.AuthorizationError("read denied")
+        with pytest.raises(dav_error.AuthorizationError):
+            source.create_sync(fields)
+        second.save_event.assert_not_called()
+        return
+    if prior_result == "absent":
+        first.event_by_uid.side_effect = dav_error.NotFoundError("missing")
+    else:
+        ical = first.save_event.call_args.args[0]
+        first.event_by_uid.return_value.data = f"BEGIN:VCALENDAR\r\nVERSION:2.0\r\n{ical}END:VCALENDAR\r\n"
+    assert source.create_sync(fields)["title"] == "Meeting"
+    assert second.save_event.call_count == int(prior_result == "absent")
 
 
 def test_icloud_scans_all_event_calendars_and_writes_to_owner(monkeypatch):

@@ -65,8 +65,17 @@ SECTION_FIELDS = {
 }
 
 
+def loopback_ip(host):
+    if not isinstance(host, str) or "%" in host:
+        return False
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 def loopback_host(host):
-    return host == "localhost" or ipaddress.ip_address(host).is_loopback
+    return host == "localhost" or loopback_ip(host)
 
 
 def has_proxy_headers(headers):
@@ -92,10 +101,10 @@ def http_origin(value: str) -> tuple[str, str, int] | None:
 
 def direct_setup_request(scope, headers, parse_origin):
     peer = scope.get("client")
-    if not peer or peer[0] not in LOOPBACK or len(headers.getlist("host")) != 1 or has_proxy_headers(headers):
+    if not peer or not loopback_ip(peer[0]) or len(headers.getlist("host")) != 1 or has_proxy_headers(headers):
         return False
     authority = parse_origin(f'{scope.get("scheme", "http")}://{headers["host"]}')
-    if not authority or authority[1] not in LOOPBACK:
+    if not authority or not loopback_ip(authority[1]):
         return False
     origins = headers.getlist("origin")
     return headers.get("sec-fetch-site") in {None, "none", "same-origin"} and (
@@ -163,6 +172,8 @@ def folder_available(path):
 
 
 def config_view(settings: Settings, running: Settings, monitor=None, *, invalid_port=False):
+    if "local_only" not in settings.model_fields_set and settings.host == running.host and loopback_host(settings.host):
+        settings = settings.model_copy(update={"local_only": running.local_only})
     webhook = settings.webhook
     latest = getattr(monitor, "latest", None) or {}
     return {
@@ -276,11 +287,11 @@ def section_patch(document, patch):
             document[section] = values
             continue
         if section == "host":
-            if not isinstance(values, str) or values not in LISTENER_HOSTS:
-                raise HTTPException(422, "host 须为 0.0.0.0、127.0.0.1、:: 或 ::1")
+            if not isinstance(values, str) or (values not in LISTENER_HOSTS and not loopback_ip(values)):
+                raise HTTPException(422, "host 须为 0.0.0.0、:: 或本机回环 IP 地址")
             document[section] = values
             if "local_only" not in patch:
-                document["local_only"] = values in LOOPBACK
+                document["local_only"] = loopback_ip(values)
             continue
         if section in {"local_only", "fancontrol_mode_sensor", "peripherals_vendor_hid", "peripherals_include_phones"}:
             if type(values) is not bool:
@@ -717,7 +728,7 @@ def setup_router(path: Path, running: Settings, power, *, health=None, inventory
 
         listener = {key: values[key] for key in ("port", "host", "local_only") if key in values}
         section_patch({}, listener)
-        local_only = listener.get("local_only", listener.get("host") in LOOPBACK)
+        local_only = listener.get("local_only", loopback_ip(listener.get("host")))
         if "port" not in listener and not local_only:
             return await save_and_apply()
         async with serve_lock:
@@ -781,7 +792,8 @@ def setup_router(path: Path, running: Settings, power, *, health=None, inventory
         upstream = current.pop("_upstream", "127.0.0.1")
         if current["serve_enabled"] and (running.local_only or not await verify_serve_upstream(
                 running.port, request.app.state.host_sessions, upstream)):
-            current.update(serve_enabled=False, https_url=None, error="Tailscale Serve 更新失败，请检查 HTTPS 设置和本机操作权限")
+            current.update(serve_configured=True, serve_enabled=False, https_url=None,
+                           error="Tailscale Serve 更新失败，请检查 HTTPS 设置和本机操作权限")
         return JSONResponse(current, headers=PRIVATE)
 
     @router.post("/tailscale/serve")

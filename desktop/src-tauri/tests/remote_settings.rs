@@ -1,3 +1,5 @@
+#[path = "../src/enrollment.rs"]
+mod enrollment;
 #[path = "../src/settings.rs"]
 mod settings;
 

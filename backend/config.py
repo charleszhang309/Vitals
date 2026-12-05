@@ -388,7 +388,8 @@ def _settings_from_bytes(raw, port_override):
 
 def load_settings(path: Path = ROOT / "config.json", *, port_override: int | None = None,
                   migrate_local_only: bool = False) -> Settings:
-    for _ in range(3):
+    log = logging.getLogger(__name__)
+    for attempt in range(4):
         original = read_config_bytes(path)
         raw = original if original is not None else b"{}"
         settings = _settings_from_bytes(raw, port_override)
@@ -397,22 +398,35 @@ def load_settings(path: Path = ROOT / "config.json", *, port_override: int | Non
         from .setup_api import TAILSCALE_ERRORS, loopback_host, tailscale_candidates, tailscale_status
         if not loopback_host(settings.host):
             return settings
-        try:
-            _, status = tailscale_status(tailscale_candidates(), settings.port)
-            private_serve = status["serve_enabled"]
-        except TAILSCALE_ERRORS:
-            private_serve = False
         document = json.loads(raw)
+        saved_port = document.get("port", Settings.model_fields["port"].default)
+        private_serve = False
+        if type(saved_port) is int and 1 <= saved_port <= 65535:
+            try:
+                _, status = tailscale_status(tailscale_candidates(), saved_port)
+                private_serve = status["serve_enabled"]
+            except TAILSCALE_ERRORS:
+                pass
         document["local_only"] = settings.local_only = not private_serve
-        with config_file_lock(path):
-            if read_config_bytes(path) != original:
-                continue  # A concurrent edit can change both the port and the operator's intent.
-            replace_config_document(path, document, original, revision=None)
-        logging.getLogger(__name__).info("Migrated beta loopback settings on port %s: local_only=%s (%s)",
-                                         settings.port, settings.local_only,
-                                         "matching private Serve rule" if private_serve else "no verified private Serve rule")
+        if port_override is not None:
+            log.info("Port override: applying beta loopback policy in memory (local_only=%s)", settings.local_only)
+            return settings
+        if attempt == 3:
+            log.warning("Config changed during migration; applying local_only=%s in memory", settings.local_only)
+            return settings
+        try:
+            with config_file_lock(path):
+                if read_config_bytes(path) != original:
+                    continue
+                replace_config_document(path, document, original, revision=config_revision(original))
+        except ConfigChanged:
+            continue
+        except OSError as error:
+            log.warning("Cannot persist loopback migration (%s); applying local_only=%s in memory",
+                        type(error).__name__, settings.local_only)
+            return settings
+        log.info("Migrated beta loopback settings on port %s: local_only=%s", saved_port, settings.local_only)
         return settings
-    raise ConfigChanged("Settings changed repeatedly during listener migration.")
 
 
 def settings_with_port_fallback(document, fallback_port: int | None) -> tuple[Settings, bool]:

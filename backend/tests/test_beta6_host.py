@@ -97,8 +97,9 @@ def test_even_valid_credentials_require_direct_loopback(app, peer, origin, heade
     assert browser.post("/api/host/session", json={"code": second}).status_code == 204
 
 
-def test_ipv6_and_independent_browsers(app):
-    first = client(app, "::1", "http://[::1]:3993")
+@pytest.mark.parametrize("peer,authority", [("::1", "[::1]"), ("127.0.0.2", "127.0.0.2"), ("127.1.2.3", "127.1.2.3")])
+def test_loopback_and_independent_browsers(app, peer, authority):
+    first = client(app, peer, f"http://{authority}:3993")
     second = client(app)
     for browser in [first, second]:
         paired = browser.post("/api/host/session", json={"code": issue(browser)})
@@ -154,12 +155,13 @@ def test_standalone_tailnet_listener_includes_redemption_origin(interface, loopb
             assert addresses == ([interface, "127.0.0.1", loopback] if ":" in interface else [interface, loopback])
 
 
-def test_bootstrap_logging_and_sidecar_secret(monkeypatch, caplog):
+@pytest.mark.parametrize("bind,authority", [("::", "[::1]"), ("127.0.0.2", "127.0.0.2")])
+def test_bootstrap_logging_and_sidecar_secret(monkeypatch, caplog, bind, authority):
     monkeypatch.delenv("VITALS_HOST_SECRET", raising=False)
     with caplog.at_level(logging.INFO, logger="uvicorn.error"):
-        sessions = host.startup_sessions("::", 4444)
+        sessions = host.startup_sessions(bind, 4444)
         message, = caplog.messages
-        prefix = "Vitals host session: http://[::1]:4444/#host="
+        prefix = f"Vitals host session: http://{authority}:4444/#host="
         assert message.startswith(prefix)
         assert sessions.redeem(message.removeprefix(prefix), None)
         caplog.clear()

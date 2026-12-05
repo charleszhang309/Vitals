@@ -863,22 +863,30 @@ def test_mac_pasteboard_serializes_clear_and_set_in_autorelease_pool(monkeypatch
     assert calls == ["pool open", "clear", "first", "pool close", "pool open", "clear", "second", "pool close"]
 
 
-@pytest.mark.parametrize("action,key,observed", [("volume_set", "percent", 49), ("volume_mute", "muted", True)])
+@pytest.mark.parametrize("action,key,observed", [
+    ("volume_set", "percent", 49), ("volume_mute", "muted", True),
+    ("input_volume_set", "input_percent", 49), ("input_volume_mute", "input_muted", True),
+])
 @pytest.mark.parametrize("heartbeat_fails", [False, True])
 def test_relative_audio_publishes_readback_before_success_receipt(tmp_path, monkeypatch, action, key, observed, heartbeat_fails):
     events = []
-    monkeypatch.setattr(agent, "execute_command", lambda *a, **kw: {"volume": {key: observed}})
+    setter = Mock(return_value={"volume": {key: observed}})
+    monkeypatch.setattr(agent, "execute_command", setter)
     def report(request):
         events.append(("receipt", json.loads(request.content)["ok"]))
         return httpx.Response(204)
     def publish(reading):
         events.append(("observed", reading["volume"][key]))
-        if heartbeat_fails:
+        if heartbeat_fails and len(events) == 1:
             raise httpx.ConnectError("offline")
     publisher = SimpleNamespace(control=publish)
     with httpx.Client(base_url="http://hub", transport=httpx.MockTransport(report)) as client:
         agent.process_commands(client, SimpleNamespace(device_id="mac"), [{"id": "change", "action": action}],
                                tmp_path, None, None, publisher, None)
+        # A user may have changed the device before a restarted worker retries.
+        latest = False if key.endswith("muted") else 62
+        sample = Mock(return_value=({"volume": {key: latest}}, set()))
         agent.process_commands(client, SimpleNamespace(device_id="mac"), [{"id": "change", "action": action}],
-                               tmp_path, None, None, publisher, None)
-    assert events == [("observed", observed), ("receipt", True)]
+                               tmp_path, None, None, publisher, None, sample_volume_update=sample)
+    assert events == [("observed", observed)] + ([("observed", latest)] if heartbeat_fails else []) + [("receipt", True)]
+    setter.assert_called_once()

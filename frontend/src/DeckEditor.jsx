@@ -5,6 +5,7 @@ import { httpUrl, request } from './api.js';
 import { getLocale, t } from './i18n/messages.js';
 import { CUSTOM_ICON_RE, DECK_ICON_KEYS, DECK_ICONS } from './deckIcons.js';
 import { fitsDeckGrid, grids } from './deckLayout.js';
+import { copyDeckFields } from './deckJson.js';
 import { liveLabels, presetLabels } from './deckTiles.jsx';
 import { AppPickerList, appIconUrl, useApps, usePeripherals, useTargetList } from './deckApps.jsx';
 import { appKey, templates } from './deckTemplates.js';
@@ -107,7 +108,7 @@ function Params({ fields, value, set, catalog, audio, platform, lists, target, o
     }
     const actual = value[field.id] ?? field.default ?? '';
     const update = (next) => {
-      const values = { ...value };
+      const values = copyDeckFields(value, field.id);
       if (next === undefined) delete values[field.id];
       else values[field.id] = next;
       if (field.id === 'direction' && 'device_id' in values) delete values.device_id;

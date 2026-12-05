@@ -163,6 +163,20 @@ it('allows a same-revision read to correct a countdown that is too far ahead', a
   expect(result.current.remaining).toBe(1210000);
 });
 
+it.each([['same', 40000], ['different', 50000]])('uses the restored deadline only for the %s run on reload', async (run, expected) => {
+  const snapshot = { ...running, remaining_s: 50, started_at: '2026-12-01T12:00:00Z' };
+  localStorage.setItem('vitals-focus-snapshot', JSON.stringify({ ...snapshot, deadline: Date.now() + 50000 }));
+  let reply;
+  vi.stubGlobal('fetch', vi.fn(() => new Promise(resolve => { reply = resolve; })));
+  const { result } = renderHook(() => useFocusTimer('online'));
+  act(() => vi.advanceTimersByTime(10000));
+  expect(result.current.remaining).toBe(40000);
+  await act(async () => reply(Response.json({ ...snapshot,
+    started_at: run === 'same' ? snapshot.started_at : '2026-12-02T12:00:00Z' })));
+  expect(result.current.remaining).toBe(expected);
+  expect(result.current.available).toBe(true);
+});
+
 it('preserves the live countdown through a delayed GET on a replacement foreground connection', async () => {
   const { result, get, sockets } = await client();
   const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);

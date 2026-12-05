@@ -1346,4 +1346,7 @@ export default {
   "请更新 Mac Agent 以使用 Deck 相对音量和静音控制。": "Update Mac Agent to use Deck volume steps and mute toggles.",
   // 3.5.0 fix2-data
   "中转站已重新载入，请重新预览清理内容。": "The Scratchpad was reloaded. Preview the cleanup again.",
+  // 3.5.0 fix4-host
+  "Serve 规则已配置，但当前无法访问 Vitals。": "Serve is configured, but Vitals is unreachable.",
+  "host 须为 0.0.0.0、:: 或本机回环 IP 地址": "Choose 0.0.0.0, ::, or a loopback IP address.",
 };

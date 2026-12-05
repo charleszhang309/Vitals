@@ -14,7 +14,7 @@ from time import monotonic, time
 from fastapi import APIRouter, HTTPException, Request
 from starlette.responses import JSONResponse, Response
 
-from .setup_api import PRIVATE, direct_setup_request, http_origin, json_object
+from .setup_api import PRIVATE, direct_setup_request, http_origin, json_object, loopback_ip
 
 
 COOKIE = "vitals_host"
@@ -214,7 +214,7 @@ def startup_sessions(host, port, data_dir=None, discovery_dir=None):
                     directory, error)
     sessions = HostSessions(secret)
     if not managed_secret:
-        loopback = "[::1]" if ":" in host else "127.0.0.1"
+        loopback = "[::1]" if ":" in host else (host if loopback_ip(host) else "127.0.0.1")
         logging.getLogger("uvicorn.error").info("Vitals host session: http://%s:%s/#host=%s",
                                                 loopback, port, sessions.issue())
     return sessions

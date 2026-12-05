@@ -81,13 +81,15 @@ function TailscaleSetup() {
     });
     return () => controller.abort();
   }, []);
+  const configured = state?.serve_enabled || state?.serve_configured;
   const toggle = () => action.run(async () => {
-    setState(await postJson(`${BASE}/tailscale/serve`, { enabled: !state.serve_enabled }));
+    setState(await postJson(`${BASE}/tailscale/serve`, { enabled: !configured }));
   });
   const label = !state ? t('正在读取状态…')
     : !state.installed ? t('本机未安装 Tailscale')
       : !state.logged_in ? t('请在 Tailscale 客户端登录并连接')
-        : state.serve_enabled ? t('HTTPS 已开启') : t('Tailscale 已连接，HTTPS 未开启');
+        : state.serve_configured && !state.serve_enabled ? t('Serve 规则已配置，但当前无法访问 Vitals。')
+          : state.serve_enabled ? t('HTTPS 已开启') : t('Tailscale 已连接，HTTPS 未开启');
   return <section className="settings-subsection host-setup-section">
     <h3>{t('Tailscale 远程访问')}</h3>
     <p>{label}</p>
@@ -95,12 +97,12 @@ function TailscaleSetup() {
     {!!state?.ip_addresses?.length && <p className="muted">{state.ip_addresses.join(' · ')}</p>}
     {state?.blocked && <p className="feedback error">{t('HTTPS 根路径已被其他 Tailscale 规则占用。')}</p>}
     <div className="host-setup-actions">
-      <Button onClick={toggle} disabled={action.busy || !state?.logged_in || !state?.dns_name || state?.blocked || !!state?.error}>
-        {state?.serve_enabled ? t('关闭 Serve HTTPS') : t('开启 Serve HTTPS')}
+      <Button onClick={toggle} disabled={action.busy || !state?.logged_in || !state?.dns_name || state?.blocked || (!!state?.error && !configured)}>
+        {configured ? t('关闭 Serve HTTPS') : t('开启 Serve HTTPS')}
       </Button>
       <Button disabled={action.busy} onClick={() => action.run(async () => setState(await request(`${BASE}/tailscale`)))}>{t('刷新状态')}</Button>
     </div>
-    <Feedback error={action.error || state?.error} />
+    <Feedback error={action.error || t(state?.error)} />
   </section>;
 }
 

@@ -120,6 +120,42 @@ it('refuses an older cleanup preview without item IDs', async () => {
   expect(request.mock.calls.some(([path]) => path.endsWith('/clear'))).toBe(false);
 });
 
+it('requires a fresh confirmation after the hub rejects an expired Scratchpad preview', async () => {
+  let previews = 0;
+  const submitted = [];
+  vi.mocked(request).mockImplementation(async (path, options) => {
+    if (path.endsWith('/preview')) {
+      previews += 1;
+      return { count: 1, bytes: 0, ids: [previews], generation: String(previews) };
+    }
+    if (path.endsWith('/clear')) {
+      submitted.push([options.headers['X-Scratchpad-Generation'], JSON.parse(options.body)]);
+      if (submitted.length === 1) throw Object.assign(new Error('Preview expired'), {
+        status: 409, detail: '中转站已重新载入，请重新预览清理内容。',
+      });
+      return { deleted: 1 };
+    }
+    return [entry(1, false, 'Loose card')];
+  });
+  render(<I18nProvider><ScratchpadPage /></I18nProvider>);
+  const toolbar = screen.getByRole('button', { name: 'Clear' });
+  await waitFor(() => expect(toolbar.disabled).toBe(false));
+  fireEvent.click(toolbar);
+  const dialog = within(await screen.findByRole('dialog', { name: 'Clear Scratchpad' }));
+  const confirm = dialog.getByRole('button', { name: 'Clear' });
+  fireEvent.click(confirm);
+  expect((await dialog.findByRole('alert')).textContent).toBe('Preview expired');
+  expect(confirm.disabled).toBe(true);
+  fireEvent.click(confirm);
+  expect(submitted).toEqual([['1', [1]]]);
+  fireEvent.click(dialog.getByRole('button', { name: 'Cancel' }));
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  fireEvent.click(toolbar);
+  const fresh = within(await screen.findByRole('dialog', { name: 'Clear Scratchpad' }));
+  fireEvent.click(fresh.getByRole('button', { name: 'Clear' }));
+  expect(submitted).toEqual([['1', [1]], ['2', [2]]]);
+});
+
 it('coalesces slow Scratchpad polling and shows the first completed list', async () => {
   vi.useFakeTimers();
   try {
@@ -137,7 +173,9 @@ it('coalesces slow Scratchpad polling and shows the first completed list', async
 it('shows a Scratchpad clear error inside the confirmation and omits the size for text', async () => {
   vi.mocked(request).mockImplementation(async (path) => {
     if (path.endsWith('/preview')) return { count: 1, bytes: 0, ids: [1], generation: 'current' };
-    if (path.endsWith('/clear')) throw new Error('The file is in use.');
+    if (path.endsWith('/clear')) throw Object.assign(new Error('The file is in use.'), {
+      status: 409, detail: '文件正在使用或无法移动，请稍后重试',
+    });
     return [entry(1, false, 'Loose card')];
   });
   render(<I18nProvider><ScratchpadPage /></I18nProvider>);
@@ -149,6 +187,7 @@ it('shows a Scratchpad clear error inside the confirmation and omits the size fo
   expect(dialog.queryByText(/free about/)).toBeNull();
   fireEvent.click(dialog.getByRole('button', { name: 'Clear' }));
   expect((await dialog.findByRole('alert')).textContent).toBe('The file is in use.');
+  expect(dialog.getByRole('button', { name: 'Clear' }).disabled).toBe(false);
 });
 
 const slots = { silent: 'eco', balanced: 'standard', performance: null };

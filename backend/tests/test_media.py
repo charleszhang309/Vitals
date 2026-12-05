@@ -114,6 +114,52 @@ async def test_scene_media_rechecks_track_and_paused_state_at_play_time(native_c
     assert native.try_play_async.await_count == 2
 
 
+@pytest.mark.parametrize("replace_target", [False, True])
+@async_test
+async def test_scene_pause_only_observes_original_fallback_session(replace_target):
+    other, target = session("Other.exe", "Other", 5), session("Music.exe", "Song", 4)
+    players = [other, target]
+    media = WindowsMedia()
+    media.manager = SimpleNamespace(get_sessions=lambda: players, get_current_session=lambda: None)
+    track = (await media.state())["sessions"][1]
+
+    async def accept():
+        # An unrelated player must not consume any of the post-command deadline.
+        other.try_get_media_properties_async.reset_mock()
+        other.try_get_media_properties_async.side_effect = AssertionError("unrelated metadata read")
+        if replace_target:
+            players[1] = session("Music.exe", "Song", 5)
+        else:
+            asyncio.get_running_loop().call_later(0.08, setattr, target.get_playback_info(), "playback_status", 5)
+        return True
+
+    target.try_pause_async = accept
+    change = SceneMediaChange(session_id=track["session_id"], track_id=track["track_id"],
+                              expected="playing", value="paused")
+    if replace_target:
+        with pytest.raises(HTTPException, match="unconfirmed"):
+            await media.scene_media(change)
+    else:
+        assert await media.scene_media(change)
+    other.try_get_media_properties_async.assert_not_awaited()
+
+
+@async_test
+async def test_scene_readback_rejects_a_new_native_current_player():
+    target, other = session("Music.exe", "Song", 4), session("Browser.exe", "Song", 5)
+    media = WindowsMedia()
+    media.manager = SimpleNamespace(get_sessions=lambda: [target, other], get_current_session=lambda: target)
+    track = (await media.state())["sessions"][0]
+    async def pause():
+        target.get_playback_info().playback_status = 5
+        media.manager.get_current_session = lambda: other
+        return True
+    target.try_pause_async = pause
+    with pytest.raises(HTTPException, match="unconfirmed"):
+        await media.scene_media(SceneMediaChange(session_id=track["session_id"], track_id=track["track_id"],
+                                                expected="playing", value="paused"))
+
+
 def test_scene_audio_guards_native_endpoint_and_value():
     endpoint = Mock()
     endpoint.GetMasterVolumeLevelScalar.return_value = .35

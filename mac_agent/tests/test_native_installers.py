@@ -4,6 +4,7 @@ from pathlib import Path
 import json
 import os
 import re
+import shutil
 import subprocess
 import xml.etree.ElementTree as ET
 
@@ -13,6 +14,38 @@ import pytest
 TAURI = Path(__file__).resolve().parents[2] / "desktop" / "src-tauri"
 HOOK = TAURI / "windows" / "installer-hooks.nsh"
 pytestmark = pytest.mark.skipif(os.name != "nt", reason="Windows installer toolchains")
+
+
+def test_msi_checks_version_only_for_the_upgraded_executable():
+    action = ET.parse(TAURI / "windows/upgrade-guard.wxs").find(".//{*}CustomAction").text
+    # Run the packaged action body with simulated MSI/WMI results. No process
+    # lookup, version read, or installer action touches the operating system.
+    harness = r"""
+const assert = require('node:assert/strict');
+const run = new Function('Session', 'GetObject', 'Enumerator', 'ActiveXObject', ACTION);
+function check(path, version, upgrading) {
+  const props = {INSTALLDIR: 'C:\\Target\\', WIX_UPGRADE_DETECTED: upgrading ? 'product' : ''};
+  const session = {Property: key => props[key], Installer: {ComponentPath: () => 'C:\\Old\\vitals-desktop.exe'}};
+  const wmi = () => ({ExecQuery: () => [{ExecutablePath: path}]});
+  function Enumerator(rows) {
+    let i = 0;
+    this.atEnd = () => i === rows.length;
+    this.moveNext = () => i++;
+    this.item = () => rows[i];
+  }
+  function Shell() {
+    this.NameSpace = () => ({ParseName: () => ({ExtendedProperty: () => version})});
+  }
+  run(session, wmi, Enumerator, Shell);
+}
+check('C:\\Portable\\vitals-desktop.exe', '3.5.0-beta.6', true);
+check('C:\\Old\\vitals-desktop.exe', '3.4.0', false);
+check('C:\\Target\\vitals-desktop.exe', '3.5.0', true);
+assert.throws(() => check('c:\\TARGET\\vitals-desktop.exe', '3.5.0-beta.6', true));
+assert.throws(() => check('C:\\Old\\vitals-desktop.exe', '3.4.0', true));
+"""
+    subprocess.run(["node", "-"], input=harness.replace("ACTION", json.dumps(action)),
+                   text=True, check=True)
 
 
 def test_nsis_guards_expand_to_valid_powershell(tmp_path):
@@ -33,6 +66,7 @@ RequestExecutionLevel user
 !insertmacro MUI_LANGUAGE "English"
 !insertmacro MUI_LANGUAGE "SimpChinese"
 Section
+  !insertmacro VitalsCheckUpgrade "$INSTDIR"
   !insertmacro NSIS_HOOK_PREINSTALL
   WriteUninstaller "$TEMP\\fixture-unused.exe"
 SectionEnd
@@ -43,7 +77,11 @@ SectionEnd
     result = subprocess.run([tool, "/V4", fixture], capture_output=True, check=True)
     assert b"warning 7025" not in result.stdout and b"warning 6030" not in result.stdout
     header = HOOK.read_text(encoding="utf-8")
-    assert "!define MUI_CUSTOMFUNCTION_GUIINIT VitalsCheckUpgrade" in header
+    maintenance = (TAURI / "windows/installer.nsi").read_text(encoding="utf-8").split("  reinst_uninstall:", 1)[1]
+    assert maintenance.index("!insertmacro VitalsCheckUpgrade") < maintenance.index("ExecWait")
+    check = header.split("!macro VitalsCheckUpgrade", 1)[1].split("!macroend", 1)[0]
+    assert "ExecutablePath -eq $$desktop" in check
+    assert check.index("$PassiveMode != 1") < check.index("MessageBox") < check.index("Quit")
     commands = re.findall(r'-Command "(.*?)"`', header, re.S)
     assert len(commands) == 3
     for command in commands:
@@ -63,21 +101,47 @@ def test_msi_links_guard_before_install_validation(tmp_path):
         pytest.skip("WiX is not installed")
     config = json.loads((TAURI / "tauri.windows.conf.json").read_text())["bundle"]["windows"]["wix"]
     fragment = TAURI / config["fragmentPaths"][0]
-    group, = config["componentGroupRefs"]
-    xml = ET.parse(fragment)
+    # Bundle a tiny binary through the installed CLI. Tauri renders its actual
+    # product and resolves the configured fragment and group itself.
+    cli = TAURI.parent / "node_modules/@tauri-apps/cli/tauri.js"
+    if not cli.is_file():
+        pytest.skip("Desktop Tauri CLI is not installed")
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src/main.rs").write_text("fn main() {}")
+    (tmp_path / "Cargo.toml").write_text(
+        '[package]\nname="vitals-desktop"\nversion="3.5.0"\nedition="2021"\n')
+    binary = tmp_path / "target/release/vitals-desktop.exe"
+    binary.parent.mkdir(parents=True)
+    shutil.copyfile(Path(os.environ["SystemRoot"]) / "System32/where.exe", binary)
+    shutil.copyfile(TAURI / "icons/icon.ico", tmp_path / "icon.ico")
+    wix_config = {**config, "fragmentPaths": [str(fragment)]}
+    nsis_config = {"template": str(TAURI / "windows/installer.nsi"), "installerHooks": str(HOOK),
+                   "languages": ["English", "SimpChinese"]}
+    (tmp_path / "tauri.conf.json").write_text(json.dumps({
+        "productName": "Vitals", "version": "3.5.0", "identifier": "org.vitals.desktop",
+        "bundle": {"active": True, "icon": ["icon.ico"], "windows": {
+            "webviewInstallMode": {"type": "skip"}, "wix": wix_config, "nsis": nsis_config}},
+    }))
+    bundle = ["node", cli, "bundle", "--ci", "--no-sign", "--no-binary-patching", "--bundles"]
+    env = {**os.environ, "CARGO_TARGET_DIR": str(binary.parent.parent), "CARGO_NET_OFFLINE": "true"}
+    result = subprocess.run([*bundle, "msi"], cwd=tmp_path, env=env, capture_output=True)
+    if result.returncode and b"LGHT0217" in result.stderr and b"Installer Service could not be accessed" in result.stderr:
+        # Restricted Windows runners cannot run ICEs. Still link the actual
+        # Tauri objects and UI, then inspect the resulting MSI below.
+        source = binary.parent / "wix/x64"
+        msi = tmp_path / "linked.msi"
+        subprocess.run([wix / "light.exe", "-nologo", "-sval", "-ext", wix / "WixUIExtension.dll",
+                        "-ext", wix / "WixUtilExtension.dll", "-cultures:en-us", "-loc", "locale.wxl",
+                        "-out", msi, "main.wixobj", "upgrade-guard.wixobj"], cwd=source, check=True)
+    else:
+        assert result.returncode == 0, result.stderr.decode(errors="replace")
+        msi, = binary.parent.glob("bundle/msi/*.msi")
+    subprocess.run([*bundle, "nsis"], cwd=tmp_path, env=env, check=True)
+    assert list(binary.parent.glob("bundle/nsis/*.exe"))
+    subprocess.run([wix / "dark.exe", "-nologo", msi, "linked.wxs"], cwd=tmp_path, check=True)
     ns = {"w": "http://schemas.microsoft.com/wix/2006/wi"}
-    assert xml.find(".//w:Custom", ns).get("Before") == "InstallValidate"
-    assert xml.find(".//w:Property[@Id='MSIRESTARTMANAGERCONTROL']", ns).get("Value") == "DisableShutdown"
-    product = tmp_path / "fixture.wxs"
-    product.write_text(f'''<Wix xmlns="{ns['w']}"><Product Id="*" Name="Guard test" Language="1033"
-        Version="3.5.0" Manufacturer="Vitals" UpgradeCode="25177538-127E-47D1-B6B7-84BEC115E96C">
-        <Package InstallerVersion="450" Compressed="yes"/><MediaTemplate/>
-        <Directory Id="TARGETDIR" Name="SourceDir"><Directory Id="SystemFolder"/></Directory>
-        <Feature Id="Main" Level="1"><ComponentGroupRef Id="{group}"/></Feature></Product></Wix>''')
-    subprocess.run([wix / "candle.exe", "-nologo", product, fragment], cwd=tmp_path, check=True)
-    subprocess.run([wix / "light.exe", "-nologo", "-sval", "-out", "fixture.msi", "fixture.wixobj", fragment.stem + ".wixobj"],
-                   cwd=tmp_path, check=True)
-    subprocess.run([wix / "dark.exe", "-nologo", "fixture.msi", "linked.wxs"], cwd=tmp_path, check=True)
     linked = ET.parse(tmp_path / "linked.wxs")
+    component = linked.find(".//w:Component[@Id='Path']", ns).get("Guid").strip("{}").upper()
+    assert component in fragment.read_text() and component in (TAURI / "windows/installer.nsi").read_text()
     assert linked.find(".//w:InstallExecuteSequence/w:Custom[@Action='VitalsCheckLegacyDesktop']", ns) is not None
     assert linked.find(".//w:Property[@Id='MSIRESTARTMANAGERCONTROL']", ns).get("Value") == "DisableShutdown"

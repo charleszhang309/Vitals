@@ -4,7 +4,7 @@ import { createRoot } from 'react-dom/client';
 import App from './App.jsx';
 import ErrorBoundary, { CrashNotice } from './ErrorBoundary.jsx';
 import { I18nProvider } from './i18n/index.jsx';
-import { rememberHostProof } from './api.js';
+import { isLoopbackHostname, rememberHostProof } from './api.js';
 import './styles.css';
 import './views.css';
 
@@ -25,7 +25,7 @@ async function redeemHostFragment() {
     history.replaceState(history.state, '', current);
   }
   // A copied fragment must never be posted to a remote dashboard or a redirect.
-  if (!['127.0.0.1', '[::1]'].includes(url.hostname)) {
+  if (!isLoopbackHostname(url.hostname)) {
     clearCode();
     return;
   }

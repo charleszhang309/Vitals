@@ -89,6 +89,16 @@ function MediaUnavailable({ retry }) {
 }
 
 function PlayerCard({ media, onOpen, onAction }) {
+  return <section className="surface panel detail-tile player-card" data-player-card="control" aria-labelledby="player-heading">
+    <div className="panel-header"><h2 id="player-heading">{t('正在播放')}</h2></div>
+    <PlayerCardSession key={media.track?.session_id} media={media} onAction={onAction} />
+    {onOpen && <button className="detail-link" type="button" aria-label={t('展开正在播放')} aria-haspopup="dialog" onClick={onOpen}>
+      <Maximize2 size={17} aria-hidden="true" />
+    </button>}
+  </section>;
+}
+
+function PlayerCardSession({ media, onAction }) {
   const { track } = media;
   const [pending, setPending] = useState(false);
   const [commandError, setCommandError] = useState('');
@@ -110,8 +120,7 @@ function PlayerCard({ media, onOpen, onAction }) {
     }
   }
 
-  return <section className="surface panel detail-tile player-card" data-player-card="control" aria-labelledby="player-heading">
-    <div className="panel-header"><h2 id="player-heading">{t('正在播放')}</h2></div>
+  return <>
     <div className="player-track"><MediaCover track={track} />
       <div className="player-details">
         {track ? <>
@@ -130,10 +139,7 @@ function PlayerCard({ media, onOpen, onAction }) {
       <IconButton label={t('下一首')} disabled={pending || !track?.actions?.next} onClick={() => send('next')}><PlaybackGlyph kind="next" /></IconButton>
     </div>}
     {commandError && <p className="feedback error" role="alert">{commandError}</p>}
-    {onOpen && <button className="detail-link" type="button" aria-label={t('展开正在播放')} aria-haspopup="dialog" onClick={onOpen}>
-      <Maximize2 size={17} aria-hidden="true" />
-    </button>}
-  </section>;
+  </>;
 }
 
 function useTrackLyrics(track) {
@@ -536,7 +542,7 @@ function PlaybackControls({ open, onOpenPlayer, ...playback }) {
   useLayoutEffect(() => { source.publish(playback); });
   return <>
     <div className="media-control-grid">
-      <PlayerCard key={media.track?.session_id} media={media} onOpen={event => onOpenPlayer(event.currentTarget, source)} onAction={onAction} />
+      <PlayerCard media={media} onOpen={event => onOpenPlayer(event.currentTarget, source)} onAction={onAction} />
       <VolumeCard sound={sound} />
     </div>
     {!open && (commandError ? <p className="feedback error" role="alert">{commandError}</p>

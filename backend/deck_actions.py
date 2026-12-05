@@ -289,7 +289,7 @@ class DeckActions:
         local = target == "hub"
         snapshot = device.get("snapshot", {})
         platform = self.platform if local else device.get("os")
-        caps = (features.labels if features and features.valid_until else None) if local else snapshot.get("capabilities")
+        caps = (features.labels if features and features.valid_until else None) if local else snapshot.get("capabilities", ())
         name = (self.agents.aliases().get("hub") or (features.identity["name"] if features else "hub")) if local else device.get("name", target)
         checked = (features.checked_at if local and features else device.get("last_seen"))
         settings = None
@@ -310,7 +310,7 @@ class DeckActions:
             if not local:
                 cap = cap or {"clipboard": "clipboard_set", "screenshot": "screenshot", "open_url": "open_url",
                               "keep_awake": "keep_awake", "text": "deck_keyboard", "hotkey": "deck_keyboard",
-                              "preset": "deck_keyboard"}.get(action)
+                              "preset": "deck_keyboard", "mute": "scene_control_v2", "volume": "scene_control_v2"}.get(action)
             if action in {"webhook", "launcher"}:
                 if entry is None:
                     status = "unconfigured"

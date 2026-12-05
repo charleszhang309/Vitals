@@ -70,8 +70,6 @@ export default function useDeckScene(target, revision, enabled, onComplete, onEr
     state.initial = refresh(state, !state.flight);
   }, [target, revision, refresh]);
 
-  const reconnect = useCallback(() => { void refresh(); }, [refresh]);
-
   const transition = useCallback(async (scene, intent, manual) => {
     const state = session.current;
     const { target, revision, enabled } = current.current;
@@ -83,7 +81,10 @@ export default function useDeckScene(target, revision, enabled, onComplete, onEr
     if (!state.active) {
       await state.initial;
       if (!state.active && stillEligible()) await refresh(state).catch(() => {});
-      if (!state.active) return;
+      if (!state.active) {
+        if (manual && stillEligible()) state.deferred = { scene, revision, intent };
+        return;
+      }
     }
     if (!stillEligible() || scene === state.active.scene) return;
     const expected = state.active.generation;
@@ -141,6 +142,7 @@ export default function useDeckScene(target, revision, enabled, onComplete, onEr
 
   const activate = useCallback(async (scene, manual = false) => {
     const state = session.current;
+    state.deferred = null;
     const intent = ++state.intent;
     const selectedRevision = current.current.revision;
     if (state.flight) await state.flight;
@@ -157,6 +159,17 @@ export default function useDeckScene(target, revision, enabled, onComplete, onEr
       if (state.flight === flight) state.flight = null;
     }
   }, [transition]);
+
+  const reconnect = useCallback(async () => {
+    const state = session.current;
+    if (!state) return;
+    if (state.flight) await state.flight;
+    if (!await refresh(state)) return;
+    const tap = state.deferred;
+    if (tap && tap.intent === state.intent && tap.revision === current.current.revision && current.current.enabled) {
+      await activate(tap.scene, true);
+    }
+  }, [activate, refresh]);
 
   const confirmed = active?.target === target && active.revision === revision;
   const failed = !confirmed && failedRead?.target === target && failedRead.revision === revision;

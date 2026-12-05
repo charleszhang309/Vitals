@@ -79,6 +79,16 @@ def test_idle_foreground_updates_coalesce_until_heartbeat():
     client.post.assert_not_called()
 
 
+def test_expired_tcp_slice_skips_tls_and_tries_next_address(monkeypatch):
+    first, second = Mock(), Mock()
+    monkeypatch.setattr(api, "monotonic", lambda: 3)
+    stream = api.CandidateStream(iter([(second, 5)]), (first, 3), None)
+    assert stream.start_tls("context", "hub.test", 4) is second.start_tls.return_value
+    first.start_tls.assert_not_called()
+    first.close.assert_called_once()
+    second.start_tls.assert_called_once_with(ssl_context="context", server_hostname="hub.test", timeout=2)
+
+
 def test_passive_media_waits_for_idle_heartbeat():
     from threading import Event
     publisher, playback, dirty = Mock(live=False), Mock(), Event()

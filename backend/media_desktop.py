@@ -276,16 +276,21 @@ class WindowsMedia:
             if not accepted:
                 raise HTTPException(409, "播放器未接受该动作")
             self.refresh_after = 0
+
+            def still_target():
+                current = self.manager.get_current_session()
+                return current == session if current is not None else session in self.manager.get_sessions()
+
+            wanted = 4 if change.value == "playing" else 5
             try:
                 async with asyncio.timeout(0.8):
-                    while True:
-                        await self.refresh()
-                        if self.latest["current_session_id"] != change.session_id:
+                    # Pausing can change fallback selection even while the original session exists.
+                    while still_target():
+                        props = await wait_native(session.try_get_media_properties_async(), 0.65)
+                        if track_metadata(props, entry.app_id)[1] != change.track_id:
                             break
-                        observed = next(row for row in self.latest["sessions"] if row["session_id"] == change.session_id)
-                        if observed["track_id"] != change.track_id:
-                            break
-                        if observed["status"] == change.value:
+                        status = int(session.get_playback_info().playback_status)
+                        if status == wanted and still_target():
                             return True
                         await asyncio.sleep(0.08)
             except NATIVE_ERRORS:

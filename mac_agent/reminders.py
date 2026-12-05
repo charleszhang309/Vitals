@@ -160,7 +160,7 @@ def finish_pending(path, state, reminders, list_id, scope):
     for change in state["pending"]:
         action = change["action"]
         local_id = change["local_id"]
-        external_id = change["external_id"] or f"vitals-{scope}-{local_id}"
+        external_id = change["external_id"] or change.get("create_marker") or f"vitals-{scope}-{local_id}"
         while action == "create" and external_id in state.get("detached", {}):
             external_id = state["detached"][external_id]
         item = current.get(external_id)
@@ -200,11 +200,16 @@ def sync_once(client, config, directory, reminders=None):
     scope = sha256(f"{config.server_url}\n{list_id}".encode()).hexdigest()[:20]
     path = directory / f"reminders-{scope}.json"
     state = load_state(path, {"seen": {}, "items": {}, "acks": {}, "pending": []})
+    # Older journals may have queued a deletion by hiding a live reminder.
+    # Discard it even when a pending hub write must be replayed first.
+    for key in state.get("detached", {}):
+        if key in items and state["items"].get(key, {}).get("deleted"):
+            state["items"].pop(key)
+            state["seen"].pop(key, None)
     if state["pending"]:
         count = finish_pending(path, state, reminders, list_id, scope)
     else:
-        detached = state.get("detached", {})
-        changes = snapshot_changes(state["seen"], {key: item for key, item in items.items() if key not in detached})
+        changes = snapshot_changes(state["seen"], items)
         for key, change in changes.items():
             if change.get("deleted"):
                 state["seen"].pop(key, None)
@@ -223,17 +228,17 @@ def sync_once(client, config, directory, reminders=None):
         response.raise_for_status()
         reply = response.json()
         pending = validate_response(reply)
-        for conflict in reply.get("conflicts", []):
-            key = conflict["external_id"]
-            if conflict["reason"] in {"mapping_changed", "unverified_revision"}:
-                # Keep the losing copy local. A restored todo with a recycled
-                # numeric ID needs a fresh marker for an outbound create.
-                state.setdefault("detached", {}).setdefault(key, "vitals-" + uuid4().hex)
-            if conflict["reason"] in {"mapping_changed", "unverified_revision", "missing"}:
-                state["seen"].pop(key, None)
-                state["items"].pop(key, None)
+        for change in pending:
+            if change["action"] == "create":
+                # A reused ID can arrive on a later page than its stale ack.
+                # Persist the marker before applying the create, including on replay.
+                change["create_marker"] = f"vitals-{scope}-{change['local_id']}-{uuid4().hex}"
+        skipped = {c["external_id"] for c in reply.get("conflicts", [])
+                   if c["reason"] in {"mapping_changed", "unverified_revision"}}
         for item in upload:
-            state["items"].pop(item["external_id"], None)
+            # Older Hubs skip this delta in the same request as the stale ack.
+            if item["external_id"] not in skipped:
+                state["items"].pop(item["external_id"], None)
         for ack in acks:
             del state["acks"][str(ack["local_id"])]
         if pending or upload or acks:

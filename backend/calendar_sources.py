@@ -21,6 +21,7 @@ import httpx
 from icalendar import Calendar, Event
 import recurring_ical_events
 
+from .calendar_schema import initialize_create_targets
 
 GOOGLE_ORIGIN = "https://www.googleapis.com"
 GRAPH_ORIGIN = "https://graph.microsoft.com"
@@ -347,18 +348,13 @@ class PartialCalendarScan(Exception):
         self.failed = failed
 
 
-def initialize_create_targets(db):
-    db.execute("""CREATE TABLE IF NOT EXISTS calendar_create_targets (
-                  source TEXT NOT NULL, operation TEXT NOT NULL, child TEXT NOT NULL,
-                  PRIMARY KEY(source,operation))""")
-
-
 class CalDAVSource:
     def __init__(self, config, zone, connect=None):
         self.config = config
         self.zone = zone
         self.connect = connect
         self.create_targets = {} if connect is None else None
+        self.create_lock = Lock()
 
     @contextmanager
     def diagnose(self, stage):
@@ -517,34 +513,61 @@ class CalDAVSource:
             return row[0] if row else None
 
     def create_sync(self, fields):
+        # A timed-out worker can outlive the service's async source lock.
+        if not self.create_lock.acquire(blocking=False):
+            raise OSError("Calendar create still in progress")
+        try:
+            return self._create_sync(fields)
+        finally:
+            self.create_lock.release()
+
+    def _create_sync(self, fields):
         with self.calendars() as calendars:
             component = Event()
             operation = fields.get("operation_id")
             component.add("UID", str(operation or uuid4()))
             self.fill(component, fields, fields.keys())
-            if operation:
-                # Commit the destination before the PUT. A timed-out worker and
-                # a retry (including after restart) must use the same child.
-                bound = self.create_target(operation, calendars)
-                calendars = [item for item in calendars if item.identifier == bound]
-                if bound and not calendars:
+            bound = self.create_target(operation, []) if operation else None
+            if bound:
+                previous = next((item for item in calendars if item.identifier == bound), None)
+                if previous is None:
                     raise OSError("Bound calendar unavailable")
+                calendars = [previous, *(item for item in calendars if item.identifier != bound)]
             for source in calendars:
+                if not source.can_create and source.identifier != bound:
+                    continue
                 if source.can_create:
+                    if operation and self.create_target(operation, [source]) != source.identifier:
+                        raise OSError("Calendar create target changed")
                     try:
-                        options = {"no_overwrite": True} if fields.get("operation_id") else {}
+                        options = {"no_overwrite": True} if operation else {}
                         source.calendar.save_event(component.to_ical().decode(), **options)
                         return self.scoped(ical_event(component, self.zone), source)
                     except dav_error.ConsistencyError:
-                        if not fields.get("operation_id"):
+                        if not operation:
                             raise
-                        # A retry after an ambiguous PUT returns the original event.
-                        resource = source.calendar.event_by_uid(str(component["UID"]))
-                        existing = Calendar.from_ical(resource.data).walk("VEVENT")[0]
-                        return self.scoped(ical_event(existing, self.zone), source)
+                        return self.existing_create(source, operation)
                     except dav_error.AuthorizationError:
-                        continue
+                        pass
+                if source.identifier == bound:
+                    # A previous PUT may have succeeded before access changed.
+                    try:
+                        return self.existing_create(source, operation)
+                    except dav_error.NotFoundError:
+                        pass
+                if operation:
+                    if self.connect is None:
+                        self.create_targets.pop(operation, None)
+                    else:
+                        with self.connect() as db:
+                            db.execute("DELETE FROM calendar_create_targets WHERE source=? AND operation=? AND child=?",
+                                       (self.config.id, str(operation), source.identifier))
             raise dav_error.AuthorizationError("no writable iCloud event calendar")
+
+    def existing_create(self, source, operation):
+        resource = source.calendar.event_by_uid(str(operation))
+        existing = Calendar.from_ical(resource.data).walk("VEVENT")[0]
+        return self.scoped(ical_event(existing, self.zone), source)
 
     def locate(self, calendar, identifier):
         uid, _, recurrence = identifier.partition(RECURRENCE_SEPARATOR)

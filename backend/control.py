@@ -494,7 +494,14 @@ class PowerControl:
         with self.lock:
             overlay, _ = overlay_state()
             revision = power_scheme_revision() if overlay["active"] is not None else None
-            if revision is not None and self.active_scheme_cache and self.active_scheme_cache[0] == revision:
+            # Without registry metadata one /list supplies both the active GUID
+            # and the current plan count, in place of /getactivescheme.
+            fallback = overlay["active"] is not None and revision is None
+            plans = self._refresh_plans() if fallback else []
+            active = next((plan for plan in plans if plan.get("active")), None)
+            if active:
+                guid, name = UUID(active["guid"]), active["name"]
+            elif revision is not None and self.active_scheme_cache and self.active_scheme_cache[0] == revision:
                 _, guid, name = self.active_scheme_cache
             else:
                 try:
@@ -502,8 +509,7 @@ class PowerControl:
                 except ValueError as error:
                     raise HTTPException(502, "无法解析 Windows 电源计划") from error
                 self.active_scheme_cache = (revision, guid, name)
-            plans = []
-            if name is None or overlay["active"] is not None:
+            if not fallback and (name is None or overlay["active"] is not None):
                 key = (guid, name, overlay["active"], revision)
                 if self.sampled_plan != key:
                     self._refresh_plans()

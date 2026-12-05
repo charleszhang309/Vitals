@@ -241,21 +241,41 @@ def test_restore_preserves_profiles_and_advances_global_revision(tmp_path, legac
                                  WHERE l.id=1 AND p.device_id='hub'""").fetchone()[0]
 
 
-@pytest.mark.parametrize("revision", [2**53 - 3, 2**53 - 2])
-def test_ceiling_restore_can_be_exported(tmp_path, revision):
+@pytest.mark.parametrize("revision", [2**53 - 3, 2**53 - 2, 2**53 - 1, 2**63 - 1])
+def test_ceiling_restore_can_be_exported_and_restored_again(tmp_path, revision):
     hub = fixture_hub(tmp_path / "hub")
     DeckStore(hub.store.connect).initialize()
     with hub.store.connect() as db:
         db.execute("UPDATE deck_layout SET revision=?", (revision,))
     hub.stage(archive_bytes(hub.store.database))
     with hub.restore_on_startup():
-        assert DeckStore(hub.store.connect).read()["revision"] == revision + 1
+        restored = DeckStore(hub.store.connect).read()["revision"]
+        assert 0 < restored < 2**53 - 1 and restored != revision
     response = hub.export()
     try:
-        with ZipFile(response.path) as archive:
-            assert "app.db" in archive.namelist()
+        with hub.store.connect() as db:
+            db.execute("UPDATE deck_layout SET revision=?", (2**53 - 1,))
+        with Path(response.path).open("rb") as stream:
+            hub.stage(stream)
+        with hub.restore_on_startup():
+            view = DeckStore(hub.store.connect).read()
+            assert 0 < view["revision"] < 2**53 - 1
+            DeckStore(hub.store.connect).write(WriteLayout(revision=view["revision"], layout=view["layout"]))
     finally:
         response.directory.cleanup()
+
+
+def test_restore_invalidates_equal_staged_revision_at_rollover(tmp_path):
+    hub = fixture_hub(tmp_path / "hub")
+    deck = DeckStore(hub.store.connect)
+    deck.initialize()
+    with hub.store.connect() as db:
+        db.execute("UPDATE deck_layout SET revision=?", (2**53 - 3,))
+    hub.stage(archive_bytes(hub.store.database))
+    with hub.store.connect() as db:
+        db.execute("UPDATE deck_layout SET revision=?", (2**53 - 2,))
+    with hub.restore_on_startup():
+        assert deck.read()["revision"] == 1
 
 
 @pytest.mark.parametrize("profile", ["hub", "second"])

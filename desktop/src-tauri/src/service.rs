@@ -277,13 +277,10 @@ fn hub_address(config: &[u8], port_override: Option<u16>) -> SocketAddr {
                 .filter(|&port| port != 0)
         })
         .unwrap_or(3993);
-    let loopback = if config["host"]
-        .as_str()
-        .is_some_and(|host| host.parse::<Ipv6Addr>().is_ok())
-    {
-        IpAddr::V6(Ipv6Addr::LOCALHOST)
-    } else {
-        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    let loopback = match config["host"].as_str().and_then(|s| s.parse::<IpAddr>().ok()) {
+        Some(ip) if ip.is_loopback() => ip,
+        Some(IpAddr::V6(_)) => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        _ => IpAddr::V4(Ipv4Addr::LOCALHOST),
     };
     SocketAddr::new(loopback, port)
 }
@@ -1020,6 +1017,7 @@ impl Supervisor {
             let next = match operations.recv_timeout(refresh) {
                 Ok(Operation::Quit) | Err(RecvTimeoutError::Disconnected) => {
                     self.stop();
+                    *self.settings.enrollment_closed.lock().unwrap() = true;
                     return;
                 }
                 // A listener with an External service label can fail the UI's pairing proof.
@@ -1069,6 +1067,8 @@ mod hub_address_tests {
 
     #[test]
     fn saved_port_and_loopback_address() {
+        assert_eq!(hub_address(br#"{"host":"127.1.2.3","port":4242}"#, None).to_string(),
+                   "127.1.2.3:4242");
         assert_eq!(
             hub_address(br#"{"port":4242,"host":"0.0.0.0"}"#, None).to_string(),
             "127.0.0.1:4242"

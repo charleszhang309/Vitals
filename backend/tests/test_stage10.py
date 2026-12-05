@@ -85,6 +85,8 @@ def test_registered_skills_reject_out_of_contract_arguments(tool, args):
     ("How did I sleep last night?", True),
     ('How was my "laptop" health?', False),
     ("How did I sleep last night compared with the night before?", True),
+    ("How was my sleep last night compared with the night before?", True),
+    ("How was my sleep last night compared with my laptop?", False),
     ("How did I sleep last night compared with my laptop?", False),
     ("How long have I slept?", True),
     ("How much time was I sleeping?", True),

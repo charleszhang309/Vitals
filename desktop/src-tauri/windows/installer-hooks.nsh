@@ -4,18 +4,27 @@ LangString VitalsSaveLaunchedApps 2052 "请保存由 Vitals 启动的应用中�
 LangString VitalsCloseForSetup 1033 "Close the installed Vitals desktop and Hub to continue?"
 LangString VitalsCloseForSetup 2052 "关闭已安装的 Vitals 桌面端和主机服务以继续吗？"
 
-; The maintenance page can launch the previous uninstaller before PREINSTALL.
-; GUIINIT also runs in passive UI. Silent installs skip the maintenance page.
-!define MUI_CUSTOMFUNCTION_GUIINIT VitalsCheckUpgrade
-Function VitalsCheckUpgrade
-  nsExec::ExecToLog `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "try { foreach ($$p in (Get-CimInstance Win32_Process -Filter 'Name = ''vitals-desktop.exe''' -ErrorAction Stop)) { $$v = [Diagnostics.FileVersionInfo]::GetVersionInfo($$p.ExecutablePath).ProductVersion; if ($$v -notmatch '^\d+\.\d+\.\d+$$' -or [version]$$v -lt [version]'3.5.0') { exit 1 } }; exit 0 } catch { exit 1 }"`
-  Pop $R9
+; Check the registered directory immediately before invoking its old uninstaller.
+!macro VitalsCheckUpgrade directory
+  Push $R9
+  System::Call 'kernel32::SetEnvironmentVariableW(w "VITALS_NSIS_INSTALL_DIR", w "${directory}") i .R9'
   ${If} $R9 != 0
-    MessageBox MB_OK|MB_ICONSTOP "$(VitalsSaveLaunchedApps)" /SD IDOK
+    nsExec::ExecToLog `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "try { $$desktop = Join-Path $$env:VITALS_NSIS_INSTALL_DIR 'vitals-desktop.exe'; foreach ($$p in (Get-CimInstance Win32_Process -Filter 'Name = ''vitals-desktop.exe''' -ErrorAction Stop)) { if ($$p.ExecutablePath -eq $$desktop) { $$v = [Diagnostics.FileVersionInfo]::GetVersionInfo($$p.ExecutablePath).ProductVersion; if ($$v -notmatch '^\d+\.\d+\.\d+$$' -or [version]$$v -lt [version]'3.5.0') { exit 1 } } }; exit 0 } catch { exit 1 }"`
+    Pop $R9
+    System::Call 'kernel32::SetEnvironmentVariableW(w "VITALS_NSIS_INSTALL_DIR", p 0)'
+  ${Else}
+    StrCpy $R9 1
+  ${EndIf}
+  ${If} $R9 != 0
+    ${IfNot} ${Silent}
+    ${AndIf} $PassiveMode != 1
+      MessageBox MB_OK|MB_ICONSTOP "$(VitalsSaveLaunchedApps)"
+    ${EndIf}
     SetErrorLevel 1
     Quit
   ${EndIf}
-FunctionEnd
+  Pop $R9
+!macroend
 
 !macro VitalsStopInstalledProcesses
   ; The hooks run before Tauri's check. Give interactive users its normal
@@ -53,6 +62,9 @@ FunctionEnd
     System::Call 'kernel32::SetEnvironmentVariableW(w "VITALS_NSIS_INSTALL_DIR", p 0)'
     Pop $R9
     SetErrorLevel 1
+    ${If} $PassiveMode = 1
+      Quit
+    ${EndIf}
     Abort "$(VitalsSaveLaunchedApps)"
   ${EndIf}
   nsExec::ExecToLog `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "& { try { \

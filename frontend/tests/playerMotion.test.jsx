@@ -97,6 +97,29 @@ it('keeps the modal mounted for the fallback when navigation removes its card', 
   await closed(dialog);
 });
 
+it('returns keyboard focus to the Control expand button after switching players', async () => {
+  const first = state.track;
+  const second = { ...first, session_id: 'second', title: 'Second player' };
+  state.otherSessions = [second];
+  const { rerender } = render(<I18nProvider><App /></I18nProvider>);
+  try {
+    fireEvent.click(within(document.querySelector('.music-strip')).getByRole('button', { name: t('控制') }));
+    const opener = screen.getByRole('button', { name: t('展开正在播放') });
+    opener.focus();
+    fireEvent.click(opener);
+    const dialog = screen.getByRole('dialog', { name: t('正在播放') });
+    await opened(dialog);
+    fireEvent.change(within(dialog).getByRole('combobox'), { target: { value: second.session_id } });
+    expect(state.select).toHaveBeenCalledWith(second.session_id);
+    state.track = second;
+    state.otherSessions = [first];
+    rerender(<I18nProvider><App /></I18nProvider>);
+    fireEvent.keyDown(document, { key: 'Escape' });
+    await closed(dialog);
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: t('展开正在播放') }));
+  } finally { state.track = first; }
+});
+
 it('gives the grab button its own row above the session selector in 320px portrait', async () => {
   state.otherSessions = [{ session_id: 'second', player: 'Music' }];
   const { dialog } = await start();

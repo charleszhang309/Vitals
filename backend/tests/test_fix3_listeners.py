@@ -43,15 +43,36 @@ def test_loopback_upgrade_checks_private_serve_once(tmp_path, monkeypatch, caplo
         assert host_client(app, base_url="http://127.0.0.1:4141").get("/", headers={"X-Forwarded-Proto": "https"}).status_code == 403
 
 
-def test_migration_preserves_saved_port_when_cli_overrides_it(tmp_path, monkeypatch):
+@pytest.mark.parametrize("saved,override,local_only", [("invalid", 4242, True), (3993, 4242, False), (3993, 3993, False)])
+def test_migration_preserves_saved_port_when_cli_overrides_it(tmp_path, monkeypatch, saved, override, local_only):
     path = tmp_path / "settings.json"
-    path.write_text('{"host":"127.0.0.1","port":"invalid"}')
+    original = json.dumps({"host": "127.0.0.1", "port": saved}).encode()
+    path.write_bytes(original)
     monkeypatch.setattr(setup_api, "tailscale_candidates", lambda: ())
-    status = Mock(return_value=(None, {"serve_enabled": False}))
+    status = Mock(return_value=(None, {"serve_enabled": True}))
     monkeypatch.setattr(setup_api, "tailscale_status", status)
-    assert load_settings(path, migrate_local_only=True, port_override=4242).local_only
-    status.assert_called_once_with((), 4242)
-    assert json.loads(path.read_bytes())["port"] == "invalid"
+    settings = load_settings(path, migrate_local_only=True, port_override=override)
+    assert settings.port == override and settings.local_only is local_only
+    if saved == "invalid":
+        status.assert_not_called()
+    else:
+        status.assert_called_once_with((), saved)
+    assert path.read_bytes() == original
+    assert not path.with_suffix(".json.lock").exists()
+
+
+@pytest.mark.parametrize("failure", ["config_file_lock", "replace_config_document"])
+@pytest.mark.parametrize("serve", [True, False])
+def test_migration_write_failure_keeps_policy_in_memory(tmp_path, monkeypatch, caplog, failure, serve):
+    from backend import config
+    path = tmp_path / "settings.json"
+    original = b'{"host":"127.0.0.1"}'
+    path.write_bytes(original)
+    monkeypatch.setattr(setup_api, "tailscale_candidates", lambda: ())
+    monkeypatch.setattr(setup_api, "tailscale_status", lambda *_: (None, {"serve_enabled": serve}))
+    monkeypatch.setattr(config, failure, Mock(side_effect=PermissionError()))
+    assert load_settings(path, migrate_local_only=True).local_only is (not serve)
+    assert "in memory" in caplog.text and path.read_bytes() == original
 
 
 def test_concurrent_local_only_edit_wins_migration(tmp_path, monkeypatch):
@@ -63,6 +84,25 @@ def test_concurrent_local_only_edit_wins_migration(tmp_path, monkeypatch):
     monkeypatch.setattr(setup_api, "tailscale_candidates", lambda: ())
     monkeypatch.setattr(setup_api, "tailscale_status", status)
     assert load_settings(path, migrate_local_only=True).local_only
+
+
+def test_repeated_migration_conflicts_use_latest_readable_config(tmp_path, monkeypatch, caplog):
+    from backend import config
+    path = tmp_path / "settings.json"
+    path.write_text('{"host":"127.0.0.2","port":3993}')
+    def status(_, port):
+        return None, {"serve_enabled": port == 3993}
+    def concurrent_save(*args, **kwargs):
+        path.write_text('{"host":"127.0.0.2","port":4141}')
+        raise config.ConfigChanged()
+    monkeypatch.setattr(setup_api, "tailscale_candidates", lambda: ())
+    monkeypatch.setattr(setup_api, "tailscale_status", status)
+    monkeypatch.setattr(config, "replace_config_document", concurrent_save)
+    running = load_settings(path, migrate_local_only=True)
+    assert running.port == 4141 and running.local_only and "in memory" in caplog.text
+    view = setup_api.config_view(load_settings(path), running)
+    assert view["local_only"] and not view["restart_required"]
+    assert "local_only" not in json.loads(path.read_bytes())
 
 
 @pytest.mark.parametrize("local_only", [False, True])

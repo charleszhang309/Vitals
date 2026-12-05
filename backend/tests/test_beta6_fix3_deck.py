@@ -40,6 +40,24 @@ def assert_busy(response):
     assert (response.status_code, response.json()) == (409, {"detail": "busy"})
 
 
+def test_launcher_navigation_revalidates_generation_and_revision(monkeypatch, setup):
+    client, _, actions, _ = setup
+    actions.settings_now.return_value.launchers = []
+    tile = deck.Tile(steps=[{"action": {"id": "launcher", "params": {"id": "site"}}}])
+    monkeypatch.setattr(deck.Layout, "tile", lambda *args: tile)
+    generation = client.get("/api/deck/scene/active").json()["generation"]
+    params = dict(target="hub", revision=1, scene="work", slot=0, generation_token=generation)
+    path = "/api/deck/launchers/site/open"
+    redirect = client.get(path, params=params, follow_redirects=False)
+    assert redirect.is_redirect and redirect.headers["location"] == "/api/control/launchers/site/open"
+    assert client.get(path, params={**params, "revision": 0}).status_code == 409
+    assert client.post("/api/deck/scene/activate", json={
+        "scene": "work", "revision": 1, "expected_generation": generation,
+    }).is_success
+    rejected = client.get(path, params=params, follow_redirects=False)
+    assert rejected.status_code == 409 and "location" not in rejected.headers
+
+
 def test_only_the_owner_can_continue_and_final_step_releases_target(setup):
     owner, other, actions, _ = setup
     grant = run(owner, step=0).json()["generation"]

@@ -139,7 +139,8 @@ pub struct SettingsStore {
     pub browser_pin: Arc<Mutex<Option<(Url, std::net::IpAddr)>>>,
     path: PathBuf,
     settings: Arc<Mutex<Option<Settings>>>,
-    pub enrollment_lock: Arc<Mutex<()>>,
+    // Holding this lock covers issuance through the durable credential save.
+    pub enrollment_closed: Arc<Mutex<bool>>,
 }
 
 impl SettingsStore {
@@ -197,7 +198,7 @@ impl SettingsStore {
             Self {
                 path,
                 settings: Arc::new(Mutex::new(settings)),
-                enrollment_lock: Arc::default(),
+                enrollment_closed: Arc::default(),
                 browser_pin: Arc::default(),
             },
             role,

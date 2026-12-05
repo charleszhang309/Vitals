@@ -152,16 +152,18 @@ def test_conflicted_ack_reconciles_only_affected_list_mapping(tmp_path):
         "changes": [], "has_more": False, "conflicts": [{**ack, "reason": "mapping_changed"}]}
     sync_once(client, config, tmp_path, reminders)
     state = json.loads(path.read_text())
-    assert state["acks"] == {} and set(state["seen"]) == {"other"}
+    assert state["acks"] == {} and state["seen"] == items and "detached" not in state
     client.post.return_value.json.return_value = {"changes": [], "has_more": False}
     sync_once(client, config, tmp_path, reminders)
     assert client.post.call_args.kwargs["json"]["items"] == []
     items["first"] = {**items["first"], "title": "Changed on the losing list"}
     sync_once(client, config, tmp_path, reminders)
-    assert client.post.call_args.kwargs["json"]["items"] == []
+    edit, = client.post.call_args.kwargs["json"]["items"]
+    assert edit["external_id"] == "first" and edit["title"] == items["first"]["title"]
 
 
-def test_restored_unmapped_todo_gets_a_fresh_list_marker(tmp_path):
+@pytest.mark.parametrize("later_sync", [False, True])
+def test_restored_unmapped_todo_gets_a_fresh_list_marker(tmp_path, later_sync):
     config = SimpleNamespace(server_url="https://hub.example.test")
     scope = sha256(f"{config.server_url}\nwork".encode()).hexdigest()[:20]
     old_key = f"vitals-{scope}-1"
@@ -173,10 +175,14 @@ def test_restored_unmapped_todo_gets_a_fresh_list_marker(tmp_path):
               "local_id": 1, "external_id": None, "deleted": False}
     reminders, client = Mock(), Mock()
     reminders.snapshot.return_value = "work", {old_key: old}
-    client.post.return_value.json.side_effect = [
-        {"has_more": False, "changes": [create], "conflicts": [{**ack, "reason": "unverified_revision"}]},
-        {"has_more": False, "changes": []},
-    ]
+    conflict = {"has_more": False, "changes": [] if later_sync else [create],
+                "conflicts": [{**ack, "reason": "unverified_revision"}]}
+    replies = [conflict]
+    if later_sync:
+        replies.append({"has_more": False, "changes": [create]})
+    client.post.return_value.json.side_effect = [*replies, {"has_more": False, "changes": []}]
+    if later_sync:
+        sync_once(client, config, tmp_path, reminders)
     sync_once(client, config, tmp_path, reminders)
     args = reminders.apply.call_args.args
     assert args[1] != old_key and args[2:] == ({"title": "Restored", "done": False}, None)

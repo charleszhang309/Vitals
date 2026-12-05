@@ -14,8 +14,8 @@ afterEach(() => {
   delete window.__vitalsHostPairing;
 });
 
-function standalone() {
-  vi.stubGlobal('location', new URL('http://127.0.0.1:3993/?view=deck#tab=one&host=fixture'));
+function standalone(host = '127.0.0.1') {
+  vi.stubGlobal('location', new URL(`http://${host}:3993/?view=deck#tab=one&host=fixture`));
   vi.stubGlobal('AbortSignal', {}); // Older WebKit has AbortController but no AbortSignal.timeout.
   return vi.spyOn(history, 'replaceState').mockImplementation(() => {});
 }
@@ -101,8 +101,29 @@ it.each([true, false])('adopts a replacement after a failed pairing write (stora
   } finally { localStorage.removeItem(key); }
 });
 
-it('persists the paired origin proof and sends it only to that origin', async () => {
+it('checks a replacement event once blocked local storage becomes readable again', async () => {
   standalone();
+  const { request, rememberHostProof } = await import('../src/api.js');
+  const key = 'vitals.hostProof';
+  const storage = localStorage;
+  const blocked = vi.spyOn(window, 'localStorage', 'get').mockImplementation(() => { throw new Error('blocked'); });
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({})));
+  try {
+    rememberHostProof(location.origin, 'memory');
+    storage.setItem(key, 'replacement');
+    window.dispatchEvent(new StorageEvent('storage', { key, storageArea: storage, newValue: 'replacement', url: location.href }));
+    await request('/api/system/info');
+    blocked.mockRestore();
+    await request('/api/system/info');
+    storage.removeItem(key);
+    await request('/api/system/info');
+    expect(fetch.mock.calls.map(([, init]) => init.headers.get('X-Vitals-Host-Proof')))
+      .toEqual(['memory', 'replacement', null]);
+  } finally { storage.removeItem(key); }
+});
+
+it.each(['127.0.0.1', '127.0.0.2', '[::1]'])('sends the paired proof only to its origin on %s', async (host) => {
+  standalone(host);
   const send = vi.fn().mockResolvedValueOnce(new Response(null, {
     status: 204, headers: { 'X-Vitals-Host-Proof': 'paired-proof' },
   })).mockImplementation(async () => Response.json({}));

@@ -11,6 +11,7 @@ from uuid import uuid4
 from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
+from starlette.responses import RedirectResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints, ValidationInfo, field_validator, model_validator
 
 from .agents import DEVICE_PATTERN, SceneDispatch
@@ -20,6 +21,7 @@ from .command_limits import BurstLimit
 from .deck_actions import DeckActions, PluginCallError, execute_macro, on_enter_allowed, parameters
 from .deck_icons import MAX_ICON_VALUE_LENGTH, validate_icon_value
 from .deck_scenes import SCENE_TRANSITION_TIMEOUT, ActiveScene, SceneCommandError, SceneControls, Transition
+from .launchers import LauncherId
 from .streaming import EventStreamResponse
 
 
@@ -304,12 +306,16 @@ def seed_deck_profiles(db):
                   SELECT 'hub', document FROM deck_layout WHERE id=1""")
 
 
+def next_deck_revision(revision):
+    return 1 if revision >= 2**53 - 2 else revision + 1
+
+
 class DeckStore:
     def __init__(self, connect):
         self.connect = connect
         self.changed = asyncio.Event()
         self.foreground = {}
-        self.notified_revision = 0
+        self.notified_revision = None
 
     def initialize(self):
         with self.connect() as db:
@@ -337,9 +343,10 @@ class DeckStore:
             return self.resolved(db, device)
 
     def advance_revision(self, db, revision):
-        if revision >= 2**53 - 1:
+        if revision > 2**53 - 1:
             raise HTTPException(409, "Deck 布局版本无效")
-        if not db.execute("UPDATE deck_layout SET revision=revision+1 WHERE id=1 AND revision=?", (revision,)).rowcount:
+        if not db.execute("UPDATE deck_layout SET revision=? WHERE id=1 AND revision=?",
+                          (next_deck_revision(revision), revision)).rowcount:
             raise HTTPException(409, REVISION_CONFLICT)
 
     def write(self, payload, device="hub"):
@@ -367,7 +374,7 @@ class DeckStore:
             return self.resolved(db, device)
 
     async def publish(self, revision):
-        self.notified_revision = max(self.notified_revision, revision)
+        self.notified_revision = revision
         self.wake()
 
     def wake(self):
@@ -384,14 +391,17 @@ class DeckStore:
         self.wake()
 
     async def events(self, device=None):
+        notified = self.notified_revision
         revision = (await asyncio.to_thread(self.read))["revision"]
         yield f"data: {revision}\n\n"
         last_app = object()
         while True:
             changed = self.changed
-            if self.notified_revision > revision:
-                revision = self.notified_revision
-                yield f"data: {revision}\n\n"
+            if self.notified_revision != notified:
+                notified = self.notified_revision
+                if notified != revision:
+                    revision = notified
+                    yield f"data: {revision}\n\n"
             value = self.foreground.get(device)
             if device is not None and value != last_app:
                 last_app = value
@@ -639,6 +649,18 @@ def deck_router(store: DeckStore, actions: DeckActions):
 
     def selected_tile(target, revision, scene, slot):
         return current(revision, target).tile(scene, slot)
+
+    @router.get("/launchers/{launcher_id}/open", include_in_schema=False)
+    async def open_link(launcher_id: LauncherId, target: DeviceKey, revision: int, scene: Key,
+                        slot: Annotated[int, Field(ge=0, lt=18)], generation_token: Generation):
+        async with layout_lock:
+            tile = await asyncio.to_thread(selected_tile, target, revision, scene, slot)
+            if target in entering or generation_token != generation(target):
+                raise HTTPException(409, "stale")
+            if not any(step.action.id == "launcher" and step.action.params.get("id") == launcher_id for step in tile.steps):
+                raise HTTPException(404, "找不到该启动项")
+            return RedirectResponse(f"/api/control/launchers/{launcher_id}/open",
+                                    headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
 
     @previews.get("/preview")
     async def preview(response: Response, target: DeviceKey, revision: Annotated[int, Field(ge=0)],

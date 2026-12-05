@@ -91,10 +91,11 @@ def test_network_restart_reports_the_cli_port_and_preserves_hand_edit_ranges(hub
     assert client.patch(SETUP, json={"port": 4242}).json()["restart_required"] is False
     lowest = client.patch(SETUP, json={"port": 1024, "upload_limit_mib": 1}).json()
     assert lowest["port"] == 1024 and lowest["upload_limit_mib"] == 1
-    for host in ("0.0.0.0", "127.0.0.1", "::", "::1"):
+    for host in ("0.0.0.0", "127.0.0.1", "127.0.0.2", "::", "::1"):
         response = client.patch(SETUP, json={"host": host, "upload_limit_mib": 2048, "port": 65535})
         assert response.status_code == 200
         saved = response.json()
+        assert saved["local_only"] is setup_api.loopback_ip(host)
         assert (saved["host"], saved["port"], saved["effective_port"], saved["upload_limit_mib"]) == (host, 65535, 4242, 2048)
         assert saved["restart_required"] is True
         assert load_settings(path).host == host
@@ -199,6 +200,20 @@ def test_managed_serve_blocks_a_local_only_save_until_disabled(hub, serve_cli, h
     assert path.read_bytes() == before
     assert client.post(SERVE, json={"enabled": False}).status_code == 200
     assert client.patch(SETUP, json={"host": host}).json()["restart_required"] is True
+
+
+@pytest.mark.parametrize("local_only", [False, True])
+def test_host_can_remove_unreachable_rule_then_change_port(hub, serve_cli, monkeypatch, local_only):
+    handlers, _, updates = serve_cli
+    client, _, _ = hub({"host": "127.0.0.1", "local_only": local_only})
+    monkeypatch.setattr(setup_api, "verify_serve_upstream", AsyncMock(return_value=False))
+    status = client.get("/api/setup/tailscale").json()
+    assert status["serve_configured"] and status["error"]
+    assert not status["serve_enabled"] and status["https_url"] is None
+    assert client.patch(SETUP, json={"port": 4242}).status_code == 409
+    assert client.post(SERVE, json={"enabled": False}).status_code == 200
+    assert "/" not in handlers and "/other" in handlers and len(updates) == 1
+    assert client.patch(SETUP, json={"port": 4242}).status_code == 200
 
 
 def test_explicit_private_serve_loopback_deployment_can_enable_serve(hub, serve_cli):

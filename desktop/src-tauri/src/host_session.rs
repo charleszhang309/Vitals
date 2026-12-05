@@ -81,11 +81,31 @@ pub fn sidecar_secret(address: SocketAddr) -> String {
 
 // Reuse the proven connection for the existing status poll. A new listener cannot
 // answer on that connection even if it serves the same label and URL.
-static EXTERNAL_SOCKET: Mutex<Option<TcpStream>> = Mutex::new(None);
+enum ExternalConnection {
+    Unverified,
+    Verified(TcpStream),
+    Retry,
+}
+
+static EXTERNAL_SOCKET: Mutex<ExternalConnection> = Mutex::new(ExternalConnection::Unverified);
+
+pub fn invalidate_external_connection() {
+    *EXTERNAL_SOCKET.lock().unwrap() = ExternalConnection::Retry;
+}
 
 pub fn poll_external(url: &Url) -> Option<bool> {
-    let mut socket = EXTERNAL_SOCKET.lock().unwrap();
-    let stream = socket.as_mut()?;
+    poll_connection(&mut EXTERNAL_SOCKET.lock().unwrap(), url)
+}
+
+fn poll_connection(socket: &mut ExternalConnection, url: &Url) -> Option<bool> {
+    let stream = match socket {
+        ExternalConnection::Unverified => return None,
+        ExternalConnection::Retry => {
+            *socket = ExternalConnection::Unverified;
+            return Some(false);
+        }
+        ExternalConnection::Verified(stream) => stream,
+    };
     let result = (|| {
         let address = stream.peer_addr().map_err(|_| ())?;
         if !url.socket_addrs(|| None).map_err(|_| ())?.contains(&address) { return Err(()); }
@@ -93,7 +113,7 @@ pub fn poll_external(url: &Url) -> Option<bool> {
         let reply = request_json(stream, &request, Instant::now() + Duration::from_millis(350))?;
         if reply["service"] == "Vitals" { Ok(()) } else { Err(()) }
     })();
-    if result.is_err() { *socket = None; }
+    if result.is_err() { *socket = ExternalConnection::Unverified; }
     Some(result.is_ok())
 }
 
@@ -103,7 +123,10 @@ pub fn attach_external(url: &Url, pairing_root: &Path) -> bool {
     }).filter(|target| {
         let verified = target.credential.clone().read().and_then(|secret| issue_connection(target.address, secret));
         let ok = verified.is_ok();
-        *EXTERNAL_SOCKET.lock().unwrap() = verified.ok().map(|(_, stream)| stream);
+        *EXTERNAL_SOCKET.lock().unwrap() = match verified {
+            Ok((_, stream)) => ExternalConnection::Verified(stream),
+            Err(_) => ExternalConnection::Unverified,
+        };
         ok
     });
     let verified = target.is_some();
@@ -429,6 +452,14 @@ pub async fn request_host_code(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn navigation_failure_triggers_the_existing_reattach_transition_once() {
+        let url = Url::parse("http://127.0.0.1:3993/").unwrap();
+        let mut connection = ExternalConnection::Retry;
+        assert_eq!(poll_connection(&mut connection, &url), Some(false));
+        assert_eq!(poll_connection(&mut connection, &url), None);
+    }
+
     use super::*;
 
     #[test]

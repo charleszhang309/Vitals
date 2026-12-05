@@ -487,7 +487,8 @@ fn set_desktop_mode(
 }
 
 fn is_local_hub_page(page: &Url) -> bool {
-    page.scheme() == "http" && matches!(page.host_str(), Some("127.0.0.1" | "[::1]"))
+    page.scheme() == "http" && page.host_str().is_some_and(|host|
+        host.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()))
 }
 
 #[tauri::command]
@@ -659,7 +660,12 @@ fn open_window_with_keyboard_section(app: &AppHandle, label: &'static str, show_
 fn show_or_build_window(app: &AppHandle, label: &str, show_keyboard: bool) -> tauri::Result<()> {
     let navigation = app.state::<Mutex<DashboardNavigation>>();
     let mut navigation = navigation.lock().unwrap();
-    let window = match app.get_webview_window(label) {
+    let existing = app.get_webview_window(label);
+    #[cfg(windows)]
+    if label == MAIN_WINDOW && navigation.defer_tray_open(existing.is_some()) {
+        return Ok(());
+    }
+    let window = match existing {
         Some(window) => {
             if show_keyboard
                 && label == SETTINGS_WINDOW
@@ -1073,6 +1079,16 @@ struct DashboardNavigation {
 
 impl DashboardNavigation {
     #[cfg(windows)]
+    fn defer_tray_open(&mut self, label_taken: bool) -> bool {
+        if self.reopen_visible.is_some() && label_taken {
+            self.reopen_visible = Some(true);
+            return true;
+        }
+        self.reopen_visible = None;
+        false
+    }
+
+    #[cfg(windows)]
     fn take_reopen(&mut self, label_free: bool) -> Option<bool> {
         if label_free { self.reopen_visible.take() } else { None }
     }
@@ -1193,6 +1209,7 @@ fn build_main_window(app: &AppHandle, url: WebviewUrl) -> tauri::Result<WebviewW
             let session = *navigation_app.state::<Mutex<HubSession>>().lock().unwrap();
             if session == HubSession::External && !host_session::verify_external_navigation(url) {
                 *navigation_origin.lock().unwrap() = None;
+                host_session::invalidate_external_connection();
                 return false;
             }
             true
@@ -1615,10 +1632,11 @@ mod tests {
         assert!(is_local_hub_page(
             &Url::parse("http://[::1]:4242/").unwrap()
         ));
+        assert!(is_local_hub_page(&Url::parse("http://127.0.0.2/").unwrap()));
         for remote in [
             "https://vitals.example.test/",
             "https://127.0.0.1:3993/",
-            "http://127.0.0.2/",
+            "http://128.0.0.1/",
         ] {
             assert!(!is_local_hub_page(&Url::parse(remote).unwrap()));
         }
@@ -1778,6 +1796,11 @@ mod tests {
         };
         assert_eq!(nav.take_reopen(false), None);
         assert_eq!(nav.take_reopen(true), Some(true));
+        assert_eq!(nav.take_reopen(true), None);
+        nav.reopen_visible = Some(false);
+        assert!(nav.defer_tray_open(true));
+        assert_eq!(nav.reopen_visible, Some(true));
+        assert!(!nav.defer_tray_open(false));
         assert_eq!(nav.take_reopen(true), None);
     }
 

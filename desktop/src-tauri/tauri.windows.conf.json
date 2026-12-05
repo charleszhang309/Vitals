@@ -3,7 +3,7 @@
     "targets": ["nsis", "msi"],
     "resources": { "binaries/vitals-hub-runtime/": "_internal/" },
     "windows": {
-      "nsis": { "installerHooks": "windows/installer-hooks.nsh", "languages": ["English", "SimpChinese"] },
+      "nsis": { "template": "windows/installer.nsi", "installerHooks": "windows/installer-hooks.nsh", "languages": ["English", "SimpChinese"] },
       "wix": {
         "fragmentPaths": ["windows/upgrade-guard.wxs"],
         "componentGroupRefs": ["VitalsUpgradeGuard"]

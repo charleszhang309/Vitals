@@ -143,6 +143,7 @@ def test_serve_status_checks_configured_upstream(tmp_path, monkeypatch):
     client = host_client(app)
     failed = client.get("/api/setup/tailscale").json()
     assert failed["error"] and not failed["serve_enabled"] and failed["https_url"] is None
+    assert failed["serve_configured"]
     proof.assert_awaited_once_with(3993, app.state.host_sessions, "localhost")
     proof.return_value = True
     good = client.get("/api/setup/tailscale").json()
@@ -174,3 +175,18 @@ def test_idle_plan_list_change_updates_mode_and_sensor(tmp_path, monkeypatch):
         assert power.active_power()["mode"] == expected
         assert int(sensor.read_text()) == control.FAN_MODE_FLOORS[expected]
     assert plans.call_count == active.call_count == 3
+
+
+def test_unreadable_plan_registry_uses_one_command_per_sample(tmp_path, monkeypatch):
+    guid = "381b4222-f694-41f0-9685-ff5bb260df2e"
+    one = f"Power Scheme GUID: {guid} (Balanced) *"
+    cfg = Mock(side_effect=[one, one + f"\nPower Scheme GUID: {uuid4()} (Other)", one])
+    monkeypatch.setattr(control, "powercfg", cfg)
+    monkeypatch.setattr(control, "power_scheme_revision", lambda: None)
+    monkeypatch.setattr(control, "overlay_state", lambda: ({"supported": True, "active": "best_performance"}, None))
+    sensor = tmp_path / "sensor"
+    power = control.PowerControl(Settings(), sensor_file=sensor)
+    for expected in ("performance", "balanced", "performance"):
+        assert power.active_power()["mode"] == expected
+        assert int(sensor.read_text()) == control.FAN_MODE_FLOORS[expected]
+    assert [call.args for call in cfg.call_args_list] == [("/list",)] * 3

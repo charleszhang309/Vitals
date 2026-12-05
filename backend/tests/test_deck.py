@@ -48,6 +48,44 @@ def test_layout_revisions_and_change_stream(deck):
     asyncio.run(workflow())
 
 
+def test_live_revision_rollover_keeps_edits_and_event_stream_working(deck):
+    async def edit():
+        ceiling = 2**53 - 1
+        with deck.connect() as db:
+            db.execute("UPDATE deck_layout SET revision=?", (ceiling,))
+        stream = deck.events()
+        assert await anext(stream) == f"data: {ceiling}\n\n"
+        layout = deck.read()["layout"]
+        for expected, following in [(ceiling, 1), (1, 2)]:
+            result = deck.write(WriteLayout(revision=expected, layout=layout))
+            assert result["revision"] == following
+            await deck.publish(following)
+            assert await asyncio.wait_for(anext(stream), 0.3) == f"data: {following}\n\n"
+        with pytest.raises(HTTPException) as stale:
+            deck.write(WriteLayout(revision=ceiling, layout=layout))
+        assert stale.value.status_code == 409
+        await stream.aclose()
+    asyncio.run(edit())
+
+
+def test_promotion_rejects_old_clients_when_staged_revision_matches_full_live_counter(tmp_path):
+    from backend.tests.test_backup_portability import archive_bytes, fixture_hub
+    hub = fixture_hub(tmp_path)
+    deck = DeckStore(hub.store.connect)
+    deck.initialize()
+    with hub.store.connect() as db:
+        db.execute("UPDATE deck_layout SET revision=?", (2**53 - 3,))
+    hub.stage(archive_bytes(hub.store.database))
+    with hub.store.connect() as db:
+        db.execute("UPDATE deck_layout SET revision=?", (2**53 - 2,))
+    with hub.restore_on_startup():
+        view = deck.read()
+        assert view["revision"] == 1
+        with pytest.raises(HTTPException) as stale:
+            deck.write(WriteLayout(revision=2**53 - 2, layout=view["layout"]))
+        assert stale.value.status_code == 409
+
+
 def test_legacy_hub_migration_and_mirroring(deck):
     layout = deck.read()["layout"]
     layout.scenes[0].title = "Legacy"

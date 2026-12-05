@@ -500,7 +500,8 @@ class AppSyncWorker:
 
 
 def process_commands(client, config, commands, directory, caffeinate, quick, publisher, media_refresh,
-                     invalidate_volume=None, scene_inbox=None, app_sync=None, audio_refresh=None):
+                     invalidate_volume=None, scene_inbox=None, app_sync=None, audio_refresh=None,
+                     sample_volume_update=None):
     path = directory / "command-receipts.json"
     now = time()
     stored = load_state(path, {})
@@ -511,7 +512,20 @@ def process_commands(client, config, commands, directory, caffeinate, quick, pub
         push(client)
         notify("push")
 
-    def report(command_id, receipt):
+    def report(command_id, receipt, readback=None):
+        if field := receipt.get("pending_volume"):
+            try:
+                if readback is None:
+                    if sample_volume_update is None:
+                        return
+                    readback, _ = sample_volume_update(force=True)
+                if (readback.get("volume") or {}).get(field) is None:
+                    return
+                publisher.control(readback)
+            except FAILURES as exc:
+                logger.warning("即时心跳失败，将在定时心跳重试：%s", exc)
+                return
+            del receipt["pending_volume"]
         route = f"/api/agents/{config.device_id}/commands/{command_id}/result"
         result = receipt["result"]
         if result.get("code") == "unconfirmed" and receipt.get("scene_unconfirmed_receipt") is not True:
@@ -627,15 +641,16 @@ def process_commands(client, config, commands, directory, caffeinate, quick, pub
                 receipt["scene_unconfirmed_receipt"] = True
         except FAILURES as exc:
             receipt["result"] = {"ok": False, "message": "剪贴板写入失败" if action == "clipboard_set" else str(exc)[:500]}
-        save_state(path, receipts)
+        readback = None
         if action in {"volume_set", "input_volume_set", "volume_mute", "input_volume_mute"} and update:
-            try:
-                if invalidate_volume is not None:
-                    invalidate_volume()
-                publisher.control(update)
-            except FAILURES as exc:
-                logger.warning("即时心跳失败，将在定时心跳重试：%s", exc)
-            update = None
+            # Beta Hubs start the next relative step when they receive success.
+            # Journal the setter once, then retry only its readback and receipt.
+            receipt["pending_volume"] = ("input_" if action.startswith("input_") else "") + (
+                "muted" if action.endswith("_mute") else "percent")
+            readback, update = update, None
+        save_state(path, receipts)
+        if readback and invalidate_volume is not None:
+            invalidate_volume()
         if action == "scene_write" and receipt["result"].get("code") == "unconfirmed" and media_refresh is not None:
             media_refresh.set()
         skipped_audio = (action == "scene_write" and receipt["result"]["ok"] and update is False
@@ -654,7 +669,7 @@ def process_commands(client, config, commands, directory, caffeinate, quick, pub
                         publisher.control({"volume": {field: scene_control.audio_level(field, current["value"])}})
             except FAILURES as exc:
                 logger.warning("场景控制状态更新失败：%s", type(exc).__name__)
-        report(command_id, receipt)
+        report(command_id, receipt, readback)
         if skipped_audio and audio_refresh is not None:
             audio_refresh.request()
         if receipt["result"]["ok"] and action in REFRESH_ACTIONS:
@@ -672,7 +687,7 @@ def process_commands(client, config, commands, directory, caffeinate, quick, pub
 
 
 def command_worker(client, config, directory, caffeinate, stopped, inbox, quick, publisher, media_refresh, receive=None,
-                   invalidate_volume=None, audio_refresh=None):
+                   invalidate_volume=None, audio_refresh=None, sample_volume_update=None):
     with (ThreadPoolExecutor(max_workers=1, thread_name_prefix="vitals-app-icons") as icons,
           ThreadPoolExecutor(max_workers=1, thread_name_prefix="vitals-app-catalog") as inventory):
         app_sync = AppSyncWorker(inventory, icons)
@@ -686,7 +701,7 @@ def command_worker(client, config, directory, caffeinate, stopped, inbox, quick,
             try:
                 process_commands(client, config, commands, directory, caffeinate, quick, publisher, media_refresh,
                                  invalidate_volume, scene_inbox=inbox if isinstance(inbox, SceneInbox) else None,
-                                 app_sync=app_sync, audio_refresh=audio_refresh)
+                                 app_sync=app_sync, audio_refresh=audio_refresh, sample_volume_update=sample_volume_update)
             except FAILURES as exc:
                 logger.warning("处理指令失败：%s", exc)
 
@@ -840,7 +855,7 @@ def run_agent(config, directory, stopped):
                                 if receive is not None else nullcontext())
                     with controls:
                         command_worker(client, config, directory, caffeinate, stopped, inbox, quick, publisher,
-                                       media_refresh, receive, sampler.invalidate_volume, audio_refresh)
+                                       media_refresh, receive, sampler.invalidate_volume, audio_refresh, sampler.sample_volume_update)
         finally:
             stopped.set()
             refresh_hint.set()

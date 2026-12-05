@@ -185,6 +185,17 @@ it('confirms local-only access, saves IPv6 scope alone, and keeps the restart ba
   await waitFor(() => expect(invoke).toHaveBeenCalledWith('restart_desktop_hub', { ticket: expect.anything() }));
 });
 
+it('can remove a configured Serve rule whose upstream is unavailable', async () => {
+  const state = { installed: true, logged_in: true, dns_name: 'hub.example.ts.net', serve_enabled: false };
+  mockHub(path => path === '/api/setup/tailscale' ? json({ ...state, serve_configured: true, error: 'Unavailable' })
+    : path === '/api/setup/tailscale/serve' ? json(state) : undefined);
+  openSettings('host');
+  await screen.findByText('Serve is configured, but Vitals is unreachable.');
+  fireEvent.click(await screen.findByRole('button', { name: 'Turn off Serve HTTPS' }));
+  await screen.findByRole('button', { name: t('开启 Serve HTTPS') });
+  expect(writes).toEqual([['POST', '/api/setup/tailscale/serve', { enabled: false }]]);
+});
+
 it('keeps the running port visible and puts the Serve conflict and next steps beside the rejected port', async () => {
   mockHub((path, method) => path === setup && method === 'PATCH' ? json({
     detail: '请先关闭 Tailscale Serve，修改端口并重启 Vitals 后再重新开启。', code: 'tailscale_serve_enabled',

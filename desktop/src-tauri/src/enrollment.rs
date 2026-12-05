@@ -318,7 +318,10 @@ fn device_token_with(
     work: Option<&EnrollmentWork>,
     enroll: impl FnOnce(Value) -> Result<Value, u16>,
 ) -> Result<String, EnrollmentError> {
-    let _guard = store.enrollment_lock.lock().unwrap();
+    let closed = store.enrollment_closed.lock().unwrap();
+    if *closed {
+        return Err(EnrollmentError::Transient);
+    }
     if let Some(token) = store
         .device_token(remote, kind)
         .map_err(|_| EnrollmentError::Permanent)?
@@ -478,6 +481,10 @@ mod tests {
             device_token(&store, &remote, "viewer", Some("old")).unwrap(),
             "issued-private"
         );
+        *store.enrollment_closed.lock().unwrap() = true;
+        let calls = ENROLL_REQUESTS.get();
+        assert!(device_token(&store, &remote, "viewer", Some("issued-private")).is_err());
+        assert_eq!(ENROLL_REQUESTS.get(), calls);
         assert!(store.device_token(&remote, "agent").unwrap().is_none());
         assert!(!serde_json::to_string(&store.mode_view())
             .unwrap()

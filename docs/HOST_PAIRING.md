@@ -6,7 +6,9 @@ An enrolled device can rotate its bearer by sending its current bearer to its en
 
 Owner-authenticated rotation retains receipts for delivered commands, including late scene results. Queued work and pending transfers expire. Revocation and host-authorized replacement also discard the delivered-command history. A device-scoped request with a missing enrollment returns 401 with `X-Vitals-Pairing: device_not_enrolled`. A revoked device gets 403 with `device_revoked`. A stale bearer for an active ID gets 401 without a missing-enrollment marker. The enrollment limit returns 409 with a `detail` field.
 
-Setup verifies the configured loopback upstream before displaying its Serve URL. For a `localhost` rule, every responding address family must prove the current hub identity. On the first startup with a beta loopback configuration, the hub checks for a private Serve rule targeting its port. A matching rule preserves Serve access. A missing rule or unavailable Tailscale selects Local only. The hub saves and logs this decision.
+Setup verifies the configured loopback upstream before displaying its Serve URL. For a `localhost` rule, every responding address family must prove the current hub identity. Network settings can turn off a configured private rule even when the upstream is unreachable or Local only is active.
+
+On the first startup with a beta loopback configuration, the hub checks for a private Serve rule targeting the **saved port**. A matching rule preserves Serve access. A missing rule or unavailable Tailscale selects Local only. Beta used the same setting for Local only and a loopback Serve deployment. If you selected Local only and separately configured a matching rule, turn off Serve and select Local only again. With a temporary `--port` or an unwritable settings file, the hub logs and applies the decision in memory. A subsequent ordinary launch can save the migration.
 
 A source hub prints a one-time loopback link at startup. Open the link in the browser that will administer the hub. Pair each localhost port separately. The dashboard stores a proof in that origin’s local storage and the hub sets an HttpOnly cookie named for its listening port. A browser can send loopback cookies to another port. Privileged requests require both the cookie and the proof. Restarting the hub expires both.
 
@@ -23,7 +25,7 @@ The hub also publishes `host.secret` in its data directory when that storage sup
 
 The audit compared 203 beta 6 method-and-path entries with 208 entries registered in the Windows hub with Setup enabled. Every baseline entry was present. The additional registrations were `POST /api/host/challenge`, `POST /api/host/backup-ticket`, `POST /api/host/restart-ticket`, `POST /api/deck/run/cancel`, and `GET /api/alerts/ambient`. The restart ticket arrived during the stable fix round.
 
-The second stable check compared all 208 registrations again. In-process requests without credentials received 403 on all 45 C1 operations and 401 on all 12 operations using the agent-bearer dependency. Compared with the beta 6 table, GET `/api/alerts/settings` now also requires C1. Loopback HTTP proxy provenance remains a separate deployment issue.
+The final shared-checkout audit found 209 method/path registrations, including all 203 beta 6 entries. In-process requests without credentials received 403 on all 45 C1 operations, 401 on all 12 agent-bearer operations, and 403 on all eight Windows media-helper operations. All 11 device-bound operations denied another enrolled agent's bearer. The hub-wide Reminders operation denied a viewer bearer. GET `/api/alerts/settings` now requires C1. Loopback HTTP proxy provenance remains a separate deployment issue.
 
 | Prefix | Methods and paths | Required authority |
 | --- | --- | --- |
@@ -39,6 +41,7 @@ The second stable check compared all 208 registrations again. In-process request
 | `/api` | GET, PATCH `/alerts/settings`, `/alerts/task`, `/rates/settings`, `/scratchpad/settings` | C1. GET `/alerts/ambient` and historical alert context expose dashboard data. |
 | `/api/deck` | POST `/plugins/install`, `/plugins/{plugin_id}/toggle` · PUT `/plugins/{plugin_id}/config` · DELETE `/plugins/{plugin_id}` | C1. GET `/plugins` redacts management data for unpaired clients. |
 | `/api/deck` | POST `/run/cancel` | Initiating client and run generation |
+| `/api/deck` | GET `/launchers/{launcher_id}/open` | Dashboard access. The selected tile, layout revision, and scene generation must match. The destination must be a configured URL launcher. |
 | `/api/agents/{device_id}` | DELETE base and `/token` | C1 |
 | `/api/agents/{device_id}` | POST `/enroll`, `/receipt-code` | New enrollment uses the shared pairing bearer. Replacement requires the current credential and same role, or host authorization. Revoked identities require host authorization. Receipt codes require an active matching agent or viewer. |
 | `/api/agents/{device_id}` | POST `/heartbeat`, `/artwork`, `/apps/{cmd_id}`, `/commands/{cmd_id}/result`, `/commands/{cmd_id}/screenshot`, `/commands/{cmd_id}/screenshot/start`, `/commands/{cmd_id}/screenshot/error/{code}` · GET `/commands/stream`, `/commands/{cmd_id}/clipboard-image` | Matching agent bearer (C2), or a recorded pre-upgrade identity using the shared credential. Viewer and revoked identities cannot operate. Command uploads also verify delivery. |

@@ -192,10 +192,10 @@ def requests_health(prompt):
               r"| (?:over|for|to) (?:the )?(?:last|past) (?:week|month|[0-9]+ days))?")
     metric = r"(?:health(?: data| records| summary)?|steps|step count|(?:resting )?heart rate|sleep(?: data| records)?|rest|nap|bedtime)"
     if re.fullmatch(
-        rf"(?:(?:please )?(?:show|check|compare|summari[sz]e|review)(?: me)?|what (?:is|was|were)|what's|how (?:is|was|long was)|when was) "
+        rf"(?:(?:(?:please )?(?:show|check|compare|summari[sz]e|review)(?: me)?|what (?:is|was|were)|what's|how (?:is|was|long was)|when was) "
         rf"my (?:weekly |daily )?{metric}{period}"
         rf"|(?:how (?:well |long )?(?:did|have) i (?:sleep|slept)|how much time was i sleeping"
-        rf"|how much sleep did i get|how i slept|what time did i wake up|when did i wake up|how many steps did i (?:take|walk)){period}"
+        rf"|how much sleep did i get|how i slept|what time did i wake up|when did i wake up|how many steps did i (?:take|walk)){period})"
         r"(?: compared (?:with|to) (?:the (?:night|day|week) before|last (?:night|week)|yesterday))?",
         intent,
     ):

@@ -33,6 +33,7 @@ let activate;
 let layout;
 let layoutRevision;
 let peripherals;
+let activeOffline;
 
 beforeEach(() => {
   setLocale('en-US');
@@ -42,6 +43,7 @@ beforeEach(() => {
   layoutRevision = 1;
   peripherals = () => [battery('Hub mouse')];
   active = { scene: null, generation: 'initial', pending: null };
+  activeOffline = false;
   activate = (body) => {
     active = { scene: body.scene, generation: `after-${body.scene}`, pending: null };
     return Response.json({ ...active, results: [] });
@@ -70,6 +72,7 @@ beforeEach(() => {
         { action: 'mute', name: '静音', status: 'available', delay_ms: 0 }] });
     if (path === '/api/deck/catalog') return Response.json({ actions: [], launchers: [], plugins: [] });
     if (path === '/api/deck/scene/active') {
+      if (activeOffline) throw new TypeError('offline');
       return Response.json({ revision: layoutRevision, target: url.searchParams.get('target'), ...active });
     }
     if (path === '/api/deck/scene/activate') return activate(body);
@@ -444,21 +447,39 @@ it('waits for a pending scene observed on the first read before enabling keys', 
   expect(actions('run')).toHaveLength(0);
 });
 
-it('reads back a committed scene after a lost reply before processing the queued tap', async () => {
+it.each([false, true])('reads back a committed scene before processing the queued tap (offline %s)', async offline => {
   active.scene = 'home';
   const complete = activate;
   let finish;
   activate = body => new Promise((_, reject) => {
-    finish = () => { activate = complete; complete(body); reject(new TypeError('lost reply')); };
+    finish = () => { activate = complete; complete(body); activeOffline = offline; reject(new TypeError('lost reply')); };
   });
   renderDeck();
   fireEvent.click(await screen.findByRole('button', { name: 'Work' }));
+  stream.onopen();
   await waitFor(() => expect(finish).toBeTypeOf('function'));
   fireEvent.click(screen.getByRole('button', { name: 'Home' }));
   await act(async () => finish());
+  if (offline) {
+    expect(actions('scene/activate')).toHaveLength(1);
+    activeOffline = false;
+    await act(async () => stream.onopen());
+  }
   expect(actions('scene/activate').map(body => [body.scene, body.expected_generation])).toEqual([
     ['work', 'initial'], ['home', 'after-work'],
   ]);
+});
+
+it('loads the renumbered layout when a live revision hits the safe-integer ceiling', async () => {
+  layoutRevision = Number.MAX_SAFE_INTEGER;
+  renderDeck();
+  await screen.findByRole('button', { name: 'Work' });
+  await act(async () => stream.onmessage({ data: String(layoutRevision) }));
+  layout = [{ ...scenes[0], title: 'Restored Home' }];
+  layoutRevision = 1;
+  await act(async () => stream.onmessage({ data: '1' }));
+  expect(await screen.findByRole('button', { name: 'Restored Home' })).toBeTruthy();
+  expect(screen.queryByRole('button', { name: 'Work' })).toBeNull();
 });
 
 it('drops a queued manual selection when the layout changes after the tap', async () => {
@@ -492,9 +513,15 @@ it.each([['en-US', /did not match/], ['zh-CN', /设备状态与请求的设置�
 it.each([false, true])('exports compact UTF-8 JSON, including a boundary exponent (%s)', async boundary => {
   if (boundary) {
     layout = structuredClone(scenes);
-    const args = { amount: 1e20, literal: '1e20', padding: '' };
+    const args = { integer: 1e18, amount: 1e20, literal: '1e20', padding: '' };
     layout[1].on_enter = [{ action: { id: 'plugin', params: { plugin_id: 'example', action_id: 'run', args } } }];
     args.padding = 'a'.repeat(256 * 1024 - JSON.stringify({ scenes: layout }).length + 17);
+    const serve = fetch.getMockImplementation();
+    fetch.mockImplementation(async (url, options) => {
+      const response = await serve(url, options);
+      if (url.pathname !== '/api/deck') return response;
+      return new Response((await response.text()).replace('"amount":100000000000000000000', '"amount":1e20'));
+    });
   }
   let blob;
   const create = URL.createObjectURL;
@@ -510,7 +537,9 @@ it.each([false, true])('exports compact UTF-8 JSON, including a boundary exponen
     const reader = new FileReader();
     const contents = new Promise(resolve => { reader.onload = () => resolve(reader.result); });
     reader.readAsText(blob);
-    expect(JSON.parse(await contents)).toEqual({ scenes: layout });
+    const text = await contents;
+    expect(JSON.parse(text)).toEqual({ scenes: layout });
+    if (boundary) expect(text).toContain('"integer":1000000000000000000,"amount":1e20');
   } finally {
     URL.createObjectURL = create;
     click.mockRestore();

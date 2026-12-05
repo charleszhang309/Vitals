@@ -39,12 +39,19 @@ def test_preview_routes_mixed_steps_and_shares_audio_checks(monkeypatch):
     rows = asyncio.run(engine.preview(steps, "studio"))["steps"]
     assert [row["destination"] for row in rows] == ["browser", "hub", *["device"] * 5]
     assert [row["status"] for row in rows] == [
-        "available", "unconfigured", "available", "unavailable", "unavailable", "available", "unavailable"]
+        "available", "unconfigured", "available", "unavailable", "unavailable", "unavailable", "unavailable"]
     for step in steps[3:5]:
         with pytest.raises(HTTPException) as error:
             asyncio.run(engine.invoke(step.action, "studio", None))
         assert error.value.status_code == 409
     assert asyncio.run(engine.invoke(steps[0].action, "studio", None))["effect"] == "link"
+    relative = [Step(action={"id": "desktop", "params": {"action": "lock"}}), steps[3], steps[5]]
+    device["snapshot"]["volume"]["percent"] = 50
+    def statuses():
+        return [row["status"] for row in asyncio.run(engine.preview(relative, "studio"))["steps"]]
+    assert statuses() == ["available", "unavailable", "unavailable"]
+    device["snapshot"]["capabilities"].append("scene_control_v2")
+    assert statuses() == ["available"] * 3
     monkeypatch.setattr("backend.deck_actions.keyboard_policy.status", lambda: {
         "keyboard_control_enabled": False, "post_event": True})
     assert asyncio.run(engine.preview(steps[3:4], "hub"))["steps"][0]["status"] == "unknown"

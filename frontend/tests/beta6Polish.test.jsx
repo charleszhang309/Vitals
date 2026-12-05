@@ -34,7 +34,7 @@ it('holds stale audio keys, faders and preview Run for the remainder of the orig
   const view = render(deck([]));
   await act(async () => vi.advanceTimersByTime(1800));
   await act(async () => view.rerender(deck([{ device_id: 'mac', name: 'Studio', os: 'macos', online: true,
-    last_seen: new Date().toISOString(), snapshot: { volume: { percent: 45, muted: false } } }])));
+    last_seen: new Date().toISOString(), snapshot: { capabilities: ['scene_control_v2'], volume: { percent: 45, muted: false } } }])));
   const mute = screen.getByRole('button', { name: 'mute key' });
   const volume = screen.getByRole('button', { name: /volume key/ });
   const fader = screen.getByRole('slider', { name: 'Speaker' });

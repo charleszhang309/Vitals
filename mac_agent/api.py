@@ -116,6 +116,8 @@ class CandidateStream(httpcore.NetworkStream):
                 left = max(0, self.attempt_deadline - monotonic())
                 budget = left if timeout is None else min(left, timeout)
             try:
+                if budget is not None and budget <= 0:
+                    raise httpcore.ConnectTimeout("Connection deadline exceeded")
                 secured = self.stream.start_tls(ssl_context=ssl_context, server_hostname=server_hostname, timeout=budget)
             except (httpcore.ConnectError, httpcore.ConnectTimeout):
                 self.stream.close()

@@ -100,7 +100,7 @@ export function useFocusTimer(connection) {
   const [attempt, setAttempt] = useState(0);
   const [migrationPending, setMigrationPending] = useState(false);
   const session = useRef(null);
-  const lastConfirmedTimer = useRef(null);
+  const lastConfirmedTimer = useRef(timer);
   const synced = connection === 'online' && ready;
 
   useEffect(() => {
