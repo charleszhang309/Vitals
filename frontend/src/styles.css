@@ -192,7 +192,6 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 }
 .card-glass-page { display: contents; }
 .app-frame.has-wallpaper .surface:has(> .card-glass-layer) {
-  /* A single white or black tint leaves enough contrast over any image. */
   --card-glass-tint: max(0.76, var(--overlay-opacity));
   --muted: #454752;
   --unit: var(--muted);
@@ -200,7 +199,9 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
   --error: #8c1c16;
   position: relative;
   isolation: isolate;
-  background-color: transparent;
+  background-color: rgb(var(--backdrop-rgb) / var(--card-glass-tint));
+  /* The CSS backing shows through clipped optics and already has the wallpaper overlay beneath it. */
+  background-color: rgb(var(--backdrop-rgb) / calc((var(--card-glass-tint) - var(--overlay-opacity)) / max(0.0001, 1 - var(--overlay-opacity))));
   background-image: none;
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
@@ -212,7 +213,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
   --error: #ffb4ad;
 }
 .card-glass-layer {
-  --lg-glass: transparent;
+  --lg-glass: rgb(var(--backdrop-rgb) / var(--card-glass-tint));
   --lg-blur: 1px;
   --lg-saturate: 1;
   --lg-glass-bend: 2.35;
@@ -221,6 +222,8 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
   --lg-rim-shine: 0;
   --lg-edge: transparent;
   --lg-drop: transparent;
+  --card-glass-fade-in: 300ms;
+  --card-glass-fade-out: 100ms;
   position: absolute;
   inset: 0;
   z-index: -1;
@@ -229,8 +232,9 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 }
 .card-glass-lens,
 .card-glass-lens > .card-glass-optics,
-.card-glass-lens::after,
-.card-glass-layer::before {
+.card-glass-snapshot,
+.card-glass-layer::before,
+.card-glass-layer::after {
   position: absolute;
   border-radius: inherit;
   pointer-events: none;
@@ -238,38 +242,60 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .card-glass-layer::before {
   content: "";
   inset: 0;
-  /* The frost already sees the wallpaper overlay. Add only the tint it still needs. */
-  background-color: rgb(var(--backdrop-rgb) / calc((var(--card-glass-tint) - var(--overlay-opacity)) / max(0.0001, 1 - var(--overlay-opacity))));
-  -webkit-backdrop-filter: blur(7px);
-  backdrop-filter: blur(7px);
+  -webkit-backdrop-filter: blur(var(--lg-blur));
+  backdrop-filter: blur(var(--lg-blur));
+}
+.card-glass-layer::after {
+  --card-glass-rim-mask: linear-gradient(to right, #000, transparent 18px),
+    linear-gradient(to left, #000, transparent 18px),
+    linear-gradient(to bottom, #000, transparent 18px),
+    linear-gradient(to top, #000, transparent 18px);
+  content: "";
+  inset: 0;
+  -webkit-backdrop-filter: blur(6px);
+  backdrop-filter: blur(6px);
+  -webkit-mask-image: var(--card-glass-rim-mask);
+  mask-image: var(--card-glass-rim-mask);
+  box-shadow: inset 0 0 8px rgb(255 255 255 / 0.06);
+}
+/* Safari on macOS Sonoma can drop backdrop filters that use var() (WebKit bug 297620). */
+@supports (font: -apple-system-body) {
+  .card-glass-layer::before {
+    -webkit-backdrop-filter: blur(1px);
+  }
+  .card-glass-layer::after {
+    -webkit-backdrop-filter: blur(6px);
+  }
+}
+.card-glass-layer:not([data-clipped]):has(> .card-glass-lens.is-ready)::before,
+.card-glass-layer:not([data-clipped]):has(> .card-glass-lens.is-ready)::after {
+  /* Keep the frost underneath the lens until its fade is complete. */
+  visibility: hidden;
+  transition: visibility 0s var(--card-glass-fade-in);
 }
 .card-glass-lens {
   inset: var(--card-glass-optics-inset, 0);
-  z-index: 0;
+  z-index: 1;
   opacity: 0;
 }
-/* Reveal the canvas and its tint together once the image renderer draws. */
-.card-glass-lens:has(> .card-glass-optics[data-drawn="whole"]) {
+/* Reveal the canvas and tint together when a snapshot or a fresh draw is ready. */
+.card-glass-lens.is-ready {
   opacity: 1;
-  transition: opacity var(--card-glass-fade-duration, 180ms) ease-out;
+  transition: opacity var(--card-glass-fade-in) ease-out;
 }
 .card-glass-page.is-scrolling .card-glass-lens {
-  --card-glass-fade-duration: 100ms;
   opacity: 0;
+  transition: opacity var(--card-glass-fade-out) ease-out;
 }
-.card-glass-lens > .card-glass-optics {
+.card-glass-lens > .card-glass-optics,
+.card-glass-snapshot {
   inset: 0;
   z-index: 0;
   box-shadow: none;
 }
-.card-glass-lens::after {
-  content: "";
-  inset: 0;
-  z-index: 1;
-  background-color: rgb(var(--backdrop-rgb) / var(--card-glass-tint));
-}
-.has-wallpaper .page-heading { padding: 11px 16px; margin-inline: -1px; border-radius: var(--radius-lg); background: rgb(var(--surface-rgb) / 0.76);
-  box-shadow: inset 0 1px 0 var(--glass-edge-soft); -webkit-backdrop-filter: blur(20px) saturate(175%); backdrop-filter: blur(20px) saturate(175%); }
+.card-glass-snapshot { width: 100%; height: 100%; }
+/* Keep Glisse's undrawn CSS background from altering the previous snapshot. */
+.card-glass-lens > .card-glass-optics:not([data-drawn="whole"]) { opacity: 0; }
 
 .app-header { position: sticky; top: 0; z-index: 5; padding-top: env(safe-area-inset-top, 0px);
   background-color: rgb(var(--surface-rgb) / 0.72); background-image: var(--glass-sheen);
@@ -352,8 +378,8 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .main-content { --main-padding-inline: clamp(17px, 3.5vw, 42px); width: 100%; max-width: 1260px; margin-inline: auto;
   padding: clamp(26px, 3.8vw, 49px) max(var(--main-padding-inline), env(safe-area-inset-right, 0px))
     calc(48px + env(safe-area-inset-bottom, 0px)) max(var(--main-padding-inline), env(safe-area-inset-left, 0px)); }
-.page-heading { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 9px 20px; margin-bottom: 26px; }
-.page-heading h1 { margin: 0; font-size: clamp(30px, 3.25vw, 42px); font-weight: 780; line-height: 1.12; letter-spacing: -.045em; }
+.page-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 10px; margin-bottom: var(--space-md); }
+.page-actions:empty { display: none; }
 .page-meta { display: flex; align-items: center; gap: 7px; font-size: 13px; }
 .page-meta time { margin-left: 4px; }
 
@@ -1062,6 +1088,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 
 .overview-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); grid-auto-flow: row dense;
   grid-auto-rows: 184px; gap: 12px; margin-top: 16px; }
+.card-glass-page > .sr-only + :is(.surface, .overview-grid) { margin-top: 0; }
 .overview-widget { min-width: 0; padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; overflow: hidden; border-radius: var(--radius-xl); }
 .overview-widget[data-width="wide"] { grid-column: span 2; }
 .overview-widget > header { display: flex; align-items: center; gap: 8px; padding-right: 17px; min-width: 0; }
@@ -1173,6 +1200,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
   box-sizing: border-box; width: 100%; min-width: 0; border: 1px solid var(--field-border); border-radius: 9px;
   background: var(--surface); color: var(--text); padding: 8px; font-size: 16px; min-height: 38px;
 }
+.widget-form input.scratch-search[type="search"] { border-radius: var(--radius-xl); }
 .widget-form textarea { resize: vertical; }
 .widget-form-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
 .widget-form .widget-checkbox, .widget-checkbox { display: flex; align-items: center; gap: 8px; }
@@ -1262,7 +1290,6 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .control-hardware dd { font-size: clamp(14px, 2vw, 21px); font-weight: 700; overflow-wrap: anywhere; }
 .control-hardware dd small { display: block; font-weight: 550; }
 .host-control-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr); gap: 14px; align-items: stretch; margin-block: 14px; }
-.control-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
 .device-picker { width: fit-content; min-width: 0; max-width: 100%; overflow-x: auto; scrollbar-width: thin; }
 .device-picker .segment { max-width: min(38vw, 180px); }
 .device-picker .segment-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -1455,7 +1482,6 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
   .brand-name strong { font-size: 20px; }
   .main-content { padding-top: 23px; }
   .weekly-metrics { grid-template-columns: minmax(0, 1fr); }
-  .page-heading { margin-bottom: 17px; }
   .metric { padding: 12px; }
   .metric-icon { width: 34px; height: 34px; border-radius: 9px; }
   .metric-icon svg { width: 20px; height: 20px; }

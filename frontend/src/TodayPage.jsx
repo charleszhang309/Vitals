@@ -528,7 +528,7 @@ function TodayPage({ telemetry, media, hub, primaryDevice, peripheralDeviceId = 
     ? remoteTrack && { ...remoteTrack, agent_id: primaryDevice.device_id }
     : media.current;
   return <CardGlassPage>
-    <div className="page-heading"><h1>{t('今日概览')}</h1></div>
+    <h1 className="sr-only">{t('今日概览')}</h1>
     {visible('host') && <HostSummary telemetry={telemetry} hub={hub} device={primaryDevice} waiting={waitingForPrimary} onOpen={openMonitor} />}
     {visible('media') && (track?.status === 'playing' || track?.status === 'paused') &&
       <MediaSummary track={track} deviceName={primaryDevice?.name ?? hub.name} onOpen={openPlayer} openControl={openControl} />}

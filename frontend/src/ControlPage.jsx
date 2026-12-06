@@ -626,7 +626,8 @@ function HostControl({ sample, platform, power, onMonitor, media, ...player }) {
 function ControlPage({ hub, devices, device, loadingDevices, offlineNotice, onDevice, onAgentCommand, onAgentActivity, ...props }) {
   useI18n();
   return <CardGlassPage>
-    <div className="page-heading control-heading"><h1>{t('控制')}</h1>
+    <h1 className="sr-only">{t('控制')}</h1>
+    <div className="page-actions control-heading">
       <DevicePicker id="control-device" hub={hub} devices={devices} device={device} onChange={onDevice} />
     </div>
     {offlineNotice && <p className="feedback" role="status">{offlineNotice}</p>}

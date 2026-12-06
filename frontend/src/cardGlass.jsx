@@ -4,13 +4,74 @@ import { useCardRefractiveGlass } from './glassEffect.jsx';
 
 const lensBudget = 8;
 const scrollIdleDelay = 200;
+const scrollFadeOut = 100;
+const snapshotDelay = 350;
 const backdropAttribute = 'data-glisse-backdrop';
 const cardSelector = '.surface:not(.scratch-clipboard-toast)';
 const overlaySelector = 'dialog, [role="dialog"], [popover]';
+const layerSelector = '.card-glass-layer';
 const opticsInset = '--card-glass-optics-inset';
 
-const CardGlass = memo(function CardGlass({ Glass }) {
-  return <div className="card-glass-lens"><Glass className="card-glass-optics" aria-hidden="true" /></div>;
+function copyFrame(optics, snapshot) {
+  const source = optics.querySelector('.lg-drawn > canvas');
+  if (optics.dataset.drawn !== 'whole' || !source?.width || !source.height) return false;
+  try {
+    snapshot.width = source.width;
+    snapshot.height = source.height;
+    const context = snapshot.getContext('2d');
+    context.drawImage(source, 0, 0);
+    // Whole-image refraction is opaque at the centre. This also detects a tainted copy.
+    if (context.getImageData(source.width >> 1, source.height >> 1, 1, 1).data[3] === 255) return true;
+  } catch {
+    // Keep the live lens when 2D readback is unavailable.
+  }
+  snapshot.width = 0;
+  snapshot.height = 0;
+  return false;
+}
+
+const CardGlass = memo(function CardGlass({ Glass, revision, live, scrolling }) {
+  const lens = useRef(null);
+  const snapshot = useRef(null);
+  const [captured, setCaptured] = useState(null);
+  const [drawn, setDrawn] = useState(null);
+  const frozen = captured?.revision === revision;
+  const showSnapshot = !scrolling && captured && !captured.stale && (frozen || drawn !== revision);
+  const ready = !scrolling && (showSnapshot || drawn === revision);
+
+  useLayoutEffect(() => {
+    if (scrolling) {
+      // Once the wallpaper moves, the old frame cannot cover a subsequent thaw.
+      setCaptured((frame) => frame && !frame.stale ? { ...frame, stale: true } : frame);
+      return;
+    }
+    if (frozen || !live) return;
+    const optics = lens.current.querySelector('.card-glass-optics');
+    let timer;
+    function waitForFrame() {
+      clearTimeout(timer);
+      if (optics.dataset.drawn !== 'whole') return;
+      setDrawn(revision);
+      // A fresh mount owns this marker. Give the fade and entry animations time to finish.
+      timer = setTimeout(() => {
+        if (!document.hidden) {
+          setCaptured(copyFrame(optics, snapshot.current) ? { revision } : null);
+        }
+      }, snapshotDelay);
+    }
+    const draws = new MutationObserver(waitForFrame);
+    draws.observe(optics, { attributes: true, attributeFilter: ['data-drawn'] });
+    waitForFrame();
+    return () => {
+      draws.disconnect();
+      clearTimeout(timer);
+    };
+  }, [frozen, live, revision, scrolling]);
+
+  return <div className={`card-glass-lens${ready ? ' is-ready' : ''}`} ref={lens}>
+    <canvas className="card-glass-snapshot" ref={snapshot} hidden={!showSnapshot} />
+    {live && !frozen && <Glass className="card-glass-optics" aria-hidden="true" key={revision} />}
+  </div>;
 });
 
 // The page owns the budget, including cards rendered by shared components.
@@ -19,7 +80,7 @@ export function CardGlassPage({ children }) {
   const scope = useRef(null);
   const supported = typeof IntersectionObserver === 'function' && typeof ResizeObserver === 'function';
   const [Glass, backdrop] = useCardRefractiveGlass(supported);
-  const [layers, setLayers] = useState([]);
+  const [view, setView] = useState({ scrolling: false, layers: [] });
 
   useLayoutEffect(() => {
     const page = scope.current;
@@ -29,41 +90,99 @@ export function CardGlassPage({ children }) {
     const observed = new Set();
     const visible = new Set();
     const mounted = new Map();
+    const layoutBoxes = new Set();
+    const layoutParents = new Set();
+    const layout = page.closest('.app-layer') ?? page;
+    const frame = wallpaper.closest('.app-frame');
+    const viewport = window.visualViewport;
     let nextKey = 0;
+    let scrolling = false;
+    let scrollIdleTimer;
+    let scrollFadeTimer;
+    let lastScroll;
     wallpaper.setAttribute(backdropAttribute, '');
+
+    function publishLayers() {
+      setView({ scrolling, layers: [...mounted.values()].map(({ host, key, revision, live }) => ({ host, key, revision, live })) });
+    }
 
     // Glisse requires the image to contain the entire lens. Keep the lens inside
     // the fixed image even when a card is taller than the viewport or crosses its edge.
-    function fitLayers() {
-      if (!mounted.size) return;
+    function fitLayers(force = false) {
+      if (!mounted.size) return false;
       const image = wallpaper.getBoundingClientRect();
-      const fits = [...mounted.values()].map(({ host }) => {
+      const fits = [...mounted].map(([card, layer]) => {
+        const { host } = layer;
         const box = host.getBoundingClientRect();
         const { offsetWidth, offsetHeight } = host;
         const scaleX = offsetWidth && box.width / offsetWidth || 1;
         const scaleY = offsetHeight && box.height / offsetHeight || 1;
+        const lift = card.classList.contains('detail-tile') ? parseFloat(getComputedStyle(card).translate?.split(' ')[1]) || 0 : 0;
+        const geometry = [box.left - image.left, box.top - image.top - lift, box.width, box.height, image.width, image.height]
+          .map((value) => value.toFixed(2)).join(' ');
         const inset = [
           (image.top - box.top) / scaleY,
           (box.right - image.right) / scaleX,
           (box.bottom - image.bottom) / scaleY,
           (image.left - box.left) / scaleX,
-        ].map((gap) => `${Math.max(0, Math.ceil(gap))}px`).join(' ');
-        return { host, inset };
+        ].map((gap) => Math.max(0, Math.ceil(gap)));
+        return { layer, geometry, inset };
       });
-      for (const { host, inset } of fits) {
-        if (host.style.getPropertyValue(opticsInset) !== inset) host.style.setProperty(opticsInset, inset);
+      let changed = false;
+      for (const { layer, geometry, inset } of fits) {
+        if (!force && !scrolling && geometry === layer.geometry) continue;
+        layer.geometry = geometry;
+        const value = inset.map((gap) => `${gap}px`).join(' ');
+        if (layer.host.style.getPropertyValue(opticsInset) !== value) layer.host.style.setProperty(opticsInset, value);
+        layer.host.toggleAttribute('data-clipped', inset.some(Boolean));
+        if (scrolling) continue;
+        layer.live = true;
+        layer.revision++;
+        changed = true;
+      }
+      return changed;
+    }
+
+    function checkLayout() {
+      if (fitLayers()) publishLayers();
+    }
+
+    function refreshLayers() {
+      if (fitLayers(true)) publishLayers();
+    }
+
+    const sizes = new ResizeObserver(checkLayout);
+    const positions = new MutationObserver(checkLayout);
+    sizes.observe(wallpaper);
+
+    function watchLayoutBoxes() {
+      const boxes = new Set();
+      layoutParents.clear();
+      for (const [card, { host }] of mounted) {
+        boxes.add(host);
+        for (let node = card; node !== layout && node.parentElement; node = node.parentElement) {
+          const parent = node.parentElement;
+          layoutParents.add(parent);
+          // A sibling can move a card without resizing the card itself.
+          for (const sibling of parent.children) boxes.add(sibling);
+        }
+      }
+      for (const box of layoutBoxes) if (!boxes.has(box)) sizes.unobserve(box);
+      for (const box of boxes) if (!layoutBoxes.has(box)) sizes.observe(box);
+      layoutBoxes.clear();
+      for (const box of boxes) layoutBoxes.add(box);
+      positions.disconnect();
+      for (const box of new Set([...boxes, ...layoutParents])) {
+        if (box === page || box.matches(layerSelector)) continue;
+        positions.observe(box, { attributes: true, attributeFilter: ['class', 'style', 'hidden', 'open'] });
       }
     }
 
-    const sizes = new ResizeObserver(fitLayers);
-    sizes.observe(wallpaper);
-
-    function syncLayers() {
+    function syncLayers(layoutChanged = false) {
       const chosen = [...visible].slice(0, lensBudget);
       let changed = false;
       for (const [card, layer] of mounted) {
         if (chosen.includes(card)) continue;
-        sizes.unobserve(layer.host);
         layer.host.remove();
         mounted.delete(card);
         changed = true;
@@ -74,13 +193,11 @@ export function CardGlassPage({ children }) {
         host.className = 'card-glass-layer';
         host.setAttribute('aria-hidden', 'true');
         card.prepend(host);
-        sizes.observe(host);
-        mounted.set(card, { host, key: nextKey++ });
+        mounted.set(card, { host, key: nextKey++, revision: 0, live: !scrolling });
         changed = true;
       }
-      fitLayers();
-      if (!changed) return;
-      setLayers([...mounted.values()]);
+      if (changed || layoutChanged) watchLayoutBoxes();
+      if (fitLayers() || changed) publishLayers();
     }
 
     const intersections = new IntersectionObserver((entries) => {
@@ -105,24 +222,53 @@ export function CardGlassPage({ children }) {
         observed.add(card);
         intersections.observe(card);
       }
-      syncLayers();
+      syncLayers(true);
     }
 
     const hasCard = (node) => node instanceof Element && (node.matches(cardSelector) || node.querySelector(cardSelector));
     const changes = new MutationObserver((records) => {
-      if (records.some(({ addedNodes, removedNodes }) => [...addedNodes, ...removedNodes].some(hasCard))) observeCards();
+      const edits = records.map(({ target, addedNodes, removedNodes }) => ({ target, nodes: [...addedNodes, ...removedNodes] }));
+      if (edits.some(({ nodes }) => nodes.some(hasCard))) observeCards();
+      else if (edits.some(({ target, nodes }) => layoutParents.has(target) &&
+        nodes.some((node) => node instanceof Element && !node.matches(layerSelector)))) syncLayers(true);
     });
-    changes.observe(page, { childList: true, subtree: true });
+    changes.observe(layout, { childList: true, subtree: true });
     observeCards();
 
-    let scrollIdleTimer;
+    let opacity = frame?.style.getPropertyValue('--overlay-opacity');
+    const appearance = new MutationObserver((records) => {
+      const next = frame?.style.getPropertyValue('--overlay-opacity');
+      if (next === opacity && !records.some(({ attributeName }) => attributeName === 'data-theme')) return;
+      opacity = next;
+      refreshLayers();
+    });
+    appearance.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+    if (frame) appearance.observe(frame, { attributes: true, attributeFilter: ['style'] });
+
+    function settleScroll() {
+      clearTimeout(scrollIdleTimer);
+      clearTimeout(scrollFadeTimer);
+      scrolling = false;
+      fitLayers(true);
+      publishLayers();
+    }
+
     function fadeLenses() {
-      if (scrollIdleTimer === undefined) page.classList.add('is-scrolling');
-      else clearTimeout(scrollIdleTimer);
-      scrollIdleTimer = setTimeout(() => {
-        page.classList.remove('is-scrolling');
-        scrollIdleTimer = undefined;
-      }, scrollIdleDelay);
+      if (!scrolling) {
+        scrolling = true;
+        publishLayers();
+        scrollFadeTimer = setTimeout(() => {
+          for (const layer of mounted.values()) layer.live = false;
+          publishLayers();
+        }, scrollFadeOut);
+      }
+      lastScroll = performance.now();
+      clearTimeout(scrollIdleTimer);
+      scrollIdleTimer = setTimeout(settleScroll, scrollIdleDelay);
+    }
+
+    function onScrollEnd() {
+      if (scrolling && performance.now() - lastScroll >= scrollIdleDelay) settleScroll();
     }
 
     function onScroll() {
@@ -130,37 +276,54 @@ export function CardGlassPage({ children }) {
       fitLayers();
     }
 
-    const viewport = window.visualViewport;
+    let resolution;
+    function watchResolution() {
+      resolution?.removeEventListener('change', watchResolution);
+      resolution = window.matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`);
+      resolution.addEventListener('change', watchResolution);
+      refreshLayers();
+    }
+    watchResolution();
+
     window.addEventListener('scroll', onScroll, { capture: true, passive: true });
+    window.addEventListener('scrollend', onScrollEnd, true);
     window.addEventListener('touchmove', fadeLenses, { passive: true });
     window.addEventListener('wheel', fadeLenses, { passive: true });
-    window.addEventListener('resize', fitLayers);
-    viewport?.addEventListener('resize', fitLayers);
+    window.addEventListener('resize', refreshLayers);
+    viewport?.addEventListener('resize', refreshLayers);
     viewport?.addEventListener('scroll', onScroll, { passive: true });
+    viewport?.addEventListener('scrollend', onScrollEnd);
+    wallpaper.addEventListener('load', refreshLayers);
+    page.addEventListener('animationend', checkLayout);
 
     return () => {
       changes.disconnect();
+      appearance.disconnect();
+      positions.disconnect();
       intersections.disconnect();
       sizes.disconnect();
-      observed.clear();
-      visible.clear();
+      resolution.removeEventListener('change', watchResolution);
       window.removeEventListener('scroll', onScroll, true);
+      window.removeEventListener('scrollend', onScrollEnd, true);
       window.removeEventListener('touchmove', fadeLenses);
       window.removeEventListener('wheel', fadeLenses);
-      window.removeEventListener('resize', fitLayers);
-      viewport?.removeEventListener('resize', fitLayers);
+      window.removeEventListener('resize', refreshLayers);
+      viewport?.removeEventListener('resize', refreshLayers);
       viewport?.removeEventListener('scroll', onScroll);
+      viewport?.removeEventListener('scrollend', onScrollEnd);
+      wallpaper.removeEventListener('load', refreshLayers);
+      page.removeEventListener('animationend', checkLayout);
       clearTimeout(scrollIdleTimer);
-      page.classList.remove('is-scrolling');
+      clearTimeout(scrollFadeTimer);
       for (const { host } of mounted.values()) host.remove();
-      mounted.clear();
-      setLayers([]);
+      setView({ scrolling: false, layers: [] });
       wallpaper.removeAttribute(backdropAttribute);
     };
   }, [Glass, backdrop]);
 
-  return <div className="card-glass-page" ref={scope}>
+  return <div className={`card-glass-page${view.scrolling ? ' is-scrolling' : ''}`} ref={scope}>
     {children}
-    {Glass && layers.map(({ host, key }) => createPortal(<CardGlass Glass={Glass} />, host, key))}
+    {Glass && view.layers.map(({ host, key, revision, live }) =>
+      createPortal(<CardGlass Glass={Glass} revision={revision} live={live} scrolling={view.scrolling} />, host, key))}
   </div>;
 }

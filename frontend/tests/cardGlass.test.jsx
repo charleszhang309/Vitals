@@ -10,25 +10,36 @@ import { I18nProvider } from '../src/i18n/index.jsx';
 import ScratchpadPage from '../src/ScratchpadPage.jsx';
 import TodayPage from '../src/TodayPage.jsx';
 
-const { loadGlass, pendingFrames } = vi.hoisted(() => ({ loadGlass: vi.fn(), pendingFrames: new Set() }));
+const { loadGlass, pendingFrames, renderLoop } = vi.hoisted(() => ({
+  loadGlass: vi.fn(), pendingFrames: new Set(), renderLoop: { running: true, callbacks: 0, draws: 0 },
+}));
 vi.mock('../src/GlisseGlass.jsx', async () => {
-  const { useEffect } = await import('react');
+  const { useEffect, useRef } = await import('react');
   loadGlass();
   return { default: function MockGlass(props) {
+    const optics = useRef(null);
     useEffect(() => {
       let frame;
-      function draw() {
-        pendingFrames.delete(frame);
+      function schedule() {
         frame = requestAnimationFrame(draw);
         pendingFrames.add(frame);
       }
-      draw();
+      function draw() {
+        pendingFrames.delete(frame);
+        renderLoop.callbacks++;
+        if (renderLoop.running && !optics.current.dataset.drawn) {
+          renderLoop.draws++;
+          optics.current.dataset.drawn = 'whole';
+        }
+        schedule();
+      }
+      schedule();
       return () => {
         cancelAnimationFrame(frame);
         pendingFrames.delete(frame);
       };
     }, []);
-    return <div data-testid="card-optics" {...props} />;
+    return <div data-testid="card-optics" ref={optics} {...props}><i className="lg-drawn"><canvas width={64} height={48} /></i></div>;
   } };
 });
 
@@ -38,10 +49,18 @@ const track = { title: 'Song', artist: 'Artist', status: 'paused', session_id: '
 const media = { track, sessions: [track] };
 const layerSelector = '.card-glass-layer';
 const backdropSelector = '.wallpaper img[data-glisse-backdrop]';
+const frozenSelector = '.card-glass-snapshot:not([hidden])';
+const readyLensSelector = '.card-glass-lens.is-ready';
 let observers;
+let sizes;
+let context;
 
 beforeEach(() => {
   observers = [];
+  sizes = [];
+  Object.assign(renderLoop, { running: true, callbacks: 0, draws: 0 });
+  context = { drawImage: vi.fn(), getImageData: vi.fn(() => ({ data: [0, 0, 0, 255] })) };
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(context);
   vi.stubGlobal('IntersectionObserver', class {
     cards = new Set();
     constructor(callback) {
@@ -53,17 +72,22 @@ beforeEach(() => {
     disconnect() { this.cards.clear(); }
   });
   vi.stubGlobal('ResizeObserver', class {
-    observe() {}
-    unobserve() {}
-    disconnect() {}
+    targets = new Set();
+    constructor(callback) {
+      this.callback = callback;
+      sizes.push(this);
+    }
+    observe(target) { this.targets.add(target); }
+    unobserve(target) { this.targets.delete(target); }
+    disconnect() { this.targets.clear(); }
   });
   vi.stubGlobal('fetch', vi.fn(async (url) => Response.json(url.pathname === '/api/scratchpad' ? [] : { items: [] })));
 });
 
 afterEach(() => vi.useRealTimers());
 
-function frame(children, { effect = 'refractive', wallpaper = 'wallpaper-v1', material = 'glass' } = {}) {
-  const appearance = { preferences: { strength: 60, opacity: 46, material, glassEffect: effect }, wallpaper };
+function frame(children, { effect = 'refractive', wallpaper = 'wallpaper-v1', material = 'glass', opacity = 46 } = {}) {
+  const appearance = { preferences: { strength: 60, opacity, material, glassEffect: effect }, wallpaper };
   return <I18nProvider><AppearanceFrame appearance={appearance}>{children}</AppearanceFrame></I18nProvider>;
 }
 
@@ -111,34 +135,62 @@ it('only loads the card lens for a refractive wallpaper with the glass material'
   expect(observer.cards.size).toBe(0);
 });
 
-it('paints the card tint above the optics and behind the content', () => {
+it('tints inside Glisse and matches the faux backing to the canvas tint', () => {
   const styles = postcss.parse(readFileSync('src/styles.css', 'utf8'));
-  const declarations = (selector) => {
+  const declarations = (selector, parent = styles) => {
     const values = {};
-    styles.walkRules((rule) => {
-      if (rule.selectors.includes(selector)) rule.walkDecls((declaration) => {
+    parent.walkRules((rule) => {
+      if (rule.parent === parent && rule.selectors.includes(selector)) rule.walkDecls((declaration) => {
         values[declaration.prop] = declaration.value;
       });
     });
     return values;
   };
+  const surface = '.app-frame.has-wallpaper .surface:has(> .card-glass-layer)';
   const lens = '.card-glass-lens';
-  const optics = `${lens} > .card-glass-optics`;
-  const scrim = declarations(`${lens}::after`);
+  const frost = `${layerSelector}::before`;
+  const rim = `${layerSelector}::after`;
 
-  expect(declarations('.app-frame.has-wallpaper .surface:has(> .card-glass-layer)')).toMatchObject({
+  expect(declarations(surface)).toMatchObject({
     isolation: 'isolate',
-    'background-color': 'transparent',
+    '--card-glass-tint': 'max(0.76, var(--overlay-opacity))',
+    '--muted': '#454752', '--unit': 'var(--muted)', '--link': '#004392', '--error': '#8c1c16',
+    'background-color': 'rgb(var(--backdrop-rgb) / calc((var(--card-glass-tint) - var(--overlay-opacity)) / max(0.0001, 1 - var(--overlay-opacity))))',
+    'background-image': 'none',
+    '-webkit-backdrop-filter': 'none', 'backdrop-filter': 'none',
   });
-  expect(declarations(layerSelector)).toMatchObject({ 'z-index': '-1', '--lg-glass': 'transparent' });
-  expect(scrim).toMatchObject({
-    content: '""', position: 'absolute', inset: '0', 'border-radius': 'inherit', 'pointer-events': 'none',
-    'background-color': 'rgb(var(--backdrop-rgb) / var(--card-glass-tint))',
+  expect(declarations(`:root[data-theme="dark"] ${surface}`)).toMatchObject({
+    '--card-glass-tint': 'max(0.68, var(--overlay-opacity))',
+    '--muted': '#dadade', '--link': '#b6d6ff', '--error': '#ffb4ad',
   });
-  expect(Number(scrim['z-index'])).toBeGreaterThan(Number(declarations(optics)['z-index']));
+  expect(declarations(layerSelector)).toMatchObject({
+    'z-index': '-1', '--lg-glass': 'rgb(var(--backdrop-rgb) / var(--card-glass-tint))',
+    '--lg-blur': '1px', '--lg-saturate': '1', '--lg-glass-bend': '2.35',
+    '--lg-glass-depth': '0.28', '--lg-glass-dispersion': '0', '--lg-rim-shine': '0',
+    '--lg-edge': 'transparent', '--lg-drop': 'transparent',
+  });
+  expect(declarations(`${lens}::after`)).toEqual({});
   expect(declarations(lens).opacity).toBe('0');
-  expect(declarations(`${lens}:has(> .card-glass-optics[data-drawn="whole"])`).opacity).toBe('1');
+  expect(declarations(readyLensSelector)).toMatchObject({
+    opacity: '1', transition: 'opacity var(--card-glass-fade-in) ease-out',
+  });
   expect(declarations(`.card-glass-page.is-scrolling ${lens}`).opacity).toBe('0');
+  expect(declarations(frost)).toMatchObject({
+    '-webkit-backdrop-filter': 'blur(var(--lg-blur))',
+    'backdrop-filter': 'blur(var(--lg-blur))',
+  });
+  expect(declarations(rim)).toMatchObject({
+    '-webkit-backdrop-filter': 'blur(6px)', 'backdrop-filter': 'blur(6px)',
+    '-webkit-mask-image': 'var(--card-glass-rim-mask)', 'mask-image': 'var(--card-glass-rim-mask)',
+  });
+  const safari = styles.nodes.find((node) => node.name === 'supports' && node.params === '(font: -apple-system-body)');
+  expect(declarations(frost, safari)['-webkit-backdrop-filter']).toBe('blur(1px)');
+  expect(declarations(rim, safari)['-webkit-backdrop-filter']).toBe('blur(6px)');
+  for (const pseudo of ['::before', '::after']) {
+    expect(declarations(`${layerSelector}:not([data-clipped]):has(> ${readyLensSelector})${pseudo}`)).toMatchObject({
+      visibility: 'hidden', transition: 'visibility 0s var(--card-glass-fade-in)',
+    });
+  }
 });
 
 it('budgets eight lenses and releases them when cards exit, the tab is hidden or the page changes', async () => {
@@ -194,31 +246,143 @@ it.each(['prefers-reduced-motion', 'prefers-reduced-transparency'])('releases le
   expect(pendingFrames.size).toBe(0);
 });
 
-it('crossfades the same lens wrappers after scroll activity and leaves them alone for resize and taps', async () => {
+function fakeFrameClock() {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'requestAnimationFrame', 'cancelAnimationFrame', 'performance'] });
+}
+
+async function advance(ms) {
+  await act(async () => { vi.advanceTimersByTime(ms); });
+}
+
+async function drawAndFreeze() {
+  await advance(32);
+  await advance(350);
+}
+
+it('copies the current optics and stops Glisse frames while still, then refreshes after visibility changes', async () => {
+  const { container } = render(frame(panels(1)));
+  await waitFor(() => expect(observers).toHaveLength(1));
+  fakeFrameClock();
+  intersect(observers[0]);
+  const optics = screen.getByTestId('card-optics');
+  expect(container.querySelector(frozenSelector)).toBeNull();
+  await advance(32);
+  expect(optics.dataset.drawn).toBe('whole');
+  expect(pendingFrames.size).toBe(1);
+  await advance(350);
+
+  const snapshot = container.querySelector(frozenSelector);
+  expect(snapshot).toMatchObject({ width: 64, height: 48 });
+  expect(context.drawImage).toHaveBeenCalledExactlyOnceWith(optics.querySelector('canvas'), 0, 0);
+  expect(screen.queryByTestId('card-optics')).toBeNull();
+  expect(pendingFrames.size).toBe(0);
+  expect(vi.getTimerCount()).toBe(0);
+  const { callbacks, draws } = renderLoop;
+  await advance(5000);
+  expect(renderLoop).toMatchObject({ callbacks, draws });
+
+  const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+  act(() => document.dispatchEvent(new Event('visibilitychange')));
+  expect(snapshot.isConnected).toBe(false);
+  await advance(5000);
+  expect(renderLoop).toMatchObject({ callbacks, draws });
+  hidden.mockReturnValue(false);
+  act(() => document.dispatchEvent(new Event('visibilitychange')));
+  intersect(observers.at(-1));
+  await drawAndFreeze();
+  expect(container.querySelector(frozenSelector)).toBeTruthy();
+  expect(renderLoop.draws).toBe(draws + 1);
+  expect(pendingFrames.size).toBe(0);
+});
+
+it('keeps the lens opaque through non-scroll thaws and refreezes after each fresh draw', async () => {
+  const page = <CardGlassPage><div className="above" />
+    <section className="surface detail-tile">Card</section></CardGlassPage>;
+  const measure = HTMLElement.prototype.getBoundingClientRect;
+  let cardBox = new DOMRect(0, 30, 300, 300);
+  vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function () {
+    if (this.matches(layerSelector)) return cardBox;
+    if (this.matches('.wallpaper img')) return new DOMRect(0, 0, 400, 800);
+    return measure.call(this);
+  });
+  const { container, rerender } = render(frame(page));
+  await waitFor(() => expect(observers).toHaveLength(1));
+  fakeFrameClock();
+  intersect(observers[0]);
+  await drawAndFreeze();
+
+  function resize(target) {
+    const observer = sizes.find(({ targets }) => targets.has(target));
+    act(() => observer.callback([{ target }]));
+  }
+  const card = container.querySelector('.surface');
+  const above = container.querySelector('.above');
+  for (const invalidate of [
+    () => fireEvent(window, new Event('resize')),
+    () => { cardBox = new DOMRect(0, 30, 300, 320); resize(card); },
+    () => { cardBox = new DOMRect(0, 50, 300, 320); resize(above); },
+    () => rerender(frame(page, { opacity: 62 })),
+  ]) {
+    const snapshot = container.querySelector(frozenSelector);
+    const readyLens = container.querySelector(readyLensSelector);
+    expect(snapshot.parentElement).toBe(readyLens);
+    await act(async () => { invalidate(); });
+    const optics = screen.getByTestId('card-optics');
+    expect(optics.dataset.drawn).toBeUndefined();
+    expect(container.querySelector(frozenSelector)).toBe(snapshot);
+    expect(container.querySelector(readyLensSelector)).toBe(readyLens);
+
+    await advance(32);
+    expect(optics.dataset.drawn).toBe('whole');
+    expect(snapshot.hidden).toBe(true);
+    expect(container.querySelector(readyLensSelector)).toBe(readyLens);
+
+    await advance(350);
+    expect(container.querySelector(frozenSelector)).toBe(snapshot);
+    expect(container.querySelector(readyLensSelector)).toBe(readyLens);
+    expect(screen.queryByTestId('card-optics')).toBeNull();
+    expect(pendingFrames.size).toBe(0);
+  }
+
+  await act(async () => {
+    cardBox = new DOMRect(0, 47, 300, 320);
+    card.style.translate = '0px -3px';
+  });
+  expect(container.querySelector(frozenSelector)).toBeTruthy();
+  expect(pendingFrames.size).toBe(0);
+  expect(context.drawImage).toHaveBeenCalledTimes(5);
+});
+
+it('keeps the live lens when the frame cannot be copied', async () => {
+  context.getImageData.mockImplementation(() => { throw new DOMException('Tainted canvas', 'SecurityError'); });
+  const { container } = render(frame(panels(1)));
+  await waitFor(() => expect(observers).toHaveLength(1));
+  fakeFrameClock();
+  intersect(observers[0]);
+  const optics = screen.getByTestId('card-optics');
+  await drawAndFreeze();
+  expect(container.querySelector(frozenSelector)).toBeNull();
+  expect(screen.getByTestId('card-optics')).toBe(optics);
+  expect(optics.dataset.drawn).toBe('whole');
+  expect(pendingFrames.size).toBe(1);
+  await advance(2000);
+  expect(context.drawImage).toHaveBeenCalledOnce();
+});
+
+it('shows faux glass during scrolling and waits for a fresh draw before fading back', async () => {
   const viewport = new EventTarget();
   vi.stubGlobal('visualViewport', viewport);
   const page = panels(2);
   const { container, rerender } = render(frame(page));
   await waitFor(() => expect(observers).toHaveLength(1));
-  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'requestAnimationFrame', 'cancelAnimationFrame'] });
+  fakeFrameClock();
   intersect(observers[0]);
-  const optics = screen.getAllByTestId('card-optics');
-  const wrappers = optics.map((lens) => lens.parentElement);
+  const oldOptics = screen.getAllByTestId('card-optics');
+  const wrappers = oldOptics.map((lens) => lens.parentElement);
+  await drawAndFreeze();
   const backdrop = container.querySelector(backdropSelector);
   const faded = '.card-glass-page.is-scrolling .card-glass-lens';
-  const expectLenses = (scrolling) => {
-    const current = screen.getAllByTestId('card-optics');
-    expect(current).toHaveLength(optics.length);
-    optics.forEach((lens, index) => {
-      expect(current[index]).toBe(lens);
-      expect(lens.parentElement).toBe(wrappers[index]);
-      expect(wrappers[index].matches(faded)).toBe(scrolling);
-    });
-    expect(container.querySelector(backdropSelector)).toBe(backdrop);
-    expect(pendingFrames.size).toBe(2);
-  };
-
-  expectLenses(false);
+  expect(container.querySelectorAll(frozenSelector)).toHaveLength(2);
   for (const event of [
     () => fireEvent.scroll(window),
     () => act(() => viewport.dispatchEvent(new Event('scroll'))),
@@ -226,25 +390,42 @@ it('crossfades the same lens wrappers after scroll activity and leaves them alon
     () => fireEvent.wheel(screen.getByRole('button', { name: 'Card 1' })),
   ]) {
     event();
-    expectLenses(true);
-    act(() => vi.advanceTimersByTime(199));
-    expectLenses(true);
+    expect(container.querySelectorAll(faded)).toHaveLength(2);
+    expect(container.querySelector(frozenSelector)).toBeNull();
+    expect(container.querySelector(readyLensSelector)).toBeNull();
+    expect(pendingFrames.size).toBe(0);
+    fireEvent(window, new Event('scrollend'));
+    await advance(199);
+    expect(container.querySelectorAll(faded)).toHaveLength(2);
+    expect(pendingFrames.size).toBe(0);
   }
-  act(() => vi.advanceTimersByTime(1));
-  expectLenses(false);
+  renderLoop.running = false;
+  await advance(1);
+  const newOptics = screen.getAllByTestId('card-optics');
+  expect(newOptics.map((lens) => lens.parentElement)).toEqual(wrappers);
+  expect(newOptics[0]).not.toBe(oldOptics[0]);
+  expect(container.querySelector(faded)).toBeNull();
+  expect(container.querySelector(readyLensSelector)).toBeNull();
+  expect(container.querySelector(frozenSelector)).toBeNull();
+  await advance(500);
+  expect(container.querySelector(readyLensSelector)).toBeNull();
+  expect(context.drawImage).toHaveBeenCalledTimes(2);
 
-  for (const event of [
-    () => fireEvent(window, new Event('resize')),
-    () => fireEvent.pointerDown(container),
-    () => fireEvent.pointerDown(screen.getByRole('button', { name: 'Card 0' })),
-    () => fireEvent.pointerUp(screen.getByRole('button', { name: 'Card 1' })),
-  ]) {
-    event();
-    expectLenses(false);
-  }
+  renderLoop.running = true;
+  await advance(32);
+  expect(container.querySelectorAll(readyLensSelector)).toHaveLength(2);
+  await advance(260);
+  expect(container.querySelector(frozenSelector)).toBeNull();
+  await advance(90);
+  expect(container.querySelectorAll(frozenSelector)).toHaveLength(2);
+  expect(context.drawImage).toHaveBeenCalledTimes(4);
+  expect(container.querySelector(backdropSelector)).toBe(backdrop);
+  fireEvent.pointerDown(screen.getByRole('button', { name: 'Card 0' }));
+  fireEvent.pointerUp(screen.getByRole('button', { name: 'Card 0' }));
+  expect(container.querySelectorAll(frozenSelector)).toHaveLength(2);
 
   fireEvent.scroll(window);
-  expectLenses(true);
+  expect(container.querySelectorAll(faded)).toHaveLength(2);
   rerender(frame(page, { effect: 'classic' }));
   expect(container.querySelector('.card-glass-page.is-scrolling')).toBeNull();
   expect(vi.getTimerCount()).toBe(0);
@@ -266,7 +447,7 @@ it('disables root rubber-band overscroll only while a wallpaper is shown', () =>
   }
 });
 
-it('fits a partially covered card to the wallpaper during viewport changes without replacing its lens', async () => {
+it('fits a partially covered card to the wallpaper before refreshing its optics', async () => {
   const viewport = new EventTarget();
   vi.stubGlobal('visualViewport', viewport);
   const measure = HTMLElement.prototype.getBoundingClientRect;
@@ -283,16 +464,19 @@ it('fits a partially covered card to the wallpaper during viewport changes witho
   intersect(observers[0]);
   const layer = container.querySelector(layerSelector);
   const lens = screen.getByTestId('card-optics');
+  const wrapper = lens.parentElement;
   const inset = () => layer.style.getPropertyValue('--card-glass-optics-inset');
 
   expect(inset()).toBe('0px 0px 80px 0px');
+  expect(layer.hasAttribute('data-clipped')).toBe(true);
   wallpaperBox = new DOMRect(0, 0, 390, 800);
   act(() => viewport.dispatchEvent(new Event('resize')));
   expect(inset()).toBe('0px 0px 30px 0px');
+  expect(screen.getByTestId('card-optics')).not.toBe(lens);
   cardBox = new DOMRect(10, -40, 360, 320);
   fireEvent.scroll(window);
   expect(inset()).toBe('40px 0px 0px 0px');
-  expect(screen.getByTestId('card-optics')).toBe(lens);
+  expect(screen.getByTestId('card-optics').parentElement).toBe(wrapper);
 });
 
 it('keeps Deck lenses independent of card visibility and wallpaper', async () => {
@@ -313,9 +497,10 @@ it('keeps Deck lenses independent of card visibility and wallpaper', async () =>
 });
 
 it.each([
-  ['Today', <TodayPage hub={hub} media={{ current: track }} widgets={{ host: false, calendar: false }}
+  ['Today', <TodayPage hub={hub} media={{ current: track }} widgets={{ host: false, calendar: false, media: false }}
     cardWidths={{}} cardOrder={['weather']} calendar={{}} />, '.overview-widget'],
-  ['Control', <ControlPage hub={hub} media={media} devices={[]} power={{ data: null }} />, '.player-card'],
+  ['Control', <ControlPage hub={hub} media={media}
+    devices={[{ name: 'Studio', device_id: 'studio', online: true }]} power={{ data: null }} />, '.player-card'],
   ['Scratchpad', <ScratchpadPage hub={hub} />, '.composer'],
 ])('renders the lens inside a %s card and skips chrome and dialogs', async (_, page, selector) => {
   const { container } = render(frame(<>
@@ -329,7 +514,12 @@ it.each([
   const card = container.querySelector(selector);
   expect(card.firstElementChild.matches(layerSelector)).toBe(true);
   expect(container.querySelector('.app-header').querySelector(layerSelector)).toBeNull();
-  expect(container.querySelector('.page-heading').querySelector(layerSelector)).toBeNull();
+  const pageHeading = screen.getByRole('heading', { level: 1 });
+  expect(pageHeading.classList.contains('sr-only')).toBe(true);
+  expect(container.querySelector(`.page-actions ${layerSelector}`)).toBeNull();
+  if (selector === '.overview-widget') expect(pageHeading.nextElementSibling).toBe(card.parentElement);
+  if (selector === '.player-card') expect(pageHeading.nextElementSibling.querySelector('.device-picker')).toBeTruthy();
+  if (selector === '.composer') expect(pageHeading.nextElementSibling.querySelector('button[aria-haspopup="dialog"]')).toBeTruthy();
   expect(screen.getByRole('dialog').querySelector(layerSelector)).toBeNull();
 });
 

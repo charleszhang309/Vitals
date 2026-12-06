@@ -630,7 +630,8 @@ export default memo(function ScratchpadPage({ aiEnabled = false, directHost = fa
 
   return (
     <CardGlassPage>
-      <div className="page-heading"><h1>{t('中转站')}</h1>
+      <h1 className="sr-only">{t('中转站')}</h1>
+      <div className="page-actions">
         <Button className="quiet-button" aria-haspopup="dialog" onClick={previewClear}
           disabled={busy || loadingClearPreview || !items?.some((item) => !item.pinned)}>
           <Trash2 size={16} aria-hidden="true" />{t('清理')}
@@ -676,7 +677,7 @@ export default memo(function ScratchpadPage({ aiEnabled = false, directHost = fa
       </div> : (
         <>
           <div className="widget-form mb-3">
-            <input type="search" aria-label={t('搜索中转记录')} placeholder={t('搜索标题、文本或文件名')}
+            <input className="scratch-search" type="search" aria-label={t('搜索中转记录')} placeholder={t('搜索标题、文本或文件名')}
               value={query} onChange={(event) => setQuery(event.target.value)} />
           </div>
           {visibleItems.length === 0 && <div className="surface empty-scratch" role="status"><Archive size={28} aria-hidden="true" />
