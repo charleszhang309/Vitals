@@ -58,11 +58,16 @@ def verify_release(root, tag):
 
 
 if __name__ == "__main__":
+    root = Path(__file__).resolve().parents[2]
     directory = Path(sys.argv[1])
     verify_assets(directory)
-    license_source = Path(__file__).resolve().parents[2] / "frontend/node_modules/glisse/LICENSE"
+    license_source = root / "frontend/node_modules/glisse/LICENSE"
     if (directory / "glisse-LICENSE.txt").read_bytes() != license_source.read_bytes():
         raise ValueError("The staged Glisse license differs from the installed package")
     tag = os.environ.get("VITALS_RELEASE_TAG") or (
         os.environ.get("GITHUB_REF_NAME") if os.environ.get("GITHUB_REF_TYPE") == "tag" else None)
-    verify_release(Path(__file__).resolve().parents[2], tag or "v3.5.0")
+    if not tag:
+        config = root / "desktop/src-tauri/tauri.conf.json"
+        version = json.loads(config.read_text(encoding="utf-8"))["version"]
+        tag = f"v{version}"
+    verify_release(root, tag)

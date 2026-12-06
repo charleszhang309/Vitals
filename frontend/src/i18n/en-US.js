@@ -193,7 +193,7 @@ export default {
   "玻璃效果": "Glass effect",
   "经典": "Classic",
   "折射": "Refractive",
-  "折射玻璃会折射背后的内容，目前用于全屏播放器和 Deck 底部控制条。在 Safari（iPad、iPhone、Mac）上只对专辑封面等图片产生折射，可能更耗电。": "Refractive glass bends what’s behind it in the full-screen player and the Deck touch strip. In Safari on iPad, iPhone, and Mac, refraction works on images such as album artwork and may use more battery.",
+  "折射玻璃会折射背后的内容，目前用于 Deck 底部控制条。在 Safari（iPad、iPhone、Mac）上只对专辑封面等图片产生折射，可能更耗电。": "Refractive glass bends what’s behind it in the Deck touch strip. In Safari on iPad, iPhone, and Mac, refraction works on images such as album artwork and may use more battery.",
   "玻璃强度": "Glass intensity",
   "表盘样式": "Clock style",
   "正在加载主机配置…": "Loading host configuration…",

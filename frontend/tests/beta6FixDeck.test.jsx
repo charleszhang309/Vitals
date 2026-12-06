@@ -210,6 +210,27 @@ it('exposes a URL launcher only after the hub accepts the selected generation', 
   } finally { open.mockRestore(); }
 });
 
+it('shows a launcher link from edit-mode Preview until its tile is edited', async () => {
+  const api = serve([step('launcher', { id: 'link' })]);
+  api.launchers = [{ id: 'link', kind: 'url' }];
+  api.run.mockReturnValue({ results: [{ effect: 'link', id: 'link' }] });
+  render(<Deck />);
+
+  await key();
+  fireEvent.click(screen.getByRole('button', { name: 'Edit Deck' }));
+  fireEvent.click(await key());
+  const editor = within(screen.getByRole('complementary', { name: 'Edit Key' }));
+  fireEvent.click(editor.getByRole('button', { name: 'Preview' }));
+  const preview = within(await screen.findByRole('dialog', { name: 'Preview' }));
+  await preview.findByText('Studio');
+  fireEvent.click(preview.getByRole('button', { name: 'Run' }));
+
+  const link = await screen.findByRole('link', { name: 'Open Launcher Link' });
+  expect(new URL(link.href).searchParams.get('generation_token')).toBe('initial');
+  fireEvent.change(editor.getByRole('textbox', { name: 'Title' }), { target: { value: 'Renamed launcher' } });
+  expect(screen.queryByRole('link', { name: 'Open Launcher Link' })).toBeNull();
+});
+
 it('blocks Lock followed by relative volume on an older Mac before dispatch', async () => {
   const api = serve([step('desktop', { action: 'lock' }), step('volume', { step: 10 })]);
   const device = mac();

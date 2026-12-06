@@ -2,6 +2,7 @@ import ctypes as C
 from collections import deque
 import json
 import logging
+import shutil
 import subprocess
 import sys
 from threading import Event, Lock
@@ -34,7 +35,7 @@ def test_failed_reads_hold_advance_expire_and_recover(caplog):
     assert "private title" not in caplog.text
 
 
-def test_only_consecutive_stops_clear_playing_and_paused_clears_immediately():
+def test_only_consecutive_stops_clear_playing_and_paused():
     hold = playback.MediaHold()
     stop = playback.ConfirmedStopped()
     hold.apply(track(), 1, 1)
@@ -44,7 +45,10 @@ def test_only_consecutive_stops_clear_playing_and_paused_clears_immediately():
     assert hold.apply(stop, 5, 1) is None
     hold.apply(track("paused"), 6, 1)
     assert hold.apply(playback.ReadFailed("timeout"), 7, 1)["position_seconds"] == 5
-    assert hold.apply(stop, 8, 1) is None
+    assert hold.apply(stop, 8, 1)["status"] == "paused"
+    assert hold.apply(track("paused"), 9, 1)["status"] == "paused"
+    assert hold.apply(stop, 10, 1)["status"] == "paused"
+    assert hold.apply(stop, 11, 1) is None
 
 
 @pytest.mark.parametrize("response,reason", [
@@ -68,7 +72,156 @@ def test_successful_stopped_read(monkeypatch, response):
     assert playback.read_playback() == playback.ConfirmedStopped()
 
 
-def test_playback_cadence_and_registration_fallback(monkeypatch):
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node is needed to exercise JXA on this host")
+@pytest.mark.parametrize("source,missing", [("music", "artist"), ("spotify", "title")])
+def test_jxa_reads_paused_player_when_the_other_player_fails(monkeypatch, source, missing):
+    fixture = """
+const [source, missing] = process.argv.slice(1);
+const ObjC = {import() {}};
+const $ = {NSRunningApplication: {runningApplicationsWithBundleIdentifier: () => ({count: 1})}};
+function unavailable() { throw Error("Read failed"); }
+function Application(id) {
+    const player = id === "com.apple.Music" ? "music" : "spotify";
+    if (player !== source) return {playerState: unavailable};
+    return {
+        playerState: () => "paused",
+        currentTrack: {
+            name: missing === "title" ? unavailable : () => "Track",
+            artist: missing === "artist" ? unavailable : () => "Artist",
+            persistentID: () => "track-id",
+            id: () => "track-id"
+        }
+    };
+}
+"""
+
+    def javascript(script):
+        result = subprocess.run([shutil.which("node"), "-e", fixture + script + "\nconsole.log(run([]));",
+                                 source, missing], capture_output=True, text=True, timeout=5, check=True)
+        return result.stdout
+
+    monkeypatch.setattr(playback, "javascript", javascript)
+    observed = playback.read_playback()
+    assert isinstance(observed, playback.ActiveTrack)
+    assert observed.raw["source"] == source
+    assert observed.raw["identity"] == "track-id"
+    assert observed.track["status"] == "paused"
+    assert observed.track["title"] == ("" if missing == "title" else "Track")
+    assert observed.track["artist"] == ("" if missing == "artist" else "Artist")
+
+
+@pytest.mark.parametrize("title,position,expected_position", [("", None, 7), ("Track", 6, 6)])
+def test_incomplete_same_track_pause_preserves_metadata_and_freezes_position(monkeypatch, title, position,
+                                                                        expected_position):
+    raw = dict(source="music", player="Apple Music", status="playing", identity="track-id", title="Track",
+               artist="Artist", album="Album", position=5, duration=300)
+    hold = playback.MediaHold()
+    first = playback.normalize_track(raw)
+    first["artwork_version"] = "cover"
+    hold.apply(playback.ActiveTrack(first, raw), 0, 1)
+    paused = dict(raw, status="paused", title=title, artist="", album="", position=position, duration=None)
+    monkeypatch.setattr(playback, "javascript", Mock(return_value=json.dumps(paused)))
+
+    media = hold.apply(playback.read_playback(), 2, 1)
+    assert media == {**first, "status": "paused", "position_seconds": expected_position,
+                     "updated_at": media["updated_at"]}
+    assert hold.current(20) == media
+
+
+@pytest.mark.parametrize("source,player,identity", [
+    ("music", "Apple Music", "another-track"),
+    ("music", "Apple Music", ""),
+    ("spotify", "Spotify", "track-id"),
+])
+def test_incomplete_pause_does_not_reuse_unverified_track(monkeypatch, source, player, identity):
+    raw = dict(source="music", player="Apple Music", status="playing", identity="track-id", title="Track",
+               artist="Artist", position=5, duration=300)
+    hold = playback.MediaHold()
+    hold.apply(playback.ActiveTrack(playback.normalize_track(raw), raw), 0, 1)
+    paused = dict(raw, source=source, player=player, status="paused", identity=identity, title="", artist="")
+    monkeypatch.setattr(playback, "javascript", Mock(return_value=json.dumps(paused)))
+
+    assert hold.apply(playback.read_playback(), 2, 1) is None
+
+
+@pytest.fixture
+def retry_timers(monkeypatch):
+    timers = Mock(side_effect=lambda delay, callback: Mock())
+    monkeypatch.setattr(playback, "Timer", timers, raising=False)
+    return timers
+
+
+@pytest.mark.parametrize("quit_app", [False, True])
+def test_paused_track_clears_after_stop_confirmation(monkeypatch, retry_timers, quit_app):
+    clock = Mock(return_value=0)
+    monkeypatch.setattr(playback, "monotonic", clock)
+    is_running = Mock(return_value=[object()])
+    monkeypatch.setitem(sys.modules, "AppKit", SimpleNamespace(NSRunningApplication=SimpleNamespace(
+        runningApplicationsWithBundleIdentifier_=is_running)))
+    read = Mock(side_effect=[track("paused"), playback.ConfirmedStopped(), playback.ConfirmedStopped()])
+    monkeypatch.setattr(playback, "read_playback", read)
+    player = playback.Playback()
+    player.observing = True
+
+    assert player.sample()["status"] == "paused"
+    retry_timers.assert_not_called()
+    if quit_app:
+        is_running.return_value = []
+    clock.return_value = 1
+    assert player.sample(force=True)["status"] == "paused"
+    delay, confirm = retry_timers.call_args.args
+    assert 0 < delay <= 15
+    clock.return_value += delay
+    confirm()
+    assert player.current() is None
+    assert read.call_count == (1 if quit_app else 3)
+    retry_timers.assert_called_once()
+
+
+def test_failed_paused_read_retries_while_idle_and_stops_after_recovery(monkeypatch, retry_timers):
+    clock = Mock(return_value=0)
+    monkeypatch.setattr(playback, "monotonic", clock)
+    player = playback.Playback()
+    player.observing = True
+    player._read = Mock(side_effect=[track("paused"), playback.ReadFailed("timeout"), track("paused")])
+
+    assert player.sample()["status"] == "paused"
+    retry_timers.assert_not_called()
+    clock.return_value = 1
+    assert player.sample(force=True)["position_seconds"] == 5
+    delay, retry = retry_timers.call_args.args
+    assert 0 < delay < 30
+    clock.return_value += delay
+    retry()
+    clock.return_value = 32
+    assert player.current()["status"] == "paused"
+    assert player.sample()["position_seconds"] == 5
+    assert player._read.call_count == 3
+    retry_timers.assert_called_once()
+
+
+def test_repeated_failures_stop_scheduling_retries_at_hold_expiry(monkeypatch, retry_timers):
+    clock = Mock(return_value=0)
+    monkeypatch.setattr(playback, "monotonic", clock)
+    player = playback.Playback()
+    player.observing = True
+    player._read = Mock(return_value=track("paused"))
+    player.sample()
+    player._read.return_value = playback.ReadFailed("timeout")
+    player.sample(force=True)
+
+    for attempt in range(1, 6):
+        assert retry_timers.call_count == attempt
+        delay, retry = retry_timers.call_args.args
+        clock.return_value += delay
+        retry()
+    assert retry_timers.call_count == 5
+    clock.return_value = 31
+    assert player.sample() is None
+    assert player._read.call_count == 7
+
+
+def test_playback_cadence_and_registration_fallback(monkeypatch, retry_timers):
     player = playback.Playback()
     clock = Mock(return_value=0)
     monkeypatch.setattr(playback, "monotonic", clock)
@@ -82,7 +235,7 @@ def test_playback_cadence_and_registration_fallback(monkeypatch):
     clock.return_value = 74
     assert player.sample()["status"] == "paused"
     clock.return_value = 75
-    assert player.sample() is None
+    assert player.sample()["status"] == "paused"
     player.observing = False
     player.sample()
     player.sample()

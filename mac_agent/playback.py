@@ -10,7 +10,7 @@ from math import isfinite
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
-from threading import Lock
+from threading import Lock, Timer
 from time import monotonic
 from urllib.parse import urlsplit
 
@@ -23,6 +23,8 @@ logger = logging.getLogger(__name__)
 MEDIA_ACTIONS = {"media_play_pause": "playpause", "media_next": "nextTrack", "media_previous": "previousTrack"}
 SCENE_MEDIA_DISPATCHED = "vitals-scene-media-dispatched"
 MAX_SOURCE_BYTES = 10 * 1024 * 1024
+MEDIA_HOLD_SECONDS = 30
+MEDIA_RETRY_SECONDS = 5
 SPOTIFY_ARTWORK_HOSTS = {"i.scdn.co", "mosaic.scdn.co", "image-cdn-ak.spotifycdn.com", "image-cdn-fa.spotifycdn.com"}
 MEDIA_SCRIPT = JXA_EXPIRY + f'const sceneMediaDispatched = "{SCENE_MEDIA_DISPATCHED}";\n' + """
 function read(getter, fallback) {
@@ -112,7 +114,9 @@ function run(args) {
         }
         return;
     }
-    if (failure && (!target || target.status !== "playing")) return JSON.stringify({failure});
+    if (failure && (!target || target.status === "stopped" || (sceneRead && target.status !== "playing"))) {
+        return JSON.stringify({failure});
+    }
     if (!target) return "null";
     const {app, player, source, status} = target;
     const result = {player, source, status};
@@ -122,13 +126,18 @@ function run(args) {
         return JSON.stringify(result);
     }
     if (status === "playing" || status === "paused") {
-        const track = app.currentTrack;
-        try {
-            result.title = track.name() ?? "";
-            result.artist = track.artist() ?? "";
-        } catch (err) {
-            return JSON.stringify({failure: reason(err, "incomplete_metadata")});
-        }
+        let metadataFailure = null;
+        const metadata = getter => {
+            try { return getter() ?? ""; } catch (err) {
+                metadataFailure ??= reason(err, "incomplete_metadata");
+                return "";
+            }
+        };
+        const track = metadata(() => app.currentTrack);
+        result.title = metadata(() => track.name());
+        result.artist = metadata(() => track.artist());
+        if (metadataFailure && status === "playing") return JSON.stringify({failure: metadataFailure});
+        if (metadataFailure) result.failure = metadataFailure;
         result.album = read(() => track.album(), "");
         result.identity = read(() => source === "music" ? track.persistentID() : track.id(), "");
         result.position = read(() => app.playerPosition(), null);
@@ -168,7 +177,9 @@ def seconds(value, *, scale=1):
 def normalize_track(raw):
     track = {key: (raw.get(key) or "")[:300] for key in ("title", "artist", "album")}
     identity = raw.get("identity") or [track["title"], track["artist"], track["album"], raw.get("duration")]
-    track["track_id"] = sha256(json.dumps([raw["source"], identity]).encode()).hexdigest() if track["title"] else None
+    track["track_id"] = None
+    if raw.get("identity") or track["title"].strip():
+        track["track_id"] = sha256(json.dumps([raw["source"], identity]).encode()).hexdigest()
     duration = seconds(raw.get("duration"), scale=1000 if raw["source"] == "spotify" else 1)
     position = seconds(raw.get("position"))
     if position is not None and duration:
@@ -193,20 +204,23 @@ class ConfirmedStopped:
 @dataclass(frozen=True)
 class ReadFailed:
     reason: str
+    paused: dict | None = None
 
 
 def read_playback(*, allow_unidentified=False):
     try:
         raw = json.loads(javascript(MEDIA_SCRIPT, *(["scene_read"] if allow_unidentified else [])))
-        if isinstance(raw, dict) and raw.get("failure") in ("script_error", "permission_denied", "incomplete_metadata"):
-            return ReadFailed(raw["failure"])
+        failure = raw.get("failure") if isinstance(raw, dict) else None
+        if (failure in ("script_error", "permission_denied", "incomplete_metadata")
+                and raw.get("status") != "paused"):
+            return ReadFailed(failure)
         if raw is None or raw["status"] == "stopped":
             return ConfirmedStopped()
         if raw["status"] not in ("playing", "paused"):
             return ReadFailed("script_error")
         track = normalize_track(raw)
         if not allow_unidentified and not (track["title"].strip() or track["artist"].strip()):
-            return ReadFailed("incomplete_metadata")
+            return ReadFailed(failure or "incomplete_metadata", track if track["status"] == "paused" else None)
         return ActiveTrack(track, raw)
     except subprocess.TimeoutExpired:
         return ReadFailed("timeout")
@@ -225,7 +239,7 @@ class MediaHold:
         self.stops = 0
 
     def current(self, now):
-        if self.failure_since is not None and now - self.failure_since > 30:
+        if self.failure_since is not None and now - self.failure_since > MEDIA_HOLD_SECONDS:
             self.track = None
         if not self.track or self.track["status"] != "playing" or self.track["position_seconds"] is None:
             return self.track
@@ -234,8 +248,22 @@ class MediaHold:
         return {**self.track, "position_seconds": round(min(position, duration) if duration else position, 3),
                 "updated_at": datetime.now(timezone.utc).isoformat()}
 
+    @staticmethod
+    def _complete_pause(track, previous):
+        if (not previous or not track["track_id"] or track["track_id"] != previous["track_id"]
+                or track["player"] != previous["player"]):
+            return None
+        completed = track.copy()
+        for key in ("title", "artist", "album"):
+            if not track[key].strip():
+                completed[key] = previous[key]
+        for key in ("position_seconds", "duration_seconds", "artwork_version"):
+            if track[key] is None:
+                completed[key] = previous[key]
+        return completed
+
     def apply(self, result, now, duration_ms):
-        self.current(now)
+        previous = self.current(now)
         outcome = result.reason if isinstance(result, ReadFailed) else type(result).__name__
         logger.debug("Playback read %s duration_ms=%d", outcome, duration_ms)
         if isinstance(result, ReadFailed):
@@ -243,13 +271,19 @@ class MediaHold:
                 logger.info("Playback read failed reason=%s duration_ms=%d", result.reason, duration_ms)
                 self.failure_since = now
             self.stops = 0
+            if result.paused is not None:
+                self.track = self._complete_pause(result.paused, previous)
+                self.sampled_at = now
         else:
             self.failure_since = None
             if isinstance(result, ActiveTrack):
-                self.track, self.sampled_at, self.stops = result.track, now, 0
+                track = result.track
+                if track["status"] == "paused":
+                    track = self._complete_pause(track, previous) or track
+                self.track, self.sampled_at, self.stops = track, now, 0
             else:
                 self.stops += 1
-                if self.stops >= 2 or not self.track or self.track["status"] != "playing":
+                if self.stops >= 2:
                     self.track = None
         return self.current(now)
 
@@ -305,6 +339,7 @@ class Playback:
         self.hold_lock = Lock()
         self.observing = False
         self.next_read = 0
+        self._retry = None
 
     def current(self):
         with self.hold_lock:
@@ -315,14 +350,37 @@ class Playback:
             start = monotonic()
             if self.observing and not force and start < self.next_read:
                 return self.current()
-            result = self._read()
-            now = monotonic()
-            if isinstance(result, ActiveTrack):
-                self._artwork(result.track, result.raw)
-            with self.hold_lock:
-                media = self.hold.apply(result, now, (now - start) * 1000)
-            self.next_read = now + (15 if media and media["status"] == "playing" else 60)
-            return media
+            return self._sample(start)
+
+    def _sample(self, start):
+        if self._retry is not None:
+            self._retry.cancel()
+            self._retry = None
+        result = self._read()
+        now = monotonic()
+        if isinstance(result, ActiveTrack):
+            self._artwork(result.track, result.raw)
+        with self.hold_lock:
+            media = self.hold.apply(result, now, (now - start) * 1000)
+            failure_since, stops = self.hold.failure_since, self.hold.stops
+        self.next_read = now + (15 if media and media["status"] == "playing" else 60)
+        retry_at = now + MEDIA_RETRY_SECONDS
+        if (media and stops == 1) or (failure_since is not None and retry_at < failure_since + MEDIA_HOLD_SECONDS):
+            self.next_read = retry_at
+            self._schedule_retry()
+        return media
+
+    def _schedule_retry(self):
+        # Idle heartbeats only publish the cache, so a pending read needs its own wakeup.
+        def retry():
+            with self.lock:
+                if self._retry is timer:
+                    self._sample(monotonic())
+
+        timer = Timer(MEDIA_RETRY_SECONDS, retry)
+        timer.daemon = True
+        self._retry = timer
+        timer.start()
 
     def _read(self):
         # Cocoa reports running applications without sending Apple Events or launching a player.

@@ -7,7 +7,6 @@ import { PlayerOverlay } from '../src/ControlPage.jsx';
 import { I18nProvider } from '../src/i18n/index.jsx';
 import { t } from '../src/i18n/messages.js';
 import { shouldDismiss } from '../src/playerMotion.js';
-import { GlassEffectProvider } from '../src/glassEffect.jsx';
 
 const state = vi.hoisted(() => ({
   track: { title: 'Night Train', session_id: 'session', status: 'paused', duration_seconds: 180,
@@ -23,7 +22,7 @@ vi.mock('../src/useFocusTimer.js', () => ({ useFocusTimer: () => ({}) }));
 vi.mock('../src/Clock.jsx', () => ({ HeaderClock: () => null, FocusNotice: () => null }));
 vi.mock('../src/useOverviewResource.js', () => ({ default: () => ({ data: null, read: state.read, retry: state.read }) }));
 vi.mock('../src/appearance.jsx', () => ({
-  AppearanceFrame: ({ children }) => <GlassEffectProvider effect="refractive">{children}</GlassEffectProvider>,
+  AppearanceFrame: ({ children }) => children,
   useAppearance: immersive => {
     state.immersive(immersive);
     return { preferences: { widgets: { host: false }, defaultDevice: 'hub', cardOrder: [], cardWidths: {} } };
@@ -31,7 +30,6 @@ vi.mock('../src/appearance.jsx', () => ({
 }));
 vi.mock('../src/Launchers.jsx', () => ({ default: () => null }));
 vi.mock('../src/ScratchpadPage.jsx', () => ({ default: () => null }));
-vi.mock('../src/GlisseGlass.jsx', () => ({ default: props => <span {...props} /> }));
 
 const rect = (left, top, width, height) => ({ left, top, width, height, right: left + width, bottom: top + height });
 const opened = dialog => waitFor(() => expect(dialog.dataset.playerPhase).toBeUndefined());
@@ -68,14 +66,12 @@ it.each(['today', 'control'])('opens and closes from %s and returns focus to the
   expect(dialog.dataset.playerVariant).toBe(origin);
   expect(state.immersive).toHaveBeenLastCalledWith('player');
   expect(view()).toBe('panel-' + origin);
-  expect(dialog.querySelector('.now-glass-layer')).toBeNull();
-  await waitFor(() => expect(dialog.querySelector('.now-glass-layer')).toBeTruthy());
+  await opened(dialog);
   const dismiss = within(dialog).getByRole('button', { name: t('关闭窗口') });
   dismiss.focus();
   fireEvent.click(dismiss);
   expect(dialog.dataset.playerVariant).toBe(origin);
   expect(dialog.dataset.playerPhase).toBe('closing');
-  expect(dialog.querySelector('.now-glass-layer')).toBeNull();
   expect(Boolean(dialog.querySelector('.now-flying-cover'))).toBe(origin === 'control');
   expect(dialog.querySelector('.now-stage').hasAttribute('inert')).toBe(true);
   fireEvent.keyDown(document, { key: 'Escape' });

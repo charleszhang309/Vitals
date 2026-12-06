@@ -671,7 +671,6 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .now-flying-cover > .media-cover { width: 100%; height: 100%; border-radius: 0; }
 .now-playing-dialog[data-player-phase] .modal-body { touch-action: none; }
 .now-playing-dialog[data-player-phase] .now-stage { pointer-events: none; }
-.now-playing-dialog[data-player-phase] .now-glass-layer { visibility: hidden; }
 .now-backdrop-home { position: absolute; z-index: -2; inset: 0; opacity: 0; pointer-events: none; }
 .now-playing-dialog .modal-header .now-grab {
   position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
@@ -804,18 +803,6 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .now-track h3 { font-size: clamp(19px, 3.5vw, 32px); line-height: 1.18; font-weight: 750; letter-spacing: -.035em; }
 .now-track p { color: var(--muted); margin-top: 3px; font-size: clamp(13px, 1.8vw, 17px); }
 .now-progress .progress { height: 5px; }
-.now-glass-control { position: relative; display: grid; min-width: 0; border-radius: 999px; }
-.now-glass-volume { flex: 1; }
-.now-glass-control > .now-glass-layer {
-  position: absolute; inset: 0; border-radius: inherit; pointer-events: none;
-  /* The control defines the box Glisse observes, independent of its lens canvas. */
-  contain: size;
-  --lg-glass: var(--track);
-  --lg-blur: 2px;
-}
-.now-glass-control:has(> .now-glass-layer) > :not(.now-glass-layer) { position: relative; }
-.now-glass-control > .now-glass-layer ~ .progress { background: transparent; }
-.now-glass-progress > .now-glass-layer { inset-block: -2px; }
 .player-times { display: flex; justify-content: space-between; color: var(--muted); margin-top: 5px; font-size: 12px; }
 .now-transport { display: grid; min-width: 0; gap: 10px; }
 .player-actions { display: flex; align-items: center; justify-content: center; min-width: 0; gap: clamp(18px, 3vw, 34px); }
@@ -832,6 +819,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .now-playing-dialog .player-primary { width: 53px; height: 53px; }
 .now-playing-dialog .player-primary .now-playback-glyph { width: 40px; height: 40px; }
 .now-volume-glyph { width: 19px; height: 19px; }
+.now-transport .volume-controls > .media-range { flex: 1; }
 .now-transport .media-range::-webkit-slider-runnable-track {
   height: 3px; background: linear-gradient(to right, #fffc 0 var(--range-fill), #fff4 var(--range-fill) 100%);
 }

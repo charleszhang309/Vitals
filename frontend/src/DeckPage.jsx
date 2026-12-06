@@ -240,8 +240,10 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
     saved?.layout.scenes.find((s) => s.id === scene?.id));
   const matchesSaved = (action) => Boolean(savedTile(action)) && JSON.stringify(savedTile(action).steps) === JSON.stringify(scene?.tiles[action.slot]?.steps);
   const confirmedTile = canRun && (!editing || (confirm?.fromPreview && matchesSaved(confirm.action))) && deckActionTile(confirm?.action, audioTarget, Math.max(savedRevision ?? -1, announcedRevision), scene);
-  const linkCurrent = !message?.link || (canRun && !editing && message.selection.generation_token === sceneGeneration &&
-    deckActionTile(message.selection, audioTarget, savedRevision, scene));
+  const linkSelection = message?.selection;
+  const linkTile = deckActionTile(linkSelection, audioTarget, savedRevision, scene);
+  const linkCurrent = !message?.link || (canRun && linkSelection.generation_token === sceneGeneration && linkTile &&
+    (!editing || JSON.stringify(linkTile) === JSON.stringify(savedTile(linkSelection))));
   useEffect(() => {
     if (!linkCurrent) setMessage(null);
   }, [linkCurrent]);

@@ -24,7 +24,7 @@ export function GlassEffectSetting() {
       <Segmented label={t('玻璃效果')} describedBy={id} options={options} value={preference.effect ?? 'classic'}
         onChange={(value) => preference.update('glassEffect', value)} />
     </div>
-    <p className="muted" id={id}>{t('折射玻璃会折射背后的内容，目前用于全屏播放器和 Deck 底部控制条。在 Safari（iPad、iPhone、Mac）上只对专辑封面等图片产生折射，可能更耗电。')}</p>
+    <p className="muted" id={id}>{t('折射玻璃会折射背后的内容，目前用于 Deck 底部控制条。在 Safari（iPad、iPhone、Mac）上只对专辑封面等图片产生折射，可能更耗电。')}</p>
   </div>;
 }
 

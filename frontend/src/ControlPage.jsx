@@ -14,7 +14,6 @@ import { reports } from './controlDevice.js';
 import { SectionBoundary } from './ErrorBoundary.jsx';
 import { lazyWithRetry } from './lazyWithRetry.js';
 import { useI18n } from './i18n/index.jsx';
-import { useRefractiveGlass } from './glassEffect.jsx';
 import { usePlayerMotion } from './playerMotion.js';
 import { useDeckFaders } from './DeckTouchStrip.jsx';
 
@@ -22,11 +21,11 @@ export const playbackLabels = { get playing() { return t('播放中'); }, get pa
 const volumePath = '/api/media/volume';
 const AmllLyrics = lazyWithRetry(() => import('./AmllLyrics.jsx'), 'AmllLyrics');
 
-export function MediaCover({ track, compact = false, glisseBackdrop }) {
+export function MediaCover({ track, compact = false }) {
   const [failedVersion, setFailedVersion] = useState(null);
   const available = track?.artwork_version && failedVersion !== track.artwork_version;
   return <span className={`media-cover${compact ? ' media-cover-small' : ''}`} aria-hidden="true">
-    {available ? <img key={track.artwork_version} src={artworkUrl(track)} alt="" data-glisse-backdrop={glisseBackdrop}
+    {available ? <img key={track.artwork_version} src={artworkUrl(track)} alt=""
       onError={() => setFailedVersion(track.artwork_version)} /> : <Music2 data-cover-glyph="" size={compact ? 18 : 35} />}
   </span>;
 }
@@ -52,16 +51,7 @@ function usePosition(track, received) {
   return Math.max(0, Math.min(track.duration_seconds ?? Infinity, track.position_seconds + elapsed));
 }
 
-function NowGlassControl({ glass, className, children }) {
-  const Glass = glass?.Glass;
-  return <div className={`now-glass-control ${className}`} onPointerMove={glass?.sampleArtwork}
-    onPointerDown={glass?.sampleArtwork} onKeyDown={glass?.sampleArtwork}>
-    {Glass && <Glass className="now-glass-layer" aria-hidden="true" data-glisse-refraction={glass.refract ? undefined : 'off'} />}
-    {children}
-  </div>;
-}
-
-function PlaybackProgress({ track, received, compact = false, remaining = false, glass }) {
+function PlaybackProgress({ track, received, compact = false, remaining = false }) {
   const position = usePosition(track, received);
   const duration = track.duration_seconds;
   const progress = duration > 0 && position != null ? position / duration * 100 : null;
@@ -71,7 +61,7 @@ function PlaybackProgress({ track, received, compact = false, remaining = false,
   return compact ? <div className="player-card-progress numeric">
     <span>{clockText(position)}</span>{bar}<span>{clockText(duration)}</span>
   </div> : <div className="now-progress">
-    <NowGlassControl glass={glass} className="now-glass-progress">{bar}</NowGlassControl>
+    {bar}
     <div className="player-times numeric"><span>{clockText(position)}</span><span>{endTime}</span></div>
   </div>;
 }
@@ -299,7 +289,7 @@ function PlaybackGlyph({ kind }) {
   </svg>;
 }
 
-function VolumeControls({ sound, immersive = false, input = false, phoneLandscape = false, glass }) {
+function VolumeControls({ sound, immersive = false, input = false, phoneLandscape = false }) {
   const { available, percent, muted, switching, queue, flush, canAdjust = available, canMute = available } = sound;
   const disabled = !available || switching;
   const muteLabel = input ? (muted ? t('开启麦克风') : t('关闭麦克风')) : (muted ? t('取消静音') : t('静音'));
@@ -314,7 +304,7 @@ function VolumeControls({ sound, immersive = false, input = false, phoneLandscap
       {input ? (muted ? <MicOff size={20} /> : <Mic size={20} />)
         : immersive ? <PlaybackGlyph kind={volumeGlyph} /> : muted ? <VolumeX size={21} /> : <Volume2 size={21} />}
     </IconButton>
-    {immersive ? <NowGlassControl glass={glass} className="now-glass-volume">{range}</NowGlassControl> : range}
+    {range}
     {phoneLandscape && <PlaybackGlyph kind="volume" />}
     {!immersive && <span className="numeric volume-readout">{percent != null ? `${percent}%` : '—'}</span>}
   </div>;
@@ -376,36 +366,17 @@ export function NowPlaying({ media, sound, lyricsPreferred, onLyrics, onClose, o
   origin, opener, open = true, onExited }) {
   const { track, sessions } = media;
   const phoneLandscape = usePhoneLandscape();
-  const { grab, moving, entered } = usePlayerMotion({ origin, opener, open, onClose, onExited });
+  const { grab, entered } = usePlayerMotion({ origin, opener, open, onClose, onExited });
   // Lyrics can switch a phone cover from full width to 48px. Let the artwork
   // hand off at its measured destination before loading a different layout.
   const foundLyrics = useTrackLyrics(origin === 'control' && !entered ? null : track);
   const lyrics = Number.isFinite(track?.position_seconds) ? foundLyrics : { plain: foundLyrics?.plain };
   const hasLyrics = Boolean(lyrics?.amll_lines?.length || lyrics?.lines?.some((line) => line.text) || lyrics?.plain?.trim());
   const showLyrics = lyricsPreferred && hasLyrics;
-  const present = useIsPresent();
-  const Glass = useRefractiveGlass(present && !moving && open && !(phoneLandscape && showLyrics));
-  const [interacting, setInteracting] = useState(false);
-  const glassIdleTimer = useRef(null);
-  const glisseBackdrop = Glass ? '' : undefined;
-  const glass = { Glass, refract: !track?.artwork_version || interacting, sampleArtwork: Glass ? sampleArtwork : undefined };
   const [pending, setPending] = useState(false);
   const [feedback, setFeedback] = useState('');
   const playing = track?.status === 'playing';
   const action = track?.actions?.toggle ? 'toggle' : playing ? 'pause' : 'play';
-
-  useEffect(() => {
-    if (!Glass) setInteracting(false);
-    return () => window.clearTimeout(glassIdleTimer.current);
-  }, [Glass]);
-
-  function sampleArtwork() {
-    if (!Glass || !track?.artwork_version || document.hidden) return;
-    // Marked backdrops keep Glisse's frame loop running until refraction is turned off.
-    window.clearTimeout(glassIdleTimer.current);
-    setInteracting(true);
-    glassIdleTimer.current = window.setTimeout(() => setInteracting(false), 240);
-  }
 
   async function send(operation) {
     if (pending || !track?.actions?.[operation]) return;
@@ -440,21 +411,15 @@ export function NowPlaying({ media, sound, lyricsPreferred, onLyrics, onClose, o
     {phoneLandscape ? sessionSelector : track?.album && <p className="muted">{track.album}</p>}
   </div>;
   const playbackControls = <>
-    {track && <PlaybackProgress track={track} received={media.received} remaining={phoneLandscape} glass={glass} />}
+    {track && <PlaybackProgress track={track} received={media.received} remaining={phoneLandscape} />}
     <div className="now-transport">
       {track && <div className="player-actions">
-        <NowGlassControl glass={glass} className="now-glass-button">
-          <IconButton label={t('上一首')} disabled={pending || !track?.actions?.previous} onClick={() => send('previous')}><PlaybackGlyph kind="previous" /></IconButton>
-        </NowGlassControl>
-        <NowGlassControl glass={glass} className="now-glass-button">
-          <IconButton className="player-primary" label={playing ? t('暂停') : t('播放')} disabled={pending || !track?.actions?.[action]}
-            onClick={() => send(action)}><PlaybackGlyph kind={playing ? 'pause' : 'play'} /></IconButton>
-        </NowGlassControl>
-        <NowGlassControl glass={glass} className="now-glass-button">
-          <IconButton label={t('下一首')} disabled={pending || !track?.actions?.next} onClick={() => send('next')}><PlaybackGlyph kind="next" /></IconButton>
-        </NowGlassControl>
+        <IconButton label={t('上一首')} disabled={pending || !track?.actions?.previous} onClick={() => send('previous')}><PlaybackGlyph kind="previous" /></IconButton>
+        <IconButton className="player-primary" label={playing ? t('暂停') : t('播放')} disabled={pending || !track?.actions?.[action]}
+          onClick={() => send(action)}><PlaybackGlyph kind={playing ? 'pause' : 'play'} /></IconButton>
+        <IconButton label={t('下一首')} disabled={pending || !track?.actions?.next} onClick={() => send('next')}><PlaybackGlyph kind="next" /></IconButton>
       </div>}
-      <VolumeControls sound={sound} immersive phoneLandscape={phoneLandscape} glass={glass} />
+      <VolumeControls sound={sound} immersive phoneLandscape={phoneLandscape} />
     </div>
   </>;
   const lyricsPanel = showLyrics && <SectionBoundary key={`${track.session_id}:${track.track_id}`} onBack={() => onLyrics(false)}>
@@ -476,12 +441,12 @@ export function NowPlaying({ media, sound, lyricsPreferred, onLyrics, onClose, o
     <div className="now-backdrop" aria-hidden="true">
       {track?.artwork_version && <div className="now-ambient-art" style={{ backgroundImage: `url("${artworkUrl(track)}")` }}>
         <div className="now-sharp-art" />
-        <div className="now-ambient" data-glisse-backdrop={glisseBackdrop} style={{ backgroundImage: 'inherit' }} />
+        <div className="now-ambient" style={{ backgroundImage: 'inherit' }} />
       </div>}
     </div>
     {phoneLandscape ? <div className="now-stage now-phone-stage">
       <button type="button" className="now-phone-cover" aria-label={lyricsLabel} title={lyricsHint || lyricsLabel} {...phoneLyricsControl}>
-        <MediaCover track={track} glisseBackdrop={glisseBackdrop} />
+        <MediaCover track={track} />
       </button>
       <div className="now-phone-player">
         <div className="now-phone-heading">
@@ -505,7 +470,7 @@ export function NowPlaying({ media, sound, lyricsPreferred, onLyrics, onClose, o
       <div className="now-stage" data-lyrics={showLyrics}>
         <div className="now-player">
           <div className="now-identity">
-            <MediaCover track={track} glisseBackdrop={glisseBackdrop} />
+            <MediaCover track={track} />
             {trackDetails}
           </div>
           {playbackControls}

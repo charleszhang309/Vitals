@@ -25,25 +25,29 @@ beforeEach(() => {
   vi.stubGlobal('fetch', vi.fn(async () => Response.json({})));
 });
 
-it('keeps lazy glass off on classic and applies it only to the pilot controls when selected', async () => {
+it('keeps the full-screen player in Classic and loads glass only for the Deck touch strip', async () => {
   const queue = vi.fn();
   const flush = vi.fn();
-  const present = (effect) => <GlassEffectProvider effect={effect}>
+  const present = (effect, showDeck = false) => <GlassEffectProvider effect={effect}>
     <NowPlaying media={{ track, sessions: [track] }} sound={{ available: true, percent: 35, queue, flush }} />
-    <DeckTouchStrip deviceId="hub" target={hub} track={track} faders={{ values: {} }} />
+    {showDeck && <DeckTouchStrip deviceId="hub" target={hub} track={track} faders={{ values: {} }} />}
   </GlassEffectProvider>;
   const { rerender } = render(present('classic'));
   const player = screen.getByRole('dialog', { name: t('正在播放') });
   const volume = within(player).getByRole('slider', { name: t('系统主音量') });
-  expect(screen.queryAllByTestId('glisse')).toHaveLength(0);
-  expect(player.querySelector('[data-glisse-backdrop]')).toBeNull();
+  const classicControls = player.querySelector('.now-transport').outerHTML;
+  expect(player.querySelectorAll('.player-actions > button')).toHaveLength(3);
+  expect(player.querySelector('.now-progress > .progress')).toBeTruthy();
+  expect(volume.parentElement.className).toBe('volume-controls');
+
+  await act(async () => rerender(present('refractive')));
   expect(loadGlass).not.toHaveBeenCalled();
 
-  rerender(present('refractive'));
-  await waitFor(() => expect(screen.getAllByTestId('glisse')).toHaveLength(8));
-  expect(within(player).getAllByTestId('glisse')).toHaveLength(5);
-  expect(player.querySelectorAll('[data-glisse-backdrop]')).toHaveLength(2);
-  expect(new URL(player.querySelector('img[data-glisse-backdrop]').src).origin).toBe(window.location.origin);
+  rerender(present('refractive', true));
+  await waitFor(() => expect(screen.getAllByTestId('glisse')).toHaveLength(3));
+  expect(player.querySelector('.now-glass-control, .now-glass-layer, [data-glisse-backdrop]')).toBeNull();
+  expect(within(player).queryAllByTestId('glisse')).toHaveLength(0);
+  expect(player.querySelector('.now-transport').outerHTML).toBe(classicControls);
   expect(within(player).getByRole('progressbar', { name: t('播放进度') }).getAttribute('aria-valuenow')).toBe('12');
   expect(within(player).getByRole('slider', { name: t('系统主音量') })).toBe(volume);
   fireEvent.change(volume, { target: { value: '45' } });
@@ -55,30 +59,29 @@ it('keeps lazy glass off on classic and applies it only to the pilot controls wh
     const layers = document.querySelectorAll(`${panel} > [data-testid="glisse"]`);
     expect(layers).toHaveLength(panel === '.deck-fader' ? 2 : 1);
   }
-  rerender(present('classic'));
+  rerender(present('classic', true));
   expect(screen.queryAllByTestId('glisse')).toHaveLength(0);
 });
 
-it('pauses marked artwork when idle and unmounts glass when the document is hidden', async () => {
+it('keeps phone landscape controls plain and unmounts Deck glass when the document is hidden', async () => {
   const matchMedia = window.matchMedia;
   vi.stubGlobal('matchMedia', (query) => query.includes('orientation: landscape')
     ? { ...matchMedia(query), matches: true } : matchMedia(query));
   render(<GlassEffectProvider effect="refractive">
     <NowPlaying media={{ track, sessions: [track] }} sound={{ available: true, percent: 35 }} />
+    <DeckTouchStrip deviceId="hub" target={hub} track={track} faders={{ values: {} }} />
   </GlassEffectProvider>);
   const player = screen.getByRole('dialog', { name: t('正在播放') });
   expect(player.classList.contains('now-phone-landscape')).toBe(true);
-  const layers = await within(player).findAllByTestId('glisse');
-  expect(layers).toHaveLength(5);
-  expect(layers.every((layer) => layer.dataset.glisseRefraction === 'off')).toBe(true);
-
-  fireEvent.pointerMove(within(player).getByRole('button', { name: t('下一首') }));
-  expect(layers.every((layer) => !layer.hasAttribute('data-glisse-refraction'))).toBe(true);
-  await waitFor(() => expect(layers.every((layer) => layer.dataset.glisseRefraction === 'off')).toBe(true));
+  await waitFor(() => expect(screen.getAllByTestId('glisse')).toHaveLength(3));
+  expect(player.querySelector('.now-glass-control, .now-glass-layer, [data-glisse-backdrop]')).toBeNull();
+  expect(player.querySelectorAll('.now-phone-controls .player-actions > button')).toHaveLength(3);
+  expect(player.querySelector('.now-phone-controls .volume-controls > .media-range')).toBeTruthy();
+  expect(player.querySelector('.now-phone-controls .now-progress > .progress')).toBeTruthy();
 
   vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
   act(() => document.dispatchEvent(new Event('visibilitychange')));
-  expect(within(player).queryAllByTestId('glisse')).toHaveLength(0);
+  expect(screen.queryAllByTestId('glisse')).toHaveLength(0);
   expect(within(player).getByRole('slider', { name: t('系统主音量') })).toBeTruthy();
 });
 
@@ -103,6 +106,9 @@ it('shares the device preference between Personalization and Deck and persists i
   }
   const controls = () => within(screen.getByRole('group', { name: 'Glass effect' }));
   const appearance = render(<Settings />);
+  expect(screen.getByRole('group', { name: 'Glass effect', description:
+    'Refractive glass bends what’s behind it in the Deck touch strip. In Safari on iPad, iPhone, and Mac, refraction works on images such as album artwork and may use more battery.',
+  })).toBeTruthy();
   expect(controls().getByRole('button', { name: 'Classic', exact: true }).getAttribute('aria-pressed')).toBe('true');
   fireEvent.click(controls().getByRole('button', { name: 'Refractive', exact: true }));
   expect(JSON.parse(localStorage.getItem('pcc-appearance')).glassEffect).toBe('refractive');
