@@ -141,6 +141,7 @@ html:has(.deck-view, .clock-dialog[open]) {
   overflow: hidden;
 }
 body { min-width: 0; margin: 0; }
+html:has(.app-frame.has-wallpaper), body:has(.app-frame.has-wallpaper) { overscroll-behavior-y: none; }
 button:not(:disabled), a, input[type="range"] { cursor: pointer; }
 button:disabled { cursor: default; }
 button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible {
@@ -175,7 +176,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .app-layer { position: relative; z-index: 1; }
 .app-layer:has(> .app-header) { display: grid; grid-template-rows: auto 1fr; min-height: 100dvh; }
 
-.wallpaper { position: fixed; inset: 0; z-index: 0; pointer-events: none; overflow: hidden; }
+.wallpaper { position: fixed; inset: 0; min-height: 100lvh; z-index: 0; pointer-events: none; overflow: hidden; }
 .wallpaper img { width: 100%; height: 100%; object-fit: cover; display: block; }
 .wallpaper::after { position: absolute; inset: 0; content: ""; background: rgb(var(--backdrop-rgb) / var(--overlay-opacity)); }
 .app-frame.has-wallpaper .surface, .has-wallpaper .app-header {
@@ -191,56 +192,75 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 }
 .card-glass-page { display: contents; }
 .app-frame.has-wallpaper .surface:has(> .card-glass-layer) {
-  --card-glass-alpha: 0.42;
-  --card-glass-tint: 0.48;
+  /* A single white or black tint leaves enough contrast over any image. */
+  --card-glass-tint: max(0.76, var(--overlay-opacity));
   --muted: #454752;
+  --unit: var(--muted);
+  --link: #004392;
+  --error: #8c1c16;
   position: relative;
   isolation: isolate;
-  background-color: rgb(var(--surface-rgb) / var(--card-glass-alpha));
+  background-color: rgb(var(--backdrop-rgb) / var(--card-glass-tint));
+  background-image: none;
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
 }
 :root[data-theme="dark"] .app-frame.has-wallpaper .surface:has(> .card-glass-layer) {
-  --card-glass-alpha: 0.38;
-  --card-glass-tint: 0.55;
+  --card-glass-tint: max(0.68, var(--overlay-opacity));
   --muted: #dadade;
+  --link: #b6d6ff;
+  --error: #ffb4ad;
 }
 .card-glass-layer {
-  --lg-glass: rgb(var(--surface-rgb) / var(--card-glass-tint));
-  --lg-blur: 7px;
-  --lg-saturate: 1.12;
-  --lg-glass-bend: 1.35;
-  --lg-glass-depth: 0.2;
-  --lg-glass-dispersion: 0.12;
+  --lg-glass: rgb(var(--backdrop-rgb) / var(--card-glass-tint));
+  --lg-blur: 1px;
+  --lg-saturate: 1;
+  --lg-glass-bend: 2.35;
+  --lg-glass-depth: 0.28;
+  --lg-glass-dispersion: 0;
   --lg-rim-shine: 0;
   --lg-edge: transparent;
   --lg-drop: transparent;
   position: absolute;
   inset: 0;
   z-index: -1;
-  border: 1px solid transparent;
   border-radius: inherit;
   pointer-events: none;
 }
-.card-glass-layer > .card-glass-optics,
-.card-glass-layer:not(:has(> .card-glass-optics))::before {
+.card-glass-lens,
+.card-glass-lens > .card-glass-optics,
+.card-glass-layer::before {
   position: absolute;
-  inset: 0;
   border-radius: inherit;
   pointer-events: none;
 }
-.card-glass-layer:not(:has(> .card-glass-optics))::before {
+.card-glass-layer::before {
   content: "";
-  background-color: var(--lg-glass);
-  -webkit-backdrop-filter: blur(var(--lg-blur));
-  backdrop-filter: blur(var(--lg-blur));
+  inset: 0;
+  -webkit-backdrop-filter: blur(7px);
+  backdrop-filter: blur(7px);
 }
-.card-glass-layer > .card-glass-optics { box-shadow: none; }
-/* Glisse samples the image directly, so restore the wallpaper overlay and sheen over the canvas. */
-.card-glass-layer > .card-glass-optics[data-drawn]::after {
-  background-color: rgb(var(--backdrop-rgb) / var(--overlay-opacity));
-  background-image: var(--glass-sheen);
+.card-glass-lens {
+  inset: 0;
   opacity: 1;
+  transition: opacity 180ms ease-out;
+}
+.card-glass-page.is-scrolling .card-glass-lens {
+  opacity: 0;
+  transition-duration: 100ms;
+}
+.card-glass-lens > .card-glass-optics {
+  inset: var(--card-glass-optics-inset, 0);
+  box-shadow: none;
+  opacity: 0;
+}
+/* The image renderer sets "whole" after copying its first frame to the canvas. */
+.card-glass-lens > .card-glass-optics[data-drawn="whole"] {
+  opacity: 1;
+  animation: card-glass-reveal 140ms ease-out;
+}
+@keyframes card-glass-reveal {
+  from { opacity: 0; }
 }
 .has-wallpaper .page-heading { padding: 11px 16px; margin-inline: -1px; border-radius: var(--radius-lg); background: rgb(var(--surface-rgb) / 0.76);
   box-shadow: inset 0 1px 0 var(--glass-edge-soft); -webkit-backdrop-filter: blur(20px) saturate(175%); backdrop-filter: blur(20px) saturate(175%); }

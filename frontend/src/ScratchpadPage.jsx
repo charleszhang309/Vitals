@@ -1,12 +1,14 @@
 import { t } from './i18n/messages.js';
 import { memo, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { AnimatePresence, motion } from 'framer-motion';
-import { Archive, ClipboardPaste, Copy, Download, Eye, File, FileText, Image, Paperclip, Pin, RotateCw, Send, Sparkles, Trash2 } from 'lucide-react';
+import { Archive, ClipboardPaste, Copy, Download, Eye, File, FileText, Image, LoaderCircle, Paperclip, Pin, RotateCw, Send, Sparkles, Trash2 } from 'lucide-react';
 import { httpUrl, postJson, request, sendJson } from './api.js';
 import { bytes, time } from './format.js';
 import { useI18n } from './i18n/index.jsx';
 import { documentType, PREVIEW_LIMIT } from './previewFormat.js';
 import { filterScratchpadItems, scratchpadTitle } from './scratchpadSearch.js';
+import { useFileDownload } from './saveFile.js';
 import { Button, IconButton, Modal } from './ui.jsx';
 import AiConfirmation, { useAiConfirmations } from './AiConfirmation.jsx';
 import { SectionBoundary } from './ErrorBoundary.jsx';
@@ -49,6 +51,66 @@ function canCopyImage({ image_type, mime_type, filename }) {
 
 function fileUrl(id, download = false) {
   return httpUrl(`${SCRATCHPAD}/files/${id}${download ? '?download=true' : ''}`).href;
+}
+
+function DownloadFeedback({ action, filename }) {
+  const { t } = useI18n();
+  return <>
+    {action.failed && <p className="feedback error" role="alert">{t('下载失败：{p1}', { p1: filename })}</p>}
+    {action.save && <Button className="quiet-button" onClick={action.save}>{t('保存')}</Button>}
+  </>;
+}
+
+function ScratchDownloadButton({ item, label, onOpen }) {
+  const { t } = useI18n();
+  const url = fileUrl(item.id, true);
+  const action = useFileDownload(url, item);
+  if (action.mode === 'anchor') {
+    return <IconButton label={label} onClick={onOpen} href={url} download><Download size={18} /></IconButton>;
+  }
+  return <>
+    <IconButton label={action.preparing ? t('正在准备文件…') : label}
+      disabled={action.preparing} aria-busy={action.preparing || undefined}
+      onClick={() => { onOpen?.(); action.start(); }}>
+      {action.preparing ? <LoaderCircle size={18} className="animate-spin motion-reduce:animate-none" /> : <Download size={18} />}
+    </IconButton>
+    <DownloadFeedback action={action} filename={item.filename} />
+  </>;
+}
+
+function ScratchDocumentPreview({ item, onClose }) {
+  const { t } = useI18n();
+  const url = fileUrl(item.id, true);
+  const action = useFileDownload(url, item);
+  const [link, setLink] = useState(null);
+  useLayoutEffect(() => {
+    if (!link || !action.preparing) return;
+    link.setAttribute('aria-busy', 'true');
+    link.setAttribute('aria-disabled', 'true');
+    return () => {
+      link.removeAttribute('aria-busy');
+      link.removeAttribute('aria-disabled');
+    };
+  }, [link, action.preparing]);
+
+  const preview = <DocumentPreview item={item} inline={httpUrl(`${SCRATCHPAD}/files/${item.id}?preview=true`).href}
+    download={url} onClose={onClose} />;
+  if (action.mode === 'anchor') return preview;
+
+  // Keep the preview's attachment URL for its reader and intercept only the download control.
+  return <div onClickCapture={(event) => {
+    const target = event.target.closest('a[download]');
+    if (target?.href !== url) return;
+    event.preventDefault();
+    setLink(target);
+    action.start();
+  }}>
+    {preview}
+    {link?.parentElement && createPortal(<>
+      {action.preparing && <span className="muted me-2 self-center" role="status">{t('正在准备文件…')}</span>}
+      <DownloadFeedback action={action} filename={item.filename} />
+    </>, link.parentElement)}
+  </div>;
 }
 
 function sortRecent(items) {
@@ -165,7 +227,7 @@ const ItemCard = memo(function ItemCard({ item, title, openImage, openDocument, 
       disabled={busy} onClick={() => pin(item)}><Pin size={18} /></IconButton>
     {document && item.size_bytes <= PREVIEW_LIMIT && <IconButton label={t('预览 {p1}', { p1: item.filename })} aria-haspopup="dialog"
       onClick={() => { opened(); openDocument(item); }}><Eye size={18} /></IconButton>}
-    {!text && <IconButton label={t('下载 {p1}', { p1: item.filename })} onClick={opened} href={fileUrl(item.id, true)} download><Download size={18} /></IconButton>}
+    {!text && <ScratchDownloadButton item={item} label={t('下载 {p1}', { p1: item.filename })} onOpen={opened} />}
     <IconButton label={text ? t('删除文本') : t('删除 {p1}', { p1: item.filename })} className="delete-button" disabled={busy} onClick={() => remove(item.id)}><Trash2 size={18} /></IconButton>
   </>;
 
@@ -671,13 +733,12 @@ export default memo(function ScratchpadPage({ aiEnabled = false, directHost = fa
         {activeImage && <SectionBoundary key="image" overlay resetKeys={[activeImage.id]} onBack={() => setActiveImage(null)}>
           <Modal id="image-preview" title={activeImage.filename} className="preview-dialog" onClose={() => setActiveImage(null)}>
             <img className="preview-image" src={fileUrl(activeImage.id)} alt={activeImage.filename} />
-            <div className="card-tools"><IconButton label={t('下载图片')} href={fileUrl(activeImage.id, true)} download><Download size={18} /></IconButton></div>
+            <div className="card-tools"><ScratchDownloadButton key={activeImage.id} item={activeImage} label={t('下载图片')} /></div>
           </Modal>
         </SectionBoundary>}
         {activeDocument && <SectionBoundary key="document" overlay resetKeys={[activeDocument.id]} onBack={() => setActiveDocument(null)}>
           <Suspense fallback={null}>
-            <DocumentPreview item={activeDocument} inline={httpUrl(`${SCRATCHPAD}/files/${activeDocument.id}?preview=true`).href}
-              download={fileUrl(activeDocument.id, true)} onClose={() => setActiveDocument(null)} />
+            <ScratchDocumentPreview key={activeDocument.id} item={activeDocument} onClose={() => setActiveDocument(null)} />
           </Suspense>
         </SectionBoundary>}
       </AnimatePresence>

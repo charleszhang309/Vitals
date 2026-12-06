@@ -1,8 +1,11 @@
+import { readFileSync } from 'node:fs';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import postcss from 'postcss';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { AppearanceFrame } from '../src/appearance.jsx';
 import { CardGlassPage } from '../src/cardGlass.jsx';
 import ControlPage, { NowPlaying } from '../src/ControlPage.jsx';
+import { TouchStrip } from '../src/DeckTouchStrip.jsx';
 import { I18nProvider } from '../src/i18n/index.jsx';
 import ScratchpadPage from '../src/ScratchpadPage.jsx';
 import TodayPage from '../src/TodayPage.jsx';
@@ -85,7 +88,8 @@ it('only loads the card lens for a refractive wallpaper with the glass material'
   rerender(frame(page));
   await waitFor(() => expect(observers).toHaveLength(1));
   expect(loadGlass).toHaveBeenCalledOnce();
-  expect(container.querySelector(backdropSelector)).toBeNull();
+  expect(container.querySelector(backdropSelector)).toBeTruthy();
+  expect(container.querySelector(layerSelector)).toBeNull();
   const observer = observers[0];
   const [card] = observer.cards;
   const button = screen.getByRole('button', { name: 'Card 0' });
@@ -94,7 +98,7 @@ it('only loads the card lens for a refractive wallpaper with the glass material'
   intersect(observer);
   expect(card.firstElementChild).toMatchObject({ className: 'card-glass-layer' });
   expect(card.firstElementChild.getAttribute('aria-hidden')).toBe('true');
-  expect(screen.getByTestId('card-optics').parentElement).toBe(card.firstElementChild);
+  expect(screen.getByTestId('card-optics').closest(layerSelector)).toBe(card.firstElementChild);
   expect(container.querySelector(backdropSelector)).toBeTruthy();
   fireEvent.click(button);
   expect(clicked).toHaveBeenCalledOnce();
@@ -110,6 +114,12 @@ it('budgets eight lenses and releases them when cards exit, the tab is hidden or
   await waitFor(() => expect(observers[0]?.cards.size).toBe(11));
   const observer = observers[0];
   const cards = [...observer.cards];
+  intersect(observer, [cards[10]]);
+  const entering = cards[10].querySelector(layerSelector);
+  expect(entering).toBeTruthy();
+  intersect(observer, [cards[10]], false);
+  expect(entering.isConnected).toBe(false);
+
   intersect(observer, cards.slice(0, 10));
   expect(screen.getAllByTestId('card-optics')).toHaveLength(8);
   expect(cards[8].querySelector(layerSelector)).toBeNull();
@@ -152,35 +162,122 @@ it.each(['prefers-reduced-motion', 'prefers-reduced-transparency'])('releases le
   expect(pendingFrames.size).toBe(0);
 });
 
-it('keeps static frost with zero Glisse frames after 250 ms and wakes for scroll, resize and card interaction', async () => {
-  const { container } = render(frame(panels(1)));
+it('crossfades the same lens wrappers after scroll activity and leaves them alone for resize and taps', async () => {
+  const viewport = new EventTarget();
+  vi.stubGlobal('visualViewport', viewport);
+  const page = panels(2);
+  const { container, rerender } = render(frame(page));
   await waitFor(() => expect(observers).toHaveLength(1));
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'requestAnimationFrame', 'cancelAnimationFrame'] });
   intersect(observers[0]);
-  const layer = container.querySelector(layerSelector);
-  const elapsed = (ms) => act(() => vi.advanceTimersByTime(ms));
-  expect(pendingFrames.size).toBe(1);
+  const optics = screen.getAllByTestId('card-optics');
+  const wrappers = optics.map((lens) => lens.parentElement);
+  const backdrop = container.querySelector(backdropSelector);
+  const faded = '.card-glass-page.is-scrolling .card-glass-lens';
+  const expectLenses = (scrolling) => {
+    const current = screen.getAllByTestId('card-optics');
+    expect(current).toHaveLength(optics.length);
+    optics.forEach((lens, index) => {
+      expect(current[index]).toBe(lens);
+      expect(lens.parentElement).toBe(wrappers[index]);
+      expect(wrappers[index].matches(faded)).toBe(scrolling);
+    });
+    expect(container.querySelector(backdropSelector)).toBe(backdrop);
+    expect(pendingFrames.size).toBe(2);
+  };
 
+  expectLenses(false);
   for (const event of [
     () => fireEvent.scroll(window),
-    () => fireEvent(window, new Event('resize')),
-    () => fireEvent.pointerOver(screen.getByRole('button')),
-    () => fireEvent.pointerDown(screen.getByRole('button')),
+    () => act(() => viewport.dispatchEvent(new Event('scroll'))),
+    () => fireEvent.touchMove(screen.getByRole('button', { name: 'Card 0' })),
+    () => fireEvent.wheel(screen.getByRole('button', { name: 'Card 1' })),
   ]) {
-    elapsed(249);
     event();
-    elapsed(249);
-    expect(pendingFrames.size).toBe(1);
-    elapsed(1);
-    expect(pendingFrames.size).toBe(0);
-    expect(screen.queryByTestId('card-optics')).toBeNull();
-    expect(container.querySelector(layerSelector)).toBe(layer);
-    expect(container.querySelector(backdropSelector)).toBeNull();
-    elapsed(500);
-    expect(pendingFrames.size).toBe(0);
-    event();
-    expect(pendingFrames.size).toBe(1);
+    expectLenses(true);
+    act(() => vi.advanceTimersByTime(199));
+    expectLenses(true);
   }
+  act(() => vi.advanceTimersByTime(1));
+  expectLenses(false);
+
+  for (const event of [
+    () => fireEvent(window, new Event('resize')),
+    () => fireEvent.pointerDown(container),
+    () => fireEvent.pointerDown(screen.getByRole('button', { name: 'Card 0' })),
+    () => fireEvent.pointerUp(screen.getByRole('button', { name: 'Card 1' })),
+  ]) {
+    event();
+    expectLenses(false);
+  }
+
+  fireEvent.scroll(window);
+  expectLenses(true);
+  rerender(frame(page, { effect: 'classic' }));
+  expect(container.querySelector('.card-glass-page.is-scrolling')).toBeNull();
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it('disables root rubber-band overscroll only while a wallpaper is shown', () => {
+  const selectors = [];
+  postcss.parse(readFileSync('src/styles.css', 'utf8')).walkDecls('overscroll-behavior-y', (declaration) => {
+    if (declaration.value === 'none') selectors.push(...declaration.parent.selectors);
+  });
+  const blocksOverscroll = (element) => selectors.some((selector) => element.matches(selector));
+  const view = (wallpaper) => frame(panels(1), { effect: 'classic', wallpaper });
+  const { rerender } = render(view(null));
+
+  for (const wallpaper of [null, 'wallpaper-v1', null]) {
+    rerender(view(wallpaper));
+    expect(blocksOverscroll(document.documentElement)).toBe(Boolean(wallpaper));
+    expect(blocksOverscroll(document.body)).toBe(Boolean(wallpaper));
+  }
+});
+
+it('fits a partially covered card to the wallpaper during viewport changes without replacing its lens', async () => {
+  const viewport = new EventTarget();
+  vi.stubGlobal('visualViewport', viewport);
+  const measure = HTMLElement.prototype.getBoundingClientRect;
+  let cardBox = new DOMRect(10, 510, 360, 320);
+  let wallpaperBox = new DOMRect(0, 0, 390, 750);
+  vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function () {
+    if (this.matches(layerSelector)) return cardBox;
+    if (this.matches('.wallpaper img')) return wallpaperBox;
+    return measure.call(this);
+  });
+
+  const { container } = render(frame(panels(1)));
+  await waitFor(() => expect(observers).toHaveLength(1));
+  intersect(observers[0]);
+  const layer = container.querySelector(layerSelector);
+  const lens = screen.getByTestId('card-optics');
+  const inset = () => layer.style.getPropertyValue('--card-glass-optics-inset');
+
+  expect(inset()).toBe('0px 0px 80px 0px');
+  wallpaperBox = new DOMRect(0, 0, 390, 800);
+  act(() => viewport.dispatchEvent(new Event('resize')));
+  expect(inset()).toBe('0px 0px 30px 0px');
+  cardBox = new DOMRect(10, -40, 360, 320);
+  fireEvent.scroll(window);
+  expect(inset()).toBe('40px 0px 0px 0px');
+  expect(screen.getByTestId('card-optics')).toBe(lens);
+});
+
+it('keeps Deck lenses independent of card visibility and wallpaper', async () => {
+  const strip = (visible) => <TouchStrip visible={visible} deviceId="hub" track={track}
+    faders={{ values: { available: true, percent: 35, input_percent: 50 } }} />;
+  const view = (visible) => frame(<>{panels(1)}{strip(visible)}</>, { wallpaper: null });
+  const { container, rerender } = render(view(true));
+  const deckOptics = () => [...container.querySelectorAll('.deck-glass-layer')];
+  await waitFor(() => expect(deckOptics()).toHaveLength(3));
+  const lenses = deckOptics();
+  fireEvent.pointerDown(screen.getByRole('button', { name: 'Card 0' }));
+  expect(deckOptics()).toEqual(lenses);
+  expect(container.querySelector(layerSelector)).toBeNull();
+  expect(container.querySelector(backdropSelector)).toBeNull();
+
+  rerender(view(false));
+  expect(deckOptics()).toHaveLength(0);
 });
 
 it.each([

@@ -1349,4 +1349,6 @@ export default {
   // 3.5.0 fix4-host
   "Serve 规则已配置，但当前无法访问 Vitals。": "Serve is configured, but Vitals is unreachable.",
   "host 须为 0.0.0.0、:: 或本机回环 IP 地址": "Choose 0.0.0.0, ::, or a loopback IP address.",
+  // 3.5.1-beta.3 downloads
+  "正在准备文件…": "Preparing file…",
 };
