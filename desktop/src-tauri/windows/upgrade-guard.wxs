@@ -23,8 +23,9 @@
         if (!targets.hasOwnProperty(path)) continue;
         var folder = new ActiveXObject("Shell.Application").NameSpace(path.slice(0, path.lastIndexOf("\\")));
         var version = folder.ParseName("vitals-desktop.exe").ExtendedProperty("System.Software.ProductVersion");
-        var parts = /^(\d+)\.(\d+)\.(\d+)$/.exec(version);
-        if (!parts || +parts[1] < 3 || (+parts[1] == 3 && +parts[2] < 5)) {
+        var parts = /^(\d+)\.(\d+)\.(\d+)(?:-beta\.(\d+))?$/.exec(version);
+        if (!parts || +parts[1] < 3 || (+parts[1] == 3 &&
+            (+parts[2] < 5 || (+parts[2] == 5 && +parts[3] == 0 && parts[4])))) {
           throw new Error("Save your work in apps launched by Vitals, quit the older Vitals desktop, and retry setup.");
         }
       }

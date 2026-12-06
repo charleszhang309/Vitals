@@ -1,6 +1,6 @@
 import { bytes } from './format.js';
 import { getLocale, t } from './i18n/messages.js';
-import { Suspense, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence } from 'framer-motion';
 import { Activity, ArrowDown, ArrowUp, BellRing, Download, ImagePlus, Inbox, Info, LayoutGrid, Palette, RotateCcw, ServerCog, Sparkles, Upload } from 'lucide-react';
 import { httpUrl, request, sendJson } from './api.js';
@@ -329,6 +329,7 @@ export function AppearanceFrame({ appearance, systemInfo, children }) {
   const { preferences, wallpaper } = appearance;
   const { strength, material, opacity } = preferences;
   const acrylic = material === 'acrylic';
+  const wallpaperRef = useRef(null);
   const properties = {
     '--backdrop-blur': `${(acrylic ? 34 : 40) * strength / 100}px`,
     '--backdrop-saturation': `${100 + (acrylic ? 80 : 400 / 3) * strength / 100}%`,
@@ -336,12 +337,15 @@ export function AppearanceFrame({ appearance, systemInfo, children }) {
     '--glass-alpha': (acrylic ? 0.76 : 0.65) + strength / 500,
   };
   const image = wallpaper ? httpUrl(`/api/wallpaper/image?v=${encodeURIComponent(wallpaper)}`).href : null;
+  const cardBackdrop = useMemo(() => image && material === 'glass' ? { ref: wallpaperRef } : null, [image, material]);
   return (
     <div className={`app-frame${image ? ' has-wallpaper' : ''}`} style={properties}>
-      {image && <div className="wallpaper" aria-hidden="true"><img key={image} src={image} alt="" /></div>}
+      {image && <div className="wallpaper" aria-hidden="true"><img ref={wallpaperRef} key={image} src={image} alt="" /></div>}
       <div className="app-layer">
         <SettingsSession resource={systemInfo}>
-          <GlassEffectProvider effect={preferences.glassEffect} update={appearance.update}>{children}</GlassEffectProvider>
+          <GlassEffectProvider effect={preferences.glassEffect} update={appearance.update} cardBackdrop={cardBackdrop}>
+            {children}
+          </GlassEffectProvider>
         </SettingsSession>
       </div>
     </div>

@@ -189,6 +189,59 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
     backdrop-filter: blur(var(--backdrop-blur)) saturate(var(--backdrop-saturation));
   }
 }
+.card-glass-page { display: contents; }
+.app-frame.has-wallpaper .surface:has(> .card-glass-layer) {
+  --card-glass-alpha: 0.42;
+  --card-glass-tint: 0.48;
+  --muted: #454752;
+  position: relative;
+  isolation: isolate;
+  background-color: rgb(var(--surface-rgb) / var(--card-glass-alpha));
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+:root[data-theme="dark"] .app-frame.has-wallpaper .surface:has(> .card-glass-layer) {
+  --card-glass-alpha: 0.38;
+  --card-glass-tint: 0.55;
+  --muted: #dadade;
+}
+.card-glass-layer {
+  --lg-glass: rgb(var(--surface-rgb) / var(--card-glass-tint));
+  --lg-blur: 7px;
+  --lg-saturate: 1.12;
+  --lg-glass-bend: 1.35;
+  --lg-glass-depth: 0.2;
+  --lg-glass-dispersion: 0.12;
+  --lg-rim-shine: 0;
+  --lg-edge: transparent;
+  --lg-drop: transparent;
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border: 1px solid transparent;
+  border-radius: inherit;
+  pointer-events: none;
+}
+.card-glass-layer > .card-glass-optics,
+.card-glass-layer:not(:has(> .card-glass-optics))::before {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+}
+.card-glass-layer:not(:has(> .card-glass-optics))::before {
+  content: "";
+  background-color: var(--lg-glass);
+  -webkit-backdrop-filter: blur(var(--lg-blur));
+  backdrop-filter: blur(var(--lg-blur));
+}
+.card-glass-layer > .card-glass-optics { box-shadow: none; }
+/* Glisse samples the image directly, so restore the wallpaper overlay and sheen over the canvas. */
+.card-glass-layer > .card-glass-optics[data-drawn]::after {
+  background-color: rgb(var(--backdrop-rgb) / var(--overlay-opacity));
+  background-image: var(--glass-sheen);
+  opacity: 1;
+}
 .has-wallpaper .page-heading { padding: 11px 16px; margin-inline: -1px; border-radius: var(--radius-lg); background: rgb(var(--surface-rgb) / 0.76);
   box-shadow: inset 0 1px 0 var(--glass-edge-soft); -webkit-backdrop-filter: blur(20px) saturate(175%); backdrop-filter: blur(20px) saturate(175%); }
 
@@ -652,6 +705,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
   position: relative; isolation: isolate; display: grid; grid-template-rows: auto minmax(0, 1fr) auto;
   min-height: 0; overflow: hidden; gap: 12px;
 }
+.now-playing-dialog .modal-body:focus { outline: none; }
 /* The shared Modal owns the top layer and focus for the entire handoff.
    Keep the viewport fixed while its inner surface and artwork move independently. */
 .modal.now-playing-dialog { transform: none !important; opacity: 1 !important; }

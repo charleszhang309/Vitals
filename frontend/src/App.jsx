@@ -231,18 +231,19 @@ export default function App() {
   }, [navigate, primaryId, showMonitor]);
   const { select } = media;
   const sessionId = media.current?.session_id;
-  const openPlayer = useCallback((origin, opener, deviceId, playback) => {
+  const openPlayer = useCallback((origin, event, deviceId, playback) => {
+    const opener = event.currentTarget;
     // Safari doesn't focus buttons on tap. Let the modal stack capture the actual opener.
     opener.focus({ preventScroll: true });
-    setPlayer({ open: true, origin, opener, playback, deviceId });
+    setPlayer({ open: true, origin, opener, playback, deviceId, focusBodyOnOpen: event.detail > 0 });
   }, []);
-  const openTodayPlayer = useCallback(opener => {
+  const openTodayPlayer = useCallback(event => {
     if (!primaryId) select(sessionId ?? null);
-    openPlayer('today', opener, primaryId);
+    openPlayer('today', event, primaryId);
   }, [primaryId, select, sessionId, openPlayer]);
   const controlId = device?.device_id;
-  const openControlPlayer = useCallback((opener, playback) =>
-    openPlayer('control', opener, controlId, playback), [controlId, openPlayer]);
+  const openControlPlayer = useCallback((event, playback) =>
+    openPlayer('control', event, controlId, playback), [controlId, openPlayer]);
   const playerDevice = player.deviceId && devices.find(item => item.device_id === player.deviceId);
   const openPrimaryControl = useCallback(() => {
     if (!primaryId) select(sessionId ?? null);

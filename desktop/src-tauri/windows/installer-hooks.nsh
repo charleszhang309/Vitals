@@ -9,7 +9,7 @@ LangString VitalsCloseForSetup 2052 "关闭已安装的 Vitals 桌面端和主�
   Push $R9
   System::Call 'kernel32::SetEnvironmentVariableW(w "VITALS_NSIS_INSTALL_DIR", w "${directory}") i .R9'
   ${If} $R9 != 0
-    nsExec::ExecToLog `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "try { $$desktop = Join-Path $$env:VITALS_NSIS_INSTALL_DIR 'vitals-desktop.exe'; foreach ($$p in (Get-CimInstance Win32_Process -Filter 'Name = ''vitals-desktop.exe''' -ErrorAction Stop)) { if ($$p.ExecutablePath -eq $$desktop) { $$v = [Diagnostics.FileVersionInfo]::GetVersionInfo($$p.ExecutablePath).ProductVersion; if ($$v -notmatch '^\d+\.\d+\.\d+$$' -or [version]$$v -lt [version]'3.5.0') { exit 1 } } }; exit 0 } catch { exit 1 }"`
+    nsExec::ExecToLog `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "try { $$desktop = Join-Path $$env:VITALS_NSIS_INSTALL_DIR 'vitals-desktop.exe'; foreach ($$p in (Get-CimInstance Win32_Process -Filter 'Name = ''vitals-desktop.exe''' -ErrorAction Stop)) { if ($$p.ExecutablePath -eq $$desktop) { $$v = [Diagnostics.FileVersionInfo]::GetVersionInfo($$p.ExecutablePath).ProductVersion; if ($$v -cnotmatch '^(\d+)\.(\d+)\.(\d+)(?:-beta\.(\d+))?$$' -or [bigint]$$Matches[1] -lt 3 -or ([bigint]$$Matches[1] -eq 3 -and ([bigint]$$Matches[2] -lt 5 -or ([bigint]$$Matches[2] -eq 5 -and [bigint]$$Matches[3] -eq 0 -and $$Matches.ContainsKey(4))))) { exit 1 } } }; exit 0 } catch { exit 1 }"`
     Pop $R9
     System::Call 'kernel32::SetEnvironmentVariableW(w "VITALS_NSIS_INSTALL_DIR", p 0)'
   ${Else}
@@ -42,7 +42,7 @@ LangString VitalsCloseForSetup 2052 "关闭已安装的 Vitals 桌面端和主�
     SetErrorLevel 1
     Abort "Could not determine which Vitals processes to stop."
   ${EndIf}
-  ; A running beta job may still own editors after its Hub has exited.
+  ; A legacy desktop's job may still own editors after its Hub has exited.
   ; Only that desktop owns the job handle. Do not close it during an upgrade.
   nsExec::ExecToLog `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "& { try { \
     $$desktop = Join-Path $$env:VITALS_NSIS_INSTALL_DIR 'vitals-desktop.exe'; \
@@ -50,7 +50,7 @@ LangString VitalsCloseForSetup 2052 "关闭已安装的 Vitals 桌面端和主�
     $$active = @(Get-CimInstance Win32_Process -Filter 'Name = ''vitals-desktop.exe'' OR Name = ''vitals-hub.exe''' -ErrorAction Stop | Where-Object { $$_.ExecutablePath -eq $$desktop -or $$_.ExecutablePath -eq $$hub }); \
     if ($$active | Where-Object { $$_.ExecutablePath -eq $$desktop }) { \
       $$v = [Diagnostics.FileVersionInfo]::GetVersionInfo($$desktop).ProductVersion; \
-      if ($$v -notmatch '^\d+\.\d+\.\d+$$' -or [version]$$v -lt [version]'3.5.0') { exit 1 } }; \
+      if ($$v -cnotmatch '^(\d+)\.(\d+)\.(\d+)(?:-beta\.(\d+))?$$' -or [bigint]$$Matches[1] -lt 3 -or ([bigint]$$Matches[1] -eq 3 -and ([bigint]$$Matches[2] -lt 5 -or ([bigint]$$Matches[2] -eq 5 -and [bigint]$$Matches[3] -eq 0 -and $$Matches.ContainsKey(4))))) { exit 1 } }; \
     if ($$active.Count) { exit 2 }; exit 0 } catch { exit 1 } }"`
   Pop $R9
   ${If} $R9 == 2

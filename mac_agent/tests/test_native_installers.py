@@ -14,6 +14,25 @@ import pytest
 TAURI = Path(__file__).resolve().parents[2] / "desktop" / "src-tauri"
 HOOK = TAURI / "windows" / "installer-hooks.nsh"
 pytestmark = pytest.mark.skipif(os.name != "nt", reason="Windows installer toolchains")
+UPGRADE_VERSIONS = (
+    ("3.4.0", True),
+    ("3.5.0-beta.6", True),
+    ("3.5.0", False),
+    ("3.5.1-beta.1", False),
+    ("3.5.1-beta.2", False),
+    ("3.5.1", False),
+    ("3.6.0-beta.1", False),
+    ("garbage", True),
+)
+
+
+def nsis_inline_commands(header):
+    commands = re.findall(r'-Command "(.*?)"`', header, re.S)
+    assert len(commands) == 2
+    for command in commands:
+        # NSIS must pass every PowerShell dollar sign literally.
+        assert "$" not in command.replace("$$", "")
+        yield command.replace("$$", "$").replace("\\\n", " ")
 
 
 def test_msi_checks_version_only_for_the_upgraded_executable():
@@ -40,12 +59,15 @@ function check(path, version, upgrading) {
 }
 check('C:\\Portable\\vitals-desktop.exe', '3.5.0-beta.6', true);
 check('C:\\Old\\vitals-desktop.exe', '3.4.0', false);
-check('C:\\Target\\vitals-desktop.exe', '3.5.0', true);
-assert.throws(() => check('c:\\TARGET\\vitals-desktop.exe', '3.5.0-beta.6', true));
 assert.throws(() => check('C:\\Old\\vitals-desktop.exe', '3.4.0', true));
+for (const [version, blocked] of VERSIONS) {
+  const upgrade = () => check('c:\\TARGET\\vitals-desktop.exe', version, true);
+  if (blocked) assert.throws(upgrade, /quit the older Vitals desktop/, version);
+  else assert.doesNotThrow(upgrade, version);
+}
 """
-    subprocess.run(["node", "-"], input=harness.replace("ACTION", json.dumps(action)),
-                   text=True, check=True)
+    harness = harness.replace("ACTION", json.dumps(action)).replace("VERSIONS", json.dumps(UPGRADE_VERSIONS))
+    subprocess.run(["node", "-"], input=harness, text=True, check=True)
 
 
 def test_nsis_guards_expand_to_valid_powershell(tmp_path):
@@ -82,8 +104,6 @@ SectionEnd
     check = header.split("!macro VitalsCheckUpgrade", 1)[1].split("!macroend", 1)[0]
     assert "ExecutablePath -eq $$desktop" in check
     assert check.index("$PassiveMode != 1") < check.index("MessageBox") < check.index("Quit")
-    commands = re.findall(r'-Command "(.*?)"`', header, re.S)
-    assert len(commands) == 2
     stop = header.split("!macro VitalsStopInstalledProcesses", 1)[1].split("!macroend", 1)[0]
     extract = re.search(r'^\s*File "/oname=\$PLUGINSDIR\\vitals-stop\.ps1"', stop, re.M)
     run = re.search(r'^\s*nsExec::\w+ .*powershell\.exe".* -File "\$PLUGINSDIR\\vitals-stop\.ps1"', stop, re.M)
@@ -93,16 +113,34 @@ SectionEnd
         assert len(argument.replace("$$", "$").replace("\\\n", " ")) < 1024  # NSIS_MAX_STRLEN
 
     scripts = [HOOK.with_name("vitals-stop.ps1").read_text(encoding="utf-8")]
-    for command in commands:
-        # NSIS must pass every PowerShell dollar sign literally.
-        assert "$" not in command.replace("$$", "")
-        scripts.append(command.replace("$$", "$").replace("\\\n", " "))
+    scripts.extend(nsis_inline_commands(header))
     for script in scripts:
         result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
             "$errors=$null; [void][Management.Automation.Language.Parser]::ParseInput("
             "[Console]::In.ReadToEnd(),[ref]$null,[ref]$errors); exit $errors.Count"],
             input=script, text=True, capture_output=True)
         assert result.returncode == 0
+
+
+def test_nsis_version_gates_in_windows_powershell():
+    header = HOOK.read_text(encoding="utf-8")
+    versions = ", ".join(f"'{version}'" for version, _ in UPGRADE_VERSIONS)
+    expected = {version: str(blocked) for version, blocked in UPGRADE_VERSIONS}
+    powershell_32 = Path(os.environ["SystemRoot"]) / "SysWOW64/WindowsPowerShell/v1.0/powershell.exe"
+    powershell = powershell_32 if powershell_32.is_file() else "powershell.exe"
+    for gate, command in zip(("upgrade check", "stop precheck"), nsis_inline_commands(header)):
+        # Evaluate the shipped condition without querying or stopping any process.
+        condition = re.search(r"\.ProductVersion;\s*if \((.*?)\) \{ exit 1 \}", command)
+        assert condition is not None, gate
+        script = (
+            "$ErrorActionPreference = 'Stop'; "
+            f"foreach ($v in @({versions})) {{ [bool]({condition[1]}) }}"
+        )
+        result = subprocess.run([powershell, "-NoProfile", "-NonInteractive", "-Command", script],
+                                text=True, capture_output=True)
+        assert result.returncode == 0, result.stderr
+        actual = dict(zip(expected, result.stdout.splitlines(), strict=True))
+        assert actual == expected, gate
 
 
 def test_msi_links_guard_before_install_validation(tmp_path):

@@ -17,6 +17,7 @@ import { CountdownDetails, CountdownPreview, RateDetails, RatePreview, TasksDeta
 import { ChartBoundary, SectionBoundary } from './ErrorBoundary.jsx';
 import { lazyWithRetry } from './lazyWithRetry.js';
 import { useI18n } from './i18n/index.jsx';
+import { CardGlassPage } from './cardGlass.jsx';
 import './overviewWidgets.css';
 
 const OverviewChart = lazyWithRetry(() => import('./OverviewChart.jsx'), 'OverviewChart');
@@ -99,7 +100,7 @@ function MediaSummary({ track, deviceName, onOpen, openControl }) {
     </span>
     <button className="music-strip-open" type="button" aria-haspopup="dialog"
       aria-label={t('展开播放器：{p1}', { p1: track.title || t('未命名媒体') })}
-      onClick={(event) => onOpen(event.currentTarget)} />
+      onClick={onOpen} />
     <button className="host-link text-link" type="button" onClick={openControl}>
       {t('控制')}<ArrowUpRight size={15} aria-hidden="true" />
     </button>
@@ -526,7 +527,7 @@ function TodayPage({ telemetry, media, hub, primaryDevice, peripheralDeviceId = 
   const track = primaryDevice || waitingForPrimary
     ? remoteTrack && { ...remoteTrack, agent_id: primaryDevice.device_id }
     : media.current;
-  return <>
+  return <CardGlassPage>
     <div className="page-heading"><h1>{t('今日概览')}</h1></div>
     {visible('host') && <HostSummary telemetry={telemetry} hub={hub} device={primaryDevice} waiting={waitingForPrimary} onOpen={openMonitor} />}
     {visible('media') && (track?.status === 'playing' || track?.status === 'paused') &&
@@ -550,7 +551,7 @@ function TodayPage({ telemetry, media, hub, primaryDevice, peripheralDeviceId = 
         title={selected.id === 'weather' && weatherCity ? t('天气 · {p1}', { p1: weatherCity }) : selected.title}
         className={`detail-dialog overview-dialog ${selected.id}-dialog`} onClose={() => setOpen(null)}>{details[selected.id]}</Modal>}
     </AnimatePresence>
-  </>;
+  </CardGlassPage>;
 }
 
 export default memo(TodayPage);

@@ -16,6 +16,7 @@ import { lazyWithRetry } from './lazyWithRetry.js';
 import { useI18n } from './i18n/index.jsx';
 import { usePlayerMotion } from './playerMotion.js';
 import { useDeckFaders } from './DeckTouchStrip.jsx';
+import { CardGlassPage } from './cardGlass.jsx';
 
 export const playbackLabels = { get playing() { return t('播放中'); }, get paused() { return t('已暂停'); }, get stopped() { return t('已停止'); }, get offline() { return t('设备离线'); }, get unavailable() { return t('设备状态暂不可用'); } };
 const volumePath = '/api/media/volume';
@@ -363,7 +364,7 @@ function PhonePlayerLayer({ className, children }) {
 }
 
 export function NowPlaying({ media, sound, lyricsPreferred, onLyrics, onClose, onAction, commandStatus, commandError,
-  origin, opener, open = true, onExited }) {
+  origin, opener, open = true, onExited, focusBodyOnOpen }) {
   const { track, sessions } = media;
   const phoneLandscape = usePhoneLandscape();
   const { grab, entered } = usePlayerMotion({ origin, opener, open, onClose, onExited });
@@ -433,7 +434,7 @@ export function NowPlaying({ media, sound, lyricsPreferred, onLyrics, onClose, o
   };
 
   const playbackError = feedback || sound.feedback || commandError;
-  return <Modal id="now-playing" title={t('正在播放')} onClose={onClose}
+  return <Modal id="now-playing" title={t('正在播放')} onClose={onClose} focusBodyOnOpen={focusBodyOnOpen}
     className={`now-playing-dialog${phoneLandscape ? ' now-phone-landscape' : ''}`}
     headerActions={<>{!phoneLandscape && sessionSelector}<button ref={grab} type="button"
       className="button icon-button modal-close now-grab" aria-label={t('关闭播放器')} onClick={onClose} /></>}>
@@ -507,7 +508,7 @@ function PlaybackControls({ open, onOpenPlayer, ...playback }) {
   useLayoutEffect(() => { source.publish(playback); });
   return <>
     <div className="media-control-grid">
-      <PlayerCard media={media} onOpen={event => onOpenPlayer(event.currentTarget, source)} onAction={onAction} />
+      <PlayerCard media={media} onOpen={event => onOpenPlayer(event, source)} onAction={onAction} />
       <VolumeCard sound={sound} />
     </div>
     {!open && (commandError ? <p className="feedback error" role="alert">{commandError}</p>
@@ -601,7 +602,7 @@ function TodayAgentPlayer({ device, deviceId, reload, commandsReadAt, ...props }
 }
 
 export function PlayerOverlay({ player, device, media, platform, reload, ...props }) {
-  const shared = { ...props, origin: player.origin, opener: player.opener };
+  const shared = { ...props, origin: player.origin, opener: player.opener, focusBodyOnOpen: player.focusBodyOnOpen };
   if (player.playback) return <ControlPlayer {...shared} source={player.playback} />;
   if (player.deviceId) return <TodayAgentPlayer {...shared} device={device} deviceId={player.deviceId} reload={reload} />;
   return <TodayHostPlayer {...shared} media={media} platform={platform} />;
@@ -624,7 +625,7 @@ function HostControl({ sample, platform, power, onMonitor, media, ...player }) {
 
 function ControlPage({ hub, devices, device, loadingDevices, offlineNotice, onDevice, onAgentCommand, onAgentActivity, ...props }) {
   useI18n();
-  return <>
+  return <CardGlassPage>
     <div className="page-heading control-heading"><h1>{t('控制')}</h1>
       <DevicePicker id="control-device" hub={hub} devices={devices} device={device} onChange={onDevice} />
     </div>
@@ -639,7 +640,7 @@ function ControlPage({ hub, devices, device, loadingDevices, offlineNotice, onDe
     {!device && reports(hub, 'app_audio') && <AppMixer target="hub" panel />}
     {/* Distinct key prefix: sharing RemoteControl's key duplicated sibling keys and stacked stale copies. */}
     <PeripheralsPanel key={`peripherals:${device?.device_id ?? 'hub'}`} target={device ?? hub} />
-  </>;
+  </CardGlassPage>;
 }
 
 export default memo(ControlPage);

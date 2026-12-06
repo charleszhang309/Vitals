@@ -94,7 +94,7 @@ export function Segmented({ id, label, describedBy, options, value, onChange, ta
   );
 }
 
-export function Modal({ id, title, onClose, className = '', headerActions, style, describedBy, children }) {
+export function Modal({ id, title, onClose, className = '', headerActions, style, describedBy, focusBodyOnOpen, children }) {
   const ref = useRef(null);
   const release = useRef(null);
   const [present, safeToRemove] = usePresence();
@@ -105,9 +105,13 @@ export function Modal({ id, title, onClose, className = '', headerActions, style
     const dialog = ref.current;
     if (!dialog?.isConnected) return;
     const entry = { dialog, opener: document.activeElement };
+    const focusTarget = focusBodyOnOpen ? dialog.querySelector('.modal-body') : null;
     if (!dialog.open) {
+      // Let the native dialog focus the body directly when opening.
+      focusTarget?.setAttribute('autofocus', '');
       try { dialog.showModal(); } catch { dialog.setAttribute('open', ''); }
     }
+    if (focusTarget && document.activeElement !== focusTarget) focusTarget.focus({ preventScroll: true });
     modalStack.push(entry);
     release.current = () => {
       release.current = null;
@@ -126,7 +130,7 @@ export function Modal({ id, title, onClose, className = '', headerActions, style
       }
       if (next && !next.contains(document.activeElement)) next.querySelector('.modal-close')?.focus({ preventScroll: true });
     };
-  }, [present]);
+  }, [present, focusBodyOnOpen]);
 
   useLayoutEffect(() => {
     if (present) return undefined;
@@ -164,7 +168,7 @@ export function Modal({ id, title, onClose, className = '', headerActions, style
         dismiss();
       }}
       onClick={(event) => { if (event.target === event.currentTarget) dismiss(); }}>
-      <div className="modal-body surface" inert={!present || undefined}>
+      <div className="modal-body surface" tabIndex={focusBodyOnOpen ? -1 : undefined} inert={!present || undefined}>
         <div className="modal-header">
           <h2 id={`${id}-title`}>{title}</h2>
           <div className="modal-controls">{headerActions}<IconButton className="modal-close" label={t('关闭窗口')} onClick={dismiss}><X size={19} aria-hidden="true" /></IconButton></div>

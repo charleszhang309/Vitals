@@ -9,8 +9,8 @@ const options = [
   { value: 'refractive', get label() { return t('折射'); } },
 ];
 
-export function GlassEffectProvider({ effect, update, children }) {
-  const value = useMemo(() => ({ effect, update }), [effect, update]);
+export function GlassEffectProvider({ effect, update, cardBackdrop, children }) {
+  const value = useMemo(() => ({ effect, update, cardBackdrop }), [effect, update, cardBackdrop]);
   return <GlassEffectContext.Provider value={value}>{children}</GlassEffectContext.Provider>;
 }
 
@@ -24,7 +24,7 @@ export function GlassEffectSetting() {
       <Segmented label={t('玻璃效果')} describedBy={id} options={options} value={preference.effect ?? 'classic'}
         onChange={(value) => preference.update('glassEffect', value)} />
     </div>
-    <p className="muted" id={id}>{t('折射玻璃会折射背后的内容，目前用于 Deck 底部控制条。在 Safari（iPad、iPhone、Mac）上只对专辑封面等图片产生折射，可能更耗电。')}</p>
+    <p className="muted" id={id}>{t('折射玻璃会折射背后的内容，用于 Deck 底部控制条；设置壁纸后，今日概览、控制和中转站的卡片也会折射壁纸。在 Safari（iPad、iPhone、Mac）上只对图片产生折射，可能更耗电。')}</p>
   </div>;
 }
 
@@ -61,4 +61,9 @@ export function useRefractiveGlass(visible = true) {
   }, [enabled, Glass]);
 
   return enabled ? Glass : null;
+}
+
+export function useCardRefractiveGlass(visible) {
+  const backdrop = useContext(GlassEffectContext)?.cardBackdrop;
+  return [useRefractiveGlass(visible && Boolean(backdrop)), backdrop];
 }

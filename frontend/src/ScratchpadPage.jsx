@@ -12,6 +12,7 @@ import AiConfirmation, { useAiConfirmations } from './AiConfirmation.jsx';
 import { SectionBoundary } from './ErrorBoundary.jsx';
 import { lazyWithRetry } from './lazyWithRetry.js';
 import { reports, targetOs } from './controlDevice.js';
+import { CardGlassPage } from './cardGlass.jsx';
 
 const SCRATCHPAD = '/api/scratchpad';
 const DocumentPreview = lazyWithRetry(() => import('./DocumentPreview.jsx'), 'DocumentPreview');
@@ -566,7 +567,7 @@ export default memo(function ScratchpadPage({ aiEnabled = false, directHost = fa
   const closeClear = () => { if (!changing.current) setClearDialog(null); };
 
   return (
-    <>
+    <CardGlassPage>
       <div className="page-heading"><h1>{t('中转站')}</h1>
         <Button className="quiet-button" aria-haspopup="dialog" onClick={previewClear}
           disabled={busy || loadingClearPreview || !items?.some((item) => !item.pinned)}>
@@ -680,6 +681,6 @@ export default memo(function ScratchpadPage({ aiEnabled = false, directHost = fa
           </Suspense>
         </SectionBoundary>}
       </AnimatePresence>
-    </>
+    </CardGlassPage>
   );
 });

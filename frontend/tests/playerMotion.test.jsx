@@ -49,7 +49,7 @@ beforeEach(() => {
   });
 });
 
-async function start(origin = 'today') {
+async function start(origin = 'today', clickDetail = 0) {
   await act(async () => render(<I18nProvider><App /></I18nProvider>));
   if (origin === 'control') {
     fireEvent.click(within(document.querySelector('.music-strip')).getByRole('button', { name: t('控制') }));
@@ -57,9 +57,42 @@ async function start(origin = 'today') {
   }
   const opener = screen.getByRole('button', { name: origin === 'control' ? t('展开正在播放') :
     t('展开播放器：{p1}', { p1: state.track.title }) });
-  fireEvent.click(opener);
+  fireEvent.click(opener, { detail: clickDetail });
   return { opener, dialog: screen.getByRole('dialog', { name: t('正在播放') }) };
 }
+
+it.each([
+  ['today', 'pointer', 1, false],
+  ['control', 'pointer', 1, true],
+  ['today', 'keyboard', 0, true],
+  ['control', 'keyboard', 0, false],
+])('sets initial focus for a %s %s open (click detail %i, landscape %s)', async (origin, input, clickDetail, landscape) => {
+  const matchMedia = window.matchMedia;
+  vi.stubGlobal('matchMedia', query => ({ ...matchMedia(query), matches: landscape && query.includes('orientation: landscape') }));
+  // jsdom lacks showModal. Exercise native autofocus and the manual focus fallback.
+  const showModal = vi.fn(function () {
+    this.setAttribute('open', '');
+    const target = (!landscape && this.querySelector('[autofocus]')) || this.querySelector('button:not(:disabled)');
+    target.focus();
+  });
+  const prototype = window.HTMLDialogElement.prototype;
+  const original = Object.getOwnPropertyDescriptor(prototype, 'showModal');
+  Object.defineProperty(prototype, 'showModal', { configurable: true, value: showModal });
+  try {
+    const { opener, dialog } = await start(origin, clickDetail);
+    const grab = dialog.querySelector('.now-grab');
+    expect(showModal).toHaveBeenCalledOnce();
+    expect(dialog.classList.contains('now-phone-landscape')).toBe(landscape);
+    expect(dialog.contains(document.activeElement)).toBe(true);
+    expect(document.activeElement).toBe(input === 'pointer' ? dialog.querySelector('.modal-body') : grab);
+    fireEvent.keyDown(document, { key: 'Escape' });
+    await closed(dialog);
+    expect(document.activeElement).toBe(opener);
+  } finally {
+    if (original) Object.defineProperty(prototype, 'showModal', original);
+    else delete prototype.showModal;
+  }
+});
 
 it.each(['today', 'control'])('opens and closes from %s and returns focus to the actual button', async origin => {
   const { opener, dialog } = await start(origin);

@@ -107,7 +107,7 @@ it('shares the device preference between Personalization and Deck and persists i
   const controls = () => within(screen.getByRole('group', { name: 'Glass effect' }));
   const appearance = render(<Settings />);
   expect(screen.getByRole('group', { name: 'Glass effect', description:
-    'Refractive glass bends what’s behind it in the Deck touch strip. In Safari on iPad, iPhone, and Mac, refraction works on images such as album artwork and may use more battery.',
+    'Refractive glass bends what’s behind it in the Deck touch strip. With a wallpaper set, cards on Today, Control and Scratchpad refract it too. In Safari on iPad, iPhone and Mac, refraction works on images only and may use more battery.',
   })).toBeTruthy();
   expect(controls().getByRole('button', { name: 'Classic', exact: true }).getAttribute('aria-pressed')).toBe('true');
   fireEvent.click(controls().getByRole('button', { name: 'Refractive', exact: true }));
