@@ -98,7 +98,9 @@ it('only loads the card lens for a refractive wallpaper with the glass material'
   intersect(observer);
   expect(card.firstElementChild).toMatchObject({ className: 'card-glass-layer' });
   expect(card.firstElementChild.getAttribute('aria-hidden')).toBe('true');
-  expect(screen.getByTestId('card-optics').closest(layerSelector)).toBe(card.firstElementChild);
+  const lens = screen.getByTestId('card-optics').parentElement;
+  expect(lens).toMatchObject({ className: 'card-glass-lens', parentElement: card.firstElementChild });
+  expect(button.parentElement).toBe(card);
   expect(container.querySelector(backdropSelector)).toBeTruthy();
   fireEvent.click(button);
   expect(clicked).toHaveBeenCalledOnce();
@@ -107,6 +109,36 @@ it('only loads the card lens for a refractive wallpaper with the glass material'
   expect(card.querySelector(layerSelector)).toBeNull();
   expect(container.querySelector(backdropSelector)).toBeNull();
   expect(observer.cards.size).toBe(0);
+});
+
+it('paints the card tint above the optics and behind the content', () => {
+  const styles = postcss.parse(readFileSync('src/styles.css', 'utf8'));
+  const declarations = (selector) => {
+    const values = {};
+    styles.walkRules((rule) => {
+      if (rule.selectors.includes(selector)) rule.walkDecls((declaration) => {
+        values[declaration.prop] = declaration.value;
+      });
+    });
+    return values;
+  };
+  const lens = '.card-glass-lens';
+  const optics = `${lens} > .card-glass-optics`;
+  const scrim = declarations(`${lens}::after`);
+
+  expect(declarations('.app-frame.has-wallpaper .surface:has(> .card-glass-layer)')).toMatchObject({
+    isolation: 'isolate',
+    'background-color': 'transparent',
+  });
+  expect(declarations(layerSelector)).toMatchObject({ 'z-index': '-1', '--lg-glass': 'transparent' });
+  expect(scrim).toMatchObject({
+    content: '""', position: 'absolute', inset: '0', 'border-radius': 'inherit', 'pointer-events': 'none',
+    'background-color': 'rgb(var(--backdrop-rgb) / var(--card-glass-tint))',
+  });
+  expect(Number(scrim['z-index'])).toBeGreaterThan(Number(declarations(optics)['z-index']));
+  expect(declarations(lens).opacity).toBe('0');
+  expect(declarations(`${lens}:has(> .card-glass-optics[data-drawn="whole"])`).opacity).toBe('1');
+  expect(declarations(`.card-glass-page.is-scrolling ${lens}`).opacity).toBe('0');
 });
 
 it('budgets eight lenses and releases them when cards exit, the tab is hidden or the page changes', async () => {

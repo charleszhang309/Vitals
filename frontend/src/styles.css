@@ -200,7 +200,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
   --error: #8c1c16;
   position: relative;
   isolation: isolate;
-  background-color: rgb(var(--backdrop-rgb) / var(--card-glass-tint));
+  background-color: transparent;
   background-image: none;
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
@@ -212,7 +212,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
   --error: #ffb4ad;
 }
 .card-glass-layer {
-  --lg-glass: rgb(var(--backdrop-rgb) / var(--card-glass-tint));
+  --lg-glass: transparent;
   --lg-blur: 1px;
   --lg-saturate: 1;
   --lg-glass-bend: 2.35;
@@ -229,6 +229,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 }
 .card-glass-lens,
 .card-glass-lens > .card-glass-optics,
+.card-glass-lens::after,
 .card-glass-layer::before {
   position: absolute;
   border-radius: inherit;
@@ -237,30 +238,35 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .card-glass-layer::before {
   content: "";
   inset: 0;
+  /* The frost already sees the wallpaper overlay. Add only the tint it still needs. */
+  background-color: rgb(var(--backdrop-rgb) / calc((var(--card-glass-tint) - var(--overlay-opacity)) / max(0.0001, 1 - var(--overlay-opacity))));
   -webkit-backdrop-filter: blur(7px);
   backdrop-filter: blur(7px);
 }
 .card-glass-lens {
-  inset: 0;
+  inset: var(--card-glass-optics-inset, 0);
+  z-index: 0;
+  opacity: 0;
+}
+/* Reveal the canvas and its tint together once the image renderer draws. */
+.card-glass-lens:has(> .card-glass-optics[data-drawn="whole"]) {
   opacity: 1;
-  transition: opacity 180ms ease-out;
+  transition: opacity var(--card-glass-fade-duration, 180ms) ease-out;
 }
 .card-glass-page.is-scrolling .card-glass-lens {
+  --card-glass-fade-duration: 100ms;
   opacity: 0;
-  transition-duration: 100ms;
 }
 .card-glass-lens > .card-glass-optics {
-  inset: var(--card-glass-optics-inset, 0);
+  inset: 0;
+  z-index: 0;
   box-shadow: none;
-  opacity: 0;
 }
-/* The image renderer sets "whole" after copying its first frame to the canvas. */
-.card-glass-lens > .card-glass-optics[data-drawn="whole"] {
-  opacity: 1;
-  animation: card-glass-reveal 140ms ease-out;
-}
-@keyframes card-glass-reveal {
-  from { opacity: 0; }
+.card-glass-lens::after {
+  content: "";
+  inset: 0;
+  z-index: 1;
+  background-color: rgb(var(--backdrop-rgb) / var(--card-glass-tint));
 }
 .has-wallpaper .page-heading { padding: 11px 16px; margin-inline: -1px; border-radius: var(--radius-lg); background: rgb(var(--surface-rgb) / 0.76);
   box-shadow: inset 0 1px 0 var(--glass-edge-soft); -webkit-backdrop-filter: blur(20px) saturate(175%); backdrop-filter: blur(20px) saturate(175%); }
