@@ -115,7 +115,7 @@ def test_host_ticket_routes_require_the_complete_session(tmp_path):
 
 def test_release_tag_must_match_every_component():
     root = Path(__file__).resolve().parents[2]
-    verify_release(root, "v3.5.1-beta.4")
+    verify_release(root, "v3.5.1-beta.5")
     with pytest.raises(ValueError, match="Release tag"):
         verify_release(root, "v3.5.0-beta.6")
 

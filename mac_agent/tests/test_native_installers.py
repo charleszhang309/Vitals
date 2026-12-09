@@ -70,6 +70,49 @@ for (const [version, blocked] of VERSIONS) {
     subprocess.run(["node", "-"], input=harness, text=True, check=True)
 
 
+def test_nsis_preserves_existing_launch_at_login():
+    installer = (TAURI / "windows/installer.nsi").read_text(encoding="utf-8")
+    header = HOOK.read_text(encoding="utf-8")
+    autostart = (TAURI / "src/autostart.rs").read_text(encoding="utf-8")
+    run_value = r'HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${PRODUCTNAME}"'
+    read = f"ReadRegStr $VitalsAutostart {run_value}"
+    init = installer.split("Function .onInit\n", 1)[1].split("FunctionEnd", 1)[0]
+    # .onInit runs before any page or section, including when /S skips the pages.
+    # Passive setup and WiX migration can both reach the old uninstaller.
+    instructions = [
+        line.strip() for line in init.splitlines() if line.strip() and not line.lstrip().startswith(";")
+    ]
+    assert instructions[:2] == [read, "ClearErrors"]
+    assert (installer + header).count(read) == 1
+    assert "Var VitalsAutostart\n" in installer
+
+    install = installer.split("Section Install\n", 1)[1].split("SectionEnd", 1)[0]
+    copy_binary = 'File "${MAINBINARYSRCPATH}"'
+    postinstall = "\n".join((
+        "  !ifmacrodef NSIS_HOOK_POSTINSTALL",
+        "    !insertmacro NSIS_HOOK_POSTINSTALL",
+        "  !endif",
+    ))
+    assert install.index(copy_binary) < install.index(postinstall)
+    assert f"  ${{EndIf}}\n\n{postinstall}\n\n  ; Auto close" in install
+    assert installer.count("!insertmacro NSIS_HOOK_POSTINSTALL") == 1
+
+    hook = header.split("!macro NSIS_HOOK_POSTINSTALL\n", 1)[1].split("!macroend", 1)[0]
+    background_arg = re.search(r'pub const BACKGROUND_ARG: &str = "([^"]+)";', autostart)[1]
+    command = rf'"$INSTDIR\${{MAINBINARYNAME}}.exe" {background_arg}'
+    write = f"WriteRegStr {run_value} '{command}'"
+    assert [line.strip() for line in hook.splitlines() if not line.lstrip().startswith(";")] == [
+        '${If} $VitalsAutostart != ""',
+        write,
+        "${EndIf}",
+    ]
+    assert (installer + header).count(f"WriteRegStr {run_value}") == 1
+    assert not re.search(r"^\s*(?:WriteReg\w+|DeleteReg\w+).*StartupApproved", installer + header, re.M | re.I)
+
+    uninstall = installer.split("Section Uninstall\n", 1)[1].split("SectionEnd", 1)[0]
+    assert f"  ${{If}} $UpdateMode <> 1\n    DeleteRegValue {run_value}\n  ${{EndIf}}" in uninstall
+
+
 def test_nsis_guards_expand_to_valid_powershell(tmp_path):
     tool = Path(os.environ["LOCALAPPDATA"]) / "tauri/NSIS/makensis.exe"
     if not tool.exists():
@@ -109,7 +152,7 @@ SectionEnd
     run = re.search(r'^\s*nsExec::\w+ .*powershell\.exe".* -File "\$PLUGINSDIR\\vitals-stop\.ps1"', stop, re.M)
     assert extract and run and extract.end() < run.start()
 
-    for argument in re.findall(r"^\s*nsExec::\w+ `([^`]*)`", header, re.M):
+    for _, argument in re.findall(r"""^\s*nsExec::\w+ (['"\x60])(.*?)\1[ \t]*$""", header, re.M | re.S):
         assert len(argument.replace("$$", "$").replace("\\\n", " ")) < 1024  # NSIS_MAX_STRLEN
 
     scripts = [HOOK.with_name("vitals-stop.ps1").read_text(encoding="utf-8")]

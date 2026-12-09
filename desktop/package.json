@@ -1,6 +1,6 @@
 {
   "name": "vitals-desktop",
-  "version": "3.5.1-beta.4",
+  "version": "3.5.1-beta.5",
   "private": true,
   "scripts": { "tauri": "tauri" },
   "devDependencies": { "@tauri-apps/cli": "^2" }

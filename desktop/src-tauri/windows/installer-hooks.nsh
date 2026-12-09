@@ -87,6 +87,13 @@ LangString VitalsCloseForSetup 2052 "关闭已安装的 Vitals 桌面端和主�
   !insertmacro VitalsStopInstalledProcesses
 !macroend
 
+!macro NSIS_HOOK_POSTINSTALL
+  ; The separate StartupApproved flag still controls Task Manager's setting.
+  ${If} $VitalsAutostart != ""
+    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${PRODUCTNAME}" '"$INSTDIR\${MAINBINARYNAME}.exe" --background'
+  ${EndIf}
+!macroend
+
 !macro NSIS_HOOK_PREUNINSTALL
   !insertmacro VitalsStopInstalledProcesses
 !macroend

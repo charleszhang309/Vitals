@@ -1,4 +1,4 @@
-; Based on Tauri CLI 2.12.6 installer.nsi. Local change at reinst_uninstall.
+; Based on Tauri CLI 2.12.6 installer.nsi with local upgrade handling.
 ; MIT License
 ; 
 ; Copyright (c) 2017 - Present Tauri Apps Contributors
@@ -98,6 +98,7 @@ Var UpdateMode
 Var NoShortcutMode
 Var WixMode
 Var OldMainBinaryName
+Var VitalsAutostart
 
 Name "${PRODUCTNAME}"
 BrandingText "${COPYRIGHT}"
@@ -545,6 +546,10 @@ LangString choowHowToInstall 0 ""
 {{/each}}
 
 Function .onInit
+  ; Snapshot HKCU before an older uninstaller can remove the Run entry.
+  ReadRegStr $VitalsAutostart HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${PRODUCTNAME}"
+  ClearErrors
+
   ${GetOptions} $CMDLINE "/P" $PassiveMode
   ${IfNot} ${Errors}
     StrCpy $PassiveMode 1
