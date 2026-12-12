@@ -50,6 +50,36 @@ enum Probe {
     Vitals(Option<String>),
 }
 
+const PROBE_TIMEOUT: Duration = Duration::from_millis(350);
+
+fn probe_reply(
+    deadline: Instant,
+    now: impl Fn() -> Instant,
+    mut read: impl FnMut(Duration, &mut [u8]) -> io::Result<usize>,
+) -> Option<Value> {
+    let mut reply = [0; 4096];
+    let mut used = 0;
+    while used < reply.len() {
+        let remaining = deadline.saturating_duration_since(now());
+        if remaining.is_zero() {
+            return None;
+        }
+        let count = read(remaining, &mut reply[used..]).ok()?;
+        if count == 0 {
+            break;
+        }
+        used += count;
+    }
+    if now() >= deadline {
+        return None;
+    }
+    let (headers, body) = std::str::from_utf8(&reply[..used]).ok()?.split_once("\r\n\r\n")?;
+    if headers.starts_with("HTTP/1.1 200 ") || headers.starts_with("HTTP/1.0 200 ") {
+        return serde_json::from_str(body).ok();
+    }
+    None
+}
+
 struct HubStartup {
     instance: String,
     deadline: Instant,
@@ -355,33 +385,32 @@ impl Hub {
     }
 
     fn request_json(&self, path: &str) -> Result<Option<Value>, ()> {
-        let timeout = Duration::from_millis(350);
-        let mut stream = match TcpStream::connect_timeout(&self.address, timeout) {
+        let deadline = Instant::now() + PROBE_TIMEOUT;
+        let mut stream = match TcpStream::connect_timeout(&self.address, PROBE_TIMEOUT) {
             Ok(stream) => stream,
             // Windows may time out before it reports a closed local port. The hub
             // acquires exclusive listeners and the instance ID verifies ownership.
             Err(_) => return Err(()),
         };
-        let _ = stream.set_read_timeout(Some(timeout));
-        let _ = stream.set_write_timeout(Some(timeout));
-        if write!(
-            stream,
+        let request = format!(
             "GET {path} HTTP/1.0\r\nHost: {}\r\nConnection: close\r\n\r\n",
             self.address
-        )
-        .is_err()
-        {
-            return Ok(None);
-        }
-        let mut reply = String::new();
-        if stream.take(4096).read_to_string(&mut reply).is_ok() {
-            if let Some((headers, body)) = reply.split_once("\r\n\r\n") {
-                if headers.starts_with("HTTP/1.1 200 ") || headers.starts_with("HTTP/1.0 200 ") {
-                    return Ok(serde_json::from_str(body).ok());
-                }
+        );
+        let mut pending = request.as_bytes();
+        while !pending.is_empty() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() || stream.set_write_timeout(Some(remaining)).is_err() {
+                return Ok(None);
+            }
+            match stream.write(pending) {
+                Ok(0) | Err(_) => return Ok(None),
+                Ok(sent) => pending = &pending[sent..],
             }
         }
-        Ok(None)
+        Ok(probe_reply(deadline, Instant::now, |remaining, buffer| {
+            stream.set_read_timeout(Some(remaining))?;
+            stream.read(buffer)
+        }))
     }
 
     fn command(
@@ -1060,6 +1089,46 @@ impl Supervisor {
 #[cfg(test)]
 #[path = "test_beta6_fix_devices.rs"]
 mod beta6_fix_devices;
+
+#[cfg(test)]
+mod f6_probe_tests {
+    use super::*;
+
+    #[test]
+    fn slow_bytes_cannot_renew_the_probe_deadline() {
+        let start = Instant::now();
+        let now = std::cell::Cell::new(start + Duration::from_millis(50));
+        let mut budgets = Vec::new();
+        let reply = probe_reply(start + PROBE_TIMEOUT, || now.get(), |remaining, buffer| {
+            budgets.push(remaining.as_millis());
+            now.set(now.get() + Duration::from_millis(150));
+            buffer[0] = b'H';
+            Ok(1)
+        });
+        assert!(reply.is_none());
+        assert_eq!(budgets, [300, 150]);
+    }
+
+    #[test]
+    fn fragmented_response_must_finish_within_the_deadline() {
+        let start = Instant::now();
+        for late in [false, true] {
+            let mut input = &b"HTTP/1.1 200 OK\r\n\r\n{\"service\":\"Vitals\"}"[..];
+            let now = std::cell::Cell::new(start);
+            let reply = probe_reply(start + PROBE_TIMEOUT, || now.get(), |_, buffer| {
+                if input.is_empty() && late {
+                    now.set(start + PROBE_TIMEOUT);
+                }
+                input.read(&mut buffer[..3])
+            });
+            if late {
+                assert!(reply.is_none());
+            } else {
+                assert_eq!(reply.unwrap()["service"], "Vitals");
+            }
+        }
+    }
+}
 
 #[cfg(test)]
 mod hub_address_tests {

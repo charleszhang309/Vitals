@@ -435,6 +435,7 @@ export function NowPlaying({ media, sound, lyricsPreferred, onLyrics, onClose, o
 
   const playbackError = feedback || sound.feedback || commandError;
   return <Modal id="now-playing" title={t('正在播放')} onClose={onClose} focusBodyOnOpen={focusBodyOnOpen}
+    initialFocusRef={grab}
     className={`now-playing-dialog${phoneLandscape ? ' now-phone-landscape' : ''}`}
     headerActions={<>{!phoneLandscape && sessionSelector}<button ref={grab} type="button"
       className="button icon-button modal-close now-grab" aria-label={t('关闭播放器')} onClick={onClose} /></>}>

@@ -16,6 +16,8 @@ mod platform {
     use super::{optional, BACKGROUND_ARG};
     use std::ffi::{OsStr, OsString};
     use std::io;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
     use winreg::enums::{HKEY_CURRENT_USER, KEY_SET_VALUE, REG_BINARY};
     use winreg::{RegKey, RegValue};
 
@@ -30,7 +32,10 @@ mod platform {
             user.open_subkey(RUN)
                 .and_then(|key| key.get_value::<OsString, _>(NAME)),
         )?;
-        if entry.is_none() {
+        let Some(entry) = entry else {
+            return Ok(false);
+        };
+        if !matches_command(&entry, std::env::current_exe()?.as_os_str()) {
             return Ok(false);
         }
         let approval = optional(
@@ -52,6 +57,22 @@ mod platform {
         command.push("\" ");
         command.push(BACKGROUND_ARG);
         command
+    }
+
+    fn matches_command(entry: &OsStr, executable: &OsStr) -> bool {
+        // Only the path is case-insensitive. Require the exact flag written by set_enabled.
+        if !entry.as_encoded_bytes().ends_with(BACKGROUND_ARG.as_bytes()) {
+            return false;
+        }
+        let actual: Vec<_> = entry.encode_wide().collect();
+        let expected: Vec<_> = command(executable).encode_wide().collect();
+        // Both buffers are live for the call and lengths are in UTF-16 code units.
+        unsafe {
+            CompareStringOrdinal(
+                actual.as_ptr(), actual.len() as i32,
+                expected.as_ptr(), expected.len() as i32, 1,
+            ) == CSTR_EQUAL
+        }
     }
 
     pub fn set_enabled(enabled: bool) -> io::Result<()> {
@@ -85,6 +106,27 @@ mod platform {
                 command(path),
                 r#""C:\Program Files\Vitals\Vitals.exe" --background"#
             );
+        }
+
+        #[test]
+        fn windows_login_requires_quoted_current_executable_and_background() {
+            let path = OsStr::new(r"C:\Équipe Vitals\vitals-desktop.exe");
+            assert!(matches_command(&command(path), path));
+            assert!(matches_command(
+                OsStr::new(r#""c:\équipe vitals\VITALS-DESKTOP.EXE" --background"#),
+                path,
+            ));
+            for invalid in [
+                "",
+                r#""C:\Old\vitals-desktop.exe" --background"#,
+                r#""C:\Équipe Vitals\other.exe" --background"#,
+                r"C:\Équipe Vitals\vitals-desktop.exe --background",
+                r#""C:\Équipe Vitals\vitals-desktop.exe""#,
+                r#""C:\Équipe Vitals\vitals-desktop.exe" --BACKGROUND"#,
+                r#""C:\Équipe Vitals\vitals-desktop.exe" --background --extra"#,
+            ] {
+                assert!(!matches_command(OsStr::new(invalid), path), "{invalid}");
+            }
         }
     }
 }

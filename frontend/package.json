@@ -1,6 +1,6 @@
 {
   "name": "private-control-center-ui",
-  "version": "3.5.1-beta.5",
+  "version": "3.5.1",
   "private": true,
   "type": "module",
   "scripts": {

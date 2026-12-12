@@ -43,16 +43,20 @@ def resolve(host, port, deadline):
     def worker():
         try:
             result.append(lookup())
-        except OSError as exc:
+        except Exception as exc:
             result.append(exc)
         finally:
             _resolvers.release()
             done.set()
-    Thread(target=worker, daemon=True).start()
+    try:
+        Thread(target=worker, daemon=True).start()
+    except RuntimeError as exc:
+        _resolvers.release()
+        raise httpcore.ConnectError(str(exc)) from exc
     if not done.wait(max(0, deadline - monotonic())):
-        raise httpcore.ConnectTimeout("Enrollment deadline exceeded")
-    if isinstance(result[0], OSError):
-        raise result[0]
+        raise httpcore.ConnectTimeout("Connection deadline exceeded")
+    if isinstance(result[0], Exception):
+        raise httpcore.ConnectError(str(result[0])) from result[0]
     return result[0]
 
 
@@ -142,13 +146,16 @@ class TailnetBackend(httpcore.SyncBackend):
         if (host != self.origin.host or port != (self.origin.port or (80 if self.local else 443))
                 or not self.local and self.origin.scheme != "https"):
             raise httpcore.ConnectError("Device connections require the configured Tailscale HTTPS origin")
+        deadline = self.deadline
+        if timeout is not None:
+            connect_by = monotonic() + timeout
+            deadline = connect_by if deadline is None else min(deadline, connect_by)
         try:
-            rows = resolve(host, port, self.deadline)
+            rows = resolve(host, port, deadline)
         except OSError as error:
             raise httpcore.ConnectError(str(error)) from error
         candidates = list(dict.fromkeys(ip_address(row[4][0]) for row in rows))
         allowed = [ip for ip in candidates if (ip.is_loopback if self.local else any(ip in net for net in TAILNET))]
-        deadline = self.deadline or (monotonic() + timeout if timeout is not None else None)
         if not allowed:
             raise httpcore.ConnectError("No Tailscale address for the configured hub")
         connect = super().connect_tcp
@@ -174,7 +181,8 @@ class TailnetBackend(httpcore.SyncBackend):
 
         attempts = candidates()
         first = next(attempts)
-        if not self.local and len(allowed) > 1:
+        if not self.local:
+            # TLS shares the connect budget. Only enrollment bounds later reads.
             return CandidateStream(attempts, first, self.deadline)
         return DeadlineStream(first[0], self.deadline) if self.deadline is not None else first[0]
 

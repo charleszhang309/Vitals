@@ -350,6 +350,50 @@ mod tests {
     use crate::settings::{Role, Selection};
 
     #[test]
+    fn f6_shared_token_change_preserves_only_the_same_device_credential() {
+        let home = tempfile::tempdir().unwrap();
+        let (store, _) = SettingsStore::load(home.path());
+        store.apply(Selection::Remote, "https://hub.test", "old", |_| Ok(())).unwrap();
+        let (store, Role::Remote(first)) = SettingsStore::load(home.path()) else { panic!("remote") };
+        store.save_device_token(&first, "viewer", "issued".into()).unwrap();
+
+        store.apply(Selection::Remote, "https://HUB.test:443/", "new", |_| Ok(())).unwrap();
+        let (store, Role::Remote(remote)) = SettingsStore::load(home.path()) else { panic!("remote") };
+        assert_eq!(remote.token, "new");
+        assert_eq!(remote.device_id, first.device_id);
+        let cached = device_token_with(&store, &remote, "viewer", None, None, |_| {
+            panic!("shared-token changes must not trigger enrollment")
+        });
+        assert_eq!(cached.as_deref(), Ok("issued"));
+        assert_eq!(store.device_token(&remote, "agent"), Ok(None));
+        let mut other = remote.clone();
+        other.device_id = format!("mac-{}", uuid::Uuid::new_v4().simple());
+        assert!(store.device_token(&other, "viewer").is_err());
+        assert!(store.save_device_token(&other, "viewer", "wrong".into()).is_err());
+
+        store.apply(Selection::Remote, "https://hub.test:8443", "new", |_| Ok(())).unwrap();
+        let (store, Role::Remote(next)) = SettingsStore::load(home.path()) else { panic!("remote") };
+        assert_eq!(store.device_token(&next, "viewer"), Ok(None));
+        assert!(store.device_token(&remote, "viewer").is_err());
+        assert!(store.save_device_token(&remote, "viewer", "late".into()).is_err());
+    }
+
+    #[test]
+    fn f6_shared_token_change_during_enrollment_keeps_the_one_time_reply() {
+        let home = tempfile::tempdir().unwrap();
+        let (store, _) = SettingsStore::load(home.path());
+        store.apply(Selection::Remote, "https://hub.test", "old", |_| Ok(())).unwrap();
+        let (store, Role::Remote(remote)) = SettingsStore::load(home.path()) else { panic!("remote") };
+        device_token_with(&store, &remote, "agent", None, None, |_| {
+            store.apply(Selection::Remote, "https://hub.test", "new", |_| Ok(())).unwrap();
+            Ok(json!({"device_token": "one-time"}))
+        }).unwrap();
+        let (store, Role::Remote(saved)) = SettingsStore::load(home.path()) else { panic!("remote") };
+        assert_eq!(saved.token, "new");
+        assert_eq!(store.device_token(&saved, "agent").unwrap().as_deref(), Some("one-time"));
+    }
+
+    #[test]
     fn quit_waits_until_a_submitted_enrollment_is_saved() {
         let home = tempfile::tempdir().unwrap();
         let (store, _) = SettingsStore::load(home.path());

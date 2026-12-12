@@ -38,9 +38,10 @@ export default function AlertHistory({ refreshSignal, history = [] }) {
   const writing = useRef(false);
   const lastAttempt = useRef(-Infinity);
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (manual = false) => {
     const now = performance.now();
-    if (document.hidden || read.current || writing.current || now - lastAttempt.current < 60_000) return;
+    if (document.hidden || read.current || writing.current || (!manual && now - lastAttempt.current < 60_000)) return;
+    setLoadError('');
     const controller = new AbortController();
     read.current = controller;
     lastAttempt.current = now;
@@ -55,9 +56,10 @@ export default function AlertHistory({ refreshSignal, history = [] }) {
   }, []);
 
   useEffect(() => {
-    document.addEventListener('visibilitychange', refresh);
+    const onVisibilityChange = () => refresh();
+    document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
-      document.removeEventListener('visibilitychange', refresh);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       read.current?.abort();
       read.current = null;
       lastAttempt.current = -Infinity;
@@ -92,12 +94,14 @@ export default function AlertHistory({ refreshSignal, history = [] }) {
   return <section className="surface panel alert-history" aria-labelledby="alert-history-heading">
     <div className="panel-header">
       <h2 id="alert-history-heading">{t('最近告警')}</h2>
-      <Button className="quiet-button" aria-haspopup="dialog" disabled={items === null || clearing} onClick={() => {
+      <Button className="quiet-button" aria-haspopup="dialog" disabled={!items?.length || clearing} onClick={() => {
         setClearError('');
         setConfirm(true);
       }}>{t('清空')}</Button>
     </div>
-    {loadError && <p className="feedback error" role="alert">{loadError}</p>}
+    {loadError && <p className="feedback error" role="alert">{loadError}
+      <Button disabled={clearing} onClick={() => refresh(true)}>{t('重试')}</Button>
+    </p>}
     {!loadError && !groups.length && <p className="muted section-empty">
       {items === null ? t('正在读取…') : t('最近 7 天没有告警')}
     </p>}

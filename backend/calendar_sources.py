@@ -1,6 +1,7 @@
 """日历提供方适配。OAuth 端点固定，订阅地址只能由服务器配置指定。"""
 
 import asyncio
+from base64 import b32hexencode
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
@@ -31,6 +32,7 @@ RECURRENCE_SEPARATOR = "\x1e"
 CALENDAR_SEPARATOR = "\x1f"
 CALDAV_REQUEST_TIMEOUT = 8
 CALDAV_SCAN_TIMEOUT = 30
+NOTES_LIMIT = 8000
 write_deadline = ContextVar("caldav_write_deadline", default=None)
 logger = logging.getLogger(__name__)
 
@@ -123,13 +125,19 @@ def text(value, size):
     return str(value or "")[:size]
 
 
-def event_record(identifier, title, start, end, all_day, location, notes, **details):
+class ReadOnlyNotes(Exception):
+    pass
+
+
+def event_record(identifier, title, start, end, all_day, location, notes, *, notes_preview=False, **details):
     if not identifier or len(identifier) > 1200:
         raise ValueError("invalid event id")
     if all_day != (not isinstance(start, datetime) and not isinstance(end, datetime)) or end < start:
         raise ValueError("invalid calendar interval")
+    notes = str(notes or "")
     return {"id": identifier, "title": text(title, 300).strip(), "start": start, "end": end,
-            "all_day": all_day, "location": text(location, 500), "notes": text(notes, 8000), **details}
+            "all_day": all_day, "location": text(location, 500), "notes": notes[:NOTES_LIMIT],
+            "notes_read_only": notes_preview or len(notes) > NOTES_LIMIT, **details}
 
 
 class OAuthSource:
@@ -193,6 +201,7 @@ class OAuthSource:
 
     def normalize(self, event):
         start, end = event["start"], event["end"]
+        notes_preview = False
         if self.google:
             all_day = "date" in start
             begin, finish = (date.fromisoformat(mark["date"]) if all_day else aware(mark["dateTime"], self.zone) for mark in (start, end))
@@ -203,10 +212,12 @@ class OAuthSource:
             begin, finish = (self.graph_time(mark, all_day) for mark in (start, end))
             location = (event.get("location") or {}).get("displayName")
             body = event.get("body") or {}
-            notes = body.get("content") if body.get("contentType", "").lower() == "text" else event.get("bodyPreview")
+            notes_preview = (body.get("contentType") or "").lower() != "text" or body.get("content") is None
+            notes = event.get("bodyPreview") if notes_preview else body["content"]
             writable = True
         return event_record(event["id"], event.get("summary" if self.google else "subject"), begin, finish, all_day,
-                            location, notes, writable=writable, etag=event.get("etag" if self.google else "@odata.etag"))
+                            location, notes, notes_preview=notes_preview, writable=writable,
+                            etag=event.get("etag" if self.google else "@odata.etag"))
 
     def graph_time(self, mark, all_day):
         # Graph 的 dateTime 通常无偏移，timeZone 或 Prefer 头决定其时区。
@@ -268,7 +279,20 @@ class OAuthSource:
         return self.normalize(await self.request(client, "GET", self.event_url(identifier)))
 
     async def create(self, client, fields):
-        return self.normalize(await self.request(client, "POST", self.root, json=self.payload(fields, fields.keys())))
+        payload = self.payload(fields, fields.keys())
+        operation = fields.get("operation_id")
+        if operation:
+            if self.google:
+                payload["id"] = b32hexencode(operation.bytes).decode("ascii").rstrip("=").lower()
+            else:
+                payload["transactionId"] = str(operation)
+        try:
+            reply = await self.request(client, "POST", self.root, json=payload)
+        except httpx.HTTPStatusError as error:
+            if self.google and operation and error.response.status_code == 409:
+                return await self.get(client, payload["id"])
+            raise
+        return self.normalize(reply)
 
     async def update(self, client, event, fields, changes):
         headers = {"If-Match": event["etag"]} if event.get("etag") else {}
@@ -598,6 +622,9 @@ class CalDAVSource:
             if not source.can_edit:
                 raise dav_error.AuthorizationError("iCloud event calendar is read-only")
             resource, document, master, component = self.locate(source.calendar, event_id)
+            # CalDAV reloads the resource after the service's initial read.
+            if "notes" in changes and len(str(component.get("DESCRIPTION") or "")) > NOTES_LIMIT:
+                raise ReadOnlyNotes
             self.fill(component, fields, changes)
             component["SEQUENCE"] = 1 + int(component.get("SEQUENCE", master.get("SEQUENCE", 0)))
             if not any(item is component for item in document.subcomponents):

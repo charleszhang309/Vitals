@@ -33,7 +33,7 @@ from mac_agent.clipboard import notify, push
 from mac_agent.macos import Caffeinate, Sampler, execute_command
 from mac_agent.playback import MEDIA_ACTIONS
 from mac_agent.native import osascript_per_minute
-from mac_agent.quick_controls import QuickControls, ScriptError
+from mac_agent.quick_controls import PLAYERS, QuickControls, ScriptError
 from mac_agent.reminders import sync_once
 from mac_agent.scene_clock import SceneCommandRejected, scene_now
 from mac_agent.screenshot import ScreenRecordingDenied, capture_mac
@@ -201,7 +201,7 @@ class AudioRefresh:
 
 
 class SnapshotPublisher:
-    def __init__(self, client, config, caffeinate, inbox, playback=None):
+    def __init__(self, client, config, caffeinate, inbox, playback=None, media_worker=None):
         self.client = client
         self.path = f"/api/agents/{config.device_id}"
         self.device_name = config.device_name
@@ -211,6 +211,8 @@ class SnapshotPublisher:
         self.snapshot = {}
         self.reminders = None
         self.playback = playback
+        self.media_worker = media_worker
+        self.pending_artwork = None
         self.lock = Lock()
         self.generation = 0
         self.changed = {}
@@ -283,17 +285,21 @@ class SnapshotPublisher:
             self.snapshot.update(snapshot)
             needs_artwork = self._post()
             version = (self.snapshot.get("media") or {}).get("artwork_version")
-        if needs_artwork and artwork is not None:
+        if needs_artwork and artwork is not None and version and self.media_worker is not None:
+            if self.pending_artwork is None or self.pending_artwork.done():
+                self.pending_artwork = self.media_worker.submit(self._upload_artwork, artwork, version)
+        return volume_published
+
+    def _upload_artwork(self, artwork, version):
+        try:
             contents = artwork.bytes_for(version)
             if contents:
-                try:
-                    response = self.client.post(self.path + "/artwork", params={"version": version},
-                                                headers={"Content-Type": "image/jpeg"}, content=contents)
-                    if response.status_code != 409:
-                        response.raise_for_status()
-                except httpx.HTTPError as exc:
-                    logger.warning("封面上传失败：%s", exc)
-        return volume_published
+                response = self.client.post(self.path + "/artwork", params={"version": version},
+                                            headers={"Content-Type": "image/jpeg"}, content=contents)
+                if response.status_code != 409:
+                    response.raise_for_status()
+        except Exception as exc:
+            logger.warning("封面上传失败：%s", type(exc).__name__)
 
     def control(self, updates, *, passive=False):
         with self.lock:
@@ -499,15 +505,45 @@ class AppSyncWorker:
             self.finish(client, base, command_id, route, split, ok=ok or superseded, report=not split and not superseded)
 
 
+class ReceiptJournal:
+    """One command worker owns the journal under the agent's single-instance lock."""
+
+    def __init__(self, directory):
+        self.path = directory / "command-receipts.json"
+        self.receipts = load_state(self.path, {})
+        self._index()
+
+    def _index(self):
+        self.pending = {key: value for key, value in self.receipts.items() if not value["reported"]}
+        self.expires = min((value["time"] + RECEIPT_TTL for value in self.receipts.values()), default=float("inf"))
+
+    def timeout(self):
+        # Cocoa needs a finite run-loop deadline even when the journal is empty.
+        return max(0, min(HEARTBEAT_SECONDS if self.pending else RECEIPT_TTL, self.expires - time()))
+
+    def expire(self):
+        now = time()
+        if now >= self.expires:
+            self.receipts = {key: value for key, value in self.receipts.items() if now - value["time"] < RECEIPT_TTL}
+            self._index()
+            self.save()
+
+    def reserve(self, command_id, receipt):
+        self.receipts[command_id] = self.pending[command_id] = receipt
+        self.expires = min(self.expires, receipt["time"] + RECEIPT_TTL)
+        self.save()
+
+    def save(self):
+        save_state(self.path, self.receipts)
+
+
 def process_commands(client, config, commands, directory, caffeinate, quick, publisher, media_refresh,
                      invalidate_volume=None, scene_inbox=None, app_sync=None, audio_refresh=None,
-                     sample_volume_update=None):
-    path = directory / "command-receipts.json"
-    now = time()
-    stored = load_state(path, {})
-    receipts = {key: value for key, value in stored.items() if now - value["time"] < RECEIPT_TTL}
-    if len(stored) != len(receipts):
-        save_state(path, receipts)
+                     sample_volume_update=None, journal=None):
+    if journal is None:
+        journal = ReceiptJournal(directory)
+    journal.expire()
+
     def send_clipboard():
         push(client)
         notify("push")
@@ -542,9 +578,10 @@ def process_commands(client, config, commands, directory, caffeinate, quick, pub
                 return
         # Preserve the command ID to prevent replay even if delivery was rejected.
         receipt["reported"] = True
-        save_state(path, receipts)
+        journal.save()
+        del journal.pending[command_id]
 
-    retried = [(key, value) for key, value in receipts.items() if not value["reported"]]
+    retried = list(journal.pending.items())
     for command in commands:
         if not isinstance(command, dict):
             continue
@@ -581,12 +618,11 @@ def process_commands(client, config, commands, directory, caffeinate, quick, pub
             except httpx.HTTPError:
                 logger.warning("未能回报场景状态：%s", command_id)
             continue
-        if command_id in receipts:
+        if command_id in journal.receipts:
             continue
         receipt = {"time": time(), "reported": False,
                    "result": {"ok": False, "message": "执行时进程中断，结果未知"}}
-        receipts[command_id] = receipt
-        save_state(path, receipts)
+        journal.reserve(command_id, receipt)
         update = None
         try:
             if not isinstance(action, str):
@@ -594,6 +630,9 @@ def process_commands(client, config, commands, directory, caffeinate, quick, pub
             params = command.get("payload", {})
             started = monotonic()
             freshness = {"check_fresh": check_fresh} if "scene_generation" in command else {}
+            if action in MEDIA_ACTIONS and publisher is not None:
+                displayed = (publisher.snapshot.get("media") or {}).get("player")
+                freshness["preferred_player"] = next((source for _, name, source in PLAYERS if name == displayed), "")
             try:
                 check_fresh()
                 if action == "clipboard_set" and "kind" in params:
@@ -648,7 +687,7 @@ def process_commands(client, config, commands, directory, caffeinate, quick, pub
             receipt["pending_volume"] = ("input_" if action.startswith("input_") else "") + (
                 "muted" if action.endswith("_mute") else "percent")
             readback, update = update, None
-        save_state(path, receipts)
+        journal.save()
         if readback and invalidate_volume is not None:
             invalidate_volume()
         if action == "scene_write" and receipt["result"].get("code") == "unconfirmed" and media_refresh is not None:
@@ -691,22 +730,31 @@ def command_worker(client, config, directory, caffeinate, stopped, inbox, quick,
     with (ThreadPoolExecutor(max_workers=1, thread_name_prefix="vitals-app-icons") as icons,
           ThreadPoolExecutor(max_workers=1, thread_name_prefix="vitals-app-catalog") as inventory):
         app_sync = AppSyncWorker(inventory, icons)
+        journal = None
         while not stopped.is_set():
             try:
-                commands = (receive or inbox.get)(timeout=HEARTBEAT_SECONDS)
+                timeout = journal.timeout() if journal is not None else HEARTBEAT_SECONDS
+                commands = (receive or inbox.get)(timeout=timeout)
             except Empty:
                 commands = []
             if stopped.is_set():
                 break
+            if not commands and journal is not None and not journal.pending and time() < journal.expires:
+                continue
             try:
+                if journal is None:
+                    journal = ReceiptJournal(directory)
                 process_commands(client, config, commands, directory, caffeinate, quick, publisher, media_refresh,
                                  invalidate_volume, scene_inbox=inbox if isinstance(inbox, SceneInbox) else None,
-                                 app_sync=app_sync, audio_refresh=audio_refresh, sample_volume_update=sample_volume_update)
+                                 app_sync=app_sync, audio_refresh=audio_refresh, sample_volume_update=sample_volume_update,
+                                 journal=journal)
             except FAILURES as exc:
+                # After an interrupted write, only the durable state is authoritative.
+                journal = None
                 logger.warning("处理指令失败：%s", exc)
 
 
-def hardware_heartbeats(publisher, sampler, listener, stopped, refresh_hint, audio_refresh=None, passive_media=None):
+def hardware_heartbeats(publisher, sampler, listener, stopped, refresh_hint, audio_refresh=None, media_refresh=None):
     while not stopped.is_set():
         started = monotonic()
         refresh_hint.clear()
@@ -715,9 +763,8 @@ def hardware_heartbeats(publisher, sampler, listener, stopped, refresh_hint, aud
         refreshed = False
         try:
             revision = publisher.revision()
-            if passive_media is not None and passive_media.is_set():
-                passive_media.clear()
-                sampler.playback.sample(force=True)
+            if media_refresh is not None:
+                media_refresh.heartbeat(live)
             snapshot = sampler.sample(include_volume=refresh_request is None) if live else sampler.sample_idle()
             if refresh_request is not None:
                 # Fold all skipped writes into the ordinary heartbeat, including in idle mode.
@@ -728,32 +775,39 @@ def hardware_heartbeats(publisher, sampler, listener, stopped, refresh_hint, aud
                 refreshed = volume_published and not unstable_scopes
             if listener.ident is None and not stopped.is_set():
                 listener.start()
-        except FAILURES as exc:
-            logger.warning("心跳失败：%s", exc)
+            if not live and publisher.live:
+                sampler.invalidate_volume()
+                continue
+        except Exception as exc:
+            logger.warning("心跳失败：%s", type(exc).__name__)
             publisher.interval = HEARTBEAT_SECONDS
         finally:
             if refresh_request is not None:
                 audio_refresh.finish_attempt(refresh_request, refreshed)
-        if not live and publisher.live:
-            sampler.invalidate_volume()
-            continue
         next_sample = started + publisher.interval
         wait = refresh_hint if publisher.interval > HEARTBEAT_SECONDS else stopped
         wait.wait(max(0, next_sample - monotonic()))
 
 
-def refresh_media(publisher, playback, requested, stopped):
-    while not stopped.is_set():
-        if not requested.wait(1) or stopped.is_set():
-            continue
-        requested.clear()
-        try:
-            publisher.control({"media": playback.sample(force=True)})
-        except FAILURES as exc:
-            logger.warning("播放状态即时心跳失败：%s", exc)
+def start_heartbeats(workers, publisher, sampler, listener, stopped, refresh_hint, audio_refresh, media_refresh):
+    def run(restart=False):
+        if restart and stopped.wait(HEARTBEAT_SECONDS):
+            return
+        hardware_heartbeats(publisher, sampler, listener, stopped, refresh_hint, audio_refresh, media_refresh)
+
+    def completed(future):
+        if stopped.is_set():
+            return
+        error = None if future.cancelled() else future.exception()
+        logger.warning("心跳任务意外退出，将重启（%s）", type(error).__name__ if error else "exit")
+        workers.submit(run, True).add_done_callback(completed)
+
+    workers.submit(run).add_done_callback(completed)
 
 
 class PlaybackNotifications:
+    """Coalesce refresh requests on the agent's single playback executor."""
+
     def __init__(self, sender, publisher, playback, deferred):
         self.sender = sender
         self.publisher = publisher
@@ -761,15 +815,61 @@ class PlaybackNotifications:
         self.deferred = deferred
         self.lock = Lock()
         self.pending = None
+        self.requests = set()
+        playback.submit_retry = self.submit_retry
+
+    def submit_retry(self, retry):
+        with self.lock:
+            if self.sender is not None:
+                self.sender.submit(retry)
+
+    def close(self):
+        with self.lock:
+            self.sender = None
+            if self.pending is not None:
+                self.pending.cancel()
+
+    def heartbeat(self, live):
+        if self.deferred.is_set():
+            self.deferred.clear()
+            self._request("deferred")
+        elif live and (not self.playback.observing or monotonic() >= self.playback.next_read):
+            self._request("regular")
+
+    def set(self):
+        self._request("command")
 
     def changed(self):
         if not self.publisher.live:
             self.deferred.set()
             return
+        self._request("notification")
+
+    def _request(self, kind):
         with self.lock:
+            if self.sender is None:
+                return
+            if kind == "regular" and self.pending is not None and not self.pending.done():
+                return
+            self.requests.add(kind)
             # Keep one trailing read for changes that arrive during the current read.
             if self.pending is None or self.pending.running() or self.pending.done():
-                self.pending = self.sender.submit(publish_notified_media, self.publisher, self.playback, self.deferred)
+                self.pending = self.sender.submit(self._refresh)
+
+    def _refresh(self):
+        with self.lock:
+            requests, self.requests = self.requests, set()
+        if not requests:
+            return
+        try:
+            if "command" in requests:
+                self.publisher.control({"media": self.playback.sample(force=True)})
+            elif "notification" in requests and "deferred" not in requests:
+                publish_notified_media(self.publisher, self.playback, self.deferred)
+            else:
+                self.playback.sample(force="deferred" in requests)
+        except Exception as exc:
+            logger.warning("播放状态即时心跳失败：%s", type(exc).__name__)
 
 
 def publish_notified_media(publisher, playback, deferred):
@@ -778,8 +878,8 @@ def publish_notified_media(publisher, playback, deferred):
         return
     try:
         publisher.control({"media": playback.sample(force=True)}, passive=True)
-    except FAILURES as exc:
-        logger.warning("播放状态即时心跳失败：%s", exc)
+    except Exception as exc:
+        logger.warning("播放状态即时心跳失败：%s", type(exc).__name__)
 
 
 def publish_notified_volume(publisher, sampler):
@@ -790,7 +890,7 @@ def publish_notified_volume(publisher, sampler):
         update, _ = sampler.sample_volume_update(force=True)
         if update["volume"] is not None:
             publisher.control(update)
-    except FAILURES as exc:
+    except Exception as exc:
         logger.warning("Audio notification refresh failed (%s)", type(exc).__name__)
 
 
@@ -812,11 +912,19 @@ def sync_reminders(config, directory, stopped, publisher):
             stopped.wait(REMINDERS_SECONDS)
 
 
+def wake_on_stop(stopped, inbox, refresh_hint, media_refresh=None):
+    # Shutdown can come from a signal, desktop EOF or credential revocation.
+    stopped.wait()
+    refresh_hint.set()
+    if media_refresh is not None:
+        media_refresh.set()
+    inbox.put_nowait([])
+
+
 def run_agent(config, directory, stopped):
     sampler = Sampler()
     refresh_hint = Event()
-    passive_media = Event()
-    inbox, media_refresh, audio_refresh = SceneInbox(), Event(), AudioRefresh(refresh_hint)
+    inbox, audio_refresh = SceneInbox(), AudioRefresh(refresh_hint)
     listener = Thread(target=listen_commands, args=(config, stopped, inbox, refresh_hint), name="vitals-command-stream", daemon=True)
     # AppleScript must run on the main thread. Warm the scripting engine so
     # the first wall-clock delay is paid at startup instead of on a command.
@@ -826,13 +934,14 @@ def run_agent(config, directory, stopped):
     except ScriptError as exc:
         logger.debug("AppleScript 预热失败：%s", exc)
     with (closing(Caffeinate()) as caffeinate, config.client(timeout=3) as client,
-          ThreadPoolExecutor(max_workers=4) as workers):
-        publisher = SnapshotPublisher(client, config, caffeinate, inbox, sampler.playback)
-        workers.submit(publisher.native.collect, stopped, lambda: publisher.live)
-        workers.submit(hardware_heartbeats, publisher, sampler, listener, stopped, refresh_hint, audio_refresh, passive_media)
-        workers.submit(refresh_media, publisher, sampler.playback, media_refresh, stopped)
-        workers.submit(sync_reminders, config, directory, stopped, publisher)
+          ThreadPoolExecutor(max_workers=1) as media_worker, ThreadPoolExecutor(max_workers=4) as workers):
+        publisher = SnapshotPublisher(client, config, caffeinate, inbox, sampler.playback, media_worker)
+        media_refresh = PlaybackNotifications(media_worker, publisher, sampler.playback, Event())
         try:
+            workers.submit(wake_on_stop, stopped, inbox, refresh_hint)
+            workers.submit(publisher.native.collect, stopped, lambda: publisher.live)
+            start_heartbeats(workers, publisher, sampler, listener, stopped, refresh_hint, audio_refresh, media_refresh)
+            workers.submit(sync_reminders, config, directory, stopped, publisher)
             with ThreadPoolExecutor(max_workers=1) as sender:
                 pending = None
 
@@ -842,15 +951,13 @@ def run_agent(config, directory, stopped):
                         pending.cancel()
                     pending = sender.submit(publisher.control, {"foreground_app": value}, passive=True)
 
-                playback_notifications = PlaybackNotifications(sender, publisher, sampler.playback, passive_media)
-
                 def on_wake():
                     inbox.invalidate_clock()
                     refresh_hint.set()
 
                 with (observe_sleep(lambda: inbox.invalidate_clock(sleeping=True), on_wake),
                       observe(inbox, publish) as receive):
-                    controls = (observe_controls(sampler, playback_notifications.changed,
+                    controls = (observe_controls(sampler, media_refresh.changed,
                                                  lambda: sender.submit(publish_notified_volume, publisher, sampler))
                                 if receive is not None else nullcontext())
                     with controls:
@@ -858,8 +965,7 @@ def run_agent(config, directory, stopped):
                                        media_refresh, receive, sampler.invalidate_volume, audio_refresh, sampler.sample_volume_update)
         finally:
             stopped.set()
-            refresh_hint.set()
-            media_refresh.set()
+            media_refresh.close()
 
 
 def desktop_config(source):
@@ -905,7 +1011,9 @@ def main() -> int:
         parser.exit(1, "Vitals Mac agent 需要 macOS\n")
     try:
         if args.sample:
-            print(json.dumps({"caffeinate": False, **Sampler(allow_artwork_download=False).sample()}, ensure_ascii=False, indent=2))
+            sampler = Sampler(allow_artwork_download=False)
+            snapshot = {**sampler.sample(), "media": sampler.playback.sample()}
+            print(json.dumps({"caffeinate": False, **snapshot}, ensure_ascii=False, indent=2))
             return 0
         config = desktop_config(sys.stdin.buffer) if args.desktop_stdio else Config.load(args.config)
         if args.check_config:

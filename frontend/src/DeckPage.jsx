@@ -242,7 +242,7 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
   const confirmedTile = canRun && (!editing || (confirm?.fromPreview && matchesSaved(confirm.action))) && deckActionTile(confirm?.action, audioTarget, Math.max(savedRevision ?? -1, announcedRevision), scene);
   const linkSelection = message?.selection;
   const linkTile = deckActionTile(linkSelection, audioTarget, savedRevision, scene);
-  const linkCurrent = !message?.link || (canRun && linkSelection.generation_token === sceneGeneration && linkTile &&
+  const linkCurrent = !message?.links || (canRun && linkSelection.generation_token === sceneGeneration && linkTile &&
     (!editing || JSON.stringify(linkTile) === JSON.stringify(savedTile(linkSelection))));
   useEffect(() => {
     if (!linkCurrent) setMessage(null);
@@ -441,7 +441,7 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
   }, [zen, editing]);
 
   useEffect(() => {
-    if (!message || message.error || message.link) return undefined;
+    if (!message || message.error || message.links) return undefined;
     const timer = setTimeout(() => setMessage(null), 2200);
     return () => clearTimeout(timer);
   }, [message]);
@@ -731,6 +731,7 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
     try {
       checkEligibility();
       const { clipboard: clipboardRead, ...payload } = action;
+      const linkSelection = { ...payload, generation_token: sceneGeneration };
       const clipboard = clipboardRead ? await clipboardRead : undefined;
       if (clipboardRead && typeof clipboard !== 'string') throw new Error(t('无法读取剪贴板，请允许访问后重试。'));
       if (clipboardRead && (!clipboard || clipboard.length > 40000 || [...clipboard].length > 20000)) throw new Error(t('剪贴板内容为空或过长'));
@@ -740,7 +741,7 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ ...payload, step, generation: generation ?? sceneGeneration, ...(clipboard !== undefined ? { clipboard } : {}) }) });
         generation = step + 1 < tile.steps.length ? result.generation : undefined;
-        return applyEffects(result.results, checkEligibility, { ...payload, generation_token: sceneGeneration });
+        return applyEffects(result.results, checkEligibility, linkSelection);
       }
       if (tile.steps.length > 1) {
         for (const step of tile.steps.keys()) {
@@ -787,8 +788,14 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
         if (alive.current) reportError(t('未收到有效截图，请重试。'));
         return false;
       }
-      if (effect.effect === 'link' && selection) setMessage({ text: t('打开启动链接'), link: effect.id, selection });
-      if (effect.effect === 'opened') setMessage({ text: t('已在 {p1} 上打开', { p1: target.name }) });
+      if (effect.effect === 'link' && selection) {
+        setMessage((current) => ({
+          selection, links: current?.selection === selection ? [...current.links, effect.id] : [effect.id],
+        }));
+      }
+      if (effect.effect === 'opened') {
+        setMessage((current) => current?.links ? current : { text: t('已在 {p1} 上打开', { p1: target.name }) });
+      }
     }
     return true;
   }
@@ -1001,8 +1008,11 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
       {((message && linkCurrent) || restoreNotice) && <div className={`deck-toast ${message?.error ? 'is-error' : ''}`}>
         {message && linkCurrent && <div className="deck-toast-line" role={message.error ? 'alert' : 'status'}>
         {!message.error && <Check size={14} aria-hidden="true" />}
-        {message.link ? <a href={httpUrl(`${root}/launchers/${encodeURIComponent(message.link)}/open?${new URLSearchParams(message.selection)}`).href}
-          target="_blank" rel="noreferrer">{message.text}</a> : <span>{message.text}</span>}
+        {message.links ? <div className="deck-toast-links flex flex-wrap gap-2">{message.links.map((id, index) =>
+          <a key={index} href={httpUrl(`${root}/launchers/${encodeURIComponent(id)}/open?${new URLSearchParams(message.selection)}`).href}
+            target="_blank" rel="noreferrer">{t('打开启动链接')}
+            {message.links.length > 1 && ` ${catalog?.launchers?.find((item) => item.id === id)?.name || index + 1}`}
+          </a>)}</div> : <span>{message.text}</span>}
         </div>}
         {restoreNotice && <span className="muted" role="status">{restoreNotice}</span>}
       </div>}

@@ -126,6 +126,8 @@ def test_hub_starts_on_loopback_before_tailscale(tmp_path, monkeypatch, local_on
     listener.bind.assert_called_once_with(("127.0.0.1", 3993))
     server.run.assert_called_once_with(sockets=[listener])
     assert isinstance(server.tailnet, TailnetListeners) is (not local_only)
+    if not local_only:
+        assert main.create_app.return_value.state.tailnet is server.tailnet
     assert discover.call_count == int(not local_only)
 
 
@@ -135,7 +137,7 @@ def test_hub_starts_on_loopback_before_tailscale(tmp_path, monkeypatch, local_on
 def test_late_listener_retries_rebinds_and_stops(monkeypatch, host, ip, other):
     async def check():
         unsafe = ["0.0.0.0", "::", "127.0.0.1", "192.168.1.1", "invalid"]
-        discover = Mock(side_effect=[unsafe] * 4 + [[ip, *unsafe], [ip]])
+        discover = Mock(side_effect=[unsafe] * 4 + [[ip, *unsafe], [ip], [other, *unsafe]])
         allowed = set()
         listeners = TailnetListeners(3993, discover, lambda ips: main.selected_tailnet_addresses(host, ips), allowed, set())
         first, replacement, loopback = Mock(), Mock(), Mock()
@@ -149,19 +151,164 @@ def test_late_listener_retries_rebinds_and_stops(monkeypatch, host, ip, other):
         assert [call.args[0] for call in sleep.await_args_list] == [5, 10, 20, 40, 60, 60]
         assert allowed == {ip}
         assert listeners.retry.done()
-        sampled = listeners.latest + 1
-        await listeners.refresh([other, *unsafe], sampled)
-        await listeners.refresh([ip], sampled - 1)
+        listeners.observe_interfaces([{"addresses": [ip]}])
+        assert listeners.recheck is None
+        listeners.observe_interfaces([{"addresses": [other]}])
+        await listeners.recheck
+        await listeners.refresh([ip], listeners.latest - 1)
         assert allowed == {other}
         first.close.assert_called_once()
         assert [call.args[0] for call in listeners.bind.await_args_list] == [ip, ip, other]
-        assert discover.call_count == 6
-        await listeners.refresh([], sampled + 1)
+        assert discover.call_count == 7
+        await listeners.refresh([], listeners.latest + 1)
         replacement.close.assert_called_once()
         assert not allowed and not listeners.retry.done()
         await listeners.stop()
         assert listeners.retry.cancelled()
         loopback.close.assert_not_called()
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("ip,other", [
+    ("100.64.0.6", "100.64.0.7"), ("fd7a:115c:a1e0::6", "fd7a:115c:a1e0::7"),
+])
+def test_monitor_rechecks_explicit_listener_only_on_relevant_changes(ip, other):
+    async def check():
+        discover = Mock(side_effect=[[other], [ip, other]])
+        allowed = {ip}
+        select = Mock(side_effect=lambda ips: main.selected_tailnet_addresses(ip, ips))
+        listeners = TailnetListeners(3993, discover, select, allowed, {ip})
+        original, replacement, sock = Mock(), Mock(), Mock()
+        sock.getsockname.return_value = (ip, 3993)
+        listeners.bind = AsyncMock(return_value=replacement)
+        listeners.start(SimpleNamespace(servers=[original]), [sock])
+        monitor = main.HubMonitor(main.Settings())
+        monitor.tailnet = listeners
+
+        def publish(*addresses):
+            monitor.publish({"network": {"interfaces": [{"addresses": list(addresses)}]}})
+
+        publish(ip)
+        publish(ip)
+        assert select.call_count == 1
+        publish(ip, other, "192.168.1.2")
+        assert listeners.recheck is None and listeners.retry is None
+        discover.assert_not_called()
+        publish(other)
+        await listeners.recheck
+        original.close.assert_called_once()
+        assert not allowed and not listeners.retry.done()
+        listeners.bind.assert_not_awaited()
+        publish(ip, other)
+        await listeners.recheck
+        listeners.bind.assert_awaited_once_with(ip)
+        assert allowed == {ip} and listeners.retry is None
+        await listeners.stop()
+        publish(other)
+        assert listeners.recheck.done() and discover.call_count == 2
+        replacement.close.assert_called_once()
+
+    asyncio.run(check())
+
+
+@pytest.fixture
+def listener_delays(monkeypatch):
+    delays = []
+    wait_for = asyncio.wait_for
+
+    async def expire(waiter, timeout):
+        delays.append(timeout)
+        return await wait_for(waiter, 0)
+
+    monkeypatch.setattr(asyncio, "wait_for", expire)
+    return delays
+
+
+@pytest.mark.parametrize("catches_up", [True, False])
+def test_stale_status_after_interface_change_has_bounded_rechecks(listener_delays, catches_up):
+    async def check():
+        old, new = "100.64.0.1", "100.64.0.2"
+        discover = Mock(side_effect=[[old], [old], [new]] if catches_up else [[old]] * 5)
+        listeners = TailnetListeners(3993, discover, set, {old}, {old})
+        original, sock = Mock(), Mock()
+        sock.getsockname.return_value = (old, 3993)
+        listeners.start(SimpleNamespace(servers=[original]), [sock])
+        listeners.bind = AsyncMock(return_value=Mock())
+        listeners.observe_interfaces([{"addresses": [old]}])
+        assert listeners.recheck is None
+        listeners.observe_interfaces([{"addresses": [new]}])
+        await listeners.recheck
+        assert listener_delays == ([2, 5] if catches_up else [2, 5, 15, 30])
+        assert discover.call_count == 1 + len(listener_delays)
+        assert listeners.retry is None
+        if catches_up:
+            assert listeners.allowed == {new}
+            original.close.assert_called_once()
+            listeners.bind.assert_awaited_once_with(new)
+        else:
+            assert listeners.allowed == {old}
+            original.close.assert_not_called()
+            listeners.bind.assert_not_awaited()
+        listeners.observe_interfaces([{"addresses": [new]}])
+        assert listeners.recheck.done()
+        await listeners.stop()
+
+    asyncio.run(check())
+
+
+def test_listener_backoff_wakes_on_change_and_cancels_on_stop(monkeypatch):
+    async def check():
+        old, interim, current = "100.64.0.1", "100.64.0.2", "100.64.0.3"
+        listeners = TailnetListeners(3993, Mock(), set, {old}, {old})
+        sock = Mock()
+        sock.getsockname.return_value = (old, 3993)
+        listeners.start(SimpleNamespace(servers=[Mock()]), [sock])
+        listeners.bind = AsyncMock()
+        lookup = AsyncMock(return_value=[old])
+        monkeypatch.setattr(asyncio, "to_thread", lookup)
+        listeners.observe_interfaces([{"addresses": [interim]}])
+        await asyncio.sleep(0)
+        assert lookup.await_count == 1 and not listeners.recheck.done()
+        listeners.observe_interfaces([{"addresses": [current]}])
+        await asyncio.sleep(0)
+        assert lookup.await_count == 2 and not listeners.recheck.done()
+        await listeners.stop()
+        assert listeners.recheck.cancelled()
+        listeners.bind.assert_not_awaited()
+
+    asyncio.run(check())
+
+
+def test_interface_changes_coalesce_and_only_verified_addresses_bind(monkeypatch, listener_delays):
+    async def check():
+        old, interim, current, unverified = ("100.64.0.1", "100.64.0.2", "100.64.0.3", "100.64.0.4")
+        allowed = {old}
+        listeners = TailnetListeners(3993, Mock(), lambda ips: main.selected_tailnet_addresses("0.0.0.0", ips),
+                                     allowed, {old})
+        sock = Mock()
+        sock.getsockname.return_value = (old, 3993)
+        listeners.start(SimpleNamespace(servers=[Mock()]), [sock])
+        listeners.bind = AsyncMock(return_value=Mock())
+
+        async def discover(_):
+            if lookup.await_count == 1:
+                listeners.observe_interfaces([{"addresses": [current, unverified]}])
+                return [interim]
+            return [current]
+
+        lookup = AsyncMock(side_effect=discover)
+        monkeypatch.setattr(asyncio, "to_thread", lookup)
+        listeners.observe_interfaces([{"addresses": [interim]}])
+        await listeners.recheck
+        assert listener_delays == [2, 5, 15, 30]
+        assert lookup.await_count == 2 + len(listener_delays) and allowed == {current}
+        listeners.bind.assert_awaited_once_with(current)
+        listeners.observe_interfaces([{"addresses": [unverified, current]}])
+        assert listeners.recheck.done()
+        listeners.observe_interfaces([])
+        await listeners.stop()
+        assert listeners.recheck.cancelled() and not allowed
+
     asyncio.run(check())
 
 

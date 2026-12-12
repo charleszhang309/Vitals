@@ -295,7 +295,7 @@ def set_clipboard(text):
 
 
 def execute_command(action: str, params: dict, *, caffeinate=None, clipboard_push=None, quick=None,
-                    keyboard_identity=("local", "hub"), check_fresh=None):
+                    keyboard_identity=("local", "hub"), check_fresh=None, preferred_player=""):
     if not isinstance(params, dict):
         raise ValueError("params 必须是对象")
     freshness = {"check_fresh": check_fresh} if check_fresh is not None else {}
@@ -361,13 +361,11 @@ def execute_command(action: str, params: dict, *, caffeinate=None, clipboard_pus
         raise ValueError(f"{action} 不接受参数")
     elif action in MEDIA_ACTIONS:
         if quick:
-            quick.media(action, **freshness)
-        elif check_fresh is not None:
-            result = javascript(MEDIA_SCRIPT, MEDIA_ACTIONS[action], "", "", *script_budget(check_fresh))
+            quick.media(action, preferred=preferred_player, **freshness)
+        else:
+            result = javascript(MEDIA_SCRIPT, MEDIA_ACTIONS[action], "", preferred_player, *script_budget(check_fresh))
             if result.strip() == "expired":
                 raise SceneCommandRejected("expired")
-        else:
-            javascript(MEDIA_SCRIPT, MEDIA_ACTIONS[action])
     elif action in POWER_ACTIONS:
         if check_fresh is not None:
             check_fresh()
@@ -486,10 +484,20 @@ def active_interfaces():
     return interfaces[:32]
 
 
+class AgentPlayback(Playback):
+    def _sample(self, start):
+        # Both sample() and the retry timer enter here under the playback lock.
+        try:
+            return super()._sample(start)
+        except Exception as exc:
+            logger.warning("播放状态采集失败：%s", type(exc).__name__)
+            return None
+
+
 class Sampler:
     def __init__(self, *, allow_artwork_download=True):
         self.disks = Disks()
-        self.playback = Playback(allow_download=allow_artwork_download)
+        self.playback = AgentPlayback(allow_download=allow_artwork_download)
         self.battery_health = {}
         self.battery_expires = 0
         self.previous_net = None
@@ -611,5 +619,5 @@ class Sampler:
         if include_volume:
             update = read_optional("volume", self.sample_volume_update)
             snapshot.update(update[0] if update else {"volume": None, "volume_checked_at": None})
-        snapshot["media"] = self.playback.sample()
+        # SnapshotPublisher merges the playback cache at post time.
         return snapshot

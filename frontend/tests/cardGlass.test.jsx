@@ -63,8 +63,10 @@ beforeEach(() => {
   vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(context);
   vi.stubGlobal('IntersectionObserver', class {
     cards = new Set();
-    constructor(callback) {
+    takeRecords = vi.fn(() => []);
+    constructor(callback, options) {
       this.callback = callback;
+      this.options = options;
       observers.push(this);
     }
     observe(card) { this.cards.add(card); }
@@ -91,8 +93,8 @@ function frame(children, { effect = 'refractive', wallpaper = 'wallpaper-v1', ma
   return <I18nProvider><AppearanceFrame appearance={appearance}>{children}</AppearanceFrame></I18nProvider>;
 }
 
-function intersect(observer, cards = [...observer.cards], isIntersecting = true) {
-  act(() => observer.callback(cards.map((target) => ({ target, isIntersecting }))));
+function intersect(observer, cards = [...observer.cards], isIntersecting = true, width = 300, height = 180) {
+  act(() => observer.callback(cards.map((target) => ({ target, isIntersecting, intersectionRect: { width, height } }))));
 }
 
 function panels(count) {
@@ -135,28 +137,32 @@ it('only loads the card lens for a refractive wallpaper with the glass material'
   expect(observer.cards.size).toBe(0);
 });
 
-it('tints inside Glisse and matches the faux backing to the canvas tint', () => {
-  const styles = postcss.parse(readFileSync('src/styles.css', 'utf8'));
-  const declarations = (selector, parent = styles) => {
-    const values = {};
-    parent.walkRules((rule) => {
-      if (rule.parent === parent && rule.selectors.includes(selector)) rule.walkDecls((declaration) => {
-        values[declaration.prop] = declaration.value;
-      });
+const styles = postcss.parse(readFileSync('src/styles.css', 'utf8'));
+const surface = '.app-frame.has-wallpaper .surface[data-card-glass]';
+const dark = ':root[data-theme="dark"] ';
+function declarations(selector, parent = styles) {
+  const values = {};
+  parent.walkRules((rule) => {
+    if (rule.parent === parent && rule.selectors.includes(selector)) rule.walkDecls((declaration) => {
+      values[declaration.prop] = declaration.value;
     });
-    return values;
-  };
-  const surface = '.app-frame.has-wallpaper .surface:has(> .card-glass-layer)';
+  });
+  return values;
+}
+
+it('tints inside Glisse and matches the faux backing to the canvas tint', () => {
   const lens = '.card-glass-lens';
   const frost = `${layerSelector}::before`;
   const rim = `${layerSelector}::after`;
 
   expect(declarations(surface)).toMatchObject({
-    isolation: 'isolate',
     '--card-glass-tint': 'max(0.76, var(--overlay-opacity))',
     '--muted': '#454752', '--unit': 'var(--muted)', '--link': '#004392', '--error': '#8c1c16',
     'background-color': 'rgb(var(--backdrop-rgb) / calc((var(--card-glass-tint) - var(--overlay-opacity)) / max(0.0001, 1 - var(--overlay-opacity))))',
     'background-image': 'none',
+  });
+  expect(declarations('.app-frame.has-wallpaper .surface:has(> .card-glass-layer)')).toMatchObject({
+    isolation: 'isolate',
     '-webkit-backdrop-filter': 'none', 'backdrop-filter': 'none',
   });
   expect(declarations(`:root[data-theme="dark"] ${surface}`)).toMatchObject({
@@ -191,6 +197,156 @@ it('tints inside Glisse and matches the faux backing to the canvas tint', () => 
       visibility: 'hidden', transition: 'visibility 0s var(--card-glass-fade-in)',
     });
   }
+});
+
+function rgb(color) {
+  if (color.startsWith('#')) return color.slice(1).match(/../g).map(channel => parseInt(channel, 16));
+  return color.match(/[\d.]+/g).map(Number);
+}
+
+function over([r, g, b, alpha = 1], background) {
+  return [r, g, b].map((channel, i) => channel * alpha + background[i] * (1 - alpha));
+}
+
+function contrast(foreground, background) {
+  const luminance = channels => channels.reduce((sum, channel, i) => {
+    const v = channel / 255;
+    return sum + [0.2126, 0.7152, 0.0722][i] * (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4);
+  }, 0.05);
+  const a = luminance(rgb(foreground));
+  const b = luminance(background);
+  return Math.max(a, b) / Math.min(a, b);
+}
+
+it.each(['light', 'dark'])('keeps %s wallpaper actions and card labels readable over black and white', theme => {
+  const themed = selector => ({ ...declarations(selector), ...(theme === 'dark' && declarations(dark + selector)) });
+  const root = { ...declarations(':root'), ...(theme === 'dark' && declarations(dark.trim())) };
+  const card = themed(surface);
+  const actions = themed('.app-frame.has-wallpaper .page-actions');
+  const pill = declarations('.has-wallpaper .page-actions');
+  expect(pill).toMatchObject({ width: 'fit-content', 'margin-inline-start': 'auto', 'border-radius': 'var(--radius-pill)' });
+  expect(declarations('.page-actions').background).toBeUndefined();
+  expect(declarations('[data-card-glass] .calendar-preview-date > span').color).toBe('var(--error)');
+  expect(declarations('.power-card .segment[aria-pressed="true"]').color).toBe('var(--link)');
+  const warning = theme === 'dark' ? root['--amber-text'] :
+    declarations(':root:not([data-theme="dark"]) [data-card-glass] .host-warning').color;
+  const tint = rgb(card['--card-glass-tint'])[0];
+  const powerTrack = themed('.power-card[data-card-glass] .segments').background ?? root['--track'];
+  const highlight = (selector, base) => {
+    const fill = themed(selector + ' .segment-highlight')['--selected'] ?? root['--selected'];
+    // The top of the sheen is the brightest point on a dark selected segment.
+    const selected = over(rgb(fill), base);
+    return theme === 'dark' ? over(rgb(root['--glass-pill-sheen'].match(/rgb\([^)]+\)/)[0]), selected) : selected;
+  };
+  for (const wallpaper of [[0, 0, 0], [255, 255, 255]]) {
+    const backing = over([...rgb(root['--backdrop-rgb']), tint], wallpaper);
+    for (const color of [card['--muted'], card['--link'], card['--error'], warning]) {
+      expect(contrast(color, backing)).toBeGreaterThanOrEqual(4.5);
+    }
+    const track = over(rgb(powerTrack), backing);
+    expect(contrast(card['--link'], highlight('.power-card[data-card-glass]', track))).toBeGreaterThanOrEqual(4.5);
+    const controls = over([...rgb(root['--surface-rgb']), rgb(pill.background)[0]], wallpaper);
+    const devices = over(rgb(root['--track']), controls);
+    expect(contrast(actions['--link'], controls)).toBeGreaterThanOrEqual(4.5);
+    expect(contrast(actions['--link'], devices)).toBeGreaterThanOrEqual(4.5);
+    expect(contrast(actions['--muted'], devices)).toBeGreaterThanOrEqual(4.5);
+    expect(contrast(root['--text'], highlight('.has-wallpaper .page-actions', devices))).toBeGreaterThanOrEqual(4.5);
+  }
+});
+
+it('insets the overview keyboard outline inside the clipped card', () => {
+  expect(declarations('.overview-widget > .detail-link:focus-visible')['outline-offset']).toBe('-4px');
+});
+
+it('prioritises visible area over insertion order without dropping the ninth card palette', async () => {
+  const { rerender } = render(frame(panels(9)));
+  await waitFor(() => expect(observers[0]?.cards.size).toBe(9));
+  const observer = observers[0];
+  const cards = [...observer.cards];
+  expect(observer.options.threshold).toContain(0.5);
+  intersect(observer, cards.slice(0, 8));
+  intersect(observer, [cards[0]], true, 400, 10);
+  intersect(observer, [cards[8]], true, 200, 180);
+  expect(cards[0].querySelector(layerSelector)).toBeNull();
+  expect(cards[8].querySelector(layerSelector)).toBeTruthy();
+  expect(cards.every(card => card.matches(surface))).toBe(true);
+  intersect(observer, [cards[0]], true, 400, 180);
+  expect(cards[8].querySelector(layerSelector)).toBeNull();
+  expect(cards[8].matches(surface)).toBe(true);
+  rerender(frame(panels(9), { effect: 'classic' }));
+  expect(cards.some(card => card.hasAttribute('data-card-glass'))).toBe(false);
+});
+
+it('reassigns a lens when a fully visible, unmounted card grows in a separate container', async () => {
+  const { container } = render(frame(<CardGlassPage>
+    {Array.from({ length: 9 }, (_, i) => <div key={i}><section className="surface" /></div>)}
+  </CardGlassPage>));
+  await waitFor(() => expect(observers[0]?.cards.size).toBe(9));
+  const observer = observers[0];
+  const cards = [...observer.cards];
+  const widths = [120, 120, 120, 120, 120, 120, 120, 100, 60];
+  cards.forEach((card, i) => vi.spyOn(card, 'getBoundingClientRect')
+    .mockImplementation(() => new DOMRect(0, i * 50, widths[i], 50)));
+  intersect(observer, cards.slice(0, 7), true, 120, 50);
+  intersect(observer, [cards[7]], true, 100, 50);
+  intersect(observer, [cards[8]], true, 60, 50);
+  expect(cards[8].querySelector(layerSelector)).toBeNull();
+
+  const resize = sizes.find(({ targets }) => targets.has(cards[8]));
+  widths[8] = 120;
+  act(() => resize.callback([{ target: cards[8] }]));
+  expect(cards[8].querySelector(layerSelector)).toBeTruthy();
+  expect(cards[7].querySelector(layerSelector)).toBeNull();
+  expect(container.querySelectorAll(layerSelector)).toHaveLength(8);
+
+  await act(async () => {
+    widths[8] = 60;
+    cards[8].parentElement.classList.add('narrow');
+  });
+  expect(cards[7].querySelector(layerSelector)).toBeTruthy();
+  expect(cards[8].querySelector(layerSelector)).toBeNull();
+});
+
+it('ranks clipped areas on scroll settle even when both cards stay between 50% and 75%', async () => {
+  const { container } = render(frame(panels(9)));
+  await waitFor(() => expect(observers[0]?.cards.size).toBe(9));
+  fakeFrameClock();
+  const observer = observers[0];
+  const cards = [...observer.cards];
+  let scroll = 0;
+  const tops = [-38, 65, 145, 225, 305, 385, 465, 545, window.innerHeight - 56];
+  cards.forEach((card, i) => vi.spyOn(card, 'getBoundingClientRect')
+    .mockImplementation(() => new DOMRect(0, tops[i] - scroll, 100, i === 0 || i === 8 ? 100 : 80)));
+  intersect(observer, cards.slice(1, 8), true, 100, 80);
+  intersect(observer, [cards[0]], true, 100, 62);
+  intersect(observer, [cards[8]], true, 100, 56);
+  await drawAndFreeze();
+  scroll = 8;
+  fireEvent.scroll(window);
+  await advance(199);
+  expect(cards[8].querySelector(layerSelector)).toBeNull();
+  await advance(1);
+  expect(cards[0].querySelector(layerSelector)).toBeNull();
+  expect(cards[8].querySelector(layerSelector)).toBeTruthy();
+  await drawAndFreeze();
+  expect(container.querySelectorAll(frozenSelector)).toHaveLength(8);
+  expect(pendingFrames.size).toBe(0);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it.each([{ effect: 'classic' }, { wallpaper: null }])('ignores queued intersections after teardown %o', async options => {
+  const page = panels(1);
+  const { container, rerender } = render(frame(page));
+  await waitFor(() => expect(observers).toHaveLength(1));
+  const observer = observers[0];
+  const cards = [...observer.cards];
+  intersect(observer);
+  rerender(frame(page, options));
+  expect(observer.takeRecords).toHaveBeenCalledOnce();
+  intersect(observer, cards);
+  expect(container.querySelector(layerSelector)).toBeNull();
+  expect(sizes.every(({ targets }) => !targets.size)).toBe(true);
+  expect(pendingFrames.size).toBe(0);
 });
 
 it('budgets eight lenses and releases them when cards exit, the tab is hidden or the page changes', async () => {
@@ -353,8 +509,12 @@ it('keeps the lens opaque through non-scroll thaws and refreezes after each fres
   expect(context.drawImage).toHaveBeenCalledTimes(5);
 });
 
-it('keeps the live lens when the frame cannot be copied', async () => {
-  context.getImageData.mockImplementation(() => { throw new DOMException('Tainted canvas', 'SecurityError'); });
+it.each(['SecurityError', 'null context', 0, 254])('stops after one failed snapshot retry (%s)', async failure => {
+  const getContext = HTMLCanvasElement.prototype.getContext;
+  if (failure === 'null context') getContext.mockReturnValue(null);
+  else if (failure === 'SecurityError') {
+    context.getImageData.mockImplementation(() => { throw new DOMException('Tainted canvas', 'SecurityError'); });
+  } else context.getImageData.mockReturnValue({ data: [0, 0, 0, failure] });
   const { container } = render(frame(panels(1)));
   await waitFor(() => expect(observers).toHaveLength(1));
   fakeFrameClock();
@@ -365,8 +525,173 @@ it('keeps the live lens when the frame cannot be copied', async () => {
   expect(screen.getByTestId('card-optics')).toBe(optics);
   expect(optics.dataset.drawn).toBe('whole');
   expect(pendingFrames.size).toBe(1);
-  await advance(2000);
-  expect(context.drawImage).toHaveBeenCalledOnce();
+  await advance(350);
+  expect(getContext).toHaveBeenCalledTimes(2);
+  expect(container.querySelector(readyLensSelector)).toBeNull();
+  expect(container.querySelector(frozenSelector)).toBeNull();
+  expect(pendingFrames.size).toBe(0);
+  expect(vi.getTimerCount()).toBe(0);
+  getContext.mockReturnValue(context);
+  context.getImageData.mockReturnValue({ data: [0, 0, 0, 255] });
+  fireEvent(window, new Event('resize'));
+  await drawAndFreeze();
+  expect(container.querySelector(frozenSelector)).toBeTruthy();
+  expect(pendingFrames.size).toBe(0);
+});
+
+it('recovers a transient non-opaque frame on the same revision', async () => {
+  context.getImageData.mockReturnValueOnce({ data: [0, 0, 0, 0] });
+  const { container } = render(frame(panels(1)));
+  await waitFor(() => expect(observers).toHaveLength(1));
+  fakeFrameClock();
+  intersect(observers[0]);
+  await drawAndFreeze();
+  await advance(350);
+  expect(container.querySelector(frozenSelector)).toBeTruthy();
+  expect(renderLoop.draws).toBe(1);
+  expect(pendingFrames.size).toBe(0);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it.each(['missing', 'empty', 'lost', 'error'])('stops unfinished optics (%s) and recovers on load', async failure => {
+  const { container } = render(frame(panels(1)));
+  await waitFor(() => expect(observers).toHaveLength(1));
+  fakeFrameClock();
+  renderLoop.running = failure === 'lost';
+  intersect(observers[0]);
+  const wallpaper = container.querySelector(backdropSelector);
+  const optics = screen.getByTestId('card-optics');
+  await advance(32);
+  renderLoop.running = false;
+  if (failure === 'lost') {
+    expect(optics.dataset.drawn).toBe('whole');
+    await act(async () => { delete optics.dataset.drawn; });
+  }
+  if (failure === 'empty') await act(async () => { optics.dataset.drawn = ''; });
+  if (failure === 'error') fireEvent.error(wallpaper);
+  else await advance(2000);
+  expect(context.drawImage).not.toHaveBeenCalled();
+  expect(container.querySelector(readyLensSelector)).toBeNull();
+  expect(container.querySelector(frozenSelector)).toBeNull();
+  expect(container.querySelector(layerSelector)).toBeTruthy();
+  expect(pendingFrames.size).toBe(0);
+  expect(vi.getTimerCount()).toBe(0);
+  renderLoop.running = true;
+  fireEvent.load(wallpaper);
+  await drawAndFreeze();
+  expect(container.querySelector(frozenSelector)).toBeTruthy();
+  expect(pendingFrames.size).toBe(0);
+});
+
+it('keeps the old wallpaper snapshot until the replacement draws and releases it on removal', async () => {
+  const page = panels(1);
+  const { container, rerender } = render(frame(page));
+  await waitFor(() => expect(observers).toHaveLength(1));
+  fakeFrameClock();
+  intersect(observers[0]);
+  await drawAndFreeze();
+  const snapshot = container.querySelector(frozenSelector);
+  rerender(frame(page, { wallpaper: 'wallpaper-v2' }));
+  const wallpaper = container.querySelector(backdropSelector);
+  expect(wallpaper.src).toContain('wallpaper-v2');
+  await advance(3000);
+  expect(container.querySelector(frozenSelector)).toBe(snapshot);
+  expect(pendingFrames.size).toBe(0);
+  fireEvent.load(wallpaper);
+  expect(container.querySelector(frozenSelector)).toBe(snapshot);
+  await advance(32);
+  expect(snapshot.hidden).toBe(true);
+  await advance(350);
+  expect(context.drawImage).toHaveBeenCalledTimes(2);
+  expect(container.querySelector(frozenSelector)).toBe(snapshot);
+  rerender(frame(page, { wallpaper: null }));
+  expect(snapshot.isConnected).toBe(false);
+  expect(observers[0].cards.size).toBe(0);
+  expect(pendingFrames.size).toBe(0);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it('re-arms the resolution listener and freezes exactly once per card on each DPR change', async () => {
+  const media = window.matchMedia;
+  const queries = [];
+  vi.stubGlobal('matchMedia', query => {
+    if (!query.startsWith('(resolution:')) return media(query);
+    const listener = Object.assign(new EventTarget(), { media: query });
+    queries.push(listener);
+    return listener;
+  });
+  render(frame(panels(2)));
+  await waitFor(() => expect(observers).toHaveLength(1));
+  fakeFrameClock();
+  intersect(observers[0]);
+  await drawAndFreeze();
+  for (const dpr of [2, 3]) {
+    vi.stubGlobal('devicePixelRatio', dpr);
+    const previous = queries.at(-1);
+    act(() => previous.dispatchEvent(new Event('change')));
+    expect(queries.at(-1).media).toBe(`(resolution: ${dpr}dppx)`);
+    await drawAndFreeze();
+    act(() => previous.dispatchEvent(new Event('change')));
+    expect(context.drawImage).toHaveBeenCalledTimes(2 * dpr);
+    expect(pendingFrames.size).toBe(0);
+  }
+});
+
+it('leaves frozen cards alone during nested scrolling and unchanged theme writes', async () => {
+  const { container } = render(frame(<CardGlassPage><section className="surface"><textarea /></section>
+    <dialog open><div className="modal-body" /></dialog></CardGlassPage>));
+  await waitFor(() => expect(observers).toHaveLength(1));
+  fakeFrameClock();
+  intersect(observers[0]);
+  await drawAndFreeze();
+  const snapshot = container.querySelector(frozenSelector);
+  for (const target of container.querySelectorAll('textarea, .modal-body')) {
+    fireEvent.wheel(target);
+    fireEvent.touchMove(target);
+    fireEvent.scroll(target);
+    expect(container.querySelector(frozenSelector)).toBe(snapshot);
+  }
+  await act(async () => {
+    const root = document.documentElement;
+    if (root.hasAttribute('data-theme')) root.dataset.theme = root.dataset.theme;
+    else { root.dataset.theme = 'light'; delete root.dataset.theme; }
+  });
+  expect(pendingFrames.size).toBe(0);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it('coalesces appearance and viewport changes while scrolling without scrollend', async () => {
+  const viewport = new EventTarget();
+  vi.stubGlobal('visualViewport', viewport);
+  const page = panels(1);
+  const { rerender, unmount } = render(frame(page));
+  await waitFor(() => expect(observers).toHaveLength(1));
+  fakeFrameClock();
+  intersect(observers[0]);
+  await drawAndFreeze();
+  const root = document.documentElement;
+  const theme = root.dataset.theme;
+  try {
+    fireEvent.scroll(window);
+    await advance(120);
+    await act(async () => {
+      root.dataset.theme = theme === 'dark' ? 'light' : 'dark';
+      rerender(frame(page, { opacity: 70 }));
+      viewport.dispatchEvent(new Event('resize'));
+    });
+    await advance(79);
+    expect(pendingFrames.size).toBe(0);
+    await advance(1);
+    expect(pendingFrames.size).toBe(1);
+    await drawAndFreeze();
+    expect(context.drawImage).toHaveBeenCalledTimes(2);
+    expect(renderLoop.draws).toBe(2);
+    expect(pendingFrames.size).toBe(0);
+  } finally {
+    unmount();
+    if (theme == null) delete root.dataset.theme;
+    else root.dataset.theme = theme;
+  }
 });
 
 it('shows faux glass during scrolling and waits for a fresh draw before fading back', async () => {
@@ -386,8 +711,7 @@ it('shows faux glass during scrolling and waits for a fresh draw before fading b
   for (const event of [
     () => fireEvent.scroll(window),
     () => act(() => viewport.dispatchEvent(new Event('scroll'))),
-    () => fireEvent.touchMove(screen.getByRole('button', { name: 'Card 0' })),
-    () => fireEvent.wheel(screen.getByRole('button', { name: 'Card 1' })),
+    () => fireEvent.scroll(document),
   ]) {
     event();
     expect(container.querySelectorAll(faded)).toHaveLength(2);

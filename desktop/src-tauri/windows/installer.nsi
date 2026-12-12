@@ -99,6 +99,7 @@ Var NoShortcutMode
 Var WixMode
 Var OldMainBinaryName
 Var VitalsAutostart
+Var VitalsPendingAutostart
 
 Name "${PRODUCTNAME}"
 BrandingText "${COPYRIGHT}"
@@ -234,13 +235,14 @@ Function FindWixInstall
     ReadRegStr $R0 HKLM "SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\$1" "UninstallString"
     ${StrCase} $R1 $R0 "L"
     ${StrLoc} $R0 $R1 "msiexec" ">"
-    StrCmp $R0 0 0 wix_loop_done
+    StrCmp $R0 0 0 wix_loop
     StrCpy $R6 "SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\$1"
   wix_loop_done:
 FunctionEnd
 
 Function PageReinstall
   ; Uninstall previous WiX installation if exists.
+  StrCpy $WixMode 0
   Call FindWixInstall
   ${If} $R6 != ""
     StrCpy $WixMode 1
@@ -272,8 +274,14 @@ Function PageReinstall
   StrCpy $R5 "$(chooseHowToInstall)"
   ${IfThen} $R5 == "" ${|} StrCpy $R5 "$(choowHowToInstall)" ${|}
 
+  ; Migration requires removal even for the same version.
+  ${If} $WixMode = 1
+    StrCpy $R1 "$(VitalsMsiMigration)"
+    StrCpy $R2 "$(uninstallBeforeInstalling)"
+    StrCpy $R3 "$(dontUninstall)"
+    !insertmacro MUI_HEADER_TEXT "$(alreadyInstalled)" "$R5"
   ; Reinstalling the same version
-  ${If} $R0 = 0
+  ${ElseIf} $R0 = 0
     StrCpy $R1 "$(alreadyInstalledLong)"
     StrCpy $R2 "$(addOrReinstall)"
     StrCpy $R3 "$(uninstallApp)"
@@ -348,10 +356,20 @@ Function PageReinstallUpdateSelection
   ${EndIf}
 FunctionEnd
 Function PageLeaveReinstall
-  ${NSD_GetState} $R2 $R1
+  ${If} $PassiveMode != 1
+    ${NSD_GetState} $R2 $R1
+  ${Else}
+    ; No radio controls exist in the passive page creation callback.
+    StrCpy $R1 0
+  ${EndIf}
 
-  ; If migrating from Wix, always uninstall
   ${If} $WixMode = 1
+    ${If} $PassiveMode != 1
+    ${AndIf} $R1 != ${BST_CHECKED}
+      MessageBox MB_OK|MB_ICONSTOP "$(VitalsMsiRequired)"
+      SetErrorLevel 1602
+      Quit
+    ${EndIf}
     Goto reinst_uninstall
   ${EndIf}
 
@@ -394,12 +412,24 @@ Function PageLeaveReinstall
       ${If} $5 = 3
         ${GetParent} "$4" $4
       ${Else}
-        ReadRegStr $4 HKCU "${MANUPRODUCTKEY}" "InstallDir"
+        ReadRegStr $4 HKLM "$R6" "InstallLocation"
+        ${If} $4 == ""
+          ReadRegStr $4 HKCU "${MANUPRODUCTKEY}" "InstallDir"
+        ${EndIf}
       ${EndIf}
     ${Else}
       ReadRegStr $4 SHCTX "${MANUPRODUCTKEY}" ""
     ${EndIf}
-    !insertmacro VitalsCheckUpgrade "$4"
+    ; Only pass a numeric flag to PowerShell. The beta.1 MSI rejects all betas.
+    StrCpy $5 0
+    ${If} $WixMode = 1
+      ReadRegStr $R1 HKLM "$R6" "DisplayVersion"
+      ${If} $R1 == "3.5.1.1"
+      ${OrIf} $R1 == "3.5.1-beta.1"
+        StrCpy $5 1
+      ${EndIf}
+    ${EndIf}
+    !insertmacro VitalsCheckUpgrade "$4" "$5"
     HideWindow
     ClearErrors
 
@@ -415,26 +445,46 @@ Function PageLeaveReinstall
       ExecWait '$R1' $0
     ${EndIf}
 
+    ${IfThen} ${Errors} ${|} StrCpy $0 2 ${|} ; ExecWait failed, set fake exit code
     BringToFront
 
-    ${IfThen} ${Errors} ${|} StrCpy $0 2 ${|} ; ExecWait failed, set fake exit code
-
-    ${If} $0 <> 0
+    ${If} $WixMode = 1
+      ${If} $0 = 3010
+      ${OrIf} $0 = 1641
+        ; The MSI registration and Run entry may both be gone on retry.
+        ${If} $VitalsAutostart != ""
+          ClearErrors
+          WriteRegStr HKCU "Software\Vitals" "PendingAutostart" "$VitalsAutostart"
+          ${If} ${Errors}
+            !insertmacro VitalsWarnAutostart
+          ${EndIf}
+        ${EndIf}
+        DetailPrint "$(VitalsMsiRestart)"
+        ${If} $PassiveMode != 1
+          MessageBox MB_OK|MB_ICONINFORMATION "$(VitalsMsiRestart)"
+        ${EndIf}
+        SetErrorLevel $0
+        Quit
+      ${EndIf}
+      ; Check the MSI registration and its own directory, not an existing NSIS target.
+      ReadRegStr $5 HKLM "$R6" "UninstallString"
+      ${If} $0 <> 0
+      ${OrIf} $5 != ""
+      ${OrIf} ${FileExists} "$4\${MAINBINARYNAME}.exe"
+        DetailPrint "$(VitalsMsiFailed)"
+        ${If} $PassiveMode != 1
+        ${AndIf} $0 <> 1602
+          MessageBox MB_OK|MB_ICONEXCLAMATION "$(VitalsMsiFailed)"
+        ${EndIf}
+        Goto reinst_failed
+      ${EndIf}
+    ${ElseIf} $0 <> 0
     ${OrIf} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
-      ; User cancelled wix uninstaller? return to select un/reinstall page
-      ${If} $WixMode = 1
-      ${AndIf} $0 = 1602
-        Abort
+      ${If} $PassiveMode != 1
+      ${AndIf} $0 <> 1
+        MessageBox MB_OK|MB_ICONEXCLAMATION "$(unableToUninstall)"
       ${EndIf}
-
-      ; User cancelled NSIS uninstaller? return to select un/reinstall page
-      ${If} $0 = 1
-        Abort
-      ${EndIf}
-
-      ; Other errors? show generic error message and return to select un/reinstall page
-      MessageBox MB_ICONEXCLAMATION "$(unableToUninstall)"
-      Abort
+      Goto reinst_failed
     ${EndIf}
 
     ; The NSIS uninstaller was run in place (`_?=`), so it cannot delete itself
@@ -446,6 +496,15 @@ Function PageLeaveReinstall
       RMDir "$4"
     ${EndIf}
   reinst_done:
+    Return
+  reinst_failed:
+    ; Abort in a page creation callback skips the page and would continue setup.
+    ${If} $PassiveMode = 1
+      ${IfThen} $0 = 0 ${|} StrCpy $0 1603 ${|}
+      SetErrorLevel $0
+      Quit
+    ${EndIf}
+    Abort
 FunctionEnd
 
 ; 5. Choose install directory page
@@ -545,6 +604,49 @@ LangString choowHowToInstall 0 ""
   !include "{{this}}"
 {{/each}}
 
+; Keep the full executable path so a reboot can resume without the MSI registration.
+Function ValidateVitalsAutostart
+  StrCpy $3 $VitalsAutostart
+  StrCpy $VitalsAutostart ""
+  ${If} $3 == ""
+    ; MSI may have removed Run. Never substitute the marker for a changed command.
+    StrCpy $3 $VitalsPendingAutostart
+  ${Else}
+    ${If} $3 ${EndsWithS} " --background"
+      StrCpy $3 $3 -13
+    ${EndIf}
+    ${If} $3 ${StartsWith} '"'
+    ${AndIf} $3 ${EndsWith} '"'
+      StrCpy $3 $3 -1 1
+    ${EndIf}
+  ${EndIf}
+  ${GetRoot} "$3" $1
+  ${If} $1 == ""
+  ${OrIfNot} $3 ${StartsWith} "$1\"
+  ${OrIfNot} $3 ${EndsWith} "\${MAINBINARYNAME}.exe"
+    Return
+  ${EndIf}
+
+  ; NSIS writes a quoted directory. WiX may include a trailing separator.
+  ReadRegStr $0 SHCTX "${UNINSTKEY}" "InstallLocation"
+  ${If} $0 ${StartsWith} '"'
+  ${AndIf} $0 ${EndsWith} '"'
+    StrCpy $0 $0 -1 1
+  ${EndIf}
+  StrCpy $1 ""
+  ${If} $R6 != ""
+    ReadRegStr $1 HKLM "$R6" "InstallLocation"
+    ${If} $1 ${EndsWith} "\"
+      StrCpy $1 $1 -1
+    ${EndIf}
+  ${EndIf}
+  ${If} $3 == "$0\${MAINBINARYNAME}.exe"
+  ${OrIf} $3 == "$1\${MAINBINARYNAME}.exe"
+  ${OrIf} $3 == $VitalsPendingAutostart
+    StrCpy $VitalsAutostart $3
+  ${EndIf}
+FunctionEnd
+
 Function .onInit
   ; Snapshot HKCU before an older uninstaller can remove the Run entry.
   ReadRegStr $VitalsAutostart HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${PRODUCTNAME}"
@@ -570,6 +672,21 @@ Function .onInit
   !endif
 
   !insertmacro SetContext
+
+  ; Silent setup skips the migration page. Never overwrite a machine-wide MSI.
+  Call FindWixInstall
+  ${If} ${Silent}
+  ${AndIf} $R6 != ""
+    System::Call 'kernel32::AttachConsole(i -1)'
+    System::Call 'kernel32::GetStdHandle(i -12) p .r0'
+    FileWrite $0 "$(VitalsMsiRequired)$\r$\n"
+    SetErrorLevel 1638
+    Quit
+  ${EndIf}
+
+  ReadRegStr $VitalsPendingAutostart HKCU "Software\Vitals" "PendingAutostart"
+  Call ValidateVitalsAutostart
+  ClearErrors
 
   ${If} $INSTDIR == "${PLACEHOLDER_INSTALL_DIR}"
     ; Set default install location
@@ -604,7 +721,6 @@ Function .onInit
   ${OrIf} $PassiveMode = 1
   ${OrIf} $UpdateMode = 1
     ; Compare with the same installation the reinstall page would: a WiX one first
-    Call FindWixInstall
     ${If} $R6 != ""
       ReadRegStr $R0 HKLM "$R6" "DisplayVersion"
     ${Else}

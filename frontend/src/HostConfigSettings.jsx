@@ -175,7 +175,7 @@ export function PowerFanSettings({ config, saveConfig, saveModes, reload, plans 
       onSaved?.();
     }
   }, {
-    replacement: ['custom_modes'], revision: config.revision, reload,
+    replacement: ['custom_modes'], discardOnConflict: ['custom_modes'], revision: config.revision, reload,
     validate: (_, changes) => {
       const rows = changes.custom_modes;
       if (!rows) return {};

@@ -94,7 +94,7 @@ export function Segmented({ id, label, describedBy, options, value, onChange, ta
   );
 }
 
-export function Modal({ id, title, onClose, className = '', headerActions, style, describedBy, focusBodyOnOpen, children }) {
+export function Modal({ id, title, onClose, className = '', headerActions, style, describedBy, focusBodyOnOpen, initialFocusRef, children }) {
   const ref = useRef(null);
   const release = useRef(null);
   const [present, safeToRemove] = usePresence();
@@ -105,9 +105,9 @@ export function Modal({ id, title, onClose, className = '', headerActions, style
     const dialog = ref.current;
     if (!dialog?.isConnected) return;
     const entry = { dialog, opener: document.activeElement };
-    const focusTarget = focusBodyOnOpen ? dialog.querySelector('.modal-body') : null;
+    const focusTarget = focusBodyOnOpen ? dialog.querySelector('.modal-body') : initialFocusRef?.current;
     if (!dialog.open) {
-      // Let the native dialog focus the body directly when opening.
+      // Set focus before the player transition makes the session selector inert.
       focusTarget?.setAttribute('autofocus', '');
       try { dialog.showModal(); } catch { dialog.setAttribute('open', ''); }
     }
@@ -130,7 +130,7 @@ export function Modal({ id, title, onClose, className = '', headerActions, style
       }
       if (next && !next.contains(document.activeElement)) next.querySelector('.modal-close')?.focus({ preventScroll: true });
     };
-  }, [present, focusBodyOnOpen]);
+  }, [present, focusBodyOnOpen, initialFocusRef]);
 
   useLayoutEffect(() => {
     if (present) return undefined;

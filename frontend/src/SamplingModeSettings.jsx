@@ -1,7 +1,7 @@
 import { t } from './i18n/messages.js';
 import { useEffect, useState } from 'react';
 import { request, sendJson } from './api.js';
-import { Segmented } from './ui.jsx';
+import { Button, Segmented } from './ui.jsx';
 
 const path = '/api/system/sampling';
 const modes = [
@@ -14,6 +14,7 @@ export default function SamplingModeSettings() {
   const [mode, setMode] = useState(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -23,7 +24,7 @@ export default function SamplingModeSettings() {
       if (!controller.signal.aborted) setError(failure.message);
     });
     return () => controller.abort();
-  }, []);
+  }, [attempt]);
 
   async function save(value) {
     setBusy(true);
@@ -43,6 +44,8 @@ export default function SamplingModeSettings() {
       <h3 id="sampling-mode-heading">{t('采样模式')}</h3>
       <Segmented id="sampling-mode" label={t('采样模式')} options={modes} value={mode} onChange={save} disabled={!mode || busy} />
     </div>
-    {error && <p className="feedback error" role="alert">{error}</p>}
+    {error && <p className="feedback error" role="alert">{error}
+      {!mode && <Button onClick={() => { setError(''); setAttempt((value) => value + 1); }}>{t('重试')}</Button>}
+    </p>}
   </section>;
 }

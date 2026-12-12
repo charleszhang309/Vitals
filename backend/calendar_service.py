@@ -138,6 +138,7 @@ class CalendarService:
         start, _ = self.event_bounds(event)
         return {"id": event_key(event["id"]), "source_id": state.config.id, "source_name": state.config.name,
                 "color": state.config.color, "writable": state.config.can_write and event.get("writable", True),
+                "notes_read_only": event.get("notes_read_only", False),
                 **{name: event[name] for name in ("title", "all_day", "location", "notes")},
                 "start": event["start"].isoformat(), "end": event["end"].isoformat(),
                 "date": start.astimezone(self.zone).date().isoformat()}
@@ -302,7 +303,7 @@ class CalendarService:
 
     async def _write(self, client, source_id, payload, event_id):
         from caldav.lib import error as dav_error
-        from .calendar_sources import log_calendar_failure
+        from .calendar_sources import ReadOnlyNotes, log_calendar_failure
 
         state = self.sources.get(source_id)
         if state is None:
@@ -339,6 +340,8 @@ class CalendarService:
                     current = self.public_event(state, latest)
                     if not current["writable"]:
                         raise HTTPException(403, "这条日程只读")
+                    if "notes" in changes and (current["notes_read_only"] or existing.get("notes_read_only")):
+                        raise ReadOnlyNotes
                     valid = {key: current[key] for key in EventInput.model_fields}
                     try:
                         values = event_values(EventInput(**{**valid, **changes}))
@@ -349,13 +352,15 @@ class CalendarService:
                     state.events = [updated if item["id"] == existing["id"] else item for item in state.events]
                 else:
                     fields = event_values(payload)
-                    if state.config.type == "icloud" and payload.operation_id:
+                    if payload.operation_id:
                         fields["operation_id"] = payload.operation_id
                     created = await state.adapter.create(client, fields)
                     result = self.public_event(state, created)
                     state.events = [item for item in state.events if item["id"] != created["id"]] + [created]
             except HTTPException:
                 raise
+            except ReadOnlyNotes as error:
+                raise HTTPException(403, "无法保存备注，请在原日历中编辑。") from error
             except dav_error.NotFoundError as error:
                 raise HTTPException(404, "上游日程已不存在") from error
             except dav_error.AuthorizationError as error:

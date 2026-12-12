@@ -105,6 +105,13 @@ pub struct DeviceCredential {
 }
 
 impl Settings {
+    fn matches_device(&self, remote: &Remote) -> bool {
+        // primary_url canonicalizes HTTPS origins on both apply and load.
+        self.remote.as_ref().is_some_and(|saved| {
+            saved.url == remote.url && saved.device_id == remote.device_id
+        })
+    }
+
     fn role(&self) -> Role {
         match (&self.role, &self.remote) {
             (Selection::Hub, _) => Role::Hub,
@@ -155,7 +162,7 @@ impl SettingsStore {
     pub fn device_token(&self, remote: &Remote, kind: &str) -> Result<Option<String>, ()> {
         let current = self.settings.lock().unwrap();
         let settings = current.as_ref().ok_or(())?;
-        if settings.role() != Role::Remote(remote.clone()) {
+        if settings.role != Selection::Remote || !settings.matches_device(remote) {
             return Err(());
         }
         Ok(settings.device_credential.as_ref().filter(|cred| cred.kind == kind)
@@ -165,7 +172,8 @@ impl SettingsStore {
     pub fn save_device_token(&self, remote: &Remote, kind: &str, token: String) -> Result<(), ()> {
         let mut current = self.settings.lock().unwrap();
         let settings = current.as_ref().ok_or(())?;
-        if settings.role() != Role::Remote(remote.clone()) || !valid_token(&token) {
+        // A shared-token edit can race the one-time enrollment reply.
+        if settings.role != Selection::Remote || !settings.matches_device(remote) || !valid_token(&token) {
             return Err(());
         }
         let next = Settings {
@@ -286,7 +294,8 @@ impl SettingsStore {
             });
         let settings = Settings {
             role,
-            device_credential: current.as_ref().filter(|s| s.remote == remote)
+            device_credential: current.as_ref()
+                .filter(|s| remote.as_ref().is_some_and(|next| s.matches_device(next)))
                 .and_then(|s| s.device_credential.clone()),
             remote,
             mac_agent,

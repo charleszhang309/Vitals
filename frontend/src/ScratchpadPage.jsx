@@ -57,7 +57,12 @@ function DownloadFeedback({ action, filename }) {
   const { t } = useI18n();
   return <>
     {action.failed && <p className="feedback error" role="alert">{t('下载失败：{p1}', { p1: filename })}</p>}
-    {action.save && <Button className="quiet-button" onClick={action.save}>{t('保存')}</Button>}
+    {action.save && <>
+      <Button className="quiet-button" aria-label={t('保存 {p1}', { p1: filename })} onClick={action.save}>{t('保存')}</Button>
+      <Button className="quiet-button" onClick={action.dismiss}>{t('取消')}</Button>
+    </>}
+    {action.fallback && <a className="button quiet-button" href={action.fallback} download={filename}
+      target="_blank" rel="noopener noreferrer" aria-label={t('下载 {p1}', { p1: filename })}>{t('下载文件')}</a>}
   </>;
 }
 
@@ -66,7 +71,7 @@ function ScratchDownloadButton({ item, label, onOpen }) {
   const url = fileUrl(item.id, true);
   const action = useFileDownload(url, item);
   if (action.mode === 'anchor') {
-    return <IconButton label={label} onClick={onOpen} href={url} download><Download size={18} /></IconButton>;
+    return <IconButton label={label} onClick={onOpen} href={url} download={item.filename}><Download size={18} /></IconButton>;
   }
   return <>
     <IconButton label={action.preparing ? t('正在准备文件…') : label}
@@ -99,7 +104,7 @@ function ScratchDocumentPreview({ item, onClose }) {
 
   // Keep the preview's attachment URL for its reader and intercept only the download control.
   return <div onClickCapture={(event) => {
-    const target = event.target.closest('a[download]');
+    const target = event.target.closest('a[download]:not([target])');
     if (target?.href !== url) return;
     event.preventDefault();
     setLink(target);
@@ -581,7 +586,7 @@ export default memo(function ScratchpadPage({ aiEnabled = false, directHost = fa
           const item = await request(`${SCRATCHPAD}/file`, { method: 'POST', body: form });
           setItems((previous) => sortRecent([item, ...(previous ?? [])]));
         } catch (error) {
-          failures.push(`${filename}：${error.message}`);
+          failures.push(t('{p1}：{p2}', { p1: filename, p2: error.message }));
         }
       }
       if (failures.length) throw new Error(failures.join('\n'));

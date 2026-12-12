@@ -44,7 +44,7 @@ it.each(['folders', 'webhooks'])('replaces a conflicting Deck %s draft with the 
   const first = { id: 'first', name: 'First', path: '/Volumes/First', method: 'POST' };
   const second = { id: 'second', name: 'Second', path: '/Volumes/Second', method: 'GET' };
   const fresh = { revision: 'r2', deck: { folders: [], webhooks: [], [key]: [first, second] } };
-  const save = vi.fn().mockResolvedValue({}).mockRejectedValueOnce(Object.assign(new Error('Conflict'), { status: 409 }));
+  const save = vi.fn().mockResolvedValue({}).mockRejectedValueOnce(Object.assign(new Error('Conflict'), { status: 409, code: 'config_changed' }));
   let updateConfig;
   function Harness() {
     const [config, setConfig] = useState({ ...fresh, revision: 'r1', deck: { ...fresh.deck, [key]: [first] } });

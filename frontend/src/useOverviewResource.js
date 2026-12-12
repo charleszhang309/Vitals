@@ -21,8 +21,18 @@ export default function useOverviewResource(path, interval, enabled = true, fore
     activeRequest.current = controller;
     let pending = false;
     let lastAttempt = -Infinity;
+    const polls = enabled && interval != null;
+    function resumeRead() {
+      if (document.hidden) return;
+      document.removeEventListener('visibilitychange', resumeRead);
+      void load();
+    }
     async function load() {
-      if (pending || document.hidden) return;
+      if (document.hidden) {
+        if (!polls) document.addEventListener('visibilitychange', resumeRead);
+        return;
+      }
+      if (pending) return;
       pending = true;
       lastAttempt = performance.now();
       try {
@@ -40,7 +50,6 @@ export default function useOverviewResource(path, interval, enabled = true, fore
     }
     loader.current = load;
     if (enabled) void load();
-    const polls = enabled && interval != null;
     const timer = polls ? window.setInterval(load, interval) : null;
     function onForeground() {
       if (performance.now() - lastAttempt >= foregroundThrottle) load();
@@ -52,6 +61,7 @@ export default function useOverviewResource(path, interval, enabled = true, fore
     return () => {
       loader.current = null;
       controller.abort();
+      document.removeEventListener('visibilitychange', resumeRead);
       if (polls) {
         window.clearInterval(timer);
         document.removeEventListener('visibilitychange', onForeground);

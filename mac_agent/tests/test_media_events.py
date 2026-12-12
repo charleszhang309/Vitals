@@ -1,5 +1,6 @@
 import ctypes as C
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
 import shutil
@@ -319,22 +320,21 @@ def test_distributed_notifications_debounce_one_read_and_heartbeat(monkeypatch):
         NSDistributedNotificationCenter=SimpleNamespace(defaultCenter=lambda: center)))
     monkeypatch.setattr(foreground, "player_observer_class", lambda: Mock(alloc=lambda: Mock(init=lambda: observer)))
     sampler = Mock()
-    requested, stopped = Event(), Event()
-    publisher = Mock()
-    publisher.control.side_effect = lambda _: stopped.set()
-    with foreground.observe_controls(sampler, requested.set, Mock()):
-        assert [c.args[2] for c in center.addObserver_selector_name_object_.call_args_list] == [
-            "com.apple.Music.playerInfo", "com.spotify.client.PlaybackStateChanged"]
-        observer.changed()
-        observer.changed()
-        timer.invalidate.assert_called_once()
-        delay, repeats, deliver = schedule.call_args.args
-        assert (delay, repeats) == (0.15, False)
-        assert not requested.is_set()
-        deliver(None)
-        agent.refresh_media(publisher, sampler.playback, requested, stopped)
+    publisher = Mock(live=True)
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        requested = agent.PlaybackNotifications(worker, publisher, sampler.playback, Event())
+        with foreground.observe_controls(sampler, requested.changed, Mock()):
+            assert [c.args[2] for c in center.addObserver_selector_name_object_.call_args_list] == [
+                "com.apple.Music.playerInfo", "com.spotify.client.PlaybackStateChanged"]
+            observer.changed()
+            observer.changed()
+            timer.invalidate.assert_called_once()
+            delay, repeats, deliver = schedule.call_args.args
+            assert (delay, repeats) == (0.15, False)
+            assert requested.pending is None
+            deliver(None)
     sampler.playback.sample.assert_called_once_with(force=True)
-    publisher.control.assert_called_once_with({"media": sampler.playback.sample.return_value})
+    publisher.control.assert_called_once_with({"media": sampler.playback.sample.return_value}, passive=True)
     center.removeObserver_.assert_called_once_with(observer)
     sampler.stop_audio.assert_called_once()
 

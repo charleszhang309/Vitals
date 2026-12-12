@@ -20,6 +20,7 @@ UPGRADE_VERSIONS = (
     ("3.5.0", False),
     ("3.5.1-beta.1", False),
     ("3.5.1-beta.2", False),
+    ("3.5.1-beta.5", False),
     ("3.5.1", False),
     ("3.6.0-beta.1", False),
     ("garbage", True),
@@ -30,6 +31,7 @@ def nsis_inline_commands(header):
     commands = re.findall(r'-Command "(.*?)"`', header, re.S)
     assert len(commands) == 2
     for command in commands:
+        command = command.replace("${legacyMsi}", "0")
         # NSIS must pass every PowerShell dollar sign literally.
         assert "$" not in command.replace("$$", "")
         yield command.replace("$$", "$").replace("\\\n", " ")
@@ -101,11 +103,14 @@ def test_nsis_preserves_existing_launch_at_login():
     background_arg = re.search(r'pub const BACKGROUND_ARG: &str = "([^"]+)";', autostart)[1]
     command = rf'"$INSTDIR\${{MAINBINARYNAME}}.exe" {background_arg}'
     write = f"WriteRegStr {run_value} '{command}'"
-    assert [line.strip() for line in hook.splitlines() if not line.lstrip().startswith(";")] == [
-        '${If} $VitalsAutostart != ""',
-        write,
-        "${EndIf}",
-    ]
+    assert f'${{If}} $VitalsAutostart != ""\n    ClearErrors\n    {write}\n    ${{If}} ${{Errors}}' in hook
+    warning = header.split("!macro VitalsWarnAutostart\n", 1)[1].split("!macroend", 1)[0]
+    assert "!insertmacro VitalsWarnAutostart" in hook
+    assert 'DetailPrint "$(VitalsAutostartFailed)"' in warning
+    assert 'MessageBox MB_OK|MB_ICONEXCLAMATION "$(VitalsAutostartFailed)"' in warning
+    assert hook.index(write) < hook.index(r'DeleteRegValue HKCU "Software\Vitals" "PendingAutostart"')
+    assert "Abort" not in hook and "Quit" not in hook
+    assert hook.rindex("ClearErrors") > hook.index(write)
     assert (installer + header).count(f"WriteRegStr {run_value}") == 1
     assert not re.search(r"^\s*(?:WriteReg\w+|DeleteReg\w+).*StartupApproved", installer + header, re.M | re.I)
 
@@ -131,7 +136,7 @@ RequestExecutionLevel user
 !insertmacro MUI_LANGUAGE "English"
 !insertmacro MUI_LANGUAGE "SimpChinese"
 Section
-  !insertmacro VitalsCheckUpgrade "$INSTDIR"
+  !insertmacro VitalsCheckUpgrade "$INSTDIR" "1"
   !insertmacro NSIS_HOOK_PREINSTALL
   WriteUninstaller "$TEMP\\fixture-unused.exe"
 SectionEnd

@@ -132,6 +132,25 @@ it('localizes a missing event title and saves a location-only edit', async () =>
   expect(JSON.parse(send.mock.calls[0][1].body)).toEqual({ location: 'Office' });
 });
 
+it.each([true, false])('saves an event with notes_read_only=%s without losing its other edits', async (readOnly) => {
+  const event = { ...example, notes: 'Meeting notes', notes_read_only: readOnly };
+  const data = { date: example.date, timezone: 'UTC', events: [event], sources: [source] };
+  const send = vi.fn(async () => Response.json({ ...event, title: 'Updated' }));
+  vi.stubGlobal('fetch', send);
+  render(<CalendarDetails resource={{ data, retry: vi.fn() }} />);
+  fireEvent.click(screen.getByRole('button', { name: /Edit event.*Planning/ }));
+  const notes = screen.getByLabelText('Notes');
+  expect(notes.value).toBe(event.notes);
+  expect(notes.readOnly).toBe(readOnly);
+  if (readOnly) expect(document.getElementById(notes.getAttribute('aria-describedby')).textContent).toBeTruthy();
+  fireEvent.change(notes, { target: { value: 'Replacement' } });
+  fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Updated' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Save event' }));
+  expect(await screen.findByText('Event saved')).toBeTruthy();
+  expect(JSON.parse(send.mock.calls[0][1].body)).toEqual(readOnly
+    ? { title: 'Updated' } : { title: 'Updated', notes: 'Replacement' });
+});
+
 it('reuses a create operation ID after an ambiguous response and changes it for an edited draft', async () => {
   const ids = [];
   vi.stubGlobal('fetch', vi.fn(async (_url, options) => {

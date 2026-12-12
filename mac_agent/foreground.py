@@ -42,7 +42,7 @@ def observe_controls(sampler, media_changed, audio_changed):
 
         timers[field] = NSTimer.scheduledTimerWithTimeInterval_repeats_block_(0.15, False, fire)
 
-    observer = center = None
+    observer = center = termination = None
     try:
         try:
             from Foundation import NSDistributedNotificationCenter
@@ -59,6 +59,19 @@ def observe_controls(sampler, media_changed, audio_changed):
                 observer = None
             logger.debug("Playback notifications unavailable (%s)", type(exc).__name__)
         try:
+            from AppKit import NSWorkspace, NSWorkspaceApplicationKey, NSWorkspaceDidTerminateApplicationNotification
+
+            def terminated(note):
+                app = note.userInfo().get(NSWorkspaceApplicationKey)
+                if app is not None and app.bundleIdentifier() in ("com.apple.Music", "com.spotify.client"):
+                    debounce("media", media_changed)
+
+            workspace_center = NSWorkspace.sharedWorkspace().notificationCenter()
+            termination = workspace_center.addObserverForName_object_queue_usingBlock_(
+                NSWorkspaceDidTerminateApplicationNotification, None, queue, terminated)
+        except Exception as exc:
+            logger.debug("Player termination notifications unavailable (%s)", type(exc).__name__)
+        try:
             sampler.watch_audio(lambda: queue.addOperationWithBlock_(lambda: debounce("volume", audio_changed)))
         except (OSError, AttributeError, RuntimeError, TypeError, ValueError) as exc:
             sampler.stop_audio()
@@ -70,6 +83,8 @@ def observe_controls(sampler, media_changed, audio_changed):
         sampler.playback.observing = False
         if observer is not None:
             center.removeObserver_(observer)
+        if termination is not None:
+            workspace_center.removeObserver_(termination)
         for timer in timers.values():
             timer.invalidate()
 

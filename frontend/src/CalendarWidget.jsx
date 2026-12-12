@@ -168,6 +168,7 @@ function eventFields(event, data, day) {
 function CalendarForm({ event, data, day, onSave, onCancel, busy, savingError }) {
   const [fields, setFields] = useState(() => eventFields(event, data, day));
   const [error, setError] = useState('');
+  const notesReadOnly = Boolean(event?.notes_read_only);
   const zone = data.timezone;
   const set = (key, value) => setFields((current) => ({ ...current, [key]: value }));
   function toggleDay(allDay) {
@@ -189,6 +190,7 @@ function CalendarForm({ event, data, day, onSave, onCancel, busy, savingError })
       }
       if (event) {
         delete payload.source_id;
+        if (notesReadOnly) delete payload.notes;
         for (const key of ['title', 'location', 'notes']) if (payload[key] === event[key]) delete payload[key];
       }
       await onSave(payload);
@@ -206,7 +208,9 @@ function CalendarForm({ event, data, day, onSave, onCancel, busy, savingError })
       <label>{fields.all_day ? t('最后一天') : t('结束时间')}<input required type={type} value={fields.end} onChange={(change) => set('end', change.target.value)} /></label></div>
     {!fields.all_day && <p className="muted">{t('时区 · {p1}', { p1: zone })}</p>}
     <label>{t('地点')}<input maxLength={500} value={fields.location} onChange={(change) => set('location', change.target.value)} /></label>
-    <label>{t('备注')}<textarea rows={3} maxLength={8000} value={fields.notes} onChange={(change) => set('notes', change.target.value)} /></label>
+    <label>{t('备注')}<textarea rows={3} maxLength={8000} value={fields.notes} readOnly={notesReadOnly}
+      aria-describedby={notesReadOnly ? 'calendar-notes-preview' : undefined} onChange={(change) => set('notes', change.target.value)} /></label>
+    {notesReadOnly && <p className="muted" id="calendar-notes-preview">{t('备注仅供预览，请在原日历中编辑。')}</p>}
     {(error || savingError) && <p className="feedback error" role="alert">{error || savingError}</p>}
     <div className="widget-actions"><Button type="submit" disabled={busy}>{busy ? t('正在保存…') : t('保存日程')}</Button><Button onClick={onCancel} disabled={busy}>{t('取消')}</Button></div>
   </form>;

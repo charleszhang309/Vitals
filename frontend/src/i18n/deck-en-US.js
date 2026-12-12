@@ -11,6 +11,7 @@ export default {
   '动作已过期': 'The action expired.',
   '已发送播放控制，但播放器未确认': 'The playback change was sent, but the player did not confirm it.',
   '麦克风音量': 'Microphone volume',
+  '音量': 'Volume',
   '本设备显示': 'Display on this device',
   '闲置后进入常亮页': 'Enter ambient mode after inactivity',
   '常亮页': 'Ambient mode',
@@ -142,7 +143,7 @@ export default {
   '播放 / 暂停': 'Play / Pause',
   '开始 / 暂停': 'Start / Pause',
   '启动项': 'Launcher',
-  '打开启动链接': 'Open Launcher Link',
+  '打开启动链接': 'Open link',
   '锁屏 / 息屏': 'Lock / Display Off',
   '看一眼屏幕': 'Screen Peek',
   '要锁定 {p1} 吗？': 'Lock {p1}?',
@@ -281,4 +282,6 @@ export default {
   "浅色": "Light",
   '应用音量': 'App Volume',
   '应用静音': 'App Mute',
+  '保存 {p1}': 'Save {p1}',
+  '{p1}：{p2}': '{p1}: {p2}',
 };

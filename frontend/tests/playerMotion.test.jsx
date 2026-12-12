@@ -67,12 +67,14 @@ it.each([
   ['today', 'keyboard', 0, true],
   ['control', 'keyboard', 0, false],
 ])('sets initial focus for a %s %s open (click detail %i, landscape %s)', async (origin, input, clickDetail, landscape) => {
+  state.otherSessions = [{ session_id: 'second', player: 'Music' }];
   const matchMedia = window.matchMedia;
   vi.stubGlobal('matchMedia', query => ({ ...matchMedia(query), matches: landscape && query.includes('orientation: landscape') }));
   // jsdom lacks showModal. Exercise native autofocus and the manual focus fallback.
   const showModal = vi.fn(function () {
     this.setAttribute('open', '');
-    const target = (!landscape && this.querySelector('[autofocus]')) || this.querySelector('button:not(:disabled)');
+    const target = (landscape && this.querySelector('[autofocus]')) ||
+      this.querySelector('select:enabled, button:enabled');
     target.focus();
   });
   const prototype = window.HTMLDialogElement.prototype;
@@ -84,7 +86,12 @@ it.each([
     expect(showModal).toHaveBeenCalledOnce();
     expect(dialog.classList.contains('now-phone-landscape')).toBe(landscape);
     expect(dialog.contains(document.activeElement)).toBe(true);
-    expect(document.activeElement).toBe(input === 'pointer' ? dialog.querySelector('.modal-body') : grab);
+    const expected = input === 'pointer' ? dialog.querySelector('.modal-body') : grab;
+    expect(dialog.querySelector('.now-session').hasAttribute('inert')).toBe(true);
+    expect(document.activeElement).toBe(expected);
+    expect(expected.closest('[inert]')).toBeNull();
+    await opened(dialog);
+    expect(document.activeElement).toBe(expected);
     fireEvent.keyDown(document, { key: 'Escape' });
     await closed(dialog);
     expect(document.activeElement).toBe(opener);
@@ -92,6 +99,12 @@ it.each([
     if (original) Object.defineProperty(prototype, 'showModal', original);
     else delete prototype.showModal;
   }
+});
+
+it('gives the grab button a white keyboard ring outside landscape media queries', () => {
+  const styles = postcss.parse(readFileSync('src/styles.css', 'utf8'));
+  const ring = styles.nodes.find(rule => rule.selector === '.now-grab:focus-visible');
+  expect(ring.nodes.find(node => node.prop === 'outline').value).toBe('2px solid #fff');
 });
 
 it.each(['today', 'control'])('opens and closes from %s and returns focus to the actual button', async origin => {

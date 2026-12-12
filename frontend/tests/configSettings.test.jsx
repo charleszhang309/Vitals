@@ -119,6 +119,96 @@ it('keeps redacted credentials safe when a stale tab removes a calendar', async 
   expect(writes).toHaveLength(1);
 });
 
+it('discards stale custom modes after a conflict and retains the other editor’s addition on retry', async () => {
+  const stream = { guid: null, fan_profile: null };
+  let current = { ...hostConfig, power_modes: { ...hostConfig.power_modes, stream } };
+  mockHub((path, method, payload) => {
+    if (path === setup && method === 'GET') return json(current);
+    if (path !== modes) return;
+    if (payload.revision !== current.revision) return json({ code: 'config_changed' }, 409);
+    return json({ power_modes: { ...hostConfig.power_modes, ...payload.custom_modes }, revision: 'host-3' });
+  });
+  openSettings('system');
+  const power = await form('Power and fans');
+  change(power.getByDisplayValue('stream'), 'gaming');
+  current = { ...current, revision: 'host-2', power_modes: { ...current.power_modes, studio: { ...stream, guid: 'plan-one' } } };
+  fireEvent.click(save(power));
+  await power.findByText(t('其他设备已修改，已重新载入'));
+  expect(power.getByDisplayValue('studio')).toBeTruthy();
+  expect(save(power).disabled).toBe(true);
+  change(power.getByDisplayValue('stream'), 'gaming');
+  fireEvent.click(save(power));
+  await power.findByText('Saved');
+  expect(writes.at(-1)).toEqual(['PUT', modes, { revision: 'host-2', custom_modes: {
+    gaming: stream, studio: current.power_modes.studio,
+  } }]);
+});
+
+it.each([
+  [setup, '无法更新配置文件，请检查文件权限或重新打开设置'],
+  [modes, '无法保存电源模式，请检查配置文件后重试'],
+])('keeps custom modes for retry after a 409 write failure at %s', async (endpoint, detail) => {
+  let failed = false;
+  mockHub((path, method, payload) => {
+    if (method === 'GET') return;
+    if (path === endpoint && !failed) {
+      failed = true;
+      return json({ detail }, 409);
+    }
+    if (path === setup) return json({ ...hostConfig, ...payload, revision: 'host-2' });
+    if (path === modes) return json({ power_modes: { ...hostConfig.power_modes, ...payload.custom_modes }, revision: 'host-3' });
+  });
+  openSettings('system');
+  const power = await form('Power and fans');
+  fireEvent.click(power.getByRole('switch', { name: 'Control by sensor mode' }));
+  fireEvent.click(power.getByRole('button', { name: 'Add' }));
+  change(power.getByRole('textbox', { name: 'Mode ID' }), 'stream');
+  fireEvent.click(save(power));
+  expect((await power.findByRole('alert')).textContent).toBe(t(detail));
+  expect(power.getByDisplayValue('stream')).toBeTruthy();
+  expect(save(power).disabled).toBe(false);
+  fireEvent.click(save(power));
+  await power.findByText('Saved');
+  expect(writes).toHaveLength(3);
+  expect(writes.at(-1)).toEqual(['PUT', modes, {
+    revision: 'host-2', custom_modes: { stream: { guid: null, fan_profile: null } },
+  }]);
+});
+
+it('clears only submitted secrets that were not edited during the save', async () => {
+  let finish;
+  mockHub((path, method) => {
+    if (path === setup && method === 'PATCH') return new Promise(resolve => { finish = resolve; });
+  });
+  openSettings('host');
+  const first = await screen.findByLabelText('DeepSeek API Key');
+  const second = screen.getByLabelText('OpenAI Admin Key');
+  change(first, 'submitted');
+  change(second, 'unchanged');
+  const section = within(first.form);
+  fireEvent.click(save(section));
+  await waitFor(() => expect(finish).toBeTypeOf('function'));
+  change(first, 'next');
+  await act(async () => finish(json({ ...hostConfig, ai_usage: { has_deepseek_api_key: true, has_openai_admin_key: true } })));
+  expect(section.getByText(t('设置已保存'))).toBeTruthy();
+  expect(first.value).toBe('next');
+  expect(second.value).toBe('');
+});
+
+it('shows an unavailable Tailscale status after the initial error and recovers on refresh', async () => {
+  let failed = true;
+  mockHub(path => path === '/api/setup/tailscale'
+    ? failed ? json({ detail: 'Network unavailable' }, 503) : json({ installed: false }) : undefined);
+  openSettings('host');
+  await screen.findByText('Tailscale status unavailable');
+  expect(screen.getByText('Network unavailable')).toBeTruthy();
+  expect(screen.queryByText(t('正在读取状态…'))).toBeNull();
+  failed = false;
+  fireEvent.click(screen.getByRole('button', { name: t('刷新状态') }));
+  await screen.findByText(t('本机未安装 Tailscale'));
+  expect(screen.queryByText('Network unavailable')).toBeNull();
+});
+
 it('requires a decision before replacing another device’s fan mapping', async () => {
   let current = hostConfig;
   mockHub((path, method) => path === setup ? method === 'GET' ? json(current) : json({ code: 'config_changed' }, 409) : undefined);

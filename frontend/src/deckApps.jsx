@@ -1,4 +1,4 @@
-import { useDeferredValue, useEffect, useId, useRef, useState } from 'react';
+import { useDeferredValue, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { RefreshCw, Search } from 'lucide-react';
 import { httpUrl, request } from './api.js';
 import { t } from './i18n/messages.js';
@@ -101,7 +101,8 @@ export function useApps(target, enabled = true) {
   }, [target, reload, enabled]);
 
   const { target: loadedTarget, revision, iconStatus, loading } = state;
-  useEffect(() => {
+  // A lazy image can fail as soon as the ready catalog commits.
+  useLayoutEffect(() => {
     if (!enabled || target !== loadedTarget || !revision || iconStatus !== 'ready' || loading) return;
     let active = true;
     let probe;

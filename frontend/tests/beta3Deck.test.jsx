@@ -6,7 +6,7 @@ import { setLocale } from '../src/i18n/messages.js';
 import { KeyIcon } from '../src/deckTiles.jsx';
 import { SceneEditor } from '../src/DeckEditor.jsx';
 import { AppPickerList, useApps } from '../src/deckApps.jsx';
-import { useState } from 'react';
+import { useLayoutEffect, useState } from 'react';
 
 const peek = vi.hoisted(() => vi.fn(async () => true));
 vi.mock('../src/ScreenshotControl.jsx', () => ({
@@ -137,6 +137,32 @@ it('loads icons once the current catalog revision is ready, including after a re
   expect(icons.map((img) => new URL(img.src).searchParams.get('revision'))).toEqual(['next', 'next']);
 });
 
+it('recovers an icon that fails during the first ready catalog commit', async () => {
+  const catalogs = [];
+  const checks = [];
+  fetch.mockImplementation((url) => {
+    if (url.pathname === '/api/apps/icons-ready') {
+      checks.push(url.searchParams.get('revision'));
+      return Response.json({ status: 'superseded' });
+    }
+    const revision = catalogs.length ? 'new' : 'initial';
+    catalogs.push(revision);
+    return Response.json({ apps: [{ id: 'abcdefgh', name: 'Studio' }], revision, icon_status: 'ready' });
+  });
+  const icon = () => document.querySelector('.app-picker-icon img');
+  function Picker() {
+    const inventory = useApps('mac');
+    useLayoutEffect(() => {
+      if (inventory.revision === 'initial') icon().dispatchEvent(new Event('error'));
+    }, [inventory.revision]);
+    return <AppPickerList target="mac" targetName="Mac" inventory={inventory} onPick={() => {}} onClose={() => {}} />;
+  }
+  render(<Picker />);
+  await waitFor(() => expect(new URL(icon().src).searchParams.get('revision')).toBe('new'));
+  expect(checks).toEqual(['initial']);
+  expect(catalogs).toEqual(['initial', 'new']);
+});
+
 it('recovers lazy icons with one catalog reload per superseded revision', async () => {
   const apps = [
     { id: 'abcdefgh', name: 'Studio' },
@@ -170,13 +196,14 @@ it('recovers lazy icons with one catalog reload per superseded revision', async 
   const oldIcons = icons();
   revision = 'new'; // Another picker refreshed before the browser loaded these images.
   await act(async () => oldIcons.forEach((image) => fireEvent.error(image)));
-  expect(icons().map((image) => new URL(image.src).searchParams.get('revision'))).toEqual(['new', 'new', 'new']);
+  const revisions = () => icons().map((image) => new URL(image.src).searchParams.get('revision'));
+  await waitFor(() => expect(revisions()).toEqual(['new', 'new', 'new']));
   expect(catalogs).toEqual(['initial', 'new']);
   expect(checks).toEqual(['initial', 'initial']);
 
   revision = 'later';
   await act(async () => icons().forEach((image) => fireEvent.error(image)));
-  expect(icons().map((image) => new URL(image.src).searchParams.get('revision'))).toEqual(['later', 'later', 'later']);
+  await waitFor(() => expect(revisions()).toEqual(['later', 'later', 'later']));
   expect(catalogs).toEqual(['initial', 'new', 'later']);
   expect(checks).toEqual(['initial', 'initial', 'new']);
 });
@@ -215,15 +242,19 @@ it('checks once more when icons fail while an older readiness response is in fli
   icons().forEach((icon) => fireEvent.error(icon));
   expect(checks).toEqual(['initial']);
   await act(async () => deliverReady());
+  await waitFor(() => expect(icons().map((icon) => new URL(icon.src).searchParams.get('revision'))).toEqual(['new', 'new', 'new']));
   expect(checks).toEqual(['initial', 'initial']);
   expect(catalogs).toEqual(['initial', 'new']);
-  expect(icons().map((icon) => new URL(icon.src).searchParams.get('revision'))).toEqual(['new', 'new', 'new']);
 });
 
 it('preserves a catalog on a failed icon reload and shows the error when returning without a catalog', async () => {
   let macReads = 0;
+  const checks = [];
   fetch.mockImplementation((url) => {
-    if (url.pathname === '/api/apps/icons-ready') return Response.json({ status: 'superseded' });
+    if (url.pathname === '/api/apps/icons-ready') {
+      checks.push(url.searchParams.get('revision'));
+      return Response.json({ status: 'superseded' });
+    }
     expect(url.pathname).toBe('/api/apps');
     if (url.searchParams.get('target') === 'hub') {
       return Response.json({ apps: [{ id: 'ijklmnop', name: 'Notes' }], revision: 'hub' });
@@ -238,14 +269,17 @@ it('preserves a catalog on a failed icon reload and shows the error when returni
   const { rerender } = render(<Picker target="mac" />);
   await screen.findByRole('button', { name: 'Studio' });
   await act(async () => fireEvent.error(document.querySelector('.app-picker-icon img')));
-  expect(macReads).toBe(2);
+  await waitFor(() => expect(macReads).toBe(2));
+  await waitFor(() => expect(screen.getByRole('button', { name: 'Rescan apps' }).disabled).toBe(false));
   expect(screen.getByRole('button', { name: 'Studio' })).toBeTruthy();
   expect(screen.queryByRole('alert')).toBeNull();
   rerender(<Picker target="hub" />);
   await screen.findByRole('button', { name: 'Notes' });
   await act(async () => rerender(<Picker target="mac" />));
+  expect((await screen.findByRole('alert')).textContent).toBe('Catalog request failed');
   expect(macReads).toBe(3);
-  expect(screen.getByRole('alert').textContent).toBe('Catalog request failed');
+  expect(checks).toEqual(['initial']);
+  expect(fetch).toHaveBeenCalledTimes(5);
 });
 
 function renderDeck(props) {
@@ -581,6 +615,15 @@ it('retries a busy scene once and keeps busy and rate limits silent', async () =
   await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Home' })));
   expect(actions('scene/activate')).toHaveLength(4);
   expect(screen.queryByRole('alert')).toBeNull();
+});
+
+it.each([['en-US', 'Couldn’t restore: Volume'], ['zh-CN', '未能恢复：音量']])('localizes a failed volume restore in %s', async (locale, notice) => {
+  setLocale(locale);
+  activate = (body) => Response.json({ ...active, scene: body.scene, generation: 'next', results: [],
+    restore: [{ field: 'percent', status: 'failed' }] });
+  renderDeck();
+  fireEvent.click(await screen.findByRole('button', { name: 'Work' }));
+  expect(await screen.findByText(notice)).toBeTruthy();
 });
 
 it('reads through a pending activation and shows both the entry error and failed restore', async () => {

@@ -58,15 +58,30 @@ return {output volume of settings, output muted of settings}
     def player_state(self, bundle_id):
         return self.run(f'tell application id "{bundle_id}" to return player state as text').stringValue()
 
-    def media(self, action, *, check_fresh=None):
+    def media(self, action, *, preferred="", check_fresh=None):
         players = [player for player in PLAYERS if self.running(player[0])]
         if not players:
             raise RuntimeError("Music / Spotify is not available")
         if len(players) == 1:
             target = players[0]
         else:
-            states = [(player, self.player_state(player[0])) for player in players]
-            target = max(states, key=lambda entry: {"playing": 2, "paused": 1}.get(entry[1], 0))[0]
+            states = []
+            failure = None
+            denied_preferred = False
+            for player in players:
+                try:
+                    states.append((player, self.player_state(player[0])))
+                except ScriptError as exc:
+                    if failure is None or exc.number == -1743:
+                        failure = exc
+                    if exc.number == -1743 and player[2] == preferred:
+                        denied_preferred = True
+            target, state = max(states, default=(None, None), key=lambda entry: (
+                {"playing": 2, "paused": 1}.get(entry[1], 0), entry[0][2] == preferred))
+            if failure and (state not in ("playing", "paused") or denied_preferred
+                            or (failure.number == -1743 and state != "playing")):
+                # Let osascript resolve a denied player that could win selection.
+                raise failure
         bundle_id, player, source = target
         running = self.running(bundle_id)
         if not running:

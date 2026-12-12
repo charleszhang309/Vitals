@@ -1,4 +1,6 @@
+import { readFileSync } from 'node:fs';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import postcss from 'postcss';
 import { beforeEach, expect, it, vi } from 'vitest';
 import DeckPage from '../src/DeckPage.jsx';
 import { setLocale } from '../src/i18n/messages.js';
@@ -20,7 +22,7 @@ function deferred() {
 }
 
 function serve(steps) {
-  const tile = { title: 'Test macro', kind: 'macro', color: 'slate', steps };
+  const tile = { title: 'Test macro', kind: 'action', color: 'slate', steps };
   const scene = { id: 'main', title: 'Home', grid: '3x2', tiles: [tile] };
   const api = {
     scenes: [scene],
@@ -202,7 +204,7 @@ it('exposes a URL launcher only after the hub accepts the selected generation', 
     expect(open).not.toHaveBeenCalled();
     expect(document.querySelector('a[href*="/launchers/link/open"]')).toBeNull();
     await act(async () => pending.resolve({ results: [{ effect: 'link', id: 'link' }] }));
-    const link = new URL(document.querySelector('a[href*="/launchers/link/open"]').href);
+    const link = new URL((await screen.findByRole('link', { name: 'Open link' })).href);
     expect(link.pathname).toBe('/api/deck/launchers/link/open');
     expect(link.searchParams.get('generation_token')).toBe('initial');
     fireEvent.click(screen.getByRole('button', { name: 'Work' }));
@@ -210,10 +212,13 @@ it('exposes a URL launcher only after the hub accepts the selected generation', 
   } finally { open.mockRestore(); }
 });
 
-it('shows a launcher link from edit-mode Preview until its tile is edited', async () => {
-  const api = serve([step('launcher', { id: 'link' })]);
-  api.launchers = [{ id: 'link', kind: 'url' }];
-  api.run.mockReturnValue({ results: [{ effect: 'link', id: 'link' }] });
+it('keeps both accepted links through a later opened effect until the previewed tile is edited', async () => {
+  const api = serve(['first', 'second', 'app'].map(id => step('launcher', { id })));
+  api.launchers = [{ id: 'first', kind: 'url', name: 'Docs' }, { id: 'second', kind: 'url', name: 'News' },
+    { id: 'app', kind: 'app', name: 'Editor' }];
+  api.run.mockImplementation(({ step }) => ({ generation: 'grant', results: [
+    step === 2 ? { effect: 'opened' } : { effect: 'link', id: api.launchers[step].id },
+  ] }));
   render(<Deck />);
 
   await key();
@@ -225,10 +230,46 @@ it('shows a launcher link from edit-mode Preview until its tile is edited', asyn
   await preview.findByText('Studio');
   fireEvent.click(preview.getByRole('button', { name: 'Run' }));
 
-  const link = await screen.findByRole('link', { name: 'Open Launcher Link' });
-  expect(new URL(link.href).searchParams.get('generation_token')).toBe('initial');
+  await waitFor(() => expect(api.run).toHaveBeenCalledTimes(3));
+  for (const { id, name } of api.launchers.slice(0, 2)) {
+    const link = await screen.findByRole('link', { name: `Open link ${name}` });
+    const url = new URL(link.href);
+    expect(url.pathname).toBe(`/api/deck/launchers/${id}/open`);
+    expect(url.searchParams.get('generation_token')).toBe('initial');
+    expect(link.rel).toBe('noreferrer');
+  }
   fireEvent.change(editor.getByRole('textbox', { name: 'Title' }), { target: { value: 'Renamed launcher' } });
-  expect(screen.queryByRole('link', { name: 'Open Launcher Link' })).toBeNull();
+  expect(screen.queryAllByRole('link', { name: /^Open link/ })).toHaveLength(0);
+});
+
+it('keeps eight long launcher names in a wrapping, scrollable toast list', async () => {
+  const launchers = Array.from({ length: 8 }, (_, index) => ({
+    id: `link${index}`, kind: 'url', name: 'W'.repeat(60) + index,
+  }));
+  const api = serve(launchers.map(({ id }) => step('launcher', { id })));
+  api.launchers = launchers;
+  api.run.mockImplementation(({ step }) => ({
+    generation: 'grant', results: [{ effect: 'link', id: launchers[step].id }],
+  }));
+  render(<Deck />);
+  fireEvent.click(await key());
+  const last = await screen.findByRole('link', { name: `Open link ${launchers.at(-1).name}` });
+  const list = last.closest('.deck-toast-links');
+  expect(within(list).getAllByRole('link').map(link => link.textContent))
+    .toEqual(launchers.map(({ name }) => `Open link ${name}`));
+  expect(list.classList.contains('flex-wrap')).toBe(true);
+
+  const css = postcss.parse(readFileSync('src/deck.css', 'utf8'));
+  function declarations(selector) {
+    const values = {};
+    css.walkRules(selector, rule => rule.walkDecls(decl => { values[decl.prop] = decl.value; }));
+    return values;
+  }
+  expect(declarations('.deck-toast-line')['max-width']).toBe('100%');
+  expect(declarations('.deck-toast-links')).toMatchObject({
+    'max-height': 'min(40dvh, 16rem)', 'overflow-y': 'auto', 'min-width': '0',
+  });
+  expect(declarations('.deck-toast-links a')).toMatchObject({ 'min-width': '0', 'overflow-wrap': 'anywhere' });
 });
 
 it('blocks Lock followed by relative volume on an older Mac before dispatch', async () => {

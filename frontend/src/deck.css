@@ -1091,7 +1091,15 @@ div.deck-key[data-empty="true"] .deck-key-empty-plus { display: none; }
 }
 
 .deck-toast { flex-direction: column; max-width: calc(100% - 32px); }
-.deck-toast-line { display: flex; align-items: center; gap: var(--space-sm); }
+.deck-toast-line { display: flex; align-items: center; gap: var(--space-sm); max-width: 100%; }
+.deck-toast:has(.deck-toast-links) { border-radius: 18px; }
+.deck-toast-links {
+  min-width: 0;
+  max-height: min(40dvh, 16rem);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.deck-toast-links a { min-width: 0; overflow-wrap: anywhere; }
 
 .deck-ambient {
   position: fixed;

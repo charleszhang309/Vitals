@@ -1,6 +1,6 @@
 import { t } from './i18n/messages.js';
 import { useI18n } from './i18n/index.jsx';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, ArrowRight, Bell, CalendarDays, Check, Copy, Laptop, Network, Server, Sparkles } from 'lucide-react';
 import qrcode from 'qrcode-generator';
 import { postJson, request, sendJson } from './api.js';
@@ -12,7 +12,7 @@ const setup = '/api/setup';
 const stepNames = ['运行模式', '主机设置', '可选服务'];
 const modes = [
   ['hub', Server, '本机主机', '在这台电脑上运行 Vitals，存储数据并接收其他设备的指标。'],
-  ['remote', Laptop, '远程客户端', '连接已有的 Vitals 主机，将本机的硬件指标发送给主机。'],
+  ['remote', Laptop, '远程客户端', '连接已有的 Vitals 主机。Windows 仅查看仪表板，Mac 还会发送本机的硬件指标。'],
 ];
 
 function ErrorNote({ children }) {
@@ -151,7 +151,7 @@ function matchedCity(cities, system) {
   return nearby.find((city) => city.name.toLowerCase() === cityName) ?? (nearby.length === 1 ? nearby[0] : null);
 }
 
-function HubStep({ onBack, onContinue, onRestart }) {
+function HubStep({ onBack, onContinue, onRestart, onBusyChange }) {
   const [details, setDetails] = useState(null);
   const [checkError, setCheckError] = useState('');
   const [checking, setChecking] = useState(true);
@@ -167,6 +167,7 @@ function HubStep({ onBack, onContinue, onRestart }) {
   const [saveError, setSaveError] = useState('');
   const [system] = useState(systemLocation);
   const busy = configuring || saving || checkingServe || pairing === 'pending';
+  useLayoutEffect(() => { onBusyChange(busy); }, [busy, onBusyChange]);
 
   const checks = useCallback(async (signal) => {
     setChecking(true);
@@ -413,7 +414,8 @@ export default function SetupWizard({ desktop, canRestart, onClose, onRemember, 
       </li>)}
     </ol>
     {step === 0 && <ModeStep desktop={desktop} busy={busy} onRemote={switchToRemote} onHub={() => changeStep(1)} onSkip={onClose} />}
-    {step === 1 && <HubStep onBack={() => changeStep(0)} onContinue={() => changeStep(2)} onRestart={setRestart} />}
+    {step === 1 && <HubStep onBack={() => changeStep(0)} onContinue={() => changeStep(2)} onRestart={setRestart}
+      onBusyChange={setBusy} />}
     {step === 2 && <OptionalStep canRestart={canRestart} restartRequired={restartRequired} busy={busy}
       onBack={() => changeStep(1)} onFinish={finish} onOpenHost={onOpenHost} />}
     <ErrorNote>{error}</ErrorNote>

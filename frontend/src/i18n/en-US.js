@@ -38,7 +38,7 @@ export default {
   "清空所有设备上的聊天记录？": "Clear chat history on all devices?",
   "取消": "Cancel",
   "清空": "Clear",
-  "请在服务器 config.json 中配置 ai.api_key": "Set ai.api_key in the server’s config.json.",
+  "请在服务器 config.json 中配置 ai.api_key": "Enter your OpenAI API key in Host configuration → AI assistant.",
   "正在读取对话…": "Loading conversation…",
   "你": "You",
   "正在生成…": "Generating…",
@@ -193,7 +193,7 @@ export default {
   "玻璃效果": "Glass effect",
   "经典": "Classic",
   "折射": "Refractive",
-  "折射玻璃会折射背后的内容，用于 Deck 底部控制条；设置壁纸后，今日概览、控制和中转站的卡片也会折射壁纸。在 Safari（iPad、iPhone、Mac）上只对图片产生折射，可能更耗电。": "Refractive glass bends what’s behind it in the Deck touch strip. With a wallpaper set, cards on Today, Control and Scratchpad refract it too. In Safari on iPad, iPhone and Mac, refraction works on images only and may use more battery.",
+  "折射玻璃会折射背后的内容，用于 Deck 底部控制条；设置壁纸后，今日概览、控制和中转站的卡片也会折射壁纸。在 Safari（iPad、iPhone、Mac）上只对图片产生折射，可能更耗电。": "Refractive glass bends what’s behind it in the Deck touch strip. Cards on Today, Control and Scratchpad refract the wallpaper only when you set a wallpaper and select Liquid Glass as the material. In Safari on iPad, iPhone and Mac, refraction works on images only and may use more battery.",
   "玻璃强度": "Glass intensity",
   "表盘样式": "Clock style",
   "正在加载主机配置…": "Loading host configuration…",
@@ -1351,4 +1351,11 @@ export default {
   "host 须为 0.0.0.0、:: 或本机回环 IP 地址": "Choose 0.0.0.0, ::, or a loopback IP address.",
   // Download preparation
   "正在准备文件…": "Preparing file…",
+  // 3.5.1 stable
+  "连接已有的 Vitals 主机。Windows 仅查看仪表板，Mac 还会发送本机的硬件指标。": "Connect to an existing Vitals host. Windows acts as a dashboard viewer only. Macs also send their hardware metrics.",
+  "请在「主机配置 → AI 助手」中填写 OpenAI API Key。": "Enter your OpenAI API key in Host configuration → AI assistant.",
+  "回复已保存，但暂时无法刷新聊天记录。": "Reply saved. Chat history couldn’t be refreshed.",
+  "交易时间（本地时区：{zone}）": "Transaction date and time (local time zone: {zone})",
+  "备注仅供预览，请在原日历中编辑。": "Notes are preview-only. Edit them in the original calendar.",
+  "无法保存备注，请在原日历中编辑。": "Unable to save notes. Edit them in the original calendar.",
 };

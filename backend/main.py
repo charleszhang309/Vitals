@@ -393,7 +393,8 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
             await asyncio.to_thread(initialize_data)
             discovery = pairing_directory(settings.port) if publish_desktop_pairing else None
             app.state.host_sessions = startup_sessions(settings.host, settings.port, data_dir, discovery)
-            monitor = Monitor(settings, identity, alert_store=store)
+            monitor = HubMonitor(settings, identity, alert_store=store)
+            monitor.tailnet = getattr(app.state, "tailnet", None)
             app.state.monitor = monitor
             async with (httpx.AsyncClient(trust_env=False) as lhm_client, httpx.AsyncClient() as external_client,
                         httpx.AsyncClient(trust_env=False, timeout=4.5) as media_client):
@@ -640,6 +641,15 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
     return app
 
 
+class HubMonitor(Monitor):
+    tailnet = None
+
+    def publish(self, snapshot):
+        super().publish(snapshot)
+        if self.tailnet is not None:
+            self.tailnet.observe_interfaces(snapshot["network"]["interfaces"])
+
+
 def discover_tailnet_addresses():
     try:
         return running_tailnet().get("TailscaleIPs") or []
@@ -772,6 +782,7 @@ def run_hub(args):
         server = HubServer(config)
         if direct:
             server.tailnet = TailnetListeners(settings.port, discover_tailnet_addresses, select, allowed, selected)
+            app.state.tailnet = server.tailnet
         if args.desktop_stdio:
             # The tray owns the write end. EOF also shuts down the hub if the tray crashes.
             def wait_for_desktop():

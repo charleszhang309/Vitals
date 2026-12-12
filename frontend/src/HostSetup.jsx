@@ -58,7 +58,9 @@ function SetupForm({ title, onSave, children }) {
     const fields = new FormData(form);
     action.run(async () => {
       await onSave(fields);
-      form.querySelectorAll('input[type="password"]').forEach((input) => { input.value = ''; });
+      form.querySelectorAll('input[type="password"]').forEach((input) => {
+        if (input.value === fields.get(input.name)) input.value = '';
+      });
     }, t('设置已保存'));
   }}>
     <h3>{title}</h3>
@@ -85,7 +87,7 @@ function TailscaleSetup() {
   const toggle = () => action.run(async () => {
     setState(await postJson(`${BASE}/tailscale/serve`, { enabled: !configured }));
   });
-  const label = !state ? t('正在读取状态…')
+  const label = !state ? (action.error ? t('暂时无法读取 Tailscale 状态') : t('正在读取状态…'))
     : !state.installed ? t('本机未安装 Tailscale')
       : !state.logged_in ? t('请在 Tailscale 客户端登录并连接')
         : state.serve_configured && !state.serve_enabled ? t('Serve 规则已配置，但当前无法访问 Vitals。')

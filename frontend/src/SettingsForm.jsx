@@ -194,9 +194,10 @@ export function useSettingsDraft(saved, submit, {
       setDraft({ edits: {}, revision: undefined });
       setNotice('已保存');
     } catch (failure) {
-      const conflicted = failure.status === 409 && discardOnConflict.some((key) => key in changes);
+      const configChanged = failure.code === 'config_changed';
+      const conflicted = failure.status === 409 && configChanged && discardOnConflict.some((key) => key in changes);
       if (conflicted) accept(discardOnConflict);
-      const fresh = (conflicted || failure.code === 'config_changed') && reload ? await reload() : null;
+      const fresh = configChanged && reload ? await reload() : null;
       if (fresh) {
         const fields = replacement.filter(key => key in changes && ['fan_mapping', 'target_currencies'].includes(key));
         if (fields.length) setConflict({ fields, revision: fresh.revision });

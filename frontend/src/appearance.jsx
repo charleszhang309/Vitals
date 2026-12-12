@@ -240,7 +240,7 @@ export function useAppearance(immersiveView, hubIdentity, hubIdentityReady) {
     const root = document.documentElement;
     const themeColor = document.querySelector('meta[name="theme-color"]');
     const pageColor = theme === 'dark' ? '#000000' : '#f5f5f7';
-    root.dataset.theme = theme;
+    if (root.dataset.theme !== theme) root.dataset.theme = theme;
     if (immersiveView) root.dataset.immersiveOpen = immersiveView;
     else root.removeAttribute('data-immersive-open');
     if (themeColor) themeColor.content = immersiveView === 'player' ? '#111318' : pageColor;
@@ -337,10 +337,12 @@ export function AppearanceFrame({ appearance, systemInfo, children }) {
     '--glass-alpha': (acrylic ? 0.76 : 0.65) + strength / 500,
   };
   const image = wallpaper ? httpUrl(`/api/wallpaper/image?v=${encodeURIComponent(wallpaper)}`).href : null;
-  const cardBackdrop = useMemo(() => image && material === 'glass' ? { ref: wallpaperRef } : null, [image, material]);
+  // Keep the same backdrop and frozen card canvases until the replacement image loads.
+  const hasGlassBackdrop = Boolean(image) && material === 'glass';
+  const cardBackdrop = useMemo(() => hasGlassBackdrop ? { ref: wallpaperRef } : null, [hasGlassBackdrop]);
   return (
     <div className={`app-frame${image ? ' has-wallpaper' : ''}`} style={properties}>
-      {image && <div className="wallpaper" aria-hidden="true"><img ref={wallpaperRef} key={image} src={image} alt="" /></div>}
+      {image && <div className="wallpaper" aria-hidden="true"><img ref={wallpaperRef} src={image} alt="" /></div>}
       <div className="app-layer">
         <SettingsSession resource={systemInfo}>
           <GlassEffectProvider effect={preferences.glassEffect} update={appearance.update} cardBackdrop={cardBackdrop}>

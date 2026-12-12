@@ -4,7 +4,7 @@ import { AppearanceDialog, AppearanceFrame, useAppearance } from '../src/appeara
 import { NowPlaying } from '../src/ControlPage.jsx';
 import DeckProfiles from '../src/DeckProfiles.jsx';
 import DeckTouchStrip from '../src/DeckTouchStrip.jsx';
-import { GlassEffectProvider } from '../src/glassEffect.jsx';
+import { GlassEffectProvider, useCardRefractiveGlass } from '../src/glassEffect.jsx';
 import { I18nProvider } from '../src/i18n/index.jsx';
 import { setLocale, t } from '../src/i18n/messages.js';
 
@@ -23,6 +23,37 @@ const hub = { name: 'Hub', device_id: 'hub' };
 beforeEach(() => {
   setLocale('en-US');
   vi.stubGlobal('fetch', vi.fn(async () => Response.json({})));
+});
+
+it('skips reduced-effects queries and visibility subscriptions for ineligible cards', () => {
+  const media = vi.spyOn(window, 'matchMedia');
+  const listen = vi.spyOn(document, 'addEventListener');
+  function Cards() {
+    useCardRefractiveGlass(true);
+    return null;
+  }
+  const view = (effect, cardBackdrop) => <GlassEffectProvider effect={effect} cardBackdrop={cardBackdrop}>
+    <Cards />
+  </GlassEffectProvider>;
+  const { rerender } = render(view('classic', {}));
+  rerender(view('refractive', null));
+  expect(media).not.toHaveBeenCalled();
+  expect(listen).not.toHaveBeenCalledWith('visibilitychange', expect.any(Function));
+});
+
+it('does not rewrite the theme when the player opens and closes', () => {
+  function Frame({ immersive }) {
+    useAppearance(immersive, null, true);
+    return null;
+  }
+  const { rerender } = render(<Frame />);
+  const changes = new MutationObserver(() => {});
+  changes.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+  rerender(<Frame immersive="player" />);
+  expect(document.documentElement.dataset.immersiveOpen).toBe('player');
+  rerender(<Frame />);
+  expect(changes.takeRecords()).toHaveLength(0);
+  changes.disconnect();
 });
 
 it('keeps the full-screen player in Classic and loads glass only for the Deck touch strip', async () => {
@@ -107,7 +138,7 @@ it('shares the device preference between Personalization and Deck and persists i
   const controls = () => within(screen.getByRole('group', { name: 'Glass effect' }));
   const appearance = render(<Settings />);
   expect(screen.getByRole('group', { name: 'Glass effect', description:
-    'Refractive glass bends what’s behind it in the Deck touch strip. With a wallpaper set, cards on Today, Control and Scratchpad refract it too. In Safari on iPad, iPhone and Mac, refraction works on images only and may use more battery.',
+    'Refractive glass bends what’s behind it in the Deck touch strip. Cards on Today, Control and Scratchpad refract the wallpaper only when you set a wallpaper and select Liquid Glass as the material. In Safari on iPad, iPhone and Mac, refraction works on images only and may use more battery.',
   })).toBeTruthy();
   expect(controls().getByRole('button', { name: 'Classic', exact: true }).getAttribute('aria-pressed')).toBe('true');
   fireEvent.click(controls().getByRole('button', { name: 'Refractive', exact: true }));

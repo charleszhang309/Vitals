@@ -16,6 +16,10 @@ if [[ ${APPLE_SIGNING_IDENTITY+x} != x && -n "$local_identity" ]]; then
     APPLE_SIGNING_IDENTITY="$local_identity"
 fi
 export APPLE_SIGNING_IDENTITY="${APPLE_SIGNING_IDENTITY:--}"
+if [[ "$APPLE_SIGNING_IDENTITY" == "-" && ( -n "${VITALS_RELEASE_TAG:-}" || "${GITHUB_REF_TYPE:-}" == tag ) ]]; then
+    printf '%s\n' '发布带标签的版本需要有效的签名身份。请设置 APPLE_SIGNING_IDENTITY。' >&2
+    exit 1
+fi
 if [[ "$APPLE_SIGNING_IDENTITY" == 'Vitals Local Signing' && -z "$local_identity" ]]; then
     printf '%s\n' 'The verified Vitals Local Signing identity is unavailable; refusing a release build.' >&2
     exit 1

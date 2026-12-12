@@ -23,6 +23,11 @@ class TailnetListeners:
         self.select = select
         self.allowed = allowed
         self.wanted = initial
+        self.observed = None
+        self.interfaces = None
+        self.recheck = None
+        self.changed = asyncio.Event()
+        self.hub = None
         self.servers = {}
         self.retry = None
         self.lock = asyncio.Lock()
@@ -34,6 +39,51 @@ class TailnetListeners:
         self.servers = {sock.getsockname()[0]: server for sock, server in zip(sockets, hub.servers)
                         if sock.getsockname()[0] in self.allowed}
         self.schedule_retry(self.wanted)
+
+    def observe_interfaces(self, interfaces):
+        # Both hub samplers reuse their interface list between detail samples.
+        # A change is only a hint: only Tailscale status can authorize a bind.
+        if self.closed or self.hub is None or interfaces is self.interfaces:
+            return
+        previous = self.interfaces
+        self.interfaces = interfaces
+        if interfaces == previous:
+            return
+        observed = self.select([ip for interface in interfaces for ip in interface["addresses"]])
+        if observed == self.observed:
+            return
+        self.observed = observed
+        if self.recheck is not None and not self.recheck.done():
+            self.changed.set()
+        elif observed != self.wanted:
+            self.recheck = asyncio.create_task(self.verify_change(), name="tailnet-listener-change")
+
+    async def verify_change(self):
+        while not self.closed:
+            self.changed.clear()
+            # Status may still list the fully bound old address. Give each
+            # distinct interface change a finite window to catch up.
+            for delay in (0, 2, 5, 15, 30):
+                if delay:
+                    try:
+                        await asyncio.wait_for(self.changed.wait(), delay)
+                    except asyncio.TimeoutError:
+                        pass
+                if self.changed.is_set():
+                    break
+                if self.observed == self.wanted:
+                    return
+                sampled = monotonic()
+                addresses = await asyncio.to_thread(self.discover)
+                if self.changed.is_set():
+                    break
+                await self.refresh(addresses, sampled)
+                if self.changed.is_set():
+                    break
+                if self.observed == self.wanted:
+                    return
+            else:
+                return
 
     def schedule_retry(self, wanted):
         if self.closed:
@@ -97,9 +147,10 @@ class TailnetListeners:
 
     async def stop(self):
         self.closed = True
-        if self.retry is not None:
-            self.retry.cancel()
-            await asyncio.gather(self.retry, return_exceptions=True)
+        tasks = [task for task in (self.retry, self.recheck) if task is not None]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         async with self.lock:
             self.allowed.clear()
             for server in self.servers.values():

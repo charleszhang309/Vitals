@@ -44,12 +44,14 @@ function canShowGlass() {
   return !document.hidden && !window.matchMedia(reducedEffects).matches;
 }
 
+const inactive = () => false;
+const noSubscription = () => () => {};
 let glassModule;
 
 export function useRefractiveGlass(visible = true) {
   const preference = useContext(GlassEffectContext);
-  const allowed = useSyncExternalStore(subscribe, canShowGlass, () => false);
-  const enabled = visible && allowed && preference?.effect === 'refractive';
+  const eligible = visible && preference?.effect === 'refractive';
+  const enabled = useSyncExternalStore(eligible ? subscribe : noSubscription, eligible ? canShowGlass : inactive, inactive);
   const [Glass, setGlass] = useState(null);
 
   useEffect(() => {

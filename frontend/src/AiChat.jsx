@@ -138,20 +138,33 @@ export default function AiChat({ settings, onClose }) {
     setInput('');
     setError('');
     setConfirmClear(false);
-    const tools = [];
+    let tools = [];
     setTurn({ prompt, answer: '', tools });
     setRunning(true);
     stickToBottom.current = true;
+    let answer = '';
     try {
       const messageId = await streamChat(prompt, controller.signal, (text) => {
-        if (!controller.signal.aborted) setTurn((previous) => ({ ...previous, answer: previous.answer + text }));
+        if (!controller.signal.aborted) {
+          answer += text;
+          setTurn({ prompt, answer, tools });
+        }
       }, (event) => {
         if (!controller.signal.aborted) {
-          tools.push(event);
-          setTurn((previous) => ({ ...previous, tools: [...tools] }));
+          tools = [...tools, event];
+          setTurn({ prompt, answer, tools });
         }
       });
-      const history = await request(HISTORY, { signal: controller.signal });
+      let history;
+      try {
+        history = await request(HISTORY, { signal: controller.signal });
+      } catch {
+        // The hub emits done only after saving the turn. Keep it visible through the next send.
+        if (!mounted.current) return;
+        history = [...messages, { id: `prompt-${messageId}`, role: 'user', content: prompt },
+          { id: messageId, role: 'assistant', content: answer }];
+        if (!controller.signal.aborted) setError(t('回复已保存，但暂时无法刷新聊天记录。'));
+      }
       if (tools.length && messageId && history.some(({ id }) => id === messageId)) {
         setToolReplies((previous) => Object.fromEntries(history.flatMap(({ id }) =>
           id === messageId ? [[id, tools]] : previous[id] ? [[id, previous[id]]] : [])));
@@ -162,7 +175,7 @@ export default function AiChat({ settings, onClose }) {
       if (!mounted.current) return;
       if (!controller.signal.aborted) setError(failure.message);
       setTurn((previous) => previous ? { ...previous, interrupted: true } : null);
-      if (!controller.signal.aborted && tools.length === 0) setInput(prompt);
+      if (!controller.signal.aborted && tools.length === 0) setInput((draft) => draft || prompt);
     } finally {
       stream.current = null;
       if (mounted.current) setRunning(false);
@@ -197,7 +210,7 @@ export default function AiChat({ settings, onClose }) {
       const el = event.currentTarget;
       stickToBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
     }}>
-      {!settings.configured && <p className="ai-empty muted">{t('请在服务器 config.json 中配置 ai.api_key')}</p>}
+      {!settings.configured && <p className="ai-empty muted">{t('请在「主机配置 → AI 助手」中填写 OpenAI API Key。')}</p>}
       {settings.configured && messages?.length === 0 && !turn && <div className="ai-quick">
         <Sparkles size={26} aria-hidden="true" />
         {shortcuts.map((prompt) => <Button key={prompt} onClick={() => send(t(prompt))}>{t(prompt)}</Button>)}

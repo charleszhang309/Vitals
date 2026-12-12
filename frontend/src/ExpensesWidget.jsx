@@ -219,7 +219,8 @@ function BillingEditor({ draft, setDraft, subscription, busy, onSave }) {
       <label className="widget-checkbox"><input type="checkbox" checked={draft.active}
         onChange={(event) => setDraft((current) => ({ ...current, active: event.target.checked }))} />{t('启用订阅')}</label>
     </> : <>
-      <label>{t('交易时间')}<input required type="datetime-local" value={draft.timeInput} onChange={set('timeInput')} /></label>
+      <label>{t('交易时间（本地时区：{zone}）', { zone: Intl.DateTimeFormat().resolvedOptions().timeZone })}
+        <input required type="datetime-local" value={draft.timeInput} onChange={set('timeInput')} /></label>
       <details className="bills-extra-fields" open={expanded} onToggle={(event) => setExpanded(event.currentTarget.open)}>
         <summary>{t('类别、付款卡和备注')}</summary>
         <div className="widget-form-pair">

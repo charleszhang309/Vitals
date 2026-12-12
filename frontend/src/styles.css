@@ -191,26 +191,35 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
   }
 }
 .card-glass-page { display: contents; }
-.app-frame.has-wallpaper .surface:has(> .card-glass-layer) {
-  --card-glass-tint: max(0.76, var(--overlay-opacity));
+.app-frame.has-wallpaper .surface[data-card-glass],
+.app-frame.has-wallpaper .page-actions {
   --muted: #454752;
-  --unit: var(--muted);
   --link: #004392;
+}
+:root[data-theme="dark"] .app-frame.has-wallpaper .surface[data-card-glass],
+:root[data-theme="dark"] .app-frame.has-wallpaper .page-actions {
+  --muted: #dadade;
+  --link: #b6d6ff;
+}
+/* Cards outside the lens budget need the same contrast as their neighbours. */
+.app-frame.has-wallpaper .surface[data-card-glass] {
+  --card-glass-tint: max(0.76, var(--overlay-opacity));
+  --unit: var(--muted);
   --error: #8c1c16;
-  position: relative;
-  isolation: isolate;
   background-color: rgb(var(--backdrop-rgb) / var(--card-glass-tint));
   /* The CSS backing shows through clipped optics and already has the wallpaper overlay beneath it. */
   background-color: rgb(var(--backdrop-rgb) / calc((var(--card-glass-tint) - var(--overlay-opacity)) / max(0.0001, 1 - var(--overlay-opacity))));
   background-image: none;
+}
+:root[data-theme="dark"] .app-frame.has-wallpaper .surface[data-card-glass] {
+  --card-glass-tint: max(0.68, var(--overlay-opacity));
+  --error: #ffb4ad;
+}
+.app-frame.has-wallpaper .surface:has(> .card-glass-layer) {
+  position: relative;
+  isolation: isolate;
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
-}
-:root[data-theme="dark"] .app-frame.has-wallpaper .surface:has(> .card-glass-layer) {
-  --card-glass-tint: max(0.68, var(--overlay-opacity));
-  --muted: #dadade;
-  --link: #b6d6ff;
-  --error: #ffb4ad;
 }
 .card-glass-layer {
   --lg-glass: rgb(var(--backdrop-rgb) / var(--card-glass-tint));
@@ -333,6 +342,9 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .segments { position: relative; display: inline-flex; flex-wrap: wrap; width: fit-content; max-width: 100%; min-width: 0; background: var(--track); border: 1px solid var(--border); box-shadow: inset 0 1px 2px rgb(15 23 42 / 0.05); border-radius: 30px; padding: 3px; gap: 1px; }
 .segment { flex: 0 0 auto; position: relative; z-index: 1; min-height: 34px; min-width: 0; border-radius: 24px; padding: 6px 14px; font-weight: 650; font-size: 14px; color: var(--muted); white-space: nowrap; }
 .power-card .segments { display: flex; width: 100%; }
+:root[data-theme="dark"] .power-card[data-card-glass] .segments { background: rgb(255 255 255 / 0.05); }
+:root[data-theme="dark"] .power-card[data-card-glass] .segment-highlight,
+:root[data-theme="dark"] .has-wallpaper .page-actions .segment-highlight { --selected: #303033; }
 .power-card .segment { flex: 1 0 auto; padding-inline: clamp(7px, 1.3vw, 14px); }
 .segment:disabled { opacity: 0.58; }
 .segment:not(:disabled):focus-visible { color: var(--text); z-index: 1; }
@@ -380,6 +392,10 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
     calc(48px + env(safe-area-inset-bottom, 0px)) max(var(--main-padding-inline), env(safe-area-inset-left, 0px)); }
 .page-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 10px; margin-bottom: var(--space-md); }
 .page-actions:empty { display: none; }
+.has-wallpaper .page-actions {
+  width: fit-content; max-width: 100%; margin-inline-start: auto;
+  border-radius: var(--radius-pill); background: rgb(var(--surface-rgb) / 0.94);
+}
 .page-meta { display: flex; align-items: center; gap: 7px; font-size: 13px; }
 .page-meta time { margin-left: 4px; }
 
@@ -499,6 +515,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .modal-header .modal-close:is(:hover, :focus-visible) { background: transparent; color: var(--text); }
 .detail-tile { position: relative; }
 .detail-link { position: absolute; inset: 0; border-radius: inherit; text-align: right; color: var(--muted); }
+.overview-widget > .detail-link:focus-visible { outline-offset: -4px; }
 .detail-link svg { position: absolute; top: 20px; right: 16px; }
 .detail-tile .gpu-choice { position: relative; z-index: 1; }
 @media (prefers-reduced-motion: no-preference) {
@@ -783,6 +800,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
   width: 96px; min-height: 36px; touch-action: none; user-select: none;
 }
 .now-grab::before { content: ""; width: 38px; height: 4px; border-radius: 999px; background: currentColor; transform: scaleX(var(--grab-stretch, 1)); }
+.now-grab:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
 .now-phone-landscape .modal-header { touch-action: none; }
 .clock-dialog {
   color: var(--text);
@@ -1029,7 +1047,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
   .now-phone-landscape .modal-header .now-grab {
     width: 96px; min-height: var(--now-phone-grab-height); touch-action: none; -webkit-user-select: none; user-select: none;
   }
-  .now-phone-cover:focus-visible, .now-grab:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+  .now-phone-cover:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
 
   .now-stage.now-phone-stage {
     grid-template: minmax(0, 1fr) / min(48%, calc(100dvh - var(--now-phone-top) - var(--now-phone-bottom)
@@ -1084,6 +1102,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .host-stats small { color: var(--muted); font-size: 11px; }
 .host-stats strong { font-size: 13px; font-weight: 680; overflow-wrap: anywhere; }
 .host-warning { color: var(--amber-text); }
+:root:not([data-theme="dark"]) [data-card-glass] .host-warning { color: #664300; }
 .host-link { display: flex; align-items: center; gap: 4px; color: var(--link); white-space: nowrap; font-size: 12px; font-weight: 650; }
 
 .overview-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); grid-auto-flow: row dense;
@@ -1120,6 +1139,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
   grid-template-rows: minmax(0, 1fr); align-items: center; }
 .calendar-preview-date { display: grid; align-content: center; justify-content: start; grid-template-columns: auto auto; column-gap: 7px; align-items: baseline; }
 .calendar-preview-date > span { grid-column: 1 / -1; color: color-mix(in srgb, var(--red) 76%, var(--text)); font-size: 12px; font-weight: 700; }
+[data-card-glass] .calendar-preview-date > span { color: var(--error); }
 .calendar-preview-date strong { font-size: clamp(32px, 4vw, 48px); font-weight: 740; letter-spacing: -.05em; line-height: .98; }
 .calendar-preview-date small { color: var(--muted); font-size: 12px; }
 .calendar-preview-events { display: grid; gap: 5px; min-width: 0; }
