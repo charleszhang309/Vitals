@@ -269,6 +269,9 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 }
 /* Safari on macOS Sonoma can drop backdrop filters that use var() (WebKit bug 297620). */
 @supports (font: -apple-system-body) {
+  /* Safari paints card text washed out under a negative-z-index glass layer; keep DOM order instead. */
+  .surface[data-card-glass] > .card-glass-layer { z-index: 0; }
+  .surface[data-card-glass] > .card-glass-layer ~ * { isolation: isolate; }
   .card-glass-layer::before {
     -webkit-backdrop-filter: blur(1px);
   }

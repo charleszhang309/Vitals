@@ -170,7 +170,7 @@ it('tints inside Glisse and matches the faux backing to the canvas tint', () => 
     '--muted': '#dadade', '--link': '#b6d6ff', '--error': '#ffb4ad',
   });
   expect(declarations(layerSelector)).toMatchObject({
-    'z-index': '-1', '--lg-glass': 'rgb(var(--backdrop-rgb) / var(--card-glass-tint))',
+    '--lg-glass': 'rgb(var(--backdrop-rgb) / var(--card-glass-tint))',
     '--lg-blur': '1px', '--lg-saturate': '1', '--lg-glass-bend': '2.35',
     '--lg-glass-depth': '0.28', '--lg-glass-dispersion': '0', '--lg-rim-shine': '0',
     '--lg-edge': 'transparent', '--lg-drop': 'transparent',
@@ -190,6 +190,10 @@ it('tints inside Glisse and matches the faux backing to the canvas tint', () => 
     '-webkit-mask-image': 'var(--card-glass-rim-mask)', 'mask-image': 'var(--card-glass-rim-mask)',
   });
   const safari = styles.nodes.find((node) => node.name === 'supports' && node.params === '(font: -apple-system-body)');
+  const cardLayer = `.surface[data-card-glass] > ${layerSelector}`;
+  expect(declarations(layerSelector)['z-index']).toBe('-1');
+  expect(declarations(cardLayer, safari)['z-index']).toBe('0');
+  expect(declarations(`${cardLayer} ~ *`, safari).isolation).toBe('isolate');
   expect(declarations(frost, safari)['-webkit-backdrop-filter']).toBe('blur(1px)');
   expect(declarations(rim, safari)['-webkit-backdrop-filter']).toBe('blur(6px)');
   for (const pseudo of ['::before', '::after']) {
