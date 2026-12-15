@@ -628,8 +628,16 @@ function ControlPage({ hub, devices, device, loadingDevices, offlineNotice, onDe
   useI18n();
   return <CardGlassPage>
     <h1 className="sr-only">{t('控制')}</h1>
-    <div className="page-actions control-heading">
-      <DevicePicker id="control-device" hub={hub} devices={devices} device={device} onChange={onDevice} />
+    <div className="workspace-heading control-heading">
+      <span className="workspace-title">{t('控制设备')}</span>
+      <div className="page-actions">
+        {!device && !devices.length && <span className="single-device" title={hub.name}>
+          <span className={'state-dot' + (hub.online ? ' live-dot' : '')} aria-hidden="true" />
+          <strong>{hub.name}</strong>
+          <span>{hub.online ? t('在线') : t('等待连接')}</span>
+        </span>}
+        <DevicePicker id="control-device" hub={hub} devices={devices} device={device} onChange={onDevice} />
+      </div>
     </div>
     {offlineNotice && <p className="feedback" role="status">{offlineNotice}</p>}
     {device?.statusUnknown && <p className="feedback" role="status">{loadingDevices ? t('正在读取设备…') :

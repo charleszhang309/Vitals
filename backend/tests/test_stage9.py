@@ -123,7 +123,9 @@ def test_delete_only_offline_devices_and_clear_profile(tmp_path, monkeypatch):
             pair_client(restarted, api)
             renewed = await pair(api)
             assert renewed != bearer
-            assert (await api.post(AGENT + "/heartbeat", json=SNAPSHOT, headers=renewed)).json() == {"commands": []}
+            assert (await api.post(AGENT + "/heartbeat", json=SNAPSHOT, headers=renewed)).json() == {
+                "commands": [], "ai_tasks_config": {"enabled": False, "claude_hooks": False}, "ai_tasks_ack": None,
+            }
             device = (await api.get("/api/agents")).json()["devices"][0]
             assert device["name"] == "MacBook" and device["online"]
 
@@ -143,7 +145,9 @@ def test_heartbeat_authorization_and_server_offline_clock(tmp_path, monkeypatch)
             for headers in ({}, {"Authorization": "Basic fixture-agent-token"}, {"Authorization": "Bearer wrong"}):
                 rejected = await client.post(AGENT + "/heartbeat", json=SNAPSHOT, headers=headers)
                 assert rejected.status_code == 401
-            assert (await client.post(AGENT + "/heartbeat", json=SNAPSHOT, headers=AUTH)).json() == {"commands": []}
+            assert (await client.post(AGENT + "/heartbeat", json=SNAPSHOT, headers=AUTH)).json() == {
+                "commands": [], "ai_tasks_config": {"enabled": False, "claude_hooks": False}, "ai_tasks_ack": None,
+            }
             info = (await client.get("/api/agents")).json()["devices"][0]
             assert info["device_id"] == "macbook" and info["online"]
             assert info["snapshot"]["battery"]["state"] == "discharging"
@@ -179,7 +183,9 @@ def test_v2_2_1_mac_agent_can_report_and_complete_commands(tmp_path):
                 response.raise_for_status()
                 return response.json()
 
-            assert await heartbeat() == {"commands": []}
+            assert await heartbeat() == {
+                "commands": [], "ai_tasks_config": {"enabled": False, "claude_hooks": False}, "ai_tasks_ack": None,
+            }
             device = (await client.get("/api/agents")).json()["devices"][0]
             assert device["online"] and device["snapshot"]["capabilities"] == []
             assert (await client.post("/api/control/screenshot/macbook")).status_code == 409
@@ -190,12 +196,16 @@ def test_v2_2_1_mac_agent_can_report_and_complete_commands(tmp_path):
                 response = await client.post(AGENT + "/command", json={"action": action, "payload": payload})
                 assert response.status_code == 202
                 commands.append({"id": response.json()["id"], "action": action, "payload": payload})
-            assert await heartbeat() == {"commands": commands}
+            assert await heartbeat() == {
+                "commands": commands, "ai_tasks_config": {"enabled": False, "claude_hooks": False}, "ai_tasks_ack": None,
+            }
             for command in commands:
                 receipt = await client.post(f"{AGENT}/commands/{command['id']}/result", headers=AUTH,
                                             json={"ok": True, "message": "已完成"})
                 assert receipt.status_code == 204
-            assert await heartbeat() == {"commands": []}
+            assert await heartbeat() == {
+                "commands": [], "ai_tasks_config": {"enabled": False, "claude_hooks": False}, "ai_tasks_ack": None,
+            }
             device = (await client.get("/api/agents")).json()["devices"][0]
             assert [command["status"] for command in device["commands"]] == ["succeeded"] * len(commands)
 
@@ -311,7 +321,9 @@ def test_command_whitelist_delivery_and_result(tmp_path, monkeypatch):
             result_path = f"/commands/{expected[0]['id']}/result"
             result = {"ok": True, "message": "完成"}
             assert (await client.post(AGENT + result_path, json=result, headers=AUTH)).status_code == 404
-            assert (await client.post("/api/agents/other/heartbeat", json=SNAPSHOT, headers=AUTH)).json() == {"commands": []}
+            assert (await client.post("/api/agents/other/heartbeat", json=SNAPSHOT, headers=AUTH)).json() == {
+                "commands": [], "ai_tasks_config": {"enabled": False, "claude_hooks": False}, "ai_tasks_ack": None,
+            }
             replies = await asyncio.gather(
                 client.post(AGENT + "/heartbeat", json=SNAPSHOT, headers=AUTH),
                 client.post(AGENT + "/heartbeat", json=SNAPSHOT, headers=AUTH),
@@ -324,7 +336,9 @@ def test_command_whitelist_delivery_and_result(tmp_path, monkeypatch):
             assert (await client.post(AGENT + result_path, json={"ok": False}, headers=AUTH)).status_code == 409
             assert (await client.post(AGENT + "/command", json={"action": "lock"})).status_code == 202
             now += 16
-            assert (await client.post(AGENT + "/heartbeat", json=SNAPSHOT, headers=AUTH)).json() == {"commands": []}
+            assert (await client.post(AGENT + "/heartbeat", json=SNAPSHOT, headers=AUTH)).json() == {
+                "commands": [], "ai_tasks_config": {"enabled": False, "claude_hooks": False}, "ai_tasks_ack": None,
+            }
             statuses = (await client.get("/api/agents")).json()["devices"][0]["commands"]
             assert [row["status"] for row in statuses] == ["succeeded", *["delivered"] * 7, "expired"]
             now += 60

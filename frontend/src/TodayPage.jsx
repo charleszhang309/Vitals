@@ -1,15 +1,16 @@
 import { localizedDate, localizedNumber, t } from './i18n/messages.js';
 import { memo, Suspense, useEffect, useState } from 'react';
-import { AnimatePresence, motion } from 'framer-motion';
-import { Activity, ArrowDown, ArrowUp, ArrowUpRight, Cloud, CloudDrizzle, CloudFog, CloudLightning, CloudRain, CloudSun, Flame, Footprints, HeartPulse, MoonStar, RotateCw, Snowflake, Sparkles, Sun } from 'lucide-react';
+import { AnimatePresence } from 'framer-motion';
+import { SlidersHorizontal, ArrowDown, ArrowUp, ArrowUpRight, Cloud, CloudDrizzle, CloudFog, CloudLightning, CloudRain, CloudSun, Flame, Footprints, HeartPulse, MoonStar, RotateCw, Snowflake, Sparkles, Sun } from 'lucide-react';
 import { MediaCover, playbackLabels } from './ControlPage.jsx';
 import { request } from './api.js';
 import { measure, number, sleepTime, time } from './format.js';
-import { DetailLink, IconButton, Modal, Segmented } from './ui.jsx';
+import { Button, DetailLink, IconButton, Modal, Segmented } from './ui.jsx';
 import HealthTrend from './HealthTrend.jsx';
 import useResource from './useOverviewResource.js';
 import { orderedCards } from './overviewCards.js';
 import { AiUsageDetails, AiUsagePreview } from './AiUsageWidget.jsx';
+import AiTasksWidget from './AiTasksWidget.jsx';
 import { CalendarDetails, CalendarPreview } from './CalendarWidget.jsx';
 import { ExpensesDetails, ExpensesPreview } from './ExpensesWidget.jsx';
 import { PeripheralsDetails, PeripheralsPreview } from './Peripherals.jsx';
@@ -17,13 +18,14 @@ import { CountdownDetails, CountdownPreview, RateDetails, RatePreview, TasksDeta
 import { ChartBoundary, SectionBoundary } from './ErrorBoundary.jsx';
 import { lazyWithRetry } from './lazyWithRetry.js';
 import { useI18n } from './i18n/index.jsx';
+import HostSummary from './HostSummary.jsx';
+import { useLocalDate } from './useClock.js';
 import { CardGlassPage } from './cardGlass.jsx';
 import './overviewWidgets.css';
 
 const OverviewChart = lazyWithRetry(() => import('./OverviewChart.jsx'), 'OverviewChart');
 const HealthDetails = lazyWithRetry(() => import('./HealthDetails.jsx'), 'HealthDetails');
-const modeLabels = { get silent() { return t('静音'); }, get balanced() { return t('平衡'); }, get performance() { return t('性能'); } };
-const taskLabels = { get idle() { return t('空闲'); }, get running() { return t('高负载运行中'); }, get completed() { return t('已完工'); } };
+const todayFormat = localizedDate({ weekday: 'long', month: 'long', day: 'numeric' });
 const stages = [
   ['deep', '深睡'], ['rem', 'REM'], ['core', '核心'], ['asleep', '未分期'], ['awake', '清醒'],
 ];
@@ -63,32 +65,16 @@ function DailyBriefing() {
   </section>;
 }
 
-function HostSummary({ telemetry, hub, device, waiting, onOpen }) {
-  const sample = device ? device.snapshot : telemetry.sample;
-  const mac = (device?.os ?? hub.platform) === 'macos';
-  const loads = sample?.gpus?.map((gpu) => gpu.usage_percent).filter(Number.isFinite) ?? [];
-  const alerts = sample?.last_alerts?.length ?? 0;
-  const power = sample?.power;
-  const mode = power ? modeLabels[power.mode] ?? (power.mode || t('自定义')) : '—';
-  const task = taskLabels[sample?.task?.state] ?? '—';
-  return (
-    <motion.button className="surface host-strip" type="button" disabled={waiting} onClick={onOpen} whileTap={{ scale: 0.97 }}>
-      <span className="host-title"><span className="metric-icon tone-blue"><Activity size={20} aria-hidden="true" /></span>
-        <strong title={device?.name ?? hub.name}>{waiting ? t('正在读取设备…') : device?.name ?? hub.name}</strong>
-      </span>
-      <span className="host-stats">
-        {!device && hub.platform === 'windows' && <span><small>{t('电源模式')}</small><strong>{mode}</strong></span>}
-        <span><small>CPU</small><strong className="numeric">{measure(sample?.cpu?.usage_percent, '%', 0)}</strong></span>
-        {(mac || device) ? <>
-          {sample?.battery && <span><small>{t('电池')}</small><strong className="numeric">{measure(sample.battery.percent, '%', 0)}</strong></span>}
-          <span><small>{t('内存')}</small><strong className="numeric">{measure(sample?.memory?.percent, '%', 0)}</strong></span>
-        </> : <span><small>GPU</small><strong className="numeric">{measure(loads.length ? Math.max(...loads) : null, '%', 0)}</strong></span>}
-        {device ? <span><small>{t('状态')}</small><strong className={device.online ? '' : 'muted'}>{device.online ? t('在线') : t('已休眠或离线')}</strong></span>
-          : <span><small>{t('任务与告警')}</small><strong className={alerts ? 'host-warning' : ''}>{task}{alerts > 0 && t(' · {p1} 项告警', { p1: alerts })}</strong></span>}
-      </span>
-      <span className="host-link">{t('硬件监控')}<ArrowUpRight size={17} aria-hidden="true" /></span>
-    </motion.button>
-  );
+function OverviewToolbar({ editLayout }) {
+  const now = useLocalDate();
+  return <div className="workspace-heading">
+    <time className="workspace-title">{todayFormat.format(now)}</time>
+    <div className="page-actions">
+      <Button className="quiet-button" aria-haspopup="dialog" onClick={editLayout}>
+        <SlidersHorizontal size={16} aria-hidden="true" />{t('编辑布局')}
+      </Button>
+    </div>
+  </div>;
 }
 
 function MediaSummary({ track, deviceName, onOpen, openControl }) {
@@ -481,12 +467,18 @@ function Health({ resource, weekly, dark }) {
 }
 
 function TodayPage({ telemetry, media, hub, primaryDevice, peripheralDeviceId = primaryDevice?.device_id ?? hub?.device_id, waitingForPrimary, dark, openMonitor, openControl, openPlayer, calendar,
-  briefingEnabled, widgets, cardOrder, cardWidths }) {
+  briefingEnabled, widgets, cardOrder, cardWidths, editLayout, requestedCard, onRequestHandled }) {
   const { locale } = useI18n();
   const [open, setOpen] = useState(null);
+  useEffect(() => {
+    if (requestedCard) {
+      setOpen(requestedCard);
+      onRequestHandled(null);
+    }
+  }, [requestedCard, onRequestHandled]);
   const [usageSource, setUsageSource] = useState(null);
   const [usageReadAt, setUsageReadAt] = useState(null);
-  const visible = (id) => widgets[id] !== false;
+  const visible = (id) => id === 'ai-tasks' ? widgets[id] === true : widgets[id] !== false;
   const isWide = (id) => cardWidths[id] === 'wide';
   const weather = useResource('/api/weather', 60_000, visible('weather'));
   const weatherCity = (locale === 'en-US' && weather.data?.city_name_en) || weather.data?.city_name;
@@ -529,12 +521,18 @@ function TodayPage({ telemetry, media, hub, primaryDevice, peripheralDeviceId = 
     : media.current;
   return <CardGlassPage>
     <h1 className="sr-only">{t('今日概览')}</h1>
+    {editLayout && <OverviewToolbar editLayout={editLayout} />}
     {visible('host') && <HostSummary telemetry={telemetry} hub={hub} device={primaryDevice} waiting={waitingForPrimary} onOpen={openMonitor} />}
     {visible('media') && (track?.status === 'playing' || track?.status === 'paused') &&
       <MediaSummary track={track} deviceName={primaryDevice?.name ?? hub.name} onOpen={openPlayer} openControl={openControl} />}
     {visible('briefing') && briefingEnabled && <DailyBriefing key={locale} />}
+    {!shown.length && editLayout && <div className="surface empty-scratch">
+      <p>{t('在「编辑布局」中选择要显示的卡片。')}</p>
+    </div>}
     {shown.length > 0 && <div className="overview-grid">
-      {shown.map(({ id, title, Icon, tone }) => (
+      {shown.map(({ id, title, Icon, tone }) => id === 'ai-tasks' ? <AiTasksWidget key={id}
+        title={title} Icon={Icon} tone={tone} wide={isWide(id)}
+        detailOpen={open === id} onOpen={() => setOpen(id)} onClose={() => setOpen(null)} /> : (
         <section key={id} className={`surface detail-tile overview-widget tone-${tone}`} data-widget={id}
           data-width={isWide(id) ? 'wide' : 'standard'}>
           <header><span className="metric-icon"><Icon size={18} aria-hidden="true" /></span><h2>{title}</h2>
@@ -547,7 +545,7 @@ function TodayPage({ telemetry, media, hub, primaryDevice, peripheralDeviceId = 
     </div>}
     <AnimatePresence>
       {selected?.id === 'calendar' && <CalendarDetails key="calendar" resource={calendar} onClose={() => setOpen(null)} />}
-      {selected && selected.id !== 'calendar' && <Modal key={selected.id} id={`overview-${selected.id}`}
+      {selected && selected.id !== 'calendar' && selected.id !== 'ai-tasks' && <Modal key={selected.id} id={`overview-${selected.id}`}
         title={selected.id === 'weather' && weatherCity ? t('天气 · {p1}', { p1: weatherCity }) : selected.title}
         className={`detail-dialog overview-dialog ${selected.id}-dialog`} onClose={() => setOpen(null)}>{details[selected.id]}</Modal>}
     </AnimatePresence>

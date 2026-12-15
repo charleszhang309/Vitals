@@ -4,6 +4,7 @@ import { useReducedMotion } from 'framer-motion';
 import { Clock3, Hourglass, Timer } from 'lucide-react';
 import { Button, IconButton, Modal } from './ui.jsx';
 import { FocusDetails } from './FocusControls.jsx';
+import { useClock } from './useClock.js';
 import { focusClock } from './useFocusTimer.js';
 import useResource from './useOverviewResource.js';
 
@@ -14,27 +15,6 @@ export const clockStyles = [
   { value: 'flip', get label() { return t('翻页'); } }, { value: 'digital', get label() { return t('极简数字'); } },
   { value: 'analog', get label() { return t('模拟表盘'); } },
 ];
-
-function useClock(period) {
-  const [now, setNow] = useState(Date.now);
-  useEffect(() => {
-    let timer;
-    function sync() {
-      window.clearTimeout(timer);
-      if (document.hidden) return;
-      const current = Date.now();
-      setNow(current);
-      timer = window.setTimeout(sync, period - current % period);
-    }
-    sync();
-    document.addEventListener('visibilitychange', sync);
-    return () => {
-      window.clearTimeout(timer);
-      document.removeEventListener('visibilitychange', sync);
-    };
-  }, [period]);
-  return now;
-}
 
 export function HeaderClock({ onOpen }) {
   const now = useClock(60_000);

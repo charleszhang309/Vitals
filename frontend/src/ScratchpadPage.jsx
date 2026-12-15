@@ -2,20 +2,26 @@ import { t } from './i18n/messages.js';
 import { memo, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { AnimatePresence, motion } from 'framer-motion';
-import { Archive, ClipboardPaste, Copy, Download, Eye, File, FileText, Image, LoaderCircle, Paperclip, Pin, RotateCw, Send, Sparkles, Trash2 } from 'lucide-react';
+import { Archive, ClipboardPaste, Copy, Download, Eye, File, FileText, Image, LoaderCircle, Paperclip, Pin, RotateCw, Search, Send, Sparkles, Trash2 } from 'lucide-react';
 import { httpUrl, postJson, request, sendJson } from './api.js';
 import { bytes, time } from './format.js';
 import { useI18n } from './i18n/index.jsx';
 import { documentType, PREVIEW_LIMIT } from './previewFormat.js';
 import { filterScratchpadItems, scratchpadTitle } from './scratchpadSearch.js';
 import { useFileDownload } from './saveFile.js';
-import { Button, IconButton, Modal } from './ui.jsx';
+import { Button, IconButton, Modal, Segmented } from './ui.jsx';
 import AiConfirmation, { useAiConfirmations } from './AiConfirmation.jsx';
 import { SectionBoundary } from './ErrorBoundary.jsx';
 import { lazyWithRetry } from './lazyWithRetry.js';
 import { reports, targetOs } from './controlDevice.js';
 import { CardGlassPage } from './cardGlass.jsx';
 
+const categories = [
+  { value: 'all', get label() { return t('全部'); } },
+  { value: 'pinned', get label() { return t('已固定'); } },
+  { value: 'text', get label() { return t('文本'); } },
+  { value: 'file', get label() { return t('文件'); } },
+];
 const SCRATCHPAD = '/api/scratchpad';
 const DocumentPreview = lazyWithRetry(() => import('./DocumentPreview.jsx'), 'DocumentPreview');
 const PREVIEW = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/avif', 'image/bmp', 'image/x-icon']);
@@ -276,11 +282,15 @@ const ItemCard = memo(function ItemCard({ item, title, openImage, openDocument, 
   );
 });
 
-export default memo(function ScratchpadPage({ aiEnabled = false, directHost = false, hub, devices = noDevices, refreshClipboardDevices, onClipboardPendingChange }) {
+export default memo(function ScratchpadPage({ draft, onDraftChange, sending = false, onSendingChange,
+  aiEnabled = false, directHost = false, hub, devices = noDevices, refreshClipboardDevices, onClipboardPendingChange }) {
   const { t } = useI18n();
   const [items, setItems] = useState(null);
+  const [category, setCategory] = useState('all');
   const [query, setQuery] = useState('');
-  const [text, setText] = useState('');
+  const [localText, setLocalText] = useState('');
+  const text = onDraftChange ? draft : localText;
+  const setText = onDraftChange ?? setLocalText;
   const [activeImage, setActiveImage] = useState(null);
   const [activeDocument, setActiveDocument] = useState(null);
   const [notice, setNotice] = useState(null);
@@ -556,21 +566,20 @@ export default memo(function ScratchpadPage({ aiEnabled = false, directHost = fa
 
   function saveText(event) {
     event.preventDefault();
-    if (!text.trim()) return;
+    if (!text.trim() || sending || changing.current) return;
     const command = aiEnabled ? text.trim().match(/^\/(?:ai|cmd)\s+([\s\S]+)$/i) : null;
-    if (command) {
-      change(async () => {
-        const result = await postJson('/api/ai/command', { command: command[1].trim() });
-        setCommands((previous) => [{ ...result, command: command[1].trim(), id: Date.now() }, ...previous]);
-        setText((previous) => previous === text ? '' : previous);
-      }, t('正在执行快捷控制…'));
-      return;
-    }
+    const instruction = command?.[1].trim();
+    onSendingChange?.(true);
     change(async () => {
-      const item = await postJson(`${SCRATCHPAD}/text`, { text });
-      setItems((previous) => sortRecent([item, ...(previous ?? [])]));
+      if (command) {
+        const result = await postJson('/api/ai/command', { command: instruction });
+        setCommands((previous) => [{ ...result, command: instruction, id: Date.now() }, ...previous]);
+      } else {
+        const item = await postJson(`${SCRATCHPAD}/text`, { text });
+        setItems((previous) => sortRecent([item, ...(previous ?? [])]));
+      }
       setText((previous) => previous === text ? '' : previous);
-    }, t('正在保存文字…'));
+    }, command ? t('正在执行快捷控制…') : t('正在保存文字…')).finally(() => onSendingChange?.(false));
   }
 
   function uploadFiles(files, clipboard = false) {
@@ -629,18 +638,21 @@ export default memo(function ScratchpadPage({ aiEnabled = false, directHost = fa
   }, [change, t]);
 
   const textTitle = t('文本');
-  const visibleItems = useMemo(() => filterScratchpadItems(items ?? [], query, textTitle), [items, query, textTitle]);
+  const visibleItems = useMemo(() => filterScratchpadItems(items ?? [], query, textTitle, category), [items, query, textTitle, category]);
   const clearPreview = clearDialog?.preview;
   const closeClear = () => { if (!changing.current) setClearDialog(null); };
 
   return (
     <CardGlassPage>
       <h1 className="sr-only">{t('中转站')}</h1>
-      <div className="page-actions">
-        <Button className="quiet-button" aria-haspopup="dialog" onClick={previewClear}
-          disabled={busy || loadingClearPreview || !items?.some((item) => !item.pinned)}>
-          <Trash2 size={16} aria-hidden="true" />{t('清理')}
-        </Button>
+      <div className="workspace-heading">
+        <span className="workspace-title">{t('中转站')}</span>
+        <div className="page-actions">
+          <Button className="quiet-button" aria-haspopup="dialog" onClick={previewClear}
+            disabled={busy || loadingClearPreview || !items?.some((item) => !item.pinned)}>
+            <Trash2 size={16} aria-hidden="true" />{t('清理')}
+          </Button>
+        </div>
       </div>
       <form onSubmit={saveText} className={`surface composer${dragging ? ' drop-active' : ''}`}
         onDragEnter={(event) => {
@@ -668,7 +680,7 @@ export default memo(function ScratchpadPage({ aiEnabled = false, directHost = fa
             uploadFiles(files);
           }} />
           <Button disabled={busy} onClick={() => input.current.click()}><Paperclip size={17} />{t('上传文件')}</Button>
-          <Button className="primary-button" disabled={busy || !text.trim()} type="submit">{aiEnabled && /^\/(?:ai|cmd)\s+\S/i.test(text.trim()) ? t('执行指令') : t('保存文字')}</Button>
+          <Button className="primary-button" disabled={busy || sending || !text.trim()} type="submit">{aiEnabled && /^\/(?:ai|cmd)\s+\S/i.test(text.trim()) ? t('执行指令') : t('保存文字')}</Button>
         </div>
         {notice && <p className={`feedback${notice.error ? ' error' : ''}`} role={notice.error ? 'alert' : 'status'}>{notice.text}</p>}
       </form>
@@ -681,12 +693,22 @@ export default memo(function ScratchpadPage({ aiEnabled = false, directHost = fa
         {notice?.error ? <Button onClick={() => { setNotice(null); setReload((value) => value + 1); }}><RotateCw size={16} />{t('重试读取')}</Button> : <p>{t('正在读取中转站…')}</p>}
       </div> : (
         <>
-          <div className="widget-form mb-3">
-            <input className="scratch-search" type="search" aria-label={t('搜索中转记录')} placeholder={t('搜索标题、文本或文件名')}
-              value={query} onChange={(event) => setQuery(event.target.value)} />
+          <div className="scratch-filters">
+            <div className="page-actions">
+              <Segmented id="scratch-category" label={t('筛选中转记录')} options={categories} value={category} onChange={setCategory} />
+            </div>
+            <div className="widget-form scratch-query">
+              <Search size={16} aria-hidden="true" />
+              <input className="scratch-search" type="search" aria-label={t('搜索中转记录')} placeholder={t('搜索标题、文本或文件名')}
+                value={query} onChange={(event) => setQuery(event.target.value)} />
+            </div>
           </div>
           {visibleItems.length === 0 && <div className="surface empty-scratch" role="status"><Archive size={28} aria-hidden="true" />
-            <p>{items.length || query.trim() ? t('没有匹配的中转记录') : t('中转站暂无内容')}</p></div>}
+            <p>{items.length || query.trim() ? t('没有匹配的中转记录') : t('中转站暂无内容')}</p>
+            {(query.trim() || category !== 'all') && <Button className="quiet-button" onClick={() => {
+              setQuery('');
+              setCategory('all');
+            }}>{t('清除筛选')}</Button>}</div>}
           <ul className="scratch-grid" aria-label={t('中转记录')}><AnimatePresence initial={false} mode="popLayout">
             {visibleItems.map((item) => <ItemCard key={item.id} item={item} delivery={delivery} title={scratchpadTitle(item, textTitle)}
               clipboard={hubCanCopy || pairedMacs.length || (windowsHub && isHeifItem(item)) ? openClipboardPicker : null}

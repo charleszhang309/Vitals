@@ -17,6 +17,8 @@ from time import monotonic
 from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.staticfiles import StaticFiles
 import httpx
 from pydantic import StrictBool, ValidationError
@@ -30,6 +32,7 @@ from .agents import PROFILE_INTERVAL, AgentRegistry, agents_router, require_agen
 from .alerts import alerts_router
 from .audio_windows import audio_session, stop_audio
 from .ai import AiState, DailyBriefing, ai_router
+from .ai_tasks_hub import AiTasksHub
 from .ai_tools import AiTools
 from .ai_usage import AiUsage, UsageLedger, usage_router
 from .backup import Backups, PORTABLE_MARKER, backup_router
@@ -335,6 +338,14 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
     life = LifeStore(store.connect, health.zone)
     agent_auth = require_agent_token(settings.agents)
     agents = AgentRegistry(store.connect)
+
+    def wake_metrics():
+        monitor = getattr(app.state, "monitor", None)
+        for mailbox in (monitor.subscribers if monitor else ()):
+            if mailbox.empty():
+                mailbox.put_nowait(None)
+
+    ai_tasks = AiTasksHub(agents, settings.ai_tasks, identity, wake_metrics)
     rates = Rates(settings.finance)
     expenses = ExpenseStore(store.connect, health.zone, rates)
     rate_pins = RatePins(store.connect, settings.finance)
@@ -395,6 +406,7 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
             app.state.host_sessions = startup_sessions(settings.host, settings.port, data_dir, discovery)
             monitor = HubMonitor(settings, identity, alert_store=store)
             monitor.tailnet = getattr(app.state, "tailnet", None)
+            monitor.ai_tasks = ai_tasks
             app.state.monitor = monitor
             async with (httpx.AsyncClient(trust_env=False) as lhm_client, httpx.AsyncClient() as external_client,
                         httpx.AsyncClient(trust_env=False, timeout=4.5) as media_client):
@@ -432,9 +444,11 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
                 if observer:
                     observer.start()
                 try:
+                    await ai_tasks.start()
                     yield
                 finally:
                     app.state.stream_shutdown.set()
+                    await ai_tasks.stop()
                     if observer:
                         observer.close()
                     for worker in workers:
@@ -466,8 +480,16 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
         return JSONResponse({"detail": "设置已在其他设备上更改，请重新载入。", "code": "config_changed"},
                             status_code=409, headers={"Cache-Control": "no-store"})
 
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(request: Request, error: RequestValidationError):
+        if getattr(request.scope.get("route"), "name", None) == "heartbeat":
+            # A missing heartbeat field can make FastAPI include the whole submitted object as input.
+            detail = [{key: issue[key] for key in ("type", "loc", "msg")} for issue in error.errors()]
+            return JSONResponse({"detail": detail}, status_code=422)
+        return await request_validation_exception_handler(request, error)
+
     if config_path is not None:
-        app.include_router(setup_router(config_path, settings, power, health=health, inventory=inventory))
+        app.include_router(setup_router(config_path, settings, power, health=health, inventory=inventory, ai_tasks=ai_tasks))
     app.include_router(control_router(power))
     app.include_router(launchers_router(config_path, settings.launchers, identity["platform"]))
     app.include_router(screenshot_router(agents, agent_auth, identity["platform"]))
@@ -475,10 +497,7 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
 
     def scratchpad_changed():
         app.state.scratchpad_revision += 1
-        monitor = getattr(app.state, "monitor", None)
-        for mailbox in (monitor.subscribers if monitor else ()):
-            if mailbox.empty():
-                mailbox.put_nowait(None)
+        wake_metrics()
 
     def scratchpad_device(request):
         claimed = request.headers.get("X-Vitals-Device-Id")
@@ -542,7 +561,7 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
     app.include_router(health_router(health))
     app.include_router(weather_router(weather))
     app.include_router(calendar_router(calendar))
-    app.include_router(agents_router(agents, agent_auth, on_peripherals, deck.set_foreground, low_batteries))
+    app.include_router(agents_router(agents, agent_auth, on_peripherals, deck.set_foreground, low_batteries, ai_tasks=ai_tasks))
     app.include_router(life_router(life, agent_auth, agents))
     app.include_router(rates_router(rates, rate_pins, rate_history, config_path))
     app.include_router(expenses_router(expenses))
@@ -554,6 +573,11 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
     app.include_router(deck_plugin_router(plugin_manager, is_host))
 
     sampling_write_lock = asyncio.Lock()
+
+    @app.get("/api/ai-tasks")
+    async def get_ai_tasks(response: Response):
+        response.headers["Cache-Control"] = "no-store"
+        return ai_tasks.refresh()
 
     @app.get("/api/system/sampling")
     async def get_sampling(response: Response) -> SamplingPreference:
@@ -586,8 +610,14 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
 
         async def send_snapshots():
             revision = app.state.scratchpad_revision
+            sent_ai_tasks = ai_tasks.latest
+            if sent_ai_tasks["enabled"]:
+                await asyncio.wait_for(websocket.send_json({"type": "ai_tasks", **sent_ai_tasks}), timeout=5)
             while True:
                 snapshot = await queue.get()
+                if ai_tasks.latest is not sent_ai_tasks:
+                    sent_ai_tasks = ai_tasks.latest
+                    await asyncio.wait_for(websocket.send_json({"type": "ai_tasks", **sent_ai_tasks}), timeout=5)
                 if revision != app.state.scratchpad_revision:
                     revision = app.state.scratchpad_revision
                     await asyncio.wait_for(websocket.send_json({"type": "scratchpad_changed"}), timeout=5)
@@ -643,9 +673,12 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
 
 class HubMonitor(Monitor):
     tailnet = None
+    ai_tasks = None
 
     def publish(self, snapshot):
         super().publish(snapshot)
+        if self.ai_tasks is not None:
+            self.ai_tasks.monitor_tick()
         if self.tailnet is not None:
             self.tailnet.observe_interfaces(snapshot["network"]["interfaces"])
 
@@ -723,6 +756,10 @@ class HubLogFormatter(logging.Formatter):
 
 
 def main():
+    if sys.argv[1:] == ["--claude-hook"]:
+        from mac_agent.claude_hook import main as claude_hook_main
+
+        raise SystemExit(claude_hook_main())
     parser = argparse.ArgumentParser(description="Start the Vitals hub")
     parser.add_argument("--config", type=Path, default=ROOT / "config.json")
     parser.add_argument("--data-dir", type=Path, default=ROOT / "data")

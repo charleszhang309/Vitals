@@ -12,7 +12,7 @@ import re
 from secrets import token_hex, token_urlsafe
 from threading import Lock
 from time import monotonic, time
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
@@ -24,7 +24,11 @@ from starlette.responses import JSONResponse
 from mac_agent.keyboard_policy import DISABLED, NOT_GRANTED
 from mac_agent.clipboard_transfer import TEXT_BYTES, checked_text
 from mac_agent.scene_control import audio_level
+from .ai_tasks_hub import (
+    HOST_DEVICE_ID, OFFLINE_STALE_SECONDS, AgentReport, age_tasks, agent_config, parse_agent_report, retain_tasks,
+)
 from .command_limits import BurstLimit
+from .config import DEVICE_PATTERN
 from .control_models import DisplayList
 from .inventory_models import APPS_UPLOAD_VERSION, AgentPeripheral, live_peripherals
 from .host_session import is_host, require_host
@@ -45,7 +49,6 @@ MAX_LATE_SCENE_COMMANDS = 128
 SCENE_RECEIPT_TTL = 48 * 3600
 SCENE_COMMAND_CAPABILITY = "scene_commands_v1"
 SCENE_VALIDITY_SECONDS = 6
-DEVICE_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
 HASH_PATTERN = r"^[a-f0-9]{64}$"
 MAX_ARTWORK = 512 * 1024
 HUB_DEVICE_ID = "hub"
@@ -250,6 +253,7 @@ class RemindersStatus(BaseModel):
 
 class Heartbeat(BaseModel):
     foreground_app: ForegroundApp | None = Field(default=None, exclude=True)
+    ai_tasks: Any = Field(default=None, exclude=True, repr=False)
     permissions: MacPermissions | None = None
     name: Label
     os: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=32)]
@@ -478,9 +482,35 @@ class Device:
     audio_refresh_pending: bool = False
     heartbeat_timeout: float = OFFLINE_AFTER
     rate: BurstLimit = field(default_factory=lambda: BurstLimit(40))
+    ai_tasks: AgentReport | None = field(default=None, repr=False)
+    retired_ai_task_epochs: set[str | None] = field(default_factory=set, repr=False)
+    ai_tasks_resync: bool = False
 
     def online(self, now):
         return not self.revoked and now - self.heartbeat_at <= self.heartbeat_timeout
+
+    def accept_ai_tasks(self, report, *, provided, offline_seconds, wall_ms):
+        previous = self.ai_tasks
+        reconnecting = offline_seconds >= OFFLINE_STALE_SECONDS
+        if report is not None and report.epoch not in self.retired_ai_task_epochs:
+            if previous is None or report.epoch != previous.epoch:
+                if previous is not None:
+                    self.retired_ai_task_epochs.add(previous.epoch)
+                self.ai_tasks = report
+                self.ai_tasks_resync = False
+                return report.seq
+            if report.seq >= previous.seq:
+                if report.seq > previous.seq or reconnecting or self.ai_tasks_resync:
+                    self.ai_tasks = report
+                self.ai_tasks_resync = False
+                return report.seq
+
+        if reconnecting and previous is not None:
+            previous.tasks = list(age_tasks(previous.tasks, wall_ms, offline_seconds))
+            self.ai_tasks_resync = True
+        if previous is not None and not provided and not self.ai_tasks_resync:
+            return previous.seq
+        return None
 
     def require_scratchpad_clipboard(self):
         if self.snapshot["os"] != "macos" or "clipboard" not in self.snapshot["capabilities"]:
@@ -516,6 +546,41 @@ class AgentRegistry:
         self.connect = connect
         self.lock = Lock()
         self.profile_lock = Lock()
+        self.ai_tasks_config = None
+        self.ai_tasks_clock = time
+
+    def set_ai_tasks_config(self, config):
+        with self.lock:
+            previously_enabled = self.ai_tasks_config and self.ai_tasks_config.enabled
+            self.ai_tasks_config = config
+            if previously_enabled and not config.enabled:
+                for device in self.devices.values():
+                    device.ai_tasks = None
+                    device.retired_ai_task_epochs.clear()
+                    device.ai_tasks_resync = False
+
+    def ai_tasks_snapshot(self, cutoff, wall_ms):
+        tasks, devices = [], []
+        with self.lock:
+            config = self.ai_tasks_config
+            now = monotonic()
+            for device_id, device in sorted(self.devices.items()):
+                if device.revoked or device_id == HOST_DEVICE_ID:
+                    continue
+                offline_seconds = now - device.heartbeat_at - device.heartbeat_timeout
+                if offline_seconds > config.retention_hours * 3600:
+                    device.ai_tasks = None
+                online = device.online(now)
+                name = self._aliases.get(device_id, device.snapshot["name"])
+                report = device.ai_tasks
+                hooks = report.hooks if report else {"installed": None, "error": None}
+                if report:
+                    report.tasks = retain_tasks(age_tasks(report.tasks, wall_ms, offline_seconds), config, cutoff)
+                    tasks.extend({**task, "device_name": name} for task in report.tasks)
+                devices.append({"device_id": device_id, "device_name": name, "online": online,
+                                "collecting": online and report is not None,
+                                "hooks": {"desired": config.claude_hooks.get(device_id, False), **hooks}})
+        return tasks, devices
 
     def hub_time_ms(self, now):
         return int((self.epoch_origin + now) * 1000)
@@ -790,6 +855,8 @@ class AgentRegistry:
             raise HTTPException(422, "设备 ID hub 保留给本机")
         network_info = snapshot.network_info
         foreground = snapshot.foreground_app
+        has_ai_tasks = "ai_tasks" in snapshot.model_fields_set
+        ai_tasks = snapshot.ai_tasks
         snapshot = snapshot.model_dump(mode="json")
         if network_info and network_info.interfaces:
             network = snapshot["network"]
@@ -814,6 +881,15 @@ class AgentRegistry:
                 if len(self.devices) >= MAX_DEVICES:
                     raise HTTPException(409, "Agent 设备数量已达上限")
                 device = self.devices[device_id] = Device(snapshot, seen, now)
+            config = self.ai_tasks_config
+            ack = None
+            if config and config.enabled and device_id != HOST_DEVICE_ID:
+                offline_seconds = now - device.heartbeat_at - device.heartbeat_timeout
+                if offline_seconds > config.retention_hours * 3600:
+                    device.ai_tasks = None
+                report = parse_agent_report(ai_tasks, device_id, snapshot["name"]) if has_ai_tasks else None
+                ack = device.accept_ai_tasks(report, provided=has_ai_tasks, offline_seconds=offline_seconds,
+                                             wall_ms=int(self.ai_tasks_clock() * 1000))
             device.foreground_app = foreground.model_dump() if foreground else None
             device.heartbeat_timeout = OFFLINE_AFTER
             if cadence_headers is not None:
@@ -839,6 +915,9 @@ class AgentRegistry:
             if device.artwork and device.artwork[0] != version:
                 device.artwork = None
             response = {"commands": commands}
+            if config is not None:
+                response["ai_tasks_config"] = agent_config(config, device_id)
+                response["ai_tasks_ack"] = ack
             if version is not None:
                 response["artwork_needed"] = device.artwork is None
             return response
@@ -1178,7 +1257,7 @@ def agent_is_outdated(version: str | None) -> bool:
         return False
 
 
-def agents_router(registry, authenticate, on_peripherals=None, on_foreground=None, low_batteries=None):
+def agents_router(registry, authenticate, on_peripherals=None, on_foreground=None, low_batteries=None, *, ai_tasks=None):
     if isinstance(authenticate, AgentAuthentication):
         authenticate.registry = registry
     router = APIRouter(prefix="/api/agents", tags=["agents"])
@@ -1232,6 +1311,8 @@ def agents_router(registry, authenticate, on_peripherals=None, on_foreground=Non
         result = await run_in_threadpool(
             registry.heartbeat, device_id, payload, cadence_headers=response.headers if adaptive else None,
             token_hash=token_hash)
+        if ai_tasks is not None and ai_tasks.config.enabled:
+            ai_tasks.refresh()
         if on_foreground:
             with registry.lock:
                 device = registry.devices.get(device_id)

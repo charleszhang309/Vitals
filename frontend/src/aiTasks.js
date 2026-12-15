@@ -1,0 +1,164 @@
+import { useEffect, useState, useSyncExternalStore } from 'react';
+import { request } from './api.js';
+import { localizedNumber, t } from './i18n/messages.js';
+
+export const taskStates = ['needs_user', 'running', 'error', 'completed'];
+const stateKeys = { needs_user: '需要你', running: '运行中', error: '异常', completed: '完成' };
+const detailKeys = {
+  question: '等待回答', approval: '等待批准', quiet: '可能在等待',
+  interrupted: '已中断', failed: '失败', stale: '可能已中断',
+};
+const toolKeys = { codex: 'Codex', claude_code: 'Claude Code' };
+const clientKeys = { desktop: '桌面端', cli: '命令行', exec: '非交互模式', ide: 'IDE', unknown: '未知客户端' };
+const count = localizedNumber({ maximumFractionDigits: 0 });
+
+export const aiTaskStateLabel = (state) => t(stateKeys[state]);
+export const aiTaskDetailLabel = (detail) => detail ? t(detailKeys[detail]) : '';
+export const aiTaskToolLabel = (tool) => t(toolKeys[tool]);
+export const aiTaskClientLabel = (client) => t(clientKeys[client]);
+export const aiTaskTitle = (task) => task.title || task.project || t('未命名 AI 任务');
+export const aiTaskDeviceId = (deviceId) => deviceId === 'hub' ? 'host' : deviceId;
+
+export function groupAiTasks(tasks) {
+  const groups = Object.fromEntries(taskStates.map((state) => [state, []]));
+  for (const task of tasks) if (Object.hasOwn(groups, task.state)) groups[task.state].push(task);
+  for (const state of taskStates) {
+    groups[state].sort((a, b) => b.last_activity_at - a.last_activity_at || a.id.localeCompare(b.id));
+  }
+  return groups;
+}
+
+export function isActiveAiTask({ state, turn_started_at }) {
+  return (state === 'running' || state === 'needs_user') && Number.isFinite(turn_started_at);
+}
+
+export function formatAiTaskElapsed(task, now) {
+  if (!Number.isFinite(task.turn_started_at)) return '';
+  const end = isActiveAiTask(task) ? now : (task.ended_at ?? task.last_activity_at);
+  const seconds = Math.max(0, Math.floor((end - task.turn_started_at) / 1000));
+  if (seconds < 60) return t('{p1} 秒', { p1: count.format(seconds) });
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return t('{p1} 分钟', { p1: count.format(minutes) });
+  return t('{p1} 小时 {p2} 分', { p1: count.format(Math.floor(minutes / 60)), p2: count.format(minutes % 60) });
+}
+
+export function formatAiTaskAge(timestamp, now) {
+  const minutes = Math.max(0, Math.floor((now - timestamp) / 60_000));
+  if (minutes === 0) return t('刚刚');
+  if (minutes < 60) return t('{p1} 分钟前', { p1: count.format(minutes) });
+  return t('{p1} 小时前', { p1: count.format(Math.floor(minutes / 60)) });
+}
+
+const listeners = new Set();
+let resource = { data: null, failed: false };
+let needsSnapshot = true;
+let pending;
+let readers = 0;
+let reconnectReaders = 0;
+
+function subscribe(listener) {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
+const getResource = () => resource;
+
+function publish(next) {
+  resource = next;
+  for (const listener of listeners) listener();
+}
+
+export function receiveAiTasks(data) {
+  needsSnapshot = false;
+  pending?.abort();
+  pending = undefined;
+  publish({ data, failed: false });
+}
+
+async function loadSnapshot() {
+  const controller = new AbortController();
+  pending = controller;
+  try {
+    const data = await request('/api/ai-tasks', { signal: controller.signal });
+    if (!controller.signal.aborted) {
+      needsSnapshot = false;
+      publish({ data, failed: false });
+    }
+  } catch {
+    if (!controller.signal.aborted && !resource.data) publish({ data: null, failed: true });
+  } finally {
+    if (pending === controller) pending = undefined;
+  }
+}
+
+export function refreshAiTasksOnReconnect() {
+  needsSnapshot = true;
+  pending?.abort();
+  pending = undefined;
+  if (reconnectReaders) void loadSnapshot();
+}
+
+export function useAiTasks(read = true, refreshOnReconnect = false) {
+  const snapshot = useSyncExternalStore(subscribe, getResource);
+  useEffect(() => {
+    if (!read) return;
+    readers += 1;
+    if (refreshOnReconnect) reconnectReaders += 1;
+    if (!pending && needsSnapshot) void loadSnapshot();
+    return () => {
+      readers -= 1;
+      if (refreshOnReconnect) reconnectReaders -= 1;
+      // Let an immediate remount reuse the request, including Strict Mode's effect replay.
+      queueMicrotask(() => {
+        if (readers || !pending) return;
+        pending.abort();
+        pending = undefined;
+      });
+    };
+  }, [read, refreshOnReconnect]);
+  return snapshot;
+}
+
+const CLOCK_INTERVAL = 30_000;
+
+export function useVisibleAiTaskClock(ref, active) {
+  const [, setTick] = useState(0);
+  useEffect(() => {
+    const target = ref.current;
+    if (!active || !target || typeof IntersectionObserver !== 'function') return;
+    let visible = false;
+    let timer;
+    let disposed = false;
+    let lastTick = Date.now();
+    function tick() {
+      const now = Date.now();
+      if (visible && !document.hidden && now - lastTick >= CLOCK_INTERVAL) {
+        lastTick = now;
+        setTick(now);
+      }
+    }
+    function sync() {
+      if (disposed) return;
+      if (visible && !document.hidden) {
+        tick();
+        timer ??= window.setInterval(tick, CLOCK_INTERVAL);
+      } else {
+        window.clearInterval(timer);
+        timer = undefined;
+      }
+    }
+    const observer = new IntersectionObserver(([entry]) => {
+      visible = entry.isIntersecting;
+      sync();
+    });
+    observer.observe(target);
+    document.addEventListener('visibilitychange', sync);
+    return () => {
+      disposed = true;
+      observer.disconnect();
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', sync);
+    };
+  }, [ref, active]);
+  return Date.now();
+}

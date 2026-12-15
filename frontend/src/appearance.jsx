@@ -18,6 +18,7 @@ import AiInstructionsSetting from './AiInstructions.jsx';
 import PowerModeSettings from './PowerModeSettings.jsx';
 import AlertSettings from './AlertSettings.jsx';
 import { HardwareSettings, PowerFanSettings, UploadLimitSettings } from './HostConfigSettings.jsx';
+import AiTasksSettings from './AiTasksSettings.jsx';
 import { DeckConfigSettings, HealthImportSettings, HealthIngestToken, PeripheralSettings } from './HostDeviceSettings.jsx';
 import { DeckDisplaySettings, NotificationSettings, RATES, RatesSettings, TaskSettings } from './PreferenceSettings.jsx';
 import { SettingsError, SettingsSession, SettingsSessionContext, useSettingsResource } from './SettingsForm.jsx';
@@ -27,7 +28,7 @@ const HostSetup = lazyWithRetry(() => import('./HostSetup.jsx'), 'HostSetup');
 
 const STORAGE_KEY = 'pcc-appearance';
 const defaults = { theme: 'light', material: 'glass', glassEffect: 'classic', opacity: 46, strength: 60, clockStyle: 'flip', widgets: readOverviewWidgets(null),
-  cardOrder: defaultCardOrder, cardWidths: {}, defaultDevice: HUB_DEVICE_ID, autoUpdateCheck: true, updateChannel: null };
+  cardOrder: defaultCardOrder, cardWidths: { weather: 'wide', calendar: 'wide' }, defaultDevice: HUB_DEVICE_ID, autoUpdateCheck: true, updateChannel: null };
 const level = (value, fallback) => Number.isFinite(value) ? Math.max(0, Math.min(100, value)) : fallback;
 const themes = [{ value: 'system', get label() { return t('跟随系统'); } }, { value: 'light', get label() { return t('浅色'); } }, { value: 'dark', get label() { return t('深色'); } }];
 const systemColorScheme = '(prefers-color-scheme: dark)';
@@ -191,7 +192,7 @@ function initialPreferences() {
       clockStyle: clockStyles.some(({ value }) => value === stored?.clockStyle) ? stored.clockStyle : defaults.clockStyle,
       widgets: readOverviewWidgets(stored),
       cardOrder: readCardOrder(stored?.cardOrder),
-      cardWidths: readCardWidths(stored?.cardWidths),
+      cardWidths: stored ? readCardWidths(stored.cardWidths) : defaults.cardWidths,
       defaultDevice: typeof stored?.defaultDevice === 'string' && /^[a-z0-9][a-z0-9._-]{0,63}$/i.test(stored.defaultDevice)
         ? stored.defaultDevice : defaults.defaultDevice,
       autoUpdateCheck: stored?.autoUpdateCheck !== false,
@@ -363,10 +364,11 @@ function Slider({ label, value, onChange }) {
   );
 }
 
-function OverviewSettings({ appearance }) {
+export function OverviewSettings({ appearance }) {
   const { preferences: { widgets, cardOrder, cardWidths }, update, moveCard, resetCardLayout } = appearance;
   const setVisible = (id, checked) => update('widgets', { ...widgets, [id]: checked });
-  const hasCustomLayout = Object.values(cardWidths).includes('wide')
+  const hasCustomLayout = defaultCardOrder.some(id =>
+    (cardWidths[id] ?? 'standard') !== (defaults.cardWidths[id] ?? 'standard'))
     || cardOrder.some((id, index) => id !== defaultCardOrder[index]);
 
   return <div className="settings-fields">
@@ -843,6 +845,8 @@ function SettingsDialog({ appearance, onClose, ai, telemetry, deviceSettings, in
                 <HostSetup config={hostConfig} save={saveConfig} onConfig={host.setData} onOpenWizard={onOpenWizard}>
                   <HealthImportSettings config={hostConfig} saveConfig={saveConfig} reload={host.reload} tokenPending={tokenPending} />
                   <DeckConfigSettings config={hostConfig} saveConfig={saveConfig} reload={host.reload} />
+                  {hostSession && hostConfig.ai_tasks && <AiTasksSettings config={hostConfig} saveConfig={saveConfig}
+                    reload={host.reload} devices={entries} />}
                 </HostSetup>
               </Suspense>
             </SectionBoundary>

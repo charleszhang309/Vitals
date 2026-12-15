@@ -59,6 +59,7 @@ SECTION_FIELDS = {
     "deck": {"folders", "webhooks"},
     "ai": {"model", "base_url", "api_key"},
     "ai_usage": set(AI_USAGE_KEYS),
+    "ai_tasks": {"enabled", "codex", "claude_code", "retention_hours", "claude_hooks"},
     "webhook": {"kind", "device_key", "daily_briefing_time", "bark_url_template", "json_url", "timeout_seconds"},
     "calendar": {"sources"},
     "lhm": {"url", "timeout_seconds", "fan_mapping"},
@@ -201,6 +202,7 @@ def config_view(settings: Settings, running: Settings, monitor=None, *, invalid_
         "ai": {"model": settings.ai.model, "base_url": str(settings.ai.base_url),
                "has_api_key": bool(settings.ai.api_key)},
         "ai_usage": {f"has_{name}": bool(getattr(settings.ai_usage, name)) for name in AI_USAGE_KEYS},
+        "ai_tasks": settings.ai_tasks.model_dump(mode="json"),
         "webhook": {"kind": webhook.kind, "daily_briefing_time": webhook.daily_briefing_time,
                     "has_key": bool(webhook.bark_url_template), "timeout_seconds": webhook.timeout_seconds,
                     "json_url_configured": webhook.json_url is not None,
@@ -613,7 +615,7 @@ def save_agent_token(path, *, overwrite):
     return write_config(path, update)[0]
 
 
-def setup_router(path: Path, running: Settings, power, *, health=None, inventory=None):
+def setup_router(path: Path, running: Settings, power, *, health=None, inventory=None, ai_tasks=None):
     router = APIRouter(prefix="/api/setup", include_in_schema=False)
     config_lock = asyncio.Lock()
     serve_lock = asyncio.Lock()
@@ -724,6 +726,10 @@ def setup_router(path: Path, running: Settings, power, *, health=None, inventory
                         running.lhm = saved.lhm
                 if peripheral_keys and inventory is not None:
                     inventory.set_peripheral_options(saved.peripherals_vendor_hid, saved.peripherals_include_phones)
+                if "ai_tasks" in values and saved.ai_tasks != running.ai_tasks:
+                    if ai_tasks is not None:
+                        await ai_tasks.configure(saved.ai_tasks)
+                    running.ai_tasks = saved.ai_tasks
             return await view(saved, request, saved_revision, ingest_token=ingest_token)
 
         listener = {key: values[key] for key in ("port", "host", "local_only") if key in values}

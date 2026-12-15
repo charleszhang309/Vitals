@@ -1,15 +1,16 @@
 import { t } from './i18n/messages.js';
 import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, MotionConfig, motion, useReducedMotion } from 'framer-motion';
-import { Activity, Grid2X2, RefreshCw, Settings, Sparkles } from 'lucide-react';
-import { AppearanceDialog, AppearanceFrame, useAppearance } from './appearance.jsx';
+import { Activity, Grid2X2, Inbox, LayoutGrid, RefreshCw, Search, Settings, SlidersHorizontal, Sparkles } from 'lucide-react';
+import { AppearanceDialog, AppearanceFrame, OverviewSettings, useAppearance } from './appearance.jsx';
 import { ClockDialog, FocusNotice, HeaderClock } from './Clock.jsx';
 import ControlPage, { PlayerOverlay } from './ControlPage.jsx';
 import { usePowerControls } from './HostControls.jsx';
 import MonitorPage from './MonitorPage.jsx';
 import ScratchpadPage from './ScratchpadPage.jsx';
 import TodayPage from './TodayPage.jsx';
-import { Button, IconButton, Segmented } from './ui.jsx';
+import QuickJump, { useJumpShortcut } from './QuickJump.jsx';
+import { Button, IconButton, Modal, Segmented } from './ui.jsx';
 import { useTelemetry } from './useTelemetry.js';
 import { useAiSettings } from './useAiSettings.js';
 import { useMedia } from './useMedia.js';
@@ -30,8 +31,14 @@ const SetupWizard = lazyWithRetry(() => import('./SetupWizard.jsx'), 'SetupWizar
 const DeckPage = lazyWithRetry(() => import('./DeckPage.jsx'), 'DeckPage');
 const noAliases = {};
 const setupWizardKey = 'vitals.setup-wizard.seen';
-const views = [{ value: 'today', get label() { return t('今日概览'); } }, { value: 'control', get label() { return t('控制'); } },
-  { value: 'scratchpad', get label() { return t('中转站'); } }];
+const views = [
+  { value: 'today', Icon: LayoutGrid, get label() { return t('今日概览'); } },
+  { value: 'control', Icon: SlidersHorizontal, get label() { return t('控制'); } },
+  { value: 'scratchpad', Icon: Inbox, get label() { return t('中转站'); } },
+];
+const navigation = views.map(view => ({
+  value: view.value, get label() { return <><view.Icon size={16} aria-hidden="true" />{view.label}</>; },
+}));
 
 function useHostUpdate(host) {
   const initial = useRef(null);
@@ -80,6 +87,16 @@ export default function App() {
   const finishPlayer = useCallback(() => setPlayer({ open: false, origin: null }), []);
   const [clockOpen, setClockOpen] = useState(false);
   const [deckOpen, setDeckOpen] = useState(false);
+  const [jumpOpen, setJumpOpen] = useState(false);
+  const [layoutOpen, setLayoutOpen] = useState(false);
+  const [requestedCard, setRequestedCard] = useState(null);
+  const editLayout = useCallback(() => setLayoutOpen(true), []);
+  const jumpTrigger = useRef(null);
+  const openJump = useCallback(() => {
+    jumpTrigger.current?.focus({ preventScroll: true });
+    setJumpOpen(true);
+  }, []);
+  useJumpShortcut(!deckOpen && !jumpOpen, openJump);
   const [monitorOpen, setMonitorOpen] = useState(false);
   const [settings, setSettings] = useState(false);
   const [settingsCategory, setSettingsCategory] = useState('appearance');
@@ -89,6 +106,8 @@ export default function App() {
   const [selectedDevice, setSelectedDevice] = useState(null);
   const [offlineNotice, setOfflineNotice] = useState('');
   const [agentActive, setAgentActive] = useState(false);
+  const [scratchDraft, setScratchDraft] = useState('');
+  const [scratchSending, setScratchSending] = useState(false);
   const [clipboardPending, setClipboardPending] = useState(false);
   const [deckDevice, setDeckDevice] = useState(null);
   const hostIdentity = useOverviewResource('/api/system/version', 300_000, true, 30_000);
@@ -249,6 +268,20 @@ export default function App() {
     if (!primaryId) select(sessionId ?? null);
     navigate('control', primaryId ?? HUB_DEVICE_ID);
   }, [navigate, primaryId, select, sessionId]);
+  function jumpTo({ id, card }) {
+    setJumpOpen(false);
+    if (card) {
+      navigate('today');
+      setRequestedCard(id);
+    } else if (views.some(view => view.value === id)) navigate(id);
+    else if (id === 'monitor') {
+      showMonitor();
+    } else if (id === 'deck') setDeckOpen(true);
+    else if (id === 'clock') setClockOpen(true);
+    else if (id === 'chat') setChat(true);
+    else if (id === 'layout') editLayout();
+    else openSettings(id);
+  }
   function closeDeck() {
     setDeckOpen(false);
     chooseDevice(null);
@@ -275,9 +308,15 @@ export default function App() {
               <div className="brand-name"><strong lang="en">Vitals</strong></div>
             </div>
             <nav className="header-tabs" aria-label={t('功能页面')}>
-              <Segmented id="navigation" label={t('功能页面')} tabs options={views} value={view} onChange={navigate} />
+              <Segmented id="navigation" label={t('功能页面')} tabs options={navigation} value={view} onChange={navigate} />
             </nav>
             <div className="header-actions">
+              <Button ref={jumpTrigger} className="jump-trigger" aria-haspopup="dialog" aria-label={t('快速跳转')}
+                aria-keyshortcuts="Control+k Meta+k" title={t('快速跳转')} onClick={openJump}>
+                <Search size={18} aria-hidden="true" />
+                <kbd aria-hidden="true">{desktopPlatform === 'macos' || /Mac|iPhone|iPad/.test(navigator.platform)
+                  ? t('快捷键 · ⌘K') : t('快捷键 · Ctrl+K')}</kbd>
+              </Button>
               <IconButton label={t('打开 Vitals Deck')} onClick={() => setDeckOpen(true)}><Grid2X2 size={19} /></IconButton>
               <HeaderClock onOpen={() => setClockOpen(true)} />
               {ai.settings?.enabled && <IconButton label={t('打开 Vitals AI')} className="ai-trigger" aria-haspopup="dialog"
@@ -300,7 +339,8 @@ export default function App() {
             <SectionBoundary resetKeys={[view]} onBack={view === 'today' ? undefined : () => navigate('today')}>
               {view === 'today' && <TodayPage telemetry={primaryDevice || widgets.host === false ? undefined : telemetry}
                 media={media} dark={dark} widgets={widgets} calendar={calendar}
-                cardOrder={cardOrder} cardWidths={cardWidths}
+                cardOrder={cardOrder} cardWidths={cardWidths} editLayout={editLayout}
+                requestedCard={requestedCard} onRequestHandled={setRequestedCard}
                 hub={hub} primaryDevice={primaryDevice} peripheralDeviceId={defaultDevice} waitingForPrimary={waitingForPrimary}
                 openMonitor={openPrimaryMonitor} openControl={openPrimaryControl} openPlayer={openTodayPlayer}
                 briefingEnabled={Boolean(ai.settings?.enabled && ai.settings.configured && ai.settings.include_vitals_context)} />}
@@ -309,7 +349,8 @@ export default function App() {
                 sample={device ? undefined : telemetry.sample} power={power} onMonitor={showMonitor}
                 devices={onlineDevices} device={device} offlineNotice={offlineNotice} onDevice={chooseDevice}
                 loadingDevices={!agents.data && !agents.error} onAgentCommand={agents.retry} onAgentActivity={setAgentActive} />}
-              {view === 'scratchpad' && <ScratchpadPage hub={hub} devices={devices} directHost={directHost}
+              {view === 'scratchpad' && <ScratchpadPage draft={scratchDraft} onDraftChange={setScratchDraft}
+                sending={scratchSending} onSendingChange={setScratchSending} hub={hub} devices={devices} directHost={directHost}
                 refreshClipboardDevices={refreshClipboardDevices} onClipboardPendingChange={setClipboardPending}
                 aiEnabled={Boolean(ai.settings?.enabled && ai.settings.configured)} />}
             </SectionBoundary>
@@ -332,6 +373,15 @@ export default function App() {
           </Suspense>
         </SectionBoundary>}
         <AnimatePresence>
+          {jumpOpen && <SectionBoundary key="jump" overlay onBack={() => setJumpOpen(false)}>
+            <QuickJump views={views} preferences={appearance.preferences} aiEnabled={ai.settings?.enabled}
+              onClose={() => setJumpOpen(false)} onPick={jumpTo} />
+          </SectionBoundary>}
+          {layoutOpen && <SectionBoundary key="layout" overlay onBack={() => setLayoutOpen(false)}>
+            <Modal id="edit-layout" className="layout-dialog" title={t('编辑布局')} onClose={() => setLayoutOpen(false)}>
+              <OverviewSettings appearance={appearance} />
+            </Modal>
+          </SectionBoundary>}
           {chat && ai.settings?.enabled && <SectionBoundary key="chat" overlay onBack={() => setChat(false)}>
             <Suspense fallback={null}><AiChat settings={ai.settings} onClose={() => setChat(false)} /></Suspense>
           </SectionBoundary>}

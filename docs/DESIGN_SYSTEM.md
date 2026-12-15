@@ -189,6 +189,13 @@ Press feedback is `scale: 0.97` (Framer `whileTap` on `Button` and `IconButton`)
 | `DetailValues` | Label/value grid inside dialogs | Values are tabular automatically. |
 | `ProgressBar` | Linear meter | `tone` picks the accent; non-finite values hide it from assistive tech. |
 
+### Workspace navigation (3.6.0-beta.1)
+
+- The header keeps the three main views in a single `Segmented` control. Quick jump lists the available views and visible Overview cards. Its settings destinations are Edit layout, Appearance settings, Wallpaper, and System status. Keep the shortcut inactive while editing, in other dialogs and in Deck. Navigation must never dispatch a device command.
+- Page headings use `.workspace-heading` with a date or title and a separate `.page-actions` group. Both sit on their own backing when wallpaper is on. Control always identifies the target. Scratchpad filters apply to the displayed items only.
+- Overview uses the existing local telemetry window. Draw each percentage trace from the latest contiguous samples at their actual time offsets on a 0–100 scale and provide a localized trend description. Break the trace at missing readings or gaps greater than 2.5 times the slower advertised cadence of the adjacent samples. A single sample or an agent snapshot uses a meter. Offline remote snapshots show last-known readings and an offline label without a monitoring action. Show a dash for missing values.
+- New and reset layouts use wide Weather and Calendar cards. Preserve existing preferences on upgrade and keep visibility separate from order and width. Size and center the Edit layout dialog within all four safe-area insets, including in landscape.
+
 ### Bento card (Overview)
 
 ```jsx
@@ -208,7 +215,7 @@ Press feedback is `scale: 0.97` (Framer `whileTap` on `Button` and `IconButton`)
 
 Rules:
 
-- Grid rows are a fixed 184px (168px on phones). Content must fit or truncate; never let a card grow.
+- Grid rows are a fixed 188px (168px on phones). Content must fit or truncate; never let a card grow.
 - `1×1` shows one hero value and at most two supporting lines. `2×1` uses `.preview-split` with the hero on the left and a list or chart on the right.
 - Register the card in `overviewCards.js` so it shows up in the Settings ordering and width controls.
 - Fetch with `useOverviewResource(path, intervalMs)` and render `—` while loading. Do not show spinners inside cards.
@@ -300,6 +307,7 @@ Platform chrome:
 
 - **Windows** (`data-desktop="windows"`): header reserves 146px on the right for `.desktop-caption-controls` (— □ ✕, 45px each, close turns `#c42b1c`). The header and its inner grid carry `data-tauri-drag-region`.
 - **macOS** (`data-desktop="macos"`): header reserves 94px on the left for the traffic lights; the Deck adds 42px top padding.
+- **Compact desktop windows:** at widths up to 550px the controls get a dedicated 44px top row instead of an inline reservation.
 - **iOS/iPadOS:** respect `env(safe-area-inset-*)` on every fixed or fullscreen surface. Use `100dvh`, not `100vh`.
 
 Bilingual rules:

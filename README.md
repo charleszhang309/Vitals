@@ -35,6 +35,12 @@ Public macOS releases should be built on the signing Mac with `APPLE_SIGNING_IDE
 
 Claude Code users can connect the local [quota status line](docs/CLAUDE_QUOTA.md) to show their five-hour and seven-day windows in the AI usage widget.
 
+## AI task status
+
+On the host, enable **AI Task Status** in **Settings → Host configuration**, then show **AI Tasks** in Overview’s **Edit layout**. The card follows the selected Overview device and shows which tasks need you or are running. Open it to filter recent Codex and Claude Code tasks by tool or device. Inferred waits and interruptions are labeled in the task list.
+
+Vitals keeps the status snapshots in memory and retains completed or failed tasks for 12 hours by default. Task titles use a short excerpt of the first user message and project names use only the directory name. Optional Claude Code hooks report approval requests on each enabled device. Vitals backs up the existing `~/.claude/settings.json` before adding its entries and removes only its entries when you turn hooks off.
+
 ## Windows peripheral batteries
 
 Vitals reports Bluetooth batteries only for connected devices. Phones are hidden by default. Set `peripherals_include_phones` to `true` in the Hub configuration to include connected phones. Computers and Hands-Free audio gateways stay hidden. Battery rows expire after ten minutes without a fresh observation.
@@ -165,6 +171,9 @@ Click the grid icon in the top bar (especially great in fullscreen on an iPad ne
 - **Dual-Layer Audio & AMLL Fullscreen Lyrics**: Switch both speaker output and microphone input devices, mute/adjust levels independently, control media playback across players, and enjoy Apple Music-style fullscreen lyrics powered by `@applemusic-like-lyrics/react`.
 
 ### 3. Today Dashboard, Utilities & Bilingual UI
+- **Quick jump** opens from the magnifying glass or **Ctrl+K** (**⌘K** on Mac) outside text fields. Search for a page, a visible Overview card, or one of four settings destinations (Edit layout, Appearance settings, Wallpaper, and System status). Use ↑ and ↓ to choose, Enter to open and Escape to dismiss.
+- **Overview** shows the most recent readings from your selected device. Select the Hub or an online remote device’s readings to open hardware monitoring. Offline remote devices show labeled last-known readings without a monitor link. Hub sparklines show the latest contiguous sequence of samples. Choose **Edit layout** beside the date to arrange the cards in a dialog sized within the device’s safe area. On new layouts, Weather and Calendar start wide.
+- **Scratchpad** combines search with All, Pinned, Text and Files filters. Switching tabs keeps your draft in memory until you reload or close Vitals.
 - **Customizable Bento Grid**: Toggle cards, reorder, and switch between `1×1` and `2×1` wide split layouts (**English & Simplified Chinese** instant switching, auto-matches system locale).
 - **Widgets**:
   - **Weather** (Open-Meteo, AQI, hourly & 7-day forecast with automatic city geocoding & timezone).

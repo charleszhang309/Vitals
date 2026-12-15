@@ -21,7 +21,7 @@ export default function TrendChart({ history, gpuId, dark, mode }) {
       if (previous) {
         const gap = point.epoch - previous.epoch;
         const interval = Math.max(previous.sampling_interval_seconds ?? 0, point.sampling_interval_seconds ?? 0);
-        if (gap > Math.max(4500, interval * 1500)) {
+        if (gap > (interval > 0 ? interval * 2500 : 4500)) {
           for (const line of lines) line.push([previous.epoch + gap / 2, null]);
         }
       }

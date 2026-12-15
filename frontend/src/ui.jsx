@@ -7,6 +7,15 @@ const easeOut = [0.22, 1, 0.36, 1];
 const modalDuration = 0.18;
 const modalStack = [];
 
+export function isImeKey(event) {
+  return event.isComposing || event.keyCode === 229;
+}
+
+function canRestoreFocus(opener) {
+  return opener instanceof HTMLElement && opener !== document.body && opener.isConnected &&
+    !opener.closest('[inert], dialog:not([open])');
+}
+
 export function Button({ className = '', children, disabled, ...props }) {
   return <motion.button type="button" className={`button ${className}`} disabled={disabled}
     whileTap={disabled ? undefined : { scale: 0.97 }} {...props}>{children}</motion.button>;
@@ -118,33 +127,34 @@ export function Modal({ id, title, onClose, className = '', headerActions, style
       const index = modalStack.indexOf(entry);
       if (index === -1) return;
       const above = modalStack[index + 1];
-      if (above && dialog.contains(above.opener)) above.opener = entry.opener;
+      if (above && (!canRestoreFocus(above.opener) || dialog.contains(above.opener))) above.opener = entry.opener;
       modalStack.splice(index, 1);
       if (typeof dialog.close === 'function') dialog.close();
       else dialog.removeAttribute('open');
-      if (above) return;
       const next = modalStack.at(-1)?.dialog;
       const opener = entry.opener;
-      if (opener instanceof HTMLElement && opener.isConnected && (!next || next.contains(opener))) {
+      if (!above && canRestoreFocus(opener) && (!next || next.contains(opener))) {
         opener.focus({ preventScroll: true });
       }
       if (next && !next.contains(document.activeElement)) next.querySelector('.modal-close')?.focus({ preventScroll: true });
+      if (!next && !canRestoreFocus(document.activeElement)) {
+        document.querySelector('.header-tabs [aria-selected="true"]')?.focus({ preventScroll: true });
+      }
     };
   }, [present, focusBodyOnOpen, initialFocusRef]);
 
   useLayoutEffect(() => {
     if (present) return undefined;
-    const timer = window.setTimeout(() => {
-      release.current?.();
-      safeToRemove?.();
-    }, reduced ? 0 : modalDuration * 1000 + 40);
+    // Release the native top layer now. The inert dialog can fade without blocking the page.
+    release.current?.();
+    const timer = window.setTimeout(() => safeToRemove?.(), reduced ? 0 : modalDuration * 1000 + 40);
     return () => window.clearTimeout(timer);
   }, [present, reduced, safeToRemove]);
 
   useLayoutEffect(() => {
     const dialog = ref.current;
     function handleEscape(event) {
-      if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || modalStack.at(-1)?.dialog !== dialog) return;
+      if (event.key !== 'Escape' || event.defaultPrevented || isImeKey(event) || modalStack.at(-1)?.dialog !== dialog) return;
       event.preventDefault();
       if (present && !event.repeat) onClose();
     }
@@ -159,6 +169,7 @@ export function Modal({ id, title, onClose, className = '', headerActions, style
   return (
     <motion.dialog ref={ref} className={`modal ${className}`} style={style} aria-labelledby={`${id}-title`} aria-describedby={describedBy}
       data-closing={!present || undefined}
+      aria-hidden={!present || undefined} inert={!present || undefined}
       initial={reduced ? false : { opacity: 0, scale: 0.95 }}
       animate={present ? { opacity: 1, scale: 1 } : { opacity: 0, scale: reduced ? 1 : 0.95 }}
       transition={{ duration: reduced ? 0 : modalDuration, ease: easeOut }}
@@ -168,7 +179,7 @@ export function Modal({ id, title, onClose, className = '', headerActions, style
         dismiss();
       }}
       onClick={(event) => { if (event.target === event.currentTarget) dismiss(); }}>
-      <div className="modal-body surface" tabIndex={focusBodyOnOpen ? -1 : undefined} inert={!present || undefined}>
+      <div className="modal-body surface" tabIndex={focusBodyOnOpen ? -1 : undefined}>
         <div className="modal-header">
           <h2 id={`${id}-title`}>{title}</h2>
           <div className="modal-controls">{headerActions}<IconButton className="modal-close" label={t('关闭窗口')} onClick={dismiss}><X size={19} aria-hidden="true" /></IconButton></div>

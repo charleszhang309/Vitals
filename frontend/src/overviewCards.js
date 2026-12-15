@@ -1,5 +1,5 @@
 import { t } from './i18n/messages.js';
-import { BatteryCharging, CalendarDays, CircleDollarSign, CloudSun, HeartPulse, ListTodo, CalendarClock, ChartNoAxesColumnIncreasing, Receipt } from 'lucide-react';
+import { BatteryCharging, Bot, CalendarDays, CircleDollarSign, CloudSun, HeartPulse, ListTodo, CalendarClock, ChartNoAxesColumnIncreasing, Receipt } from 'lucide-react';
 
 export const overviewStrips = [
   { id: 'host', get title() { return t('主机状态条'); } },
@@ -15,11 +15,12 @@ export const overviewCards = [
   { id: 'countdowns', get title() { return t('倒数日'); }, Icon: CalendarClock, tone: 'purple' },
   { id: 'rates', get title() { return t('汇率'); }, Icon: CircleDollarSign, tone: 'blue' },
   { id: 'ai-usage', get title() { return t('AI 用量'); }, Icon: ChartNoAxesColumnIncreasing, tone: 'green' },
+  { id: 'ai-tasks', get title() { return t('AI 任务'); }, Icon: Bot, tone: 'orange' },
   { id: 'expenses', get title() { return t('账单'); }, Icon: Receipt, tone: 'purple' },
   { id: 'peripherals', get title() { return t('外设电量'); }, Icon: BatteryCharging, tone: 'green' },
 ];
 /** Cards that stay off until the user turns them on, also for people upgrading with saved preferences. */
-const optInCards = new Set(['peripherals']);
+const optInCards = new Set(['peripherals', 'ai-tasks']);
 
 export const overviewModules = [...overviewStrips, ...overviewCards];
 export const defaultCardOrder = overviewCards.map(({ id }) => id);

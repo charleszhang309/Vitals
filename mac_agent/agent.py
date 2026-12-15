@@ -1,5 +1,16 @@
 """Run the Vitals Mac agent in the logged-in user's session."""
 
+from pathlib import Path
+import sys
+
+if __package__ in ("", None):
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+if __name__ == "__main__" and sys.argv[1:] == ["--claude-hook"]:
+    from mac_agent.claude_hook import main as claude_hook_main
+
+    raise SystemExit(claude_hook_main())
+
 import argparse
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -9,23 +20,18 @@ from datetime import datetime, timezone
 import json
 import logging
 import os
-from pathlib import Path
 import plistlib
 from queue import Empty
 import re
 import signal
 import socket
 import subprocess
-import sys
-from threading import Event, Lock, Thread
+from threading import Event, Lock, Thread, Timer
 from time import monotonic, time
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import httpx
 import psutil
-
-if __package__ in ("", None):
-    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from mac_agent.api import CONFIG_PATH, Config, DesktopAuth
 from mac_agent import clipboard_transfer, keyboard_policy, screenshot, native_bridge, scene_control
@@ -200,8 +206,147 @@ class AudioRefresh:
         logger.warning("Scene audio refresh failed after %d heartbeat attempts", self.MAX_ATTEMPTS)
 
 
+class AiTaskPublication:
+    """Coordinate heartbeat delivery without sharing its lock with the collector."""
+
+    process_epoch = uuid4().hex
+
+    def __init__(self, config, refresh_hint):
+        self.device_id, self.device_name = config.device_id, config.device_name
+        self.refresh_hint = refresh_hint
+        self.lock = Lock()
+        self.settings = None
+        self.hook_policy = None
+        self.collector = self.runner = None
+        self.closed = False
+        self.tasks = []
+        self.hooks = None
+        self.seq = 0
+        self.acknowledged = None
+        self.last_wake = float("-inf")
+        self.prompt = False
+        self.wake_timer = None
+
+    @property
+    def enabled(self):
+        return self.runner is not None
+
+    def _wake(self, now):
+        self.last_wake = now
+        self.prompt = True
+        self.refresh_hint.set()
+
+    def _cancel_wake(self):
+        if self.wake_timer is not None:
+            self.wake_timer.cancel()
+            self.wake_timer = None
+
+    def _changed(self):
+        self.seq += 1
+        if self.refresh_hint is None:
+            return
+        now = monotonic()
+        deadline = self.last_wake + 2
+        if now >= deadline:
+            self._cancel_wake()
+            self._wake(now)
+        elif self.wake_timer is None:
+            def deferred_wake():
+                with self.lock:
+                    if self.wake_timer is timer:
+                        self.wake_timer = None
+                        self._wake(monotonic())
+
+            timer = self.wake_timer = Timer(deadline - now, deferred_wake)
+            timer.daemon = True
+            timer.start()
+
+    def _collect(self, source, tasks):
+        with self.lock:
+            if self.collector is not source or self.settings is None:
+                return
+            tasks = [task for task in tasks if self.settings[0 if task["tool"] == "codex" else 1]]
+            if tasks != self.tasks:
+                self.tasks = tasks
+                self._changed()
+
+    def apply(self, value):
+        # Calls from the heartbeat publisher are serialized. The collector only
+        # takes this object's lock, which is released before stopping its thread.
+        if self.closed:
+            return
+        if not isinstance(value, dict) or type(value.get("enabled")) is not bool:
+            if self.enabled:
+                self.stop()
+            return
+
+        from mac_agent.claude_hooks import HookReconciler
+
+        if self.hook_policy is None:
+            self.hook_policy = HookReconciler()
+        enabled = value["enabled"]
+        hooks = self.hook_policy.reconcile(enabled and value.get("claude_hooks") is True, monotonic())
+        if not enabled:
+            if self.enabled:
+                self.stop()
+            return
+
+        from mac_agent.ai_tasks import AiTaskCollector, AiTaskRunner
+
+        retention = value.get("retention_hours")
+        retention = min(72, max(1, retention)) if type(retention) is int else 12
+        settings = value.get("codex", True) is True, value.get("claude_code", True) is True, retention
+        initial = not self.enabled
+        options_changed = settings != self.settings
+        with self.lock:
+            old_tasks = self.tasks
+            self.settings = settings
+            self.tasks = [task for task in old_tasks if settings[0 if task["tool"] == "codex" else 1]]
+            if initial or old_tasks != self.tasks or self.hooks != hooks:
+                self.hooks = hooks
+                self._changed()
+        options = dict(zip(("codex", "claude_code", "retention_hours"), settings))
+        if initial:
+            collector = AiTaskCollector(device_id=self.device_id, device_name=self.device_name, **options)
+            self.collector = collector
+            self.runner = AiTaskRunner(collector, lambda tasks: self._collect(collector, tasks))
+            self.runner.start()
+        elif options_changed:
+            self.collector.configure(**options)
+
+    def payload(self):
+        if not self.enabled:
+            return None
+        with self.lock:
+            self.prompt = False
+            if self.seq != self.acknowledged:
+                self._cancel_wake()
+                return {"tasks": self.tasks, "hooks": self.hooks, "seq": self.seq, "epoch": self.process_epoch}
+        return None
+
+    def delivered(self, ack):
+        if not self.enabled:
+            return
+        with self.lock:
+            self.acknowledged = ack if type(ack) is int else None
+
+    def stop(self):
+        with self.lock:
+            runner, collector = self.runner, self.collector
+            self.collector = self.runner = None
+            self._cancel_wake()
+            self.tasks = []
+            self.hooks = self.settings = None
+            self.prompt = False
+        if runner is not None:
+            try:
+                runner.stop()
+            finally:
+                collector.close()
+
+
 class SnapshotPublisher:
-    def __init__(self, client, config, caffeinate, inbox, playback=None, media_worker=None):
+    def __init__(self, client, config, caffeinate, inbox, playback=None, media_worker=None, refresh_hint=None):
         self.client = client
         self.path = f"/api/agents/{config.device_id}"
         self.device_name = config.device_name
@@ -219,6 +364,12 @@ class SnapshotPublisher:
         self.native = native_bridge.NativeSnapshot()
         self.live = True
         self.interval = HEARTBEAT_SECONDS
+        self.ai_tasks = AiTaskPublication(config, refresh_hint)
+
+    def close_ai_tasks(self):
+        with self.lock:
+            self.ai_tasks.closed = True
+            self.ai_tasks.stop()
 
     def revision(self):
         with self.lock:
@@ -250,19 +401,28 @@ class SnapshotPublisher:
             "capabilities": ["screenshot", "deck_keyboard", "open_url", "keep_awake", "clipboard_set", "clipboard",
                              "scene_control_v2", "scene_commands_v1", *native["capabilities"]],
         }
+        ai_tasks = self.ai_tasks.payload()
+        if ai_tasks is not None:
+            payload["ai_tasks"] = ai_tasks
         sent_at = scene_now()
-        response = self.client.post(self.path + "/heartbeat", headers={"X-Vitals-Adaptive": "1"}, json=payload)
-        received_at = scene_now()
-        response.raise_for_status()
+        try:
+            response = self.client.post(self.path + "/heartbeat", headers={"X-Vitals-Adaptive": "1"}, json=payload)
+            received_at = scene_now()
+            response.raise_for_status()
+            reply = response.json()
+            commands = reply["commands"]
+            if not isinstance(commands, list):
+                raise ValueError("Heartbeat commands must be an array")
+        except Exception:
+            self.ai_tasks.delivered(None)
+            raise
+        self.ai_tasks.delivered(reply.get("ai_tasks_ack"))
+        self.ai_tasks.apply(reply.get("ai_tasks_config"))
         self.live = response.headers.get("X-Vitals-Sample-Detail") != "idle"
         self.interval = 25 if not self.live and response.headers.get("X-Vitals-Sample-Interval") == "25" else HEARTBEAT_SECONDS
         if logger.isEnabledFor(logging.DEBUG):
             logger.debug("Heartbeat live=%s interval=%ds osascript_per_minute=%d",
                          self.live, self.interval, osascript_per_minute())
-        reply = response.json()
-        commands = reply["commands"]
-        if not isinstance(commands, list):
-            raise ValueError("心跳响应中的 commands 必须是数组")
         if isinstance(self.inbox, SceneInbox):
             self.inbox.observe_response(response.headers, sent_at, received_at)
         if commands:
@@ -785,8 +945,15 @@ def hardware_heartbeats(publisher, sampler, listener, stopped, refresh_hint, aud
             if refresh_request is not None:
                 audio_refresh.finish_attempt(refresh_request, refreshed)
         next_sample = started + publisher.interval
-        wait = refresh_hint if publisher.interval > HEARTBEAT_SECONDS else stopped
-        wait.wait(max(0, next_sample - monotonic()))
+        if publisher.interval > HEARTBEAT_SECONDS:
+            refresh_hint.wait(max(0, next_sample - monotonic()))
+        elif publisher.ai_tasks.enabled is True:
+            while refresh_hint.wait(max(0, next_sample - monotonic())):
+                refresh_hint.clear()
+                if publisher.ai_tasks.prompt or stopped.is_set() or monotonic() >= next_sample:
+                    break
+        else:
+            stopped.wait(max(0, next_sample - monotonic()))
 
 
 def start_heartbeats(workers, publisher, sampler, listener, stopped, refresh_hint, audio_refresh, media_refresh):
@@ -935,7 +1102,7 @@ def run_agent(config, directory, stopped):
         logger.debug("AppleScript 预热失败：%s", exc)
     with (closing(Caffeinate()) as caffeinate, config.client(timeout=3) as client,
           ThreadPoolExecutor(max_workers=1) as media_worker, ThreadPoolExecutor(max_workers=4) as workers):
-        publisher = SnapshotPublisher(client, config, caffeinate, inbox, sampler.playback, media_worker)
+        publisher = SnapshotPublisher(client, config, caffeinate, inbox, sampler.playback, media_worker, refresh_hint)
         media_refresh = PlaybackNotifications(media_worker, publisher, sampler.playback, Event())
         try:
             workers.submit(wake_on_stop, stopped, inbox, refresh_hint)
@@ -965,6 +1132,7 @@ def run_agent(config, directory, stopped):
                                        media_refresh, receive, sampler.invalidate_volume, audio_refresh, sampler.sample_volume_update)
         finally:
             stopped.set()
+            publisher.close_ai_tasks()
             media_refresh.close()
 
 

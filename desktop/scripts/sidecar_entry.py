@@ -2,6 +2,15 @@ from importlib import import_module
 import sys
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--claude-hook"]:
+        if not getattr(sys, "frozen", False):
+            from pathlib import Path
+
+            sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+        from mac_agent.claude_hook import main as claude_hook_main
+
+        raise SystemExit(claude_hook_main())
+
     if sys.platform == "darwin" and sys.argv[1:] == ["--keyboard-status"]:
         raise SystemExit(import_module("mac_agent.keyboard_policy").print_status())
 

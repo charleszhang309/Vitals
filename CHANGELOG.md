@@ -1,5 +1,15 @@
 # Changelog
 
+## 3.6.0-beta.1 (pre-release)
+
+- Open Quick jump from the header or with Ctrl+K (⌘K on Mac). Use the arrow keys and Enter to open a matching page, visible card, or one of the indexed settings destinations.
+- Overview shows the date, selected machine, recent CPU and memory activity, GPU load or battery where available, and transfer rates. A single reading uses a meter. Offline remote devices show their last-known readings with an offline label.
+- Edit layout directly from Overview. New layouts give Weather and Calendar two columns each. Existing layouts keep their widths, order and visibility.
+- Control keeps the selected machine visible even with only one device.
+- Filter Scratchpad by pinned items, text or files while searching. Unsaved text stays in memory when you switch pages. Closing or reloading the dashboard discards the draft.
+- An AI usage response without a source list now leaves the rest of Overview available.
+- Added an opt-in AI Tasks card with live Codex and Claude Code status per device, a filterable task list, configurable retention, and optional Claude Code approval hooks.
+
 ## 3.3.0 (pre-release)
 
 Backend-first release for native app selection, peripheral batteries, display controls, per-app audio and Deck live tiles. The Hub reports device capabilities so clients can offer actions that the target supports. Existing Deck profiles continue to accept the legacy Screen Peek and screenshot presets.

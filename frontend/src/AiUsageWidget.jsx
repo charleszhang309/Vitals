@@ -17,7 +17,7 @@ const formattedDay = (date) => calendarDate.format(new Date(date));
 const tokenText = (value) => Number.isFinite(value) ? `${number(value, 0)} tokens` : t('暂无数据');
 
 export function availableUsageSources(data) {
-  return data?.sources.filter((source) => source.available) ?? [];
+  return Array.isArray(data?.sources) ? data.sources.filter((source) => source?.available) : [];
 }
 
 function hasTokenHistory(source) {

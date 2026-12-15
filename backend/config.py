@@ -13,7 +13,7 @@ from string import Formatter
 from secrets import token_hex
 from threading import Lock
 from time import monotonic, sleep
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -29,6 +29,7 @@ GIB = 1024**3
 OPENAI_MODEL = "gpt-6-luna"
 OPENAI_HOSTS = {"api.openai.com", "us.api.openai.com", "eu.api.openai.com"}
 SamplingMode = Literal["smart", "realtime", "eco"]
+DEVICE_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
 LAUNCHER_ID_PATTERN = r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$"
 POWER_MODE_NAME = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 CONFIG_LOCK_TIMEOUT = 5.0
@@ -140,6 +141,14 @@ class HealthConfig(ConfigModel):
 
 class AgentsConfig(ConfigModel):
     token: SecretStr | None = None
+
+
+class AiTasksConfig(ConfigModel):
+    enabled: StrictBool = False
+    codex: StrictBool = True
+    claude_code: StrictBool = True
+    retention_hours: int = Field(default=12, strict=True, ge=1, le=72)
+    claude_hooks: dict[Annotated[str, Field(pattern=DEVICE_PATTERN)], StrictBool] = Field(default_factory=dict)
 
 
 class CalendarSource(ConfigModel):
@@ -333,6 +342,7 @@ class Settings(ConfigModel):
     finance: FinanceConfig = Field(default_factory=FinanceConfig)
     ai: AiConfig = Field(default_factory=AiConfig)
     ai_usage: AiUsageConfig = Field(default_factory=AiUsageConfig)
+    ai_tasks: AiTasksConfig = Field(default_factory=AiTasksConfig)
     launchers: list[Launcher] = Field(default_factory=list, max_length=32)
     deck: DeckConfig = Field(default_factory=DeckConfig)
     fancontrol_mode_sensor: bool = False

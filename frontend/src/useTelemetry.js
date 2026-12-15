@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { metricsUrl } from './api.js';
+import { receiveAiTasks, refreshAiTasksOnReconnect } from './aiTasks.js';
 
 const WINDOW_MS = 120_000;
 const STALE_MS = 9000;
@@ -92,6 +93,7 @@ export function useTelemetry(enabled = true, { activeTelemetry = false } = {}) {
         startedAt = Date.now();
         staleAfter = IDLE_INTERVAL_SECONDS * 1000 + FRAME_GRACE_MS;
         setConnection('online');
+        refreshAiTasksOnReconnect();
         window.dispatchEvent(new Event('vitals-focus-reconcile'));
         publishClientState();
       };
@@ -104,6 +106,7 @@ export function useTelemetry(enabled = true, { activeTelemetry = false } = {}) {
           return;
         }
         if (sample?.type === 'focus_timer') { window.dispatchEvent(new CustomEvent('vitals-focus-timer', { detail: sample })); return; }
+        if (sample?.type === 'ai_tasks') { receiveAiTasks(sample); return; }
         if (sample?.type === 'scratchpad_changed') {
           window.dispatchEvent(new Event('vitals-scratchpad-change'));
           return;
