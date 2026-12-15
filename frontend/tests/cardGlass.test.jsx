@@ -262,6 +262,21 @@ it('insets the overview keyboard outline inside the clipped card', () => {
   expect(declarations('.overview-widget > .detail-link:focus-visible')['outline-offset']).toBe('-4px');
 });
 
+it('uses a tint in place of per-card backdrop passes on the dark Safari wallpaper grid', () => {
+  const multiColumn = styles.nodes.find((node) => node.name === 'media' && node.params === '(width > 620px)');
+  const safari = multiColumn?.nodes.find((node) => node.name === 'supports' && node.params === '(font: -apple-system-body)');
+  expect(safari).toBeDefined();
+
+  const card = `${dark}.has-wallpaper .overview-grid > .surface`;
+  expect(declarations(card, safari)).toMatchObject({
+    '-webkit-backdrop-filter': 'none', 'backdrop-filter': 'none',
+  });
+  expect(declarations(`${card}:not([data-card-glass])`, safari)['background-color']).toBe('rgb(var(--surface-rgb) / 0.88)');
+  for (const pseudo of ['::before', '::after']) {
+    expect(declarations(`${card} > ${layerSelector}${pseudo}`, safari).content).toBe('none');
+  }
+});
+
 it('prioritises visible area over insertion order without dropping the ninth card palette', async () => {
   const { rerender } = render(frame(panels(9)));
   await waitFor(() => expect(observers[0]?.cards.size).toBe(9));

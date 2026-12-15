@@ -87,6 +87,14 @@ def test_codex_root_lifecycle_and_ages(local):
     assert (collector.snapshot()[0]["detail"], collector.snapshot()[0]["confidence"]) == ("interrupted", "confirmed")
 
 
+def test_codex_exec_takes_precedence_over_desktop_originator(local):
+    collector, _, home, _, _ = local
+    write(codex_path(home, "one"), codex_meta(source="exec", originator="Codex Desktop"),
+          event("task_started"))
+    assert collector.poll()
+    assert collector.snapshot()[0]["client"] == "exec"
+
+
 def test_codex_question_calls_and_agent_message(local):
     collector, _, codex_home, _, _ = local
     path = write(codex_path(codex_home, "one"), codex_meta(), event("task_started"),
@@ -203,6 +211,60 @@ def test_claude_transcript_lifecycle(local, question):
         write(path, claude("user", now[0], message={"content": "Try again"}),
               claude("user", now[0], **{flag: True}), append=True)
         assert collector.poll() and collector.snapshot()[0]["detail"] == "interrupted"
+
+
+@pytest.mark.parametrize(("assistant", "marker", "open_state"), [
+    ({"content": "Partial response"}, " [Request interrupted by user]", "running"),
+    ({"content": [{"type": "tool_use", "name": "AskUserQuestion", "id": "a"}]},
+     [{"type": "text", "text": "\n[Request interrupted by user for tool use]\nExtra text"}], "needs_user"),
+])
+def test_claude_escape_finishes_open_turn(local, assistant, marker, open_state):
+    collector, _, _, home, _ = local
+    path = write(home / "projects" / "encoded" / "one.jsonl",
+                 claude("user", message={"content": "First prompt"}),
+                 claude("assistant", NOW + 1, message=assistant))
+    assert collector.poll() and collector.snapshot()[0]["state"] == open_state
+
+    write(path, claude("user", NOW + 2, message={"content": marker}), append=True)
+    assert collector.poll()
+    task, = collector.snapshot()
+    assert (task["state"], task["detail"], task["confidence"]) == ("error", "interrupted", "confirmed")
+    assert task["title"] == "First prompt"
+    assert task["turn_started_at"] == NOW * 1000
+    assert task["ended_at"] == task["last_activity_at"] == (NOW + 2) * 1000
+
+
+def test_claude_escape_without_open_turn_only_updates_activity(local):
+    collector, _, _, home, _ = local
+    marker = {"content": "[Request interrupted by user]"}
+    path = write(home / "projects" / "encoded" / "one.jsonl", claude("user", message=marker))
+    collector.poll()
+    assert collector.snapshot() == []
+
+    write(path, claude("user", NOW + 1, message={"content": "First prompt"}),
+          claude("assistant", NOW + 2, message={"stop_reason": "end_turn"}), append=True)
+    assert collector.poll() and collector.snapshot()[0]["state"] == "completed"
+    write(path, claude("user", NOW + 3, message=marker), append=True)
+    assert collector.poll()
+    task, = collector.snapshot()
+    assert (task["state"], task["detail"], task["title"]) == ("completed", None, "First prompt")
+    assert task["turn_started_at"] == (NOW + 1) * 1000
+    assert task["ended_at"] == (NOW + 2) * 1000
+    assert task["last_activity_at"] == (NOW + 3) * 1000
+
+
+def test_claude_new_prompt_after_escape_starts_new_turn(local):
+    collector, _, _, home, _ = local
+    path = write(home / "projects" / "encoded" / "one.jsonl",
+                 claude("user", message={"content": "First prompt"}),
+                 claude("user", NOW + 1, message={"content": "[Request interrupted by user]"}))
+    assert collector.poll() and collector.snapshot()[0]["state"] == "error"
+    write(path, claude("user", NOW + 2, message={"content": "Try again"}), append=True)
+    assert collector.poll()
+    task, = collector.snapshot()
+    assert (task["state"], task["detail"], task["title"]) == ("running", None, "First prompt")
+    assert task["turn_started_at"] == task["last_activity_at"] == (NOW + 2) * 1000
+    assert task["ended_at"] is None
 
 
 def test_claude_dead_sidecar_and_hook_precedence(local, monkeypatch):

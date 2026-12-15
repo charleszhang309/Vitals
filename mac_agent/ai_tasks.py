@@ -294,9 +294,11 @@ class _Session:
             self.project = _basename(payload.get("cwd"))
             source, origin = payload.get("source"), payload.get("originator")
             self.hidden = isinstance(source, dict) or source == "subagent"
-            if isinstance(origin, str) and "desktop" in origin.lower():
+            if source == "exec":
+                self.client = "exec"
+            elif isinstance(origin, str) and "desktop" in origin.lower():
                 self.client = "desktop"
-            elif source in ("exec", "cli", "vscode"):
+            elif source in ("cli", "vscode"):
                 self.client = "ide" if source == "vscode" else source
             return
         if self.hidden:
@@ -397,7 +399,15 @@ class _Session:
         content = message.get("content")
         blocks = list(_blocks(content))
         stop = message.get("stop_reason") or record.get("stop_reason")
+        interruption_marker = False
+        if kind == "user":
+            text = content if isinstance(content, str) else next((
+                block["text"] for block in blocks
+                if isinstance(block.get("text"), str) and block["text"].strip()
+            ), "")
+            interruption_marker = text.lstrip().startswith("[Request interrupted by user")
         visible_user = (kind == "user" and not (record.get("isMeta") or record.get("isCompactSummary"))
+                        and not interruption_marker
                         and not any(block.get("type") == "tool_result" for block in blocks))
         prompt = visible_user and _title(content, _CLAUDE_CONTEXT)
         if prompt and self.title is None:
@@ -410,6 +420,9 @@ class _Session:
         api_error = record.get("isApiErrorMessage") or message.get("isApiErrorMessage")
         if interrupted:
             self.finish(stamp, "error", "interrupted")
+        elif interruption_marker:
+            if self.state == "running":
+                self.finish(stamp, "error", "interrupted")
         elif kind == "assistant" and api_error:
             self.finish(stamp, "error", "failed")
         elif kind == "assistant" and stop == "end_turn":
