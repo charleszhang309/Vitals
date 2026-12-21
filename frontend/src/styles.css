@@ -1340,17 +1340,17 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 @media (max-width: 850px) { .overview-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (width > 620px) {
   @supports (font: -apple-system-body) {
-    /* Avoid per-card backdrop passes over the fixed wallpaper in the dark Safari grid. */
-    :root[data-theme="dark"] .has-wallpaper .overview-grid > .surface {
+    /* Avoid per-card backdrop passes over the fixed wallpaper in Safari in both themes. */
+    .has-wallpaper .overview-grid > .surface {
       -webkit-backdrop-filter: none;
       backdrop-filter: none;
     }
-    :root[data-theme="dark"] .has-wallpaper .overview-grid > .surface:not([data-card-glass]) {
+    .has-wallpaper .overview-grid > .surface:not([data-card-glass]) {
       background-color: rgb(var(--surface-rgb) / 0.88);
     }
     /* The refractive card tint already backs the canvas while it fades during scrolling. */
-    :root[data-theme="dark"] .has-wallpaper .overview-grid > .surface > .card-glass-layer::before,
-    :root[data-theme="dark"] .has-wallpaper .overview-grid > .surface > .card-glass-layer::after {
+    .has-wallpaper .overview-grid > .surface > .card-glass-layer::before,
+    .has-wallpaper .overview-grid > .surface > .card-glass-layer::after {
       content: none;
     }
   }

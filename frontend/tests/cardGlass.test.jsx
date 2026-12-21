@@ -262,18 +262,26 @@ it('insets the overview keyboard outline inside the clipped card', () => {
   expect(declarations('.overview-widget > .detail-link:focus-visible')['outline-offset']).toBe('-4px');
 });
 
-it('uses a tint in place of per-card backdrop passes on the dark Safari wallpaper grid', () => {
+it('uses a tint in place of per-card backdrop passes on the Safari wallpaper grid in both themes', () => {
   const multiColumn = styles.nodes.find((node) => node.name === 'media' && node.params === '(width > 620px)');
   const safari = multiColumn?.nodes.find((node) => node.name === 'supports' && node.params === '(font: -apple-system-body)');
   expect(safari).toBeDefined();
 
-  const card = `${dark}.has-wallpaper .overview-grid > .surface`;
+  const card = '.has-wallpaper .overview-grid > .surface';
   expect(declarations(card, safari)).toMatchObject({
     '-webkit-backdrop-filter': 'none', 'backdrop-filter': 'none',
   });
   expect(declarations(`${card}:not([data-card-glass])`, safari)['background-color']).toBe('rgb(var(--surface-rgb) / 0.88)');
   for (const pseudo of ['::before', '::after']) {
     expect(declarations(`${card} > ${layerSelector}${pseudo}`, safari).content).toBe('none');
+  }
+  const light = declarations(':root');
+  const refractive = declarations(surface);
+  for (const wallpaper of [[0, 0, 0], [255, 255, 255]]) {
+    const classicBacking = over([...rgb(light['--surface-rgb']), 0.88], wallpaper);
+    const refractiveBacking = over([...rgb(light['--backdrop-rgb']), rgb(refractive['--card-glass-tint'])[0]], wallpaper);
+    expect(contrast(light['--text'], classicBacking)).toBeGreaterThanOrEqual(4.5);
+    expect(contrast(light['--text'], refractiveBacking)).toBeGreaterThanOrEqual(4.5);
   }
 });
 
