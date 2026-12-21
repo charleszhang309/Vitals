@@ -111,8 +111,8 @@ it('applies enable, tasks and disable frames from the metrics socket without pol
   expect(fetch).not.toHaveBeenCalled();
 });
 
-it('clears the open detail when automatic visibility is lost and does not reopen on re-enable', async () => {
-  const fetch = vi.fn(async () => Response.json({}));
+it('clears open detail on disable and restores the card with Codex alone', async () => {
+  const fetch = vi.fn(async () => Response.json({ enabled: true, available: true, allowed: true, projects: [] }));
   vi.stubGlobal('fetch', fetch);
   receiveAiTasks(off);
   function AutoOverview() {
@@ -128,8 +128,9 @@ it('clears the open detail when automatic visibility is lost and does not reopen
   act(() => receiveAiTasks(off));
   expect(open()).toBeNull();
   expect(screen.queryByRole('dialog')).toBeNull();
-  act(() => receiveAiTasks(snapshot()));
+  await act(async () => receiveAiTasks({ ...off, codex_tasks_enabled: true }));
   expect(open()).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'New Codex task' })).toBeTruthy();
   expect(screen.queryByRole('dialog')).toBeNull();
   expect(fetch.mock.calls.map(([url]) => url.pathname)).not.toContain(monitorPath);
 });
@@ -485,6 +486,48 @@ function openSettings(hostSession, initialCategory = 'ai') {
     appearance={{ preferences: { widgets: readOverviewWidgets(null), cardOrder: defaultCardOrder, cardWidths: {} }, updates: {} }}
     deviceSettings={{ hub, devices: [{ device_id: 'mac', name: 'MacBook', online: false }], aliases: {}, defaultDevice: 'hub' }} />);
 }
+
+it('saves phone notifications independently of collection and links to the existing channel settings', async () => {
+  const push = { enabled: false, needs_user: true, completed: true, error: true };
+  const saved = { ...config, ai_tasks: { ...config.ai_tasks, push }, webhook: { kind: 'disabled', timeout_seconds: 5 } };
+  const writes = [];
+  vi.stubGlobal('fetch', vi.fn(async (url, options) => {
+    if (url.pathname === '/api/alerts/settings') return Response.json({ enabled: {}, cooldown_seconds: 60 });
+    if (url.pathname === '/api/alerts/task') return Response.json({ source: 'auto', high_percent: 70,
+      low_percent: 20, high_seconds: 60, low_seconds: 30 });
+    if (url.pathname !== setupPath) return Response.json({ content: 'Fixture instructions' });
+    if (options.method === 'PATCH') {
+      const patch = JSON.parse(options.body);
+      writes.push(patch);
+      return Response.json({ ...saved, ai_tasks: { ...saved.ai_tasks, ...patch.ai_tasks } });
+    }
+    return Response.json(saved);
+  }));
+  openSettings(true);
+  const group = within(await screen.findByRole('group', { name: 'Phone notifications' }));
+  expect(group.getByText('No push channel configured')).toBeTruthy();
+  expect(group.getByText(/Bark server.*project name and device name.*Commands and conversations/)).toBeTruthy();
+  expect(group.getByText(/at least 2 minutes/)).toBeTruthy();
+  expect(group.getByText(/after 15 seconds/)).toBeTruthy();
+  const switches = group.getAllByRole('switch');
+  expect(switches.map(input => input.checked)).toEqual([false, true, true, true]);
+  expect(switches.map(input => input.disabled)).toEqual([false, true, true, true]);
+  fireEvent.click(switches[0]);
+  fireEvent.click(group.getByRole('switch', { name: 'Task completed' }));
+  fireEvent.click(within(screen.getByRole('form', { name: 'AI Task Status' })).getByRole('button', { name: 'Save' }));
+  await screen.findByText('Saved');
+  expect(writes).toEqual([{ revision: 'rev-1', ai_tasks: { push: { ...push, enabled: true, completed: false } } }]);
+  fireEvent.click(group.getByRole('button', { name: 'Open notification settings' }));
+  expect(await screen.findByRole('form', { name: 'Push notifications' })).toBeTruthy();
+});
+
+it('shows a configured push channel without the setup link', async () => {
+  vi.stubGlobal('fetch', vi.fn(async url => Response.json(url.pathname === setupPath
+    ? { ...config, webhook: { kind: 'bark' } } : { content: 'Fixture instructions' })));
+  openSettings(true);
+  expect(await screen.findByText('Push channel configured')).toBeTruthy();
+  expect(screen.queryByText('Open notification settings')).toBeNull();
+});
 
 it('saves partial updates with revision and replaces the hook map with all prior entries and edits', async () => {
   receiveAiTasks(snapshot());

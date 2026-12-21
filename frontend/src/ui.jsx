@@ -103,7 +103,7 @@ export function Segmented({ id, label, describedBy, options, value, onChange, ta
   );
 }
 
-export function Modal({ id, title, onClose, className = '', headerActions, style, describedBy, focusBodyOnOpen, initialFocusRef, children }) {
+export function Modal({ id, title, onClose, dismissDisabled = false, className = '', headerActions, style, describedBy, focusBodyOnOpen, initialFocusRef, children }) {
   const ref = useRef(null);
   const release = useRef(null);
   const [present, safeToRemove] = usePresence();
@@ -156,14 +156,14 @@ export function Modal({ id, title, onClose, className = '', headerActions, style
     function handleEscape(event) {
       if (event.key !== 'Escape' || event.defaultPrevented || isImeKey(event) || modalStack.at(-1)?.dialog !== dialog) return;
       event.preventDefault();
-      if (present && !event.repeat) onClose();
+      if (present && !dismissDisabled && !event.repeat) onClose();
     }
     document.addEventListener('keydown', handleEscape);
     return () => document.removeEventListener('keydown', handleEscape);
-  }, [onClose, present]);
+  }, [onClose, present, dismissDisabled]);
 
   function dismiss() {
-    if (present && modalStack.at(-1)?.dialog === ref.current) onClose();
+    if (present && !dismissDisabled && modalStack.at(-1)?.dialog === ref.current) onClose();
   }
 
   return (
@@ -182,7 +182,7 @@ export function Modal({ id, title, onClose, className = '', headerActions, style
       <div className="modal-body surface" tabIndex={focusBodyOnOpen ? -1 : undefined}>
         <div className="modal-header">
           <h2 id={`${id}-title`}>{title}</h2>
-          <div className="modal-controls">{headerActions}<IconButton className="modal-close" label={t('关闭窗口')} onClick={dismiss}><X size={19} aria-hidden="true" /></IconButton></div>
+          <div className="modal-controls">{headerActions}<IconButton disabled={dismissDisabled} className="modal-close" label={t('关闭窗口')} onClick={dismiss}><X size={19} aria-hidden="true" /></IconButton></div>
         </div>
         {children}
       </div>

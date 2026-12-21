@@ -485,6 +485,7 @@ class Device:
     ai_tasks: AgentReport | None = field(default=None, repr=False)
     retired_ai_task_epochs: set[str | None] = field(default_factory=set, repr=False)
     ai_tasks_resync: bool = False
+    ai_tasks_generation: int = 0
 
     def online(self, now):
         return not self.revoked and now - self.heartbeat_at <= self.heartbeat_timeout
@@ -492,6 +493,10 @@ class Device:
     def accept_ai_tasks(self, report, *, provided, offline_seconds, wall_ms):
         previous = self.ai_tasks
         reconnecting = offline_seconds >= OFFLINE_STALE_SECONDS
+        if offline_seconds > 0 or (report and previous and report.epoch != previous.epoch
+                                   and report.epoch not in self.retired_ai_task_epochs):
+            # A heartbeat may reconnect between two hub snapshots.
+            self.ai_tasks_generation += 1
         if report is not None and report.epoch not in self.retired_ai_task_epochs:
             if previous is None or report.epoch != previous.epoch:
                 if previous is not None:
@@ -561,6 +566,7 @@ class AgentRegistry:
 
     def ai_tasks_snapshot(self, cutoff, wall_ms):
         tasks, devices = [], []
+        generations = {}
         with self.lock:
             config = self.ai_tasks_config
             now = monotonic()
@@ -575,12 +581,14 @@ class AgentRegistry:
                 report = device.ai_tasks
                 hooks = report.hooks if report else {"installed": None, "error": None}
                 if report:
+                    if online and not device.ai_tasks_resync:
+                        generations[device_id] = device.ai_tasks_generation
                     report.tasks = retain_tasks(age_tasks(report.tasks, wall_ms, offline_seconds), config, cutoff)
                     tasks.extend({**task, "device_name": name} for task in report.tasks)
                 devices.append({"device_id": device_id, "device_name": name, "online": online,
                                 "collecting": online and report is not None,
                                 "hooks": {"desired": config.claude_hooks.get(device_id, False), **hooks}})
-        return tasks, devices
+        return tasks, devices, generations
 
     def hub_time_ms(self, now):
         return int((self.epoch_origin + now) * 1000)

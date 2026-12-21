@@ -1,0 +1,112 @@
+.ai-tasks-widget :is(.codex-view, .codex-new) {
+  position: relative; z-index: 1; flex: none; min-height: 28px; border-radius: var(--radius-pill);
+  background: var(--well); color: var(--link); font-size: 12px; padding: 4px 12px;
+}
+.ai-tasks-widget .codex-new { width: 28px; padding: 0; border: none; background: var(--track); color: var(--text); }
+.ai-task-detail-row:has(.detail-link) { position: relative; }
+.ai-task-detail-row > .detail-link { z-index: 1; outline-offset: -3px; }
+.ai-task-detail-row:has(.detail-link:hover) { box-shadow: inset 0 0 0 1px var(--link); }
+.ai-task-detail-row:has(.detail-link) .ai-task-row-title { color: var(--link); }
+
+.detail-dialog.ai-tasks-dialog.codex-task { width: min(920px, calc(100% - 28px)); }
+.detail-dialog.ai-tasks-dialog.codex-start { width: min(640px, calc(100% - 28px)); }
+.codex-dialog { overflow-wrap: anywhere; }
+.codex-dialog .modal-header { margin-bottom: 20px; }
+.codex-dialog .ai-task-monogram { width: 36px; height: 36px; }
+.codex-dialog .ai-tasks-dialog-heading > span:last-child { min-width: 0; overflow-wrap: anywhere; }
+.codex-dialog .ai-tasks-dialog-heading { min-width: 0; }
+.codex-dialog .ai-tasks-dialog-heading small { display: block; font-weight: 500; font-size: 13px; color: var(--muted); }
+.codex-dialog :is(p, h3, pre, fieldset) { margin: 0; }
+.codex-dialog :is(p, pre, legend, summary, .codex-option span, .codex-step span) { white-space: pre-wrap; user-select: text; }
+.codex-dialog :is(p, small, pre) { line-height: 1.55; }
+.codex-dialog h3 { font-size: 14px; margin-bottom: 5px; }
+.codex-dialog .codex-review h3 { font-weight: 700; }
+.codex-outside { color: var(--amber-text); }
+.codex-dialog fieldset { padding: 0; border: 0; }
+.codex-dialog legend { padding: 0 0 8px; font-weight: 700; }
+.codex-dialog :is([role="alert"], .button.codex-stop) { color: var(--error); }
+.codex-stop.button { border-color: color-mix(in srgb, var(--error) 35%, transparent); }
+.codex-stack { display: grid; align-content: start; grid-template-columns: minmax(0, 1fr); min-width: 0; gap: 9px; }
+.codex-dialog :is(.codex-review, .codex-draft) { font-size: 14px; line-height: 1.5; }
+.codex-dialog small, .codex-settings small { display: block; font-size: 12.5px; line-height: 1.45; }
+.codex-dialog textarea {
+  width: 100%; resize: vertical; padding: 12px 14px; line-height: 1.55; color: var(--text);
+  background: var(--well); border: 1px solid var(--field-border); border-radius: var(--radius-md);
+}
+.codex-draft, .codex-progress { gap: 18px; }
+.codex-option {
+  display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 10px 12px;
+  border-radius: var(--radius-md); border: 1px solid var(--border); font-weight: 600; cursor: pointer;
+}
+.codex-option:has(:checked) { background: color-mix(in srgb, var(--blue) 10%, transparent); border-color: var(--blue); }
+.codex-option input { flex: none; accent-color: var(--blue); width: 16px; height: 16px; }
+.codex-option small, .codex-settings small { color: var(--muted); font-weight: 400; margin-top: 2px; }
+.codex-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-top: 12px; }
+.codex-actions .button, .codex-dialog .codex-stop { border-radius: var(--radius-pill); min-height: 38px; padding: 7px 16px; }
+.codex-review {
+  display: grid; grid-template-columns: minmax(0, 32%) minmax(0, 1fr);
+  column-gap: 28px; align-items: start;
+}
+.codex-scroll { display: contents; }
+.codex-progress { font-size: 13.5px; }
+.codex-progress small { margin-top: 4px; }
+.codex-step {
+  display: grid; grid-template-columns: 14px minmax(0, 1fr) auto; align-items: baseline;
+  padding: 7px 0; gap: 7px; border-bottom: 1px solid var(--border);
+}
+.codex-step[data-status="done"] strong { color: var(--ai-completed); }
+.codex-step[data-status="failed"] strong { color: var(--error); }
+.codex-step[data-status="waiting"], .codex-extra, .codex-main [role="status"] { color: var(--amber-text); }
+.codex-main:has(.codex-request) {
+  background: var(--well); padding: 18px; border-radius: var(--radius-lg);
+  border: 1.5px solid color-mix(in srgb, var(--orange) 55%, transparent);
+}
+.codex-footer .codex-actions { justify-content: flex-start; }
+.codex-footer .codex-stop { display: none; }
+.codex-footer small { margin-top: 10px; }
+.codex-request { gap: 12px; }
+.codex-request h3 { font-size: 16px; margin: 0; }
+.codex-extra { padding: 10px 12px; background: color-mix(in srgb, var(--orange) 14%, transparent); border-radius: var(--radius-sm); }
+.codex-request pre {
+  font: 13px/1.6 ui-monospace, Consolas, monospace; font-variant-ligatures: none; background: var(--track);
+  border-radius: var(--radius-md); padding: 12px 14px; overflow-wrap: anywhere; direction: ltr;
+}
+.codex-request summary { cursor: pointer; color: var(--link); padding-block: 7px; }
+.codex-request [data-sign="+"] { background: color-mix(in srgb, var(--green) 17%, transparent); }
+.codex-request [data-sign="-"] { background: color-mix(in srgb, var(--red) 15%, transparent); }
+.codex-settings { padding: 0 14px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface); }
+.codex-settings .settings-row { padding-block: 12px; gap: 12px; overflow-wrap: anywhere; }
+.codex-settings .settings-row + * { border-top: 1px solid var(--border); }
+.codex-settings .button { flex: none; border-radius: var(--radius-pill); min-height: 34px; font-size: 13px; }
+.codex-add { display: flex; flex-wrap: wrap; align-items: end; gap: 10px; padding-block: 12px; }
+.codex-add .config-settings-field { flex: 1 1 200px; min-width: 0; }
+
+@media (max-width: 620px) {
+  .ai-tasks-widget :is(.codex-view, .codex-new) { min-height: 44px; min-width: 44px; }
+  .ai-tasks-widget .codex-new { margin-right: 6px; }
+  .ai-tasks-widget .ai-task-preview-row:has(.codex-view) { padding-block: 5px; }
+  .ai-tasks-widget .ai-task-list:has(.codex-view) { gap: 1px; }
+  .codex-dialog .button, .codex-dialog .ai-tasks-device-chips button, .codex-actions .button,
+  .codex-request summary, .codex-settings .button { min-height: 44px; }
+  .codex-dialog textarea { font-size: 16px; }
+  .detail-dialog.ai-tasks-dialog.codex-dialog { width: 100%; }
+  .codex-dialog .codex-scroll > * { flex: none; }
+  .codex-task .modal-body.surface { height: 100%; display: flex; flex-direction: column; }
+  .codex-task .modal-header { gap: 6px; margin-bottom: 12px; }
+  .codex-task .modal-header h2 { font-size: 17px; flex: 1; }
+  .codex-task .modal-header .codex-stop { display: none; }
+  .codex-task .ai-tasks-dialog-heading bdi { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .codex-task .ai-tasks-dialog-heading small { font-size: 12px; }
+  .codex-review { display: flex; flex-direction: column; align-items: stretch; flex: 1; min-height: 0; }
+  .codex-scroll { display: flex; flex: 1; flex-direction: column; gap: 18px; overflow-y: auto; overscroll-behavior: contain; padding: 2px; }
+  .codex-progress { order: 1; padding-bottom: 16px; }
+  .codex-main:has(.codex-request) { padding: 14px; border: 1px solid var(--orange); border-radius: var(--radius-lg); }
+  .codex-review .codex-footer { position: sticky; bottom: 0; flex: none; padding: 8px 0 0; border: 0;
+    border-top: 1px solid var(--border); background: var(--surface); border-radius: 0; }
+  .codex-footer .codex-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); margin: 0; }
+  .codex-footer .button { min-height: 50px; border-radius: var(--radius-md); font-size: 16px; padding: 7px; }
+  .codex-footer :is(.primary-button, .button:only-child), .codex-footer .primary-button + :last-child { grid-column: 1 / -1; }
+  .codex-footer [data-decision="acceptForSession"] { order: 1; }
+  .codex-footer .codex-stop { display: flex; border: none; width: 100%; min-height: 44px; }
+  .codex-footer small { display: none; }
+}

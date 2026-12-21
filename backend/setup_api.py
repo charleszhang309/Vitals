@@ -59,7 +59,8 @@ SECTION_FIELDS = {
     "deck": {"folders", "webhooks"},
     "ai": {"model", "base_url", "api_key"},
     "ai_usage": set(AI_USAGE_KEYS),
-    "ai_tasks": {"enabled", "codex", "claude_code", "retention_hours", "claude_hooks"},
+    "ai_tasks": {"enabled", "codex", "claude_code", "retention_hours", "claude_hooks", "push"},
+    "codex_tasks": {"enabled", "devices", "projects"},
     "webhook": {"kind", "device_key", "daily_briefing_time", "bark_url_template", "json_url", "timeout_seconds"},
     "calendar": {"sources"},
     "lhm": {"url", "timeout_seconds", "fan_mapping"},
@@ -203,6 +204,7 @@ def config_view(settings: Settings, running: Settings, monitor=None, *, invalid_
                "has_api_key": bool(settings.ai.api_key)},
         "ai_usage": {f"has_{name}": bool(getattr(settings.ai_usage, name)) for name in AI_USAGE_KEYS},
         "ai_tasks": settings.ai_tasks.model_dump(mode="json"),
+        "codex_tasks": settings.codex_tasks.model_dump(mode="json"),
         "webhook": {"kind": webhook.kind, "daily_briefing_time": webhook.daily_briefing_time,
                     "has_key": bool(webhook.bark_url_template), "timeout_seconds": webhook.timeout_seconds,
                     "json_url_configured": webhook.json_url is not None,
@@ -315,6 +317,8 @@ def section_patch(document, patch):
                 current["sources"] = calendar_patch(current.get("sources", []), values["sources"])
             continue
         updates = values.copy()
+        if section == "ai_tasks" and isinstance(updates.get("push"), dict):
+            updates["push"] = {**current.get("push", {}), **updates["push"]}
         if (section == "weather" and "city_name" in updates and updates["city_name"] != current.get("city_name")
                 and "city_name_en" not in updates):
             current.pop("city_name_en", None)
@@ -615,10 +619,24 @@ def save_agent_token(path, *, overwrite):
     return write_config(path, update)[0]
 
 
-def setup_router(path: Path, running: Settings, power, *, health=None, inventory=None, ai_tasks=None):
+def setup_router(path: Path, running: Settings, power, *, health=None, inventory=None, ai_tasks=None, codex=None):
+    from .codex_access import list_devices, project_directory
+
     router = APIRouter(prefix="/api/setup", include_in_schema=False)
     config_lock = asyncio.Lock()
     serve_lock = asyncio.Lock()
+
+    def project(value):
+        return project_directory(value, codex.data_dir if codex else path.parent / "data", path)
+
+    @router.get("/codex-tasks/devices")
+    async def codex_devices():
+        return JSONResponse(await run_in_threadpool(list_devices), headers=PRIVATE)
+
+    @router.post("/codex-tasks/check-project")
+    async def check_project(request: Request):
+        folder = await run_in_threadpool(project, (await json_object(request)).get("path"))
+        return JSONResponse({"path": str(folder), "name": folder.name[:80]}, headers=PRIVATE)
 
     def read_config():
         try:
@@ -700,6 +718,11 @@ def setup_router(path: Path, running: Settings, power, *, health=None, inventory
 
         def update(document, _):
             section_patch(document, values)
+            if "projects" in values.get("codex_tasks", {}):
+                from .config import CodexTasksConfig
+                validated = CodexTasksConfig.model_validate(document["codex_tasks"])
+                for row, entry in zip(document["codex_tasks"]["projects"], validated.projects):
+                    row["path"] = str(project(entry.path))
             if token_action is not None:
                 document["health"]["ingest_token"] = ingest_token
             if "base_url" in values.get("ai", {}):
@@ -718,6 +741,10 @@ def setup_router(path: Path, running: Settings, power, *, health=None, inventory
         async def save_and_apply():
             async with config_lock:
                 saved, saved_revision = await run_in_threadpool(save)
+                if "codex_tasks" in values and saved.codex_tasks != running.codex_tasks:
+                    running.codex_tasks = saved.codex_tasks
+                    if codex is not None:
+                        await codex.configure(saved.codex_tasks)
                 if "lhm" in values and saved.lhm != running.lhm:
                     monitor = getattr(request.app.state, "monitor", None)
                     if monitor is not None:
@@ -726,6 +753,8 @@ def setup_router(path: Path, running: Settings, power, *, health=None, inventory
                         running.lhm = saved.lhm
                 if peripheral_keys and inventory is not None:
                     inventory.set_peripheral_options(saved.peripherals_vendor_hid, saved.peripherals_include_phones)
+                if "webhook" in values and ai_tasks is not None:
+                    ai_tasks.set_webhook(saved.webhook)
                 if "ai_tasks" in values and saved.ai_tasks != running.ai_tasks:
                     if ai_tasks is not None:
                         await ai_tasks.configure(saved.ai_tasks)

@@ -9,7 +9,7 @@ const detailKeys = {
   interrupted: '已中断', failed: '失败', stale: '可能已中断',
 };
 const toolKeys = { codex: 'Codex', claude_code: 'Claude Code' };
-const clientKeys = { desktop: '桌面端', cli: '命令行', exec: '非交互模式', ide: 'IDE', unknown: '未知客户端' };
+const clientKeys = { vitals: 'Vitals', desktop: '桌面端', cli: '命令行', exec: '非交互模式', ide: 'IDE', unknown: '未知客户端' };
 const count = localizedNumber({ maximumFractionDigits: 0 });
 
 export const aiTaskStateLabel = (state) => t(stateKeys[state]);
@@ -115,7 +115,24 @@ function subscribe(listener) {
 }
 
 const getResource = () => resource;
-const isEnabled = () => resource.data?.enabled === true;
+export const visibleAiTasks = data => data?.enabled ? data.tasks : data?.tasks.filter(task => task.managed) ?? [];
+export const codexEnabled = data => data?.codex_tasks_enabled === true;
+const isEnabled = () => resource.data?.enabled === true || codexEnabled(resource.data);
+
+// Current frames always include the flag. Bridge a local save only for older hubs.
+let savedCodexEnabled;
+function withCodexSetting(data) {
+  if (data.codex_tasks_enabled != null) savedCodexEnabled = undefined;
+  if (savedCodexEnabled == null || data.tasks.some(task => task.managed)) return data;
+  return { ...data, codex_tasks_enabled: savedCodexEnabled };
+}
+
+export function codexSettingsSaved(enabled, refresh = false) {
+  if (!refresh && resource.data?.codex_tasks_enabled === enabled) return;
+  savedCodexEnabled = enabled;
+  const data = resource.data ?? { enabled: false, tasks: [], devices: [] };
+  publish({ ...resource, data: { ...data, codex_tasks_enabled: enabled } });
+}
 
 // Layout only needs the flag from live pushes or the existing cache, never a GET.
 export function useAiTasksEnabled() {
@@ -131,12 +148,12 @@ export function receiveAiTasks(data) {
   needsSnapshot = false;
   pending?.abort();
   pending = undefined;
-  publish({ data, failed: false });
+  publish({ data: withCodexSetting(data), failed: false });
 }
 
 export function reconcileMissingAiTasks() {
   // Collection may have stopped while disconnected, with no reader to refresh the cache.
-  if (isEnabled()) receiveAiTasks({ enabled: false, tasks: [], devices: [] });
+  if (isEnabled()) receiveAiTasks({ enabled: false, codex_tasks_enabled: false, tasks: [], devices: [] });
 }
 
 async function loadSnapshot() {
@@ -146,7 +163,7 @@ async function loadSnapshot() {
     const data = await request('/api/ai-tasks', { signal: controller.signal });
     if (!controller.signal.aborted) {
       needsSnapshot = false;
-      publish({ data, failed: false });
+      publish({ data: withCodexSetting(data), failed: false });
     }
   } catch {
     if (!controller.signal.aborted && !resource.data) publish({ data: null, failed: true });

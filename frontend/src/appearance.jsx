@@ -19,7 +19,8 @@ import PowerModeSettings from './PowerModeSettings.jsx';
 import AlertSettings from './AlertSettings.jsx';
 import { HardwareSettings, PowerFanSettings, UploadLimitSettings } from './HostConfigSettings.jsx';
 import AiTasksSettings from './AiTasksSettings.jsx';
-import { useAiTasksEnabled } from './aiTasks.js';
+import CodexSettings from './CodexSettings.jsx';
+import { codexSettingsSaved, useAiTasksEnabled } from './aiTasks.js';
 import { DeckConfigSettings, HealthImportSettings, HealthIngestToken, PeripheralSettings } from './HostDeviceSettings.jsx';
 import { DeckDisplaySettings, NotificationSettings, RATES, RatesSettings, TaskSettings } from './PreferenceSettings.jsx';
 import { SettingsError, SettingsSession, SettingsSessionContext, useSettingsResource } from './SettingsForm.jsx';
@@ -687,7 +688,12 @@ function SettingsDialog({ appearance, onClose, ai, telemetry, deviceSettings, in
   const [tokenPending, setTokenPending] = useState(false);
   const host = useSettingsResource(hostSession && !wizardOpen ? '/api/setup/config' : null);
   const hostConfig = host.data;
+  const codexEnabled = hostConfig?.codex_tasks?.enabled;
+  useEffect(() => {
+    if (hostSession && codexEnabled != null) codexSettingsSaved(codexEnabled);
+  }, [hostSession, codexEnabled]);
   const [notificationCooldown, setNotificationCooldown] = useState(0);
+  const jumpToNotifications = useRef(false);
   const rates = useSettingsResource(hostSession ? RATES : null);
   useLayoutEffect(() => {
     if (!hostSession) return;
@@ -826,8 +832,16 @@ function SettingsDialog({ appearance, onClose, ai, telemetry, deviceSettings, in
           {category === 'alerts' && <div className="settings-fields">
             <AlertSettings />
             <TaskSettings />
-            {hostConfig && <NotificationSettings webhook={hostConfig.webhook} revision={hostConfig.revision} saveConfig={saveConfig}
-              cooldown={notificationCooldown} setCooldown={setNotificationCooldown} />}
+            {hostConfig && <div tabIndex={-1} ref={node => {
+              if (node && jumpToNotifications.current) {
+                jumpToNotifications.current = false;
+                node.focus();
+                node.scrollIntoView?.({ block: 'start' });
+              }
+            }}>
+              <NotificationSettings webhook={hostConfig.webhook} revision={hostConfig.revision} saveConfig={saveConfig}
+                cooldown={notificationCooldown} setCooldown={setNotificationCooldown} />
+            </div>}
           </div>}
           {category === 'system' && <div className="settings-fields">
             <DesktopModeSettings />
@@ -871,7 +885,12 @@ function SettingsDialog({ appearance, onClose, ai, telemetry, deviceSettings, in
               {ai?.error && <p className="feedback error" role="status">{ai.error}</p>}
               <AiInstructionsSetting />
               {hostSession && hostConfig?.ai_tasks && <AiTasksSettings config={hostConfig} saveConfig={saveConfig}
-                reload={host.reload} devices={entries} />}
+                reload={host.reload} devices={entries} onNotifications={() => {
+                  jumpToNotifications.current = true;
+                  setCategory('alerts');
+                }} />}
+              {hostSession && hostConfig?.codex_tasks && <CodexSettings config={hostConfig} saveConfig={saveConfig}
+                reload={host.reload} hostName={hostName} platform={deviceSettings?.hub?.platform} />}
               {hostSession && !hostConfig && (host.error ? <SettingsError>{host.error}</SettingsError>
                 : <p className="muted" role="status">{t('正在加载主机配置…')}</p>)}
           </div>}
