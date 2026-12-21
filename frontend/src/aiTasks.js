@@ -28,18 +28,71 @@ export function groupAiTasks(tasks) {
   return groups;
 }
 
-export function isActiveAiTask({ state, turn_started_at }) {
-  return (state === 'running' || state === 'needs_user') && Number.isFinite(turn_started_at);
+export function isActiveAiTask({ state }) {
+  return state === 'running' || state === 'needs_user';
+}
+
+function elapsedSeconds(task, now) {
+  if (!Number.isFinite(task.turn_started_at)) return null;
+  const end = isActiveAiTask(task) ? now : (task.ended_at ?? task.last_activity_at);
+  return Math.max(0, Math.floor((end - task.turn_started_at) / 1000));
+}
+
+export function formatAiTaskClock(task, now) {
+  const seconds = elapsedSeconds(task, now);
+  if (seconds === null) return '';
+  const hours = Math.floor(seconds / 3600);
+  const minutes = String(Math.floor(seconds / 60) % 60).padStart(2, '0');
+  const remainder = String(seconds % 60).padStart(2, '0');
+  return hours ? `${hours}:${minutes}:${remainder}` : `${minutes}:${remainder}`;
 }
 
 export function formatAiTaskElapsed(task, now) {
-  if (!Number.isFinite(task.turn_started_at)) return '';
-  const end = isActiveAiTask(task) ? now : (task.ended_at ?? task.last_activity_at);
-  const seconds = Math.max(0, Math.floor((end - task.turn_started_at) / 1000));
+  const seconds = elapsedSeconds(task, now);
+  if (seconds === null) return '';
   if (seconds < 60) return t('{p1} 秒', { p1: count.format(seconds) });
   const minutes = Math.floor(seconds / 60);
   if (minutes < 60) return t('{p1} 分钟', { p1: count.format(minutes) });
   return t('{p1} 小时 {p2} 分', { p1: count.format(Math.floor(minutes / 60)), p2: count.format(minutes % 60) });
+}
+
+export function formatAiTaskActivity(timestamp, now) {
+  const seconds = Math.max(0, Math.floor((now - timestamp) / 1000));
+  return seconds === 0 ? t('刚刚有活动') : seconds < 60
+    ? t('{p1} 秒前有活动', { p1: count.format(seconds) })
+    : t('{p1}有活动', { p1: formatAiTaskAge(timestamp, now) });
+}
+
+export function aiTaskTimelinePosition(task, now, retentionHours) {
+  const start = now - retentionHours * 3_600_000;
+  const end = isActiveAiTask(task) ? now : (task.ended_at ?? task.last_activity_at);
+  if (!Number.isFinite(task.turn_started_at) || task.turn_started_at > now || end < start || end < task.turn_started_at) return null;
+  const percent = (time) => 100 * (Math.min(now, Math.max(start, time)) - start) / (now - start);
+  const left = percent(task.turn_started_at);
+  return { left, width: percent(end) - left };
+}
+
+const MAX_TIMELINE_TRACKS = 4;
+
+export function aiTaskTimelineTracks(tasks, now, retentionHours) {
+  const tracks = [[]];
+  const ends = [-Infinity];
+  for (const task of [...tasks].sort((a, b) => a.turn_started_at - b.turn_started_at)) {
+    const position = aiTaskTimelinePosition(task, now, retentionHours);
+    if (!position) continue;
+    let index = ends.findIndex(end => end <= task.turn_started_at);
+    if (index === -1 && tracks.length < MAX_TIMELINE_TRACKS) {
+      index = tracks.length;
+      tracks.push([]);
+      ends.push(-Infinity);
+    }
+    const overflow = index === -1;
+    if (overflow) index = MAX_TIMELINE_TRACKS - 1;
+    const end = isActiveAiTask(task) ? now : (task.ended_at ?? task.last_activity_at);
+    ends[index] = Math.max(ends[index], end);
+    tracks[index].push({ task, position, overflow });
+  }
+  return tracks;
 }
 
 export function formatAiTaskAge(timestamp, now) {
@@ -62,6 +115,12 @@ function subscribe(listener) {
 }
 
 const getResource = () => resource;
+const isEnabled = () => resource.data?.enabled === true;
+
+// Layout only needs the flag from live pushes or the existing cache, never a GET.
+export function useAiTasksEnabled() {
+  return useSyncExternalStore(subscribe, isEnabled);
+}
 
 function publish(next) {
   resource = next;
@@ -73,6 +132,11 @@ export function receiveAiTasks(data) {
   pending?.abort();
   pending = undefined;
   publish({ data, failed: false });
+}
+
+export function reconcileMissingAiTasks() {
+  // Collection may have stopped while disconnected, with no reader to refresh the cache.
+  if (isEnabled()) receiveAiTasks({ enabled: false, tasks: [], devices: [] });
 }
 
 async function loadSnapshot() {
@@ -119,7 +183,7 @@ export function useAiTasks(read = true, refreshOnReconnect = false) {
   return snapshot;
 }
 
-const CLOCK_INTERVAL = 30_000;
+const CLOCK_INTERVAL = 1_000;
 
 export function useVisibleAiTaskClock(ref, active) {
   const [, setTick] = useState(0);

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { metricsUrl } from './api.js';
-import { receiveAiTasks, refreshAiTasksOnReconnect } from './aiTasks.js';
+import { receiveAiTasks, reconcileMissingAiTasks, refreshAiTasksOnReconnect } from './aiTasks.js';
 
 const WINDOW_MS = 120_000;
 const STALE_MS = 9000;
@@ -31,6 +31,7 @@ export function useTelemetry(enabled = true, { activeTelemetry = false } = {}) {
     let lastInteractionAt = Date.now();
     let staleAfter = STALE_MS;
     let attempts = 0;
+    let connectedBefore = false;
     let disposed = false;
     let handledReturn = false;
     let advertisedRevision;
@@ -87,13 +88,15 @@ export function useTelemetry(enabled = true, { activeTelemetry = false } = {}) {
         return;
       }
       socket = current;
+      let receivedTasks = false;
 
       current.onopen = () => {
         if (disposed || socket !== current) return;
         startedAt = Date.now();
         staleAfter = IDLE_INTERVAL_SECONDS * 1000 + FRAME_GRACE_MS;
         setConnection('online');
-        refreshAiTasksOnReconnect();
+        if (connectedBefore) refreshAiTasksOnReconnect();
+        connectedBefore = true;
         window.dispatchEvent(new Event('vitals-focus-reconcile'));
         publishClientState();
       };
@@ -106,13 +109,19 @@ export function useTelemetry(enabled = true, { activeTelemetry = false } = {}) {
           return;
         }
         if (sample?.type === 'focus_timer') { window.dispatchEvent(new CustomEvent('vitals-focus-timer', { detail: sample })); return; }
-        if (sample?.type === 'ai_tasks') { receiveAiTasks(sample); return; }
+        if (sample?.type === 'ai_tasks') {
+          receivedTasks = true;
+          receiveAiTasks(sample);
+          return;
+        }
         if (sample?.type === 'scratchpad_changed') {
           window.dispatchEvent(new Event('vitals-scratchpad-change'));
           return;
         }
         const epoch = Date.parse(sample?.timestamp);
         if (!Number.isFinite(epoch) || !sample.cpu || !sample.memory || !Array.isArray(sample.gpus)) return;
+        // The hub sends an enabled AI snapshot before the first metrics frame, and none when off.
+        if (lastFrameAt === undefined && !receivedTasks) reconcileMissingAiTasks();
         if (Number.isInteger(sample.focus_revision) && sample.focus_revision !== advertisedRevision) {
           const frame = new CustomEvent('vitals-focus-revision', { detail: sample.focus_revision, cancelable: true });
           if (window.dispatchEvent(frame)) advertisedRevision = sample.focus_revision;

@@ -467,7 +467,7 @@ function Health({ resource, weekly, dark }) {
 }
 
 function TodayPage({ telemetry, media, hub, primaryDevice, peripheralDeviceId = primaryDevice?.device_id ?? hub?.device_id, waitingForPrimary, dark, openMonitor, openControl, openPlayer, calendar,
-  briefingEnabled, widgets, cardOrder, cardWidths, editLayout, requestedCard, onRequestHandled }) {
+  briefingEnabled, widgets, cardOrder, cardWidths, editLayout, requestedCard, onRequestHandled, onOpenSettings }) {
   const { locale } = useI18n();
   const [open, setOpen] = useState(null);
   useEffect(() => {
@@ -515,6 +515,9 @@ function TodayPage({ telemetry, media, hub, primaryDevice, peripheralDeviceId = 
   };
   const shown = orderedCards(cardOrder).filter(({ id }) => visible(id));
   const selected = shown.find(({ id }) => id === open);
+  useEffect(() => {
+    if (open && !selected) setOpen(null);
+  }, [open, selected]);
   const remoteTrack = primaryDevice?.online && primaryDevice.snapshot.media;
   const track = primaryDevice || waitingForPrimary
     ? remoteTrack && { ...remoteTrack, agent_id: primaryDevice.device_id }
@@ -532,7 +535,7 @@ function TodayPage({ telemetry, media, hub, primaryDevice, peripheralDeviceId = 
     {shown.length > 0 && <div className="overview-grid">
       {shown.map(({ id, title, Icon, tone }) => id === 'ai-tasks' ? <AiTasksWidget key={id}
         title={title} Icon={Icon} tone={tone} wide={isWide(id)}
-        detailOpen={open === id} onOpen={() => setOpen(id)} onClose={() => setOpen(null)} /> : (
+        detailOpen={open === id} onOpen={() => setOpen(id)} onClose={() => setOpen(null)} onOpenSettings={onOpenSettings} /> : (
         <section key={id} className={`surface detail-tile overview-widget tone-${tone}`} data-widget={id}
           data-width={isWide(id) ? 'wide' : 'standard'}>
           <header><span className="metric-icon"><Icon size={18} aria-hidden="true" /></span><h2>{title}</h2>

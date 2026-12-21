@@ -343,6 +343,7 @@ export default function App() {
                 requestedCard={requestedCard} onRequestHandled={setRequestedCard}
                 hub={hub} primaryDevice={primaryDevice} peripheralDeviceId={defaultDevice} waitingForPrimary={waitingForPrimary}
                 openMonitor={openPrimaryMonitor} openControl={openPrimaryControl} openPlayer={openTodayPlayer}
+                onOpenSettings={openSettings}
                 briefingEnabled={Boolean(ai.settings?.enabled && ai.settings.configured && ai.settings.include_vitals_context)} />}
               {view === 'control' && <ControlPage media={media} open={Boolean(player.origin)}
                 onOpenPlayer={openControlPlayer} hub={hub}

@@ -20,15 +20,17 @@ export const overviewCards = [
   { id: 'peripherals', get title() { return t('外设电量'); }, Icon: BatteryCharging, tone: 'green' },
 ];
 /** Cards that stay off until the user turns them on, also for people upgrading with saved preferences. */
-const optInCards = new Set(['peripherals', 'ai-tasks']);
+const optInCards = new Set(['peripherals']);
 
 export const overviewModules = [...overviewStrips, ...overviewCards];
 export const defaultCardOrder = overviewCards.map(({ id }) => id);
 const cardsById = new Map(overviewCards.map((card) => [card.id, card]));
 
-export function readOverviewWidgets(preferences) {
+export function readOverviewWidgets(preferences, aiTasksEnabled = false) {
   const existing = preferences !== null && typeof preferences === 'object' && !Array.isArray(preferences);
-  return Object.fromEntries(overviewModules.map(({ id }) => [id, optInCards.has(id) ? preferences?.widgets?.[id] === true
+  return Object.fromEntries(overviewModules.map(({ id }) => [id, id === 'ai-tasks'
+    ? (preferences?.widgets?.[id] === true || (aiTasksEnabled && preferences?.widgets?.[id] !== false))
+    : optInCards.has(id) ? preferences?.widgets?.[id] === true
     : existing ? preferences.widgets?.[id] !== false : id !== 'expenses']));
 }
 

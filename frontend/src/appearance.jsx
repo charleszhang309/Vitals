@@ -19,6 +19,7 @@ import PowerModeSettings from './PowerModeSettings.jsx';
 import AlertSettings from './AlertSettings.jsx';
 import { HardwareSettings, PowerFanSettings, UploadLimitSettings } from './HostConfigSettings.jsx';
 import AiTasksSettings from './AiTasksSettings.jsx';
+import { useAiTasksEnabled } from './aiTasks.js';
 import { DeckConfigSettings, HealthImportSettings, HealthIngestToken, PeripheralSettings } from './HostDeviceSettings.jsx';
 import { DeckDisplaySettings, NotificationSettings, RATES, RatesSettings, TaskSettings } from './PreferenceSettings.jsx';
 import { SettingsError, SettingsSession, SettingsSessionContext, useSettingsResource } from './SettingsForm.jsx';
@@ -27,7 +28,7 @@ import { GlassEffectProvider, GlassEffectSetting } from './glassEffect.jsx';
 const HostSetup = lazyWithRetry(() => import('./HostSetup.jsx'), 'HostSetup');
 
 const STORAGE_KEY = 'pcc-appearance';
-const defaults = { theme: 'light', material: 'glass', glassEffect: 'classic', opacity: 46, strength: 60, clockStyle: 'flip', widgets: readOverviewWidgets(null),
+const defaults = { theme: 'light', material: 'glass', glassEffect: 'classic', opacity: 46, strength: 60, clockStyle: 'flip', widgets: { ...readOverviewWidgets(null), 'ai-tasks': undefined },
   cardOrder: defaultCardOrder, cardWidths: { weather: 'wide', calendar: 'wide' }, defaultDevice: HUB_DEVICE_ID, autoUpdateCheck: true, updateChannel: null };
 const level = (value, fallback) => Number.isFinite(value) ? Math.max(0, Math.min(100, value)) : fallback;
 const themes = [{ value: 'system', get label() { return t('跟随系统'); } }, { value: 'light', get label() { return t('浅色'); } }, { value: 'dark', get label() { return t('深色'); } }];
@@ -190,7 +191,8 @@ function initialPreferences() {
       opacity: level(stored?.opacity, defaults.opacity),
       strength: level(stored?.strength, defaults.strength),
       clockStyle: clockStyles.some(({ value }) => value === stored?.clockStyle) ? stored.clockStyle : defaults.clockStyle,
-      widgets: readOverviewWidgets(stored),
+      widgets: { ...readOverviewWidgets(stored), 'ai-tasks': typeof stored?.widgets?.['ai-tasks'] === 'boolean'
+        ? stored.widgets['ai-tasks'] : undefined },
       cardOrder: readCardOrder(stored?.cardOrder),
       cardWidths: stored ? readCardWidths(stored.cardWidths) : defaults.cardWidths,
       defaultDevice: typeof stored?.defaultDevice === 'string' && /^[a-z0-9][a-z0-9._-]{0,63}$/i.test(stored.defaultDevice)
@@ -205,6 +207,10 @@ function initialPreferences() {
 
 export function useAppearance(immersiveView, hubIdentity, hubIdentityReady) {
   const [preferences, setPreferences] = useState(initialPreferences);
+  const aiTasksEnabled = useAiTasksEnabled();
+  const visiblePreferences = useMemo(() => ({
+    ...preferences, widgets: readOverviewWidgets(preferences, aiTasksEnabled),
+  }), [preferences, aiTasksEnabled]);
   const [systemDark, setSystemDark] = useState(() => window.matchMedia(systemColorScheme).matches);
   const [wallpaper, setWallpaper] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -322,7 +328,7 @@ export function useAppearance(immersiveView, hubIdentity, hubIdentityReady) {
     setPreferences((current) => ({ ...current, cardOrder: defaults.cardOrder, cardWidths: defaults.cardWidths }));
   }
 
-  return { preferences, theme, wallpaper, busy, appearanceError, update, changeWallpaper, updates, updateChannel,
+  return { preferences: visiblePreferences, widgetPreferences: preferences.widgets, theme, wallpaper, busy, appearanceError, update, changeWallpaper, updates, updateChannel,
     releaseIdentity, selectUpdateChannel, moveCard, resetCardLayout };
 }
 
@@ -366,7 +372,7 @@ function Slider({ label, value, onChange }) {
 
 export function OverviewSettings({ appearance }) {
   const { preferences: { widgets, cardOrder, cardWidths }, update, moveCard, resetCardLayout } = appearance;
-  const setVisible = (id, checked) => update('widgets', { ...widgets, [id]: checked });
+  const setVisible = (id, checked) => update('widgets', { ...(appearance.widgetPreferences ?? widgets), [id]: checked });
   const hasCustomLayout = defaultCardOrder.some(id =>
     (cardWidths[id] ?? 'standard') !== (defaults.cardWidths[id] ?? 'standard'))
     || cardOrder.some((id, index) => id !== defaultCardOrder[index]);
@@ -845,8 +851,6 @@ function SettingsDialog({ appearance, onClose, ai, telemetry, deviceSettings, in
                 <HostSetup config={hostConfig} save={saveConfig} onConfig={host.setData} onOpenWizard={onOpenWizard}>
                   <HealthImportSettings config={hostConfig} saveConfig={saveConfig} reload={host.reload} tokenPending={tokenPending} />
                   <DeckConfigSettings config={hostConfig} saveConfig={saveConfig} reload={host.reload} />
-                  {hostSession && hostConfig.ai_tasks && <AiTasksSettings config={hostConfig} saveConfig={saveConfig}
-                    reload={host.reload} devices={entries} />}
                 </HostSetup>
               </Suspense>
             </SectionBoundary>
@@ -856,16 +860,20 @@ function SettingsDialog({ appearance, onClose, ai, telemetry, deviceSettings, in
             onChannel={appearance.selectUpdateChannel} onToggle={(value) => update('autoUpdateCheck', value)} />}
           {category === 'ai' && <div className="settings-switches">
               <label className="settings-row"><span>{t('启用 AI 助手')}</span>
-                <input className="toggle-switch" type="checkbox" role="switch" checked={ai.settings?.enabled ?? false}
-                  disabled={!ai.settings || ai.busy} onChange={(event) => ai.update({ enabled: event.target.checked })} />
+                <input className="toggle-switch" type="checkbox" role="switch" checked={ai?.settings?.enabled ?? false}
+                  disabled={!ai?.settings || ai.busy} onChange={(event) => ai.update({ enabled: event.target.checked })} />
               </label>
               <label className="settings-row"><span>{t('附带 Vitals 实时状态')}</span>
-                <input className="toggle-switch" type="checkbox" role="switch" checked={ai.settings?.include_vitals_context ?? false}
-                  disabled={!ai.settings || ai.busy} onChange={(event) => ai.update({ include_vitals_context: event.target.checked })} />
+                <input className="toggle-switch" type="checkbox" role="switch" checked={ai?.settings?.include_vitals_context ?? false}
+                  disabled={!ai?.settings || ai.busy} onChange={(event) => ai.update({ include_vitals_context: event.target.checked })} />
               </label>
-              {ai.settings?.configured === false && <p className="muted">{t('请在服务器 config.json 中配置 ai.api_key')}</p>}
-              {ai.error && <p className="feedback error" role="status">{ai.error}</p>}
+              {ai?.settings?.configured === false && <p className="muted">{t('请在服务器 config.json 中配置 ai.api_key')}</p>}
+              {ai?.error && <p className="feedback error" role="status">{ai.error}</p>}
               <AiInstructionsSetting />
+              {hostSession && hostConfig?.ai_tasks && <AiTasksSettings config={hostConfig} saveConfig={saveConfig}
+                reload={host.reload} devices={entries} />}
+              {hostSession && !hostConfig && (host.error ? <SettingsError>{host.error}</SettingsError>
+                : <p className="muted" role="status">{t('正在加载主机配置…')}</p>)}
           </div>}
         </div>
       </div>

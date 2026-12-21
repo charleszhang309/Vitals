@@ -1,5 +1,12 @@
 # Changelog
 
+## 3.6.0-beta.2 (pre-release)
+
+- Redesigned the AI Tasks card with a compact list, highlighting tasks that need your attention and showing live elapsed times. The wide layout includes per-device collection status.
+- Added a detail sheet with device filter chips, a 12-hour timeline, and groups for tasks that need you, running tasks, and recently ended tasks.
+- Moved task collection settings to Settings → AI Assistant, with a device list and per-device Claude Code hook controls.
+- The AI Tasks card appears automatically on every device when collection is enabled. Hide it on individual devices in Edit layout.
+
 ## 3.6.0-beta.1 (pre-release)
 
 - Open Quick jump from the header or with Ctrl+K (⌘K on Mac). Use the arrow keys and Enter to open a matching page, visible card, or one of the indexed settings destinations.
