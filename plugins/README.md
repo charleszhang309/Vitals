@@ -4,7 +4,18 @@ Deck 插件可以提供按键动作、按键状态和按键显示变量。插件
 
 ## 使用插件商店
 
-打开 Deck 顶栏的「插件」。官方索引提供 OBS Studio 和 DaVinci Resolve。安装后即可使用，启停和保存配置无需重启。通过商店安装的插件保存于主中心数据目录的 `plugins/`，可在「已安装」中卸载。
+打开 Deck 顶栏的「插件」。安装后即可使用，启停和保存配置无需重启。通过商店安装的插件保存于主中心数据目录的 `plugins/`，可在「已安装」中卸载。
+
+## 官方插件 / Official Plugins
+
+| 插件 / Plugin | 功能 / Features | 使用说明 / Guide |
+| --- | --- | --- |
+| OBS Studio | 录屏、推流、场景、音视频源控制与实时状态 | [OBS Studio](obs-studio/README.md) |
+| DaVinci Resolve | 14 个剪辑、播放及工作区快捷动作 | [DaVinci Resolve](davinci-resolve/README.md) |
+| VS Code / Cursor | 10 个编辑器快捷动作及工作区启动 | [VS Code / Cursor](vscode-cursor/README.md) |
+| Music Plus | 6 个音乐控制动作、播放状态和曲目信息 | [Music Plus](music-plus/README.md) |
+
+## 插件管理
 
 在运行主中心的电脑上打开已配对的主机会话，通过 Deck 插件弹窗安装、启停、配置和移除插件。远程客户端可查看插件列表并使用已配置的动作。读取列表时只返回密码是否已配置。
 

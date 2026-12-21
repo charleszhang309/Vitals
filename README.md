@@ -156,7 +156,7 @@ Click the grid icon in the top bar (especially great in fullscreen on an iPad ne
   - **Multi-Action Macros** (up to 8 steps with configurable millisecond delays), **HTTP Webhooks** (configured on the hub in `config.json`), and native Vitals actions.
 - **In-App Plugin Store & Open Plugin SDK (`plugins/`)**:
   - Install official or GitHub ZIP plugins, enable or disable them, and save settings such as the OBS connection from a paired host session on the hub computer.
-  - Ships with official cross-platform plugins for **OBS Studio** (9 actions + live recording/streaming/scene feedbacks via `obs-websocket` v5) and **DaVinci Resolve** (14 editing/color/transport actions).
+  - Ships with official cross-platform plugins for **OBS Studio** (9 actions and live feedback), **DaVinci Resolve** (14 editing actions), **VS Code / Cursor** (10 editor actions), and **Music Plus** (6 media actions and live track metadata). Browse the [official plugin catalog](plugins/README.md#官方插件--official-plugins).
   - Build your own plugins with our lightweight declarative contract in [Deck Plugin SDK](plugins/README.md).
 
 ### 2. Cross-Platform Control & 3-Tier Smart Sampling
