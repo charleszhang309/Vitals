@@ -406,8 +406,8 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .error { color: var(--error); }
 .delete-button:hover { color: var(--error); }
 
-/* The second grid row fills the viewport below the header, including when tabs wrap onto a second line. */
-.app-header + .main-content { min-height: 100%; }
+/* The shell's 1fr row fills the space below wrapped tabs. WebKit can retain a percentage minimum after resize. */
+.app-header + .main-content { min-height: 0; }
 .main-content { --main-padding-inline: clamp(17px, 3.5vw, 42px); width: 100%; max-width: 1260px; margin-inline: auto;
   padding: clamp(18px, 2.3vw, 32px) max(var(--main-padding-inline), env(safe-area-inset-right, 0px))
     calc(48px + env(safe-area-inset-bottom, 0px)) max(var(--main-padding-inline), env(safe-area-inset-left, 0px)); }

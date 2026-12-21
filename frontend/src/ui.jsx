@@ -191,7 +191,13 @@ export function Modal({ id, title, onClose, className = '', headerActions, style
 }
 
 export function DetailLink({ title, onClick }) {
-  return <button className="detail-link" type="button" aria-label={t('查看{p1}详情', { p1: title })} aria-haspopup="dialog" onClick={onClick}>
+  function handleClick(event) {
+    // Safari may skip button focus on click. Modal captures the active element on mount.
+    event.currentTarget.focus({ preventScroll: true });
+    onClick?.(event);
+  }
+
+  return <button className="detail-link" type="button" aria-label={t('查看{p1}详情', { p1: title })} aria-haspopup="dialog" onClick={handleClick}>
     <ChevronRight size={17} aria-hidden="true" />
   </button>;
 }
