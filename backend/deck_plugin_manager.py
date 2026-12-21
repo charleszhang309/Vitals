@@ -16,7 +16,7 @@ from .deck_plugins import DeckPluginError, PLUGIN_ID_PATTERN, _read_manifest, _v
 from .host_session import HostOnly
 
 
-OFFICIAL = ("obs-studio", "davinci-resolve")
+OFFICIAL = ("obs-studio", "davinci-resolve", "vscode-cursor", "music-plus")
 MAX_REQUEST = 128 * 1024
 PluginId = Annotated[str, RoutePath(pattern=PLUGIN_ID_PATTERN)]
 logger = logging.getLogger(__name__)

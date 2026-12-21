@@ -1,0 +1,29 @@
+{
+  "id": "vscode-cursor",
+  "name": {"en": "VS Code / Cursor", "zh-CN": "VS Code / Cursor 编辑器"},
+  "version": "1.0.0",
+  "config_schema": [
+    {"id": "editor", "name": {"en": "Editor", "zh-CN": "编辑器"}, "type": "string", "choices": ["code", "cursor"], "default": "code"},
+    {"id": "workspace_path", "name": {"en": "Default Workspace Folder", "zh-CN": "默认工作区文件夹"}, "type": "string", "max_length": 500}
+  ],
+  "actions": [
+    {"id": "toggle-terminal", "name": {"en": "Toggle Integrated Terminal", "zh-CN": "切换集成终端"}},
+    {"id": "toggle-sidebar", "name": {"en": "Toggle Sidebar", "zh-CN": "切换侧边栏"}},
+    {"id": "command-palette", "name": {"en": "Command Palette", "zh-CN": "命令面板"}},
+    {"id": "quick-open", "name": {"en": "Quick Open File", "zh-CN": "快速打开文件"}},
+    {"id": "split-editor", "name": {"en": "Split Editor", "zh-CN": "拆分编辑器"}},
+    {"id": "run-task", "name": {"en": "Run Build Task", "zh-CN": "运行构建任务"}},
+    {"id": "format-document", "name": {"en": "Format Document", "zh-CN": "格式化文档"}},
+    {"id": "global-search", "name": {"en": "Search Across Files", "zh-CN": "全局搜索"}},
+    {"id": "toggle-comment", "name": {"en": "Toggle Line Comment", "zh-CN": "切换行注释"}},
+    {
+      "id": "open-workspace",
+      "name": {"en": "Open Workspace Folder", "zh-CN": "打开工作区文件夹"},
+      "parameters": [
+        {"id": "path", "name": {"en": "Folder Path (optional)", "zh-CN": "文件夹路径（可选）"}, "type": "string"}
+      ]
+    }
+  ],
+  "feedbacks": [],
+  "variables": []
+}

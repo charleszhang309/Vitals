@@ -52,7 +52,7 @@ def test_official_index_and_remote_admin_authorization(store):
     assert inventory.headers["cache-control"] == "no-store"
     assert not inventory.json()["can_manage"]
     assert inventory.json()["installed"] == []
-    assert {item["id"] for item in inventory.json()["catalog"]} == {"obs-studio", "davinci-resolve"}
+    assert {item["id"] for item in inventory.json()["catalog"]} == {"obs-studio", "davinci-resolve", "vscode-cursor", "music-plus"}
     header = {"X-Vitals-Deck-Key": local.get(KEY).json()["key"]}
     assert not remote.get(BASE, headers=header).json()["can_manage"]
     install = BASE + "/install"

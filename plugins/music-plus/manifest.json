@@ -1,0 +1,31 @@
+{
+  "id": "music-plus",
+  "name": {"en": "Music Plus", "zh-CN": "音乐增强"},
+  "version": "1.0.0",
+  "config_schema": [
+    {"id": "default_player", "name": {"en": "Preferred Player", "zh-CN": "首选播放器"}, "type": "string", "choices": ["auto", "spotify", "apple-music"], "default": "auto"},
+    {"id": "playlist_uri", "name": {"en": "Default Playlist Link", "zh-CN": "默认歌单链接"}, "type": "string", "max_length": 500}
+  ],
+  "actions": [
+    {"id": "play-pause", "name": {"en": "Play / Pause", "zh-CN": "播放 / 暂停"}},
+    {"id": "next-track", "name": {"en": "Next Track", "zh-CN": "下一首"}},
+    {"id": "previous-track", "name": {"en": "Previous Track", "zh-CN": "上一首"}},
+    {"id": "like-track", "name": {"en": "Favorite / Like Track", "zh-CN": "收藏 / 喜欢当前曲目"}},
+    {"id": "toggle-shuffle", "name": {"en": "Toggle Shuffle", "zh-CN": "切换随机播放"}},
+    {
+      "id": "open-playlist",
+      "name": {"en": "Open Playlist", "zh-CN": "打开歌单"},
+      "parameters": [
+        {"id": "uri", "name": {"en": "Playlist Link (optional)", "zh-CN": "歌单链接（可选）"}, "type": "string"}
+      ]
+    }
+  ],
+  "feedbacks": [
+    {"id": "is-playing", "name": {"en": "Is Playing", "zh-CN": "正在播放"}}
+  ],
+  "variables": [
+    {"id": "track", "name": {"en": "Track", "zh-CN": "曲目"}, "type": "string"},
+    {"id": "artist", "name": {"en": "Artist", "zh-CN": "艺人"}, "type": "string"},
+    {"id": "player", "name": {"en": "Player", "zh-CN": "播放器"}, "type": "string"}
+  ]
+}

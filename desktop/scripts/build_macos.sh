@@ -73,6 +73,10 @@ pyinstaller=(
     --add-data "$project/plugins/obs-studio/plugin.py:plugins/obs-studio"
     --add-data "$project/plugins/davinci-resolve/manifest.json:plugins/davinci-resolve"
     --add-data "$project/plugins/davinci-resolve/plugin.py:plugins/davinci-resolve"
+    --add-data "$project/plugins/vscode-cursor/manifest.json:plugins/vscode-cursor"
+    --add-data "$project/plugins/vscode-cursor/plugin.py:plugins/vscode-cursor"
+    --add-data "$project/plugins/music-plus/manifest.json:plugins/music-plus"
+    --add-data "$project/plugins/music-plus/plugin.py:plugins/music-plus"
     --hidden-import caldav.davclient --collect-submodules uvicorn --hidden-import mac_agent.agent
     --osx-entitlements-file "$desktop/src-tauri/Entitlements.plist"
 )
