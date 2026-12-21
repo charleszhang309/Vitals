@@ -187,7 +187,7 @@ class PrivateNetwork:
                 return True
         if self.loopback is None:
             self.loopback = LoopbackPeers()
-        verdict = await asyncio.to_thread(self.loopback.resolve, peer, scope.get("server"), proxied)
+        verdict = await asyncio.to_thread(self.loopback.resolve, peer, scope.get("server"), proxied, scope)
         if verdict is not None:
             return verdict
         return (scope["type"] == "http" and scope["method"] in ("GET", "HEAD") and (

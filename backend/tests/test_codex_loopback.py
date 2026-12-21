@@ -1,11 +1,14 @@
+import asyncio
+import ctypes
 import os
 from pathlib import Path
 import socket
+import struct
 import sys
 from threading import get_ident
 from types import SimpleNamespace
 
-from fastapi import FastAPI, WebSocket
+from fastapi import FastAPI, Request, WebSocket
 from fastapi.testclient import TestClient
 import psutil
 import pytest
@@ -33,7 +36,7 @@ def network(monkeypatch):
         await ws.accept()
         await ws.close()
 
-    def resolve(peer, local, proxied):
+    def resolve(peer, local, proxied, scope=None):
         result.proxied = proxied
         result.checks.append((peer, local, get_ident()))
         return result.allowed
@@ -160,6 +163,49 @@ def test_job_membership_overrides_even_a_trusted_token(monkeypatch):
 PEER, LOCAL = ("127.0.0.1", 50001), ("127.0.0.1", 3993)
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows TCP owner table")
+@pytest.mark.parametrize("family", [socket.AF_INET, socket.AF_INET6])
+def test_tcp_owner_real_socket_pair(family, monkeypatch):
+    monkeypatch.setattr(psutil, "net_connections", lambda **_: pytest.fail("used psutil TCP table"))
+    client, hub = socket.socketpair(family)
+    with client, hub:
+        peer, local = hub.getpeername(), hub.getsockname()
+        assert access.connection_pid(peer, local) == os.getpid()
+        assert access.connection_pid(peer[:2], local[:2]) == os.getpid()
+        if family == socket.AF_INET:
+            mapped = [("::ffff:" + ip, port, 0, 0) for ip, port in (peer, local)]
+            assert access.connection_pid(*mapped) == os.getpid()
+        with pytest.raises(ValueError):
+            access.connection_pid(peer, peer)
+
+
+def test_tcp_row_network_ports_alignment_and_unique_established_owner(monkeypatch):
+    # 50001 = 0xc351, 3993 = 0x0f99. The two unused bytes in each DWORD follow the port.
+    row = bytes.fromhex("05000000 7f000001 c3510000 7f000001 0f990000 2a000000")
+    calls = []
+
+    def query(buf, size, ordered, family, kind, reserved):
+        assert (ordered, family, kind, reserved) == (False, socket.AF_INET, 4, 0)
+        calls.append(len(buf))
+        if len(calls) == 1:
+            ctypes.cast(size, ctypes.POINTER(access.wintypes.DWORD))[0] = len(buf) * 2
+            return 122
+        assert len(buf) >= calls[0] * 2
+        buf[:28] = struct.pack("<I", 1) + row
+        return 0
+
+    monkeypatch.setattr(access, "_tcp_query", lambda: query)
+    table = access._tcp_table(socket.AF_INET)
+    pattern = struct.pack("<I", 5) + access._endpoint(PEER) + access._endpoint(LOCAL)
+    assert access._row_owner(table, pattern) == 42
+    for raw in (row * 2, b"x" + row + bytes(23), bytes(4) + row[4:], row[:-4] + bytes(4),
+                row.replace(bytes.fromhex("c351"), bytes.fromhex("51c3"))):
+        with pytest.raises(ValueError):
+            access._row_owner(struct.pack("<I", len(raw) // len(row)) + raw, pattern)
+    with pytest.raises(ValueError):
+        access._row_owner(struct.pack("<I", 2) + row, pattern)
+
+
 @pytest.fixture
 def service(monkeypatch, tmp_path):
     root = tmp_path / "Program Files"
@@ -170,11 +216,12 @@ def service(monkeypatch, tmp_path):
     image.touch()
     state = SimpleNamespace(client=client, image=image, pid=10, account="LocalSystem", status="running",
                             command=f'"{image}" --service', parent=10, child_image=image, daemon_image=image,
-                            starts={10: 4, 11: 4.5}, owner=11)
+                            starts={10: 4, 11: 4.5}, owner=11, now=100, opens=[])
     svc = SimpleNamespace(pid=lambda: state.pid, username=lambda: state.account, status=lambda: state.status,
                           binpath=lambda: state.command)
 
     def process(pid):
+        state.opens.append(pid)
         created = state.starts[pid]
         return SimpleNamespace(ppid=lambda: state.parent, create_time=lambda: created,
                                exe=lambda: state.daemon_image if pid == 10 else state.child_image)
@@ -184,7 +231,78 @@ def service(monkeypatch, tmp_path):
     monkeypatch.setattr(access, "psutil", SimpleNamespace(
         win_service_get=lambda name: {"Tailscale": svc}[name], Process=process, Error=psutil.Error))
     monkeypatch.setattr(access, "connection_pid", lambda *_: state.owner)
+    monkeypatch.setattr(access, "_service_proof", None)
+    monkeypatch.setattr(access, "time", SimpleNamespace(monotonic=lambda: state.now))
+    # A different start time or parent means a different process instance.
+    monkeypatch.setattr(access, "_sequences", lambda parent, pid: (
+        state.starts[parent], (state.starts[pid], state.parent)))
     return state
+
+
+def test_service_cache_expires_without_sliding_and_checks_each_stream(service, monkeypatch):
+    calls = []
+
+    def lookup(peer, local):
+        calls.append((peer, local))
+        return service.owner
+
+    monkeypatch.setattr(access, "connection_pid", lookup)
+    peers = guard.LoopbackPeers()
+    assert peers.resolve(PEER, LOCAL, True)
+    service.opens.clear()
+    calls.clear()
+    service.now += 1.99
+    other = ("127.0.0.1", 50002)
+    assert peers.resolve(other, LOCAL, True)
+    assert calls == [(other, LOCAL)] and not service.opens
+    service.now = 102
+    assert peers.resolve(other, LOCAL, True)
+    assert service.opens
+    assert not peers.cache
+
+
+@pytest.mark.parametrize("change", ["stopped", "service_pid", "owner_pid", "service_reused", "owner_reused"])
+def test_warm_service_proof_rejects_changed_process(service, change):
+    assert access.tailscale_peer(PEER, LOCAL, 11)
+    if change == "stopped":
+        service.status = "stopped"
+    elif change == "service_pid":
+        service.pid = 12
+        service.starts[12] = 4
+    elif change == "owner_pid":
+        service.owner = 12
+        service.starts[12] = 4.5
+        service.child_image = service.client
+    elif change == "service_reused":
+        service.starts[10] += 1
+    else:
+        service.starts[11] += 1
+        service.child_image = service.client
+    assert not access.tailscale_peer(PEER, LOCAL, service.owner)
+
+
+def test_service_cache_without_sequence_numbers_checks_creation_times(service, monkeypatch):
+    monkeypatch.setattr(access, "_sequences", lambda *_: None)
+    assert access.tailscale_peer(PEER, LOCAL, 11)
+    service.starts[10] += 1
+    assert not access.tailscale_peer(PEER, LOCAL, 11)
+
+
+def test_only_proven_serve_scope_skips_second_lookup(service, monkeypatch):
+    scope = {"type": "http", "client": PEER, "server": LOCAL, "scheme": "http", "method": "GET",
+             "vitals.client_ip": "100.80.1.2", "headers": [(b"x-forwarded-for", b"100.80.1.2"),
+                                                          (b"vitals.serve_peer", b"true")]}
+    other = scope.copy()
+    assert guard.LoopbackPeers().resolve(PEER, LOCAL, True, scope)
+    calls = []
+    monkeypatch.setattr(access, "serve_peer", lambda *args: calls.append(args) or False)
+    monkeypatch.setattr(access, "whois", lambda ip, stopped: "node")
+    manager = SimpleNamespace(probes=access.Probes(), config=SimpleNamespace(
+        devices=[SimpleNamespace(node_id="node", name="Phone")]))
+    assert asyncio.run(access.identify(Request(scope), manager))[0].node == "node"
+    assert not calls
+    assert asyncio.run(access.identify(Request(other), manager))[0] is None
+    assert calls == [(PEER, LOCAL)]
 
 
 def test_running_service_and_direct_child_only(service, monkeypatch):

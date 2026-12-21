@@ -115,11 +115,13 @@ class LoopbackPeers:
         self.cache = OrderedDict()
         self.lock = Lock()
 
-    def resolve(self, peer, local, proxied=False):
+    def resolve(self, peer, local, proxied=False, scope=None):
         """True for ordinary clients, False for sandboxes, None for unknown owners."""
         try:
             pid = codex_access.connection_pid(peer, local)
             if proxied and codex_access.tailscale_peer(peer, local, pid):
+                if scope is not None:
+                    scope["vitals.serve_peer"] = True
                 return True
             kernel = ctypes.WinDLL("kernel32", use_last_error=True)
             with process_handle(kernel, pid) as process:
