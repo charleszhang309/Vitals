@@ -59,6 +59,15 @@ def local(tmp_path):
     collector.close()
 
 
+def test_vitals_rollout_does_not_resume_on_restart(local):
+    collector, _, home, _, _ = local
+    write(codex_path(home, "one"), codex_meta(source="vscode", originator="vitals"), event("task_started"))
+    assert collector.poll()
+    row, = collector.snapshot()
+    assert row["client"] == "vitals" and "managed" not in row
+    assert (row["state"], row["detail"]) == ("error", "interrupted")
+
+
 def test_codex_root_lifecycle_and_ages(local):
     collector, now, codex_home, _, _ = local
     path = write(codex_path(codex_home, "one"), codex_meta(), event("task_started", turn_id="root"))
@@ -636,3 +645,19 @@ def test_claude_hook_tail_follows_rotated_identity(local):
     assert [(task["id"].split(":")[-1], task["detail"]) for task in collector.snapshot()] == [
         ("one", "approval"), ("two", None),
     ]
+
+
+def test_vitals_unanswered_async_question_and_private_followup(local):
+    collector, _, home, _, _ = local
+    path = write(codex_path(home, "one"), codex_meta(source="vscode", originator="vitals"),
+                 event("task_started"), event("user_message", message="# AGENTS.md"),
+                 event("item_completed", item={"type": "AgentMessage", "delivery": "async", "questions": ["?"]}),
+                 event("task_complete"))
+    assert collector.poll()
+    row, = collector.snapshot()
+    assert row["detail"] == "interrupted" and row["title"] is None
+    write(path, event("task_started"), event("user_message", message="Private reply"),
+          event("task_complete"), append=True)
+    assert collector.poll()
+    row, = collector.snapshot()
+    assert row["state"] == "completed" and row["title"] is None

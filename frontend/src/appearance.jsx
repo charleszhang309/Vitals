@@ -18,8 +18,8 @@ import AiInstructionsSetting from './AiInstructions.jsx';
 import PowerModeSettings from './PowerModeSettings.jsx';
 import AlertSettings from './AlertSettings.jsx';
 import { HardwareSettings, PowerFanSettings, UploadLimitSettings } from './HostConfigSettings.jsx';
-import AiTasksSettings from './AiTasksSettings.jsx';
-import { useAiTasksEnabled } from './aiTasks.js';
+import TaskSettingsForm from './TaskSettingsForm.jsx';
+import { codexSettingsSaved, useAiTasksEnabled } from './aiTasks.js';
 import { DeckConfigSettings, HealthImportSettings, HealthIngestToken, PeripheralSettings } from './HostDeviceSettings.jsx';
 import { DeckDisplaySettings, NotificationSettings, RATES, RatesSettings, TaskSettings } from './PreferenceSettings.jsx';
 import { SettingsError, SettingsSession, SettingsSessionContext, useSettingsResource } from './SettingsForm.jsx';
@@ -687,7 +687,15 @@ function SettingsDialog({ appearance, onClose, ai, telemetry, deviceSettings, in
   const [tokenPending, setTokenPending] = useState(false);
   const host = useSettingsResource(hostSession && !wizardOpen ? '/api/setup/config' : null);
   const hostConfig = host.data;
+  const codexEnabled = hostConfig?.codex_tasks?.enabled;
+  useEffect(() => {
+    if (hostSession && codexEnabled != null) codexSettingsSaved(codexEnabled);
+  }, [hostSession, codexEnabled]);
   const [notificationCooldown, setNotificationCooldown] = useState(0);
+  const jumpToNotifications = useRef(false);
+  const [taskState, setTaskState] = useState({});
+  const [instructions, setInstructions] = useState({});
+  const [leaving, setLeaving] = useState(null);
   const rates = useSettingsResource(hostSession ? RATES : null);
   useLayoutEffect(() => {
     if (!hostSession) return;
@@ -705,6 +713,7 @@ function SettingsDialog({ appearance, onClose, ai, telemetry, deviceSettings, in
       setHealthToken('');
       setTokenPending(false);
       setNotificationCooldown(0);
+      setLeaving(null);
     }
     previousHost.current = hostSession;
   }, [hostSession]);
@@ -750,6 +759,23 @@ function SettingsDialog({ appearance, onClose, ai, telemetry, deviceSettings, in
   const powerFanSettings = (plans) => <PowerFanSettings config={hostConfig} saveConfig={saveConfig} saveModes={saveModes} reload={host.reload}
     plans={plans} onSaved={onPowerSlotsSaved} />;
 
+  const editingAI = category === 'ai' && hostSession;
+  const savingAI = editingAI && (taskState.busy || instructions.busy);
+  const dirtyAI = editingAI && (taskState.dirty || instructions.dirty);
+
+  function navigate(target, discard = false) {
+    if (target === category || savingAI) return;
+    if (dirtyAI && !discard) {
+      setLeaving(target);
+      return;
+    }
+    setLeaving(null);
+    if (target === 'close') return onClose();
+    jumpToNotifications.current = target === 'notifications';
+    setCategory(jumpToNotifications.current ? 'alerts' : target);
+    return true;
+  }
+
   function changeTab(event) {
     const offset = { ArrowLeft: -1, ArrowUp: -1, ArrowRight: 1, ArrowDown: 1 }[event.key];
     if (!offset && event.key !== 'Home' && event.key !== 'End') return;
@@ -757,19 +783,25 @@ function SettingsDialog({ appearance, onClose, ai, telemetry, deviceSettings, in
     const index = categories.findIndex(({ id }) => id === category);
     const next = event.key === 'Home' ? 0 : event.key === 'End' ? categories.length - 1
       : (index + offset + categories.length) % categories.length;
-    setCategory(categories[next].id);
-    event.currentTarget.querySelectorAll('[role="tab"]')[next]?.focus();
+    if (navigate(categories[next].id)) event.currentTarget.querySelectorAll('[role="tab"]')[next]?.focus();
   }
 
   return (
-    <Modal id="appearance" title={t('个性化设置')} className="detail-dialog settings-dialog" onClose={onClose}>
+    <Modal id="appearance" title={t('个性化设置')} className="detail-dialog settings-dialog" dismissDisabled={savingAI}
+      onClose={() => leaving ? setLeaving(null) : navigate('close')}>
       {!hostSession && <p className="settings-host-note">{t('部分设置只能在主机上更改')}{hostName && <> · <bdi>{hostName}</bdi></>}</p>}
-      {hostSession && (hostConfig?.restart_required || rates.data?.restart_required) && <SettingsRestartBanner canRestart={canRestart} />}
-      <div className="settings-layout">
+      {leaving ? <div className="settings-restart-banner" role="alert">
+        <p>{t('有未保存的更改，确定放弃并离开吗？')}</p>
+        <div className="host-setup-actions">
+          <Button autoFocus onClick={() => setLeaving(null)}>{t('继续编辑')}</Button>
+          <Button className="error" onClick={() => navigate(leaving, true)}>{t('放弃并离开')}</Button>
+        </div>
+      </div> : hostSession && (hostConfig?.restart_required || rates.data?.restart_required) && <SettingsRestartBanner canRestart={canRestart} />}
+      <div className="settings-layout" inert={Boolean(leaving)}>
         <div className="settings-nav" role="tablist" aria-label={t('设置分类')} onKeyDown={changeTab}>
           {categories.map(({ id, label, Icon }) => <Button key={id} id={`settings-tab-${id}`} className="settings-category"
             role="tab" aria-selected={id === category} aria-controls={`settings-panel-${id}`}
-            tabIndex={id === category ? 0 : -1} onClick={() => setCategory(id)}>
+            tabIndex={id === category ? 0 : -1} onClick={() => navigate(id)}>
             <Icon size={17} aria-hidden="true" />{label}
             {id === 'about' && window.__VITALS_DESKTOP_PLATFORM__ && appearance.updates.result?.has_update &&
               <span className="about-update-dot" role="img" aria-label={t('有新版本')} />}
@@ -826,8 +858,16 @@ function SettingsDialog({ appearance, onClose, ai, telemetry, deviceSettings, in
           {category === 'alerts' && <div className="settings-fields">
             <AlertSettings />
             <TaskSettings />
-            {hostConfig && <NotificationSettings webhook={hostConfig.webhook} revision={hostConfig.revision} saveConfig={saveConfig}
-              cooldown={notificationCooldown} setCooldown={setNotificationCooldown} />}
+            {hostConfig && <div tabIndex={-1} ref={node => {
+              if (node && jumpToNotifications.current) {
+                jumpToNotifications.current = false;
+                node.focus();
+                node.scrollIntoView?.({ block: 'start' });
+              }
+            }}>
+              <NotificationSettings webhook={hostConfig.webhook} revision={hostConfig.revision} saveConfig={saveConfig}
+                cooldown={notificationCooldown} setCooldown={setNotificationCooldown} />
+            </div>}
           </div>}
           {category === 'system' && <div className="settings-fields">
             <DesktopModeSettings />
@@ -869,9 +909,10 @@ function SettingsDialog({ appearance, onClose, ai, telemetry, deviceSettings, in
               </label>
               {ai?.settings?.configured === false && <p className="muted">{t('请在服务器 config.json 中配置 ai.api_key')}</p>}
               {ai?.error && <p className="feedback error" role="status">{ai.error}</p>}
-              <AiInstructionsSetting />
-              {hostSession && hostConfig?.ai_tasks && <AiTasksSettings config={hostConfig} saveConfig={saveConfig}
-                reload={host.reload} devices={entries} />}
+              <AiInstructionsSetting onStateChange={setInstructions} />
+              {hostSession && hostConfig?.ai_tasks && <TaskSettingsForm config={hostConfig} saveConfig={saveConfig}
+                reload={host.reload} devices={entries} hostName={hostName} platform={deviceSettings?.hub?.platform}
+                onStateChange={setTaskState} onNotifications={() => navigate('notifications')} />}
               {hostSession && !hostConfig && (host.error ? <SettingsError>{host.error}</SettingsError>
                 : <p className="muted" role="status">{t('正在加载主机配置…')}</p>)}
           </div>}

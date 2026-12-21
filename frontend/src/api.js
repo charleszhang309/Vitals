@@ -83,7 +83,9 @@ export async function request(path, options = {}, read = (response) => response.
         window.dispatchEvent(new CustomEvent('vitals:host-only', { detail: { write: !['GET', 'HEAD'].includes(method) } }));
       }
       const detail = typeof body?.detail === 'string' ? t(body.detail) : t('请求失败（{p1}）', { p1: response.status });
-      throw Object.assign(new Error(detail), { status: response.status, detail: body?.detail, code: body?.code });
+      const failure = Object.assign(new Error(detail), { status: response.status, detail: body?.detail, code: body?.code });
+      if (response.status === 409 && body?.task && path.startsWith('/api/codex-tasks/')) failure.task = body.task;
+      throw failure;
     }
     return await read(response);
   } catch (error) {

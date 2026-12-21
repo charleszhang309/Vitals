@@ -227,7 +227,7 @@ export function NotificationSettings({ webhook, revision, saveConfig, cooldown, 
       disabled={kind !== 'bark'}
       error={form.errors.daily_briefing_time} onChange={(event) => form.change({ daily_briefing_time: event.target.value })} />
     <SettingsNumber label={t('超时')} form={form} name="timeout_seconds" min={1} max={30} unit={t('秒')} />
-    <p className="muted">{t('重启 Vitals 后生效。测试使用已保存的推送设置。')}</p>
+    <p className="muted">{t('AI 任务推送和测试立即使用已保存的设置。其他推送在重启 Vitals 后生效。')}</p>
     {testResult?.ok ? <p className="feedback" role="status">{testResult.message}</p> : <SettingsError>{testResult?.message}</SettingsError>}
   </SettingsForm>;
 }

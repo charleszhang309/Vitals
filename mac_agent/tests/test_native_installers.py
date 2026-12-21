@@ -23,7 +23,7 @@ UPGRADE_VERSIONS = (
     ("3.5.1-beta.5", False),
     ("3.5.1", False),
     ("3.6.0-beta.1", False),
-    ("3.6.0-beta.2", False),
+    ("3.6.0-beta.3", False),
     ("garbage", True),
 )
 

@@ -466,7 +466,7 @@ function Health({ resource, weekly, dark }) {
   );
 }
 
-function TodayPage({ telemetry, media, hub, primaryDevice, peripheralDeviceId = primaryDevice?.device_id ?? hub?.device_id, waitingForPrimary, dark, openMonitor, openControl, openPlayer, calendar,
+function TodayPage({ hubOffline, telemetry, media, hub, primaryDevice, peripheralDeviceId = primaryDevice?.device_id ?? hub?.device_id, waitingForPrimary, dark, openMonitor, openControl, openPlayer, calendar,
   briefingEnabled, widgets, cardOrder, cardWidths, editLayout, requestedCard, onRequestHandled, onOpenSettings }) {
   const { locale } = useI18n();
   const [open, setOpen] = useState(null);
@@ -478,7 +478,9 @@ function TodayPage({ telemetry, media, hub, primaryDevice, peripheralDeviceId = 
   }, [requestedCard, onRequestHandled]);
   const [usageSource, setUsageSource] = useState(null);
   const [usageReadAt, setUsageReadAt] = useState(null);
-  const visible = (id) => id === 'ai-tasks' ? widgets[id] === true : widgets[id] !== false;
+  // Keep the open sheet mounted to report revocation even when the automatic card disappears.
+  const [codexOpen, setCodexOpen] = useState(false);
+  const visible = (id) => id === 'ai-tasks' ? widgets[id] === true || codexOpen : widgets[id] !== false;
   const isWide = (id) => cardWidths[id] === 'wide';
   const weather = useResource('/api/weather', 60_000, visible('weather'));
   const weatherCity = (locale === 'en-US' && weather.data?.city_name_en) || weather.data?.city_name;
@@ -534,6 +536,7 @@ function TodayPage({ telemetry, media, hub, primaryDevice, peripheralDeviceId = 
     </div>}
     {shown.length > 0 && <div className="overview-grid">
       {shown.map(({ id, title, Icon, tone }) => id === 'ai-tasks' ? <AiTasksWidget key={id}
+        hostName={hub?.reportedName || hub?.name} offline={hubOffline} onSheetChange={setCodexOpen}
         title={title} Icon={Icon} tone={tone} wide={isWide(id)}
         detailOpen={open === id} onOpen={() => setOpen(id)} onClose={() => setOpen(null)} onOpenSettings={onOpenSettings} /> : (
         <section key={id} className={`surface detail-tile overview-widget tone-${tone}`} data-widget={id}

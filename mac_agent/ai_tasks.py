@@ -294,7 +294,10 @@ class _Session:
             self.project = _basename(payload.get("cwd"))
             source, origin = payload.get("source"), payload.get("originator")
             self.hidden = isinstance(source, dict) or source == "subagent"
-            if source == "exec":
+            if origin == "vitals":
+                self.client = "vitals"
+                self.title = None
+            elif source == "exec":
                 self.client = "exec"
             elif isinstance(origin, str) and "desktop" in origin.lower():
                 self.client = "desktop"
@@ -328,7 +331,7 @@ class _Session:
         elif kind == "response_item" and event == "message" and payload.get("role") == "user":
             user = _title(payload.get("content"), _CODEX_CONTEXT)
             priority = 1
-        if user and priority > self.title_priority:
+        if user and self.client != "vitals" and priority > self.title_priority:
             self.title, self.title_priority = user, priority
         if metadata_only:
             return
@@ -355,7 +358,10 @@ class _Session:
             elif payload.get("error") is not None or payload.get("status") in ("failed", "blocked"):
                 self.finish(ended, "error", "failed")
             else:
-                self.finish(ended, "completed")
+                if self.client == "vitals" and self.agent_question:
+                    self.finish(ended, "error", "interrupted")
+                else:
+                    self.finish(ended, "completed")
             stamp = ended
         elif (turn and (self.state is None or different_turn)
               or self.recovering and self.state is None and (
@@ -370,6 +376,8 @@ class _Session:
         if user:
             self.agent_question = False
         if kind == "event_msg":
+            if self.client == "vitals" and event == "agent_message" and payload.get("questions"):
+                self.agent_question = True
             if item.get("type") == "AgentMessage" or event == "request_user_input":
                 if event == "request_user_input" and isinstance(payload.get("call_id"), str):
                     self.tools[payload["call_id"]] = True
@@ -764,7 +772,10 @@ class AiTaskCollector:
                     started, state, detail, ended = started or stamp, "needs_user", "approval", None
                     activity = max(activity, stamp)
         if state in ("running", "needs_user"):
-            if session.tool == "claude_code" and self._dead_sidecar(session.session_id, budget):
+            if session.client == "vitals":
+                # Only the live hub can own such a turn. It replaces this fallback by id.
+                state, detail, confidence, ended = "error", "interrupted", "inferred", activity
+            elif session.tool == "claude_code" and self._dead_sidecar(session.session_id, budget):
                 state, detail, confidence, ended = "error", "interrupted", "inferred", activity
             elif now - activity > STALE_SECONDS:
                 state, detail, confidence, ended = "error", "stale", "inferred", activity + STALE_SECONDS
@@ -866,9 +877,11 @@ class AiTaskRunner:
             self._thread.start()
 
     def _run(self):
+        first = True
         while not self._stopped.is_set():
             changed = self._collector.poll(self._stopped.is_set)
-            if changed and not self._stopped.is_set():
+            if (first or changed) and not self._stopped.is_set():
+                first = False
                 self._on_change(self._collector.snapshot())
             self._stopped.wait(POLL_SECONDS)
 

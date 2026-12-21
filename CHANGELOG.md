@@ -1,5 +1,13 @@
 # Changelog
 
+## 3.6.0-beta.3 (pre-release)
+
+- Start Codex tasks on your Windows host from allowed devices.
+- Review the full command or diff before approving or declining. Answer questions or interrupt a running task.
+- Remote tasks are off by default. Choose allowed devices and project folders on the host.
+- Optional phone notifications for AI tasks are off by default and include only task state, project name and device name.
+- Approval is limited to Codex tasks started in Vitals. Codex Desktop, Codex CLI and Claude Code tasks remain status-only.
+
 ## 3.6.0-beta.2 (pre-release)
 
 - Redesigned the AI Tasks card with a compact list, highlighting tasks that need your attention and showing live elapsed times. The wide layout includes per-device collection status.

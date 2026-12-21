@@ -338,7 +338,7 @@ export default function App() {
             initial={{ opacity: 0, y: reduced ? 0 : 7 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: reduced ? 0 : 0.16 }}>
             <SectionBoundary resetKeys={[view]} onBack={view === 'today' ? undefined : () => navigate('today')}>
               {view === 'today' && <TodayPage telemetry={primaryDevice || widgets.host === false ? undefined : telemetry}
-                media={media} dark={dark} widgets={widgets} calendar={calendar}
+                hubOffline={telemetry.socketUnavailable} media={media} dark={dark} widgets={widgets} calendar={calendar}
                 cardOrder={cardOrder} cardWidths={cardWidths} editLayout={editLayout}
                 requestedCard={requestedCard} onRequestHandled={setRequestedCard}
                 hub={hub} primaryDevice={primaryDevice} peripheralDeviceId={defaultDevice} waitingForPrimary={waitingForPrimary}

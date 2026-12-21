@@ -33,6 +33,8 @@ from .alerts import alerts_router
 from .audio_windows import audio_session, stop_audio
 from .ai import AiState, DailyBriefing, ai_router
 from .ai_tasks_hub import AiTasksHub
+from .codex_loopback import LoopbackPeers
+from .codex_tasks import CodexTasks, codex_router
 from .ai_tools import AiTools
 from .ai_usage import AiUsage, UsageLedger, usage_router
 from .backup import Backups, PORTABLE_MARKER, backup_router
@@ -158,8 +160,10 @@ class FrontendFiles(StaticFiles):
 
 
 class PrivateNetwork:
-    def __init__(self, app, local_only=False, port=3993, tailnet_listeners=None):
+    def __init__(self, app, local_only=False, port=3993, tailnet_listeners=None, codex=None):
         self.app = app
+        self.codex = codex
+        self.loopback = None
         self.local_only = local_only
         self.port = port
         self.tailnet_listeners = tailnet_listeners
@@ -170,6 +174,25 @@ class PrivateNetwork:
         self.dns_expires = 0
         self.dns_task = None
         self.dns_error = None
+
+    async def accepts_loopback(self, scope, headers, path):
+        peer = scope.get("client")
+        if not peer or not local_address(peer[0]) or tailnet_address(peer[0]):
+            return True  # Normal ingress rules still apply.
+        proxied = has_proxy_headers(headers)
+        if not proxied and scope.get("server"):
+            # Host proof is bound to the HTTP origin, including on WS upgrades.
+            scheme = {"ws": "http", "wss": "https"}.get(scope.get("scheme"), scope.get("scheme", "http"))
+            if is_host(Request({**scope, "type": "http", "scheme": scheme})):
+                return True
+        if self.loopback is None:
+            self.loopback = LoopbackPeers()
+        verdict = await asyncio.to_thread(self.loopback.resolve, peer, scope.get("server"), proxied, scope)
+        if verdict is not None:
+            return verdict
+        return (scope["type"] == "http" and scope["method"] in ("GET", "HEAD") and (
+            path in {"", "/index.html", "/api/setup/status", "/apple-touch-icon.png", "/icon-192.png",
+                     "/icon-512.png", "/icon.svg", "/manifest.webmanifest"} or path.startswith("/assets/")))
 
     async def refresh_dns(self):
         try:
@@ -262,6 +285,23 @@ class PrivateNetwork:
         if root_path and path.startswith(f"{root_path}/"):
             path = path.removeprefix(root_path)
         path = path.rstrip("/")
+        codex_route = path == "/api/codex-tasks" or path.startswith("/api/codex-tasks/")
+        if scope_type == "http" and (codex_route or path.startswith("/api/setup/codex-tasks/")):
+            original_send = send
+
+            async def send(message):
+                if message["type"] == "http.response.start":
+                    from starlette.datastructures import MutableHeaders
+                    MutableHeaders(scope=message)["Cache-Control"] = "no-store"
+                await original_send(message)
+
+        if (self.codex and self.codex.hub.windows_host and (self.codex.config.enabled or self.codex.tasks)
+                and not await self.accepts_loopback(scope, headers, path)):
+            if scope_type == "websocket":
+                await send({"type": "websocket.close", "code": 1008})
+            else:
+                await denied()(scope, receive, send)
+            return
         host_only = host_only_route(path, scope.get("method"))
         if host_only or path in {"/api/setup/status", "/api/host/challenge", "/api/host/code", "/api/host/session"}:
             if scope_type == "websocket":
@@ -294,6 +334,8 @@ class PrivateNetwork:
                 not origins or (len(origins) == 1 and http_origin(origins[0]) == http_origin(f"{scheme}://{host}"))
             )
         if allowed:
+            if codex_route:
+                scope.setdefault("vitals.client_ip", peer[0])
             # Carry the initiating request through Control, Deck scenes and AI worker threads.
             if scope_type == "http" and scope.get("method") == "POST" and path.startswith(("/api/control/", "/api/deck/", "/api/ai/")):
                 from .control import power_host_request
@@ -346,6 +388,7 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
                 mailbox.put_nowait(None)
 
     ai_tasks = AiTasksHub(agents, settings.ai_tasks, identity, wake_metrics)
+    codex = CodexTasks(settings.codex_tasks, ai_tasks, data_dir, config_path)
     rates = Rates(settings.finance)
     expenses = ExpenseStore(store.connect, health.zone, rates)
     rate_pins = RatePins(store.connect, settings.finance)
@@ -444,10 +487,12 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
                 if observer:
                     observer.start()
                 try:
+                    ai_tasks.set_webhook(settings.webhook, external_client)
                     await ai_tasks.start()
                     yield
                 finally:
                     app.state.stream_shutdown.set()
+                    await codex.stop()
                     await ai_tasks.stop()
                     if observer:
                         observer.close()
@@ -462,7 +507,9 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
 
     app = FastAPI(title="Vitals", lifespan=lifespan, redoc_url=None)
     app.state.host_sessions = HostSessions()
+    app.state.stop_codex = codex.begin_shutdown
     app.include_router(host_router())
+    app.include_router(codex_router(codex))
 
     @app.exception_handler(HostOnly)
     async def host_denied(request: Request, error: HostOnly):
@@ -473,7 +520,7 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
     app.state.host_platform = identity["platform"]
     app.state.notification_test = NotificationTest()
     app.add_middleware(PrivateNetwork, local_only=settings.local_only, port=settings.port,
-                       tailnet_listeners=tailnet_listeners)
+                       tailnet_listeners=tailnet_listeners, codex=codex)
 
     @app.exception_handler(ConfigChanged)
     async def config_changed(request: Request, error: ConfigChanged):
@@ -489,7 +536,8 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
         return await request_validation_exception_handler(request, error)
 
     if config_path is not None:
-        app.include_router(setup_router(config_path, settings, power, health=health, inventory=inventory, ai_tasks=ai_tasks))
+        app.include_router(setup_router(config_path, settings, power, health=health, inventory=inventory,
+                                        ai_tasks=ai_tasks, codex=codex))
     app.include_router(control_router(power))
     app.include_router(launchers_router(config_path, settings.launchers, identity["platform"]))
     app.include_router(screenshot_router(agents, agent_auth, identity["platform"]))
@@ -611,7 +659,7 @@ def create_app(settings: Settings | None = None, data_dir: Path = ROOT / "data",
         async def send_snapshots():
             revision = app.state.scratchpad_revision
             sent_ai_tasks = ai_tasks.latest
-            if sent_ai_tasks["enabled"]:
+            if sent_ai_tasks["enabled"] or sent_ai_tasks["codex_tasks_enabled"] or sent_ai_tasks["tasks"]:
                 await asyncio.wait_for(websocket.send_json({"type": "ai_tasks", **sent_ai_tasks}), timeout=5)
             while True:
                 snapshot = await queue.get()

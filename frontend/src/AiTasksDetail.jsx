@@ -6,7 +6,7 @@ import { DeviceDot } from './RemoteDevice.jsx';
 import { localizedDate, t } from './i18n/messages.js';
 import {
   aiTaskClientLabel, aiTaskDetailLabel, aiTaskStateLabel, aiTaskTimelineTracks, aiTaskTitle, aiTaskToolLabel,
-  formatAiTaskActivity, formatAiTaskAge, formatAiTaskElapsed, groupAiTasks, isActiveAiTask, taskStates, useVisibleAiTaskClock,
+  formatAiTaskActivity, formatAiTaskAge, formatAiTaskElapsed, groupAiTasks, isActiveAiTask, taskStates, useVisibleAiTaskClock, visibleAiTasks,
 } from './aiTasks.js';
 import { AiTaskCounts, AiTaskLiveStatus, AiTaskMetadata, AiTaskMonogram } from './AiTasksParts.jsx';
 import './aiTasks.css';
@@ -19,7 +19,8 @@ const tools = [
 const timelineTime = localizedDate({ hour: '2-digit', minute: '2-digit' });
 const timelineDate = localizedDate({ month: 'numeric', day: 'numeric' });
 
-export function AiTasksEmpty({ resource: { data, failed }, filtered = false, hostSession = false, onOpenSettings }) {
+export function AiTasksEmpty({ canStart, resource: { data, failed }, filtered = false, hostSession = false, onOpenSettings }) {
+  if (canStart && !data?.enabled) return <p className="widget-muted">{t('最近没有 AI 任务')}</p>;
   if (!failed && data?.enabled === false && hostSession) return <div className="ai-tasks-off-state">
     <strong>{t('看看 Codex 和 Claude Code 在忙什么')}</strong>
     <p className="widget-muted">{t('只读取会话记录，标题只保存在内存里。默认关闭。')}</p>
@@ -49,7 +50,7 @@ function InferredChip({ task, now }) {
   </span>;
 }
 
-function DetailRow({ task, now, offline }) {
+function DetailRow({ openTask, task, now, offline }) {
   const needsUser = task.state === 'needs_user';
   const running = task.state === 'running';
   const ended = !needsUser && !running;
@@ -63,6 +64,8 @@ function DetailRow({ task, now, offline }) {
     needsUser && elapsed && t('已用 {p1}', { p1: elapsed })].filter(Boolean).join(' · ');
   const inferred = task.confidence === 'inferred';
   return <li className="ai-task-detail-row" data-state={task.state}>
+    {task.managed && openTask && <button type="button" className="detail-link" aria-haspopup="dialog"
+      aria-label={t('查看{p1}详情', { p1: title })} onClick={event => openTask(event, task)} />}
     <AiTaskMonogram tool={task.tool} />
     <div className="ai-task-row-copy">
       <bdi className="ai-task-row-title widget-truncate" title={title}>{title}</bdi>
@@ -74,7 +77,9 @@ function DetailRow({ task, now, offline }) {
         <strong>{label}</strong>
         {inferred && <InferredChip task={task} now={now} />}
       </div>
-      <p className="ai-task-attention-help">{t('在 {p1} 上的 {p2} 里批准或回复后，这里会自动更新。', { p1: task.device_name, p2: tool })}</p>
+      <p className="ai-task-attention-help">{task.managed
+        ? openTask ? t('查看请求') : t('请在主机或已允许的设备上处理。')
+        : t('在 {p1} 上的 {p2} 里批准或回复后，这里会自动更新。', { p1: task.device_name, p2: tool })}</p>
     </>}
     {running && <AiTaskLiveStatus task={task} now={now} />}
     {ended && <>
@@ -124,24 +129,24 @@ function Timeline({ tasks, devices, retention, now }) {
   </section>;
 }
 
-function TaskGroup({ state, title, tasks, now, offlineDevices, children }) {
+function TaskGroup({ openTask, state, title, tasks, now, offlineDevices, children }) {
   if (!tasks.length) return null;
   return <section className="ai-task-group" data-group={state}>
     <h3>{title}</h3>
-    <ul className="ai-task-list">{tasks.map(task => <DetailRow key={task.id} task={task} now={now}
+    <ul className="ai-task-list">{tasks.map(task => <DetailRow openTask={openTask} key={task.id} task={task} now={now}
       offline={offlineDevices.has(task.device_id)} />)}</ul>
     {children}
   </section>;
 }
 
-export default function AiTasksDetail({ title, Icon = Bot, resource, offlineDevices = new Set(), hostSession, onOpenSettings, onClose }) {
+export default function AiTasksDetail({ openTask, title, Icon = Bot, resource, offlineDevices = new Set(), hostSession, onOpenSettings, onClose }) {
   const { data } = resource;
   const present = useIsPresent();
   const content = useRef(null);
   const [tool, setTool] = useState('');
   const [device, setDevice] = useState('');
   const [showAllEnded, setShowAllEnded] = useState(false);
-  const tasks = data?.enabled ? data.tasks : [];
+  const tasks = visibleAiTasks(data);
   const deviceMap = new Map((data?.devices ?? []).map(item => [item.device_id, item]));
   for (const task of tasks) {
     if (!deviceMap.has(task.device_id)) deviceMap.set(task.device_id, { device_id: task.device_id, device_name: task.device_name, online: false });
@@ -181,17 +186,17 @@ export default function AiTasksDetail({ title, Icon = Bot, resource, offlineDevi
         {devices.length > 0 && <Timeline tasks={rows} devices={devices.filter(item => !selectedDevice || item.device_id === selectedDevice)} retention={retention} now={now} />}
       </>}
       {rows.length ? <>
-        <TaskGroup state="needs_user" title={t('{p1} · {p2}', { p1: t('需要你'), p2: groups.needs_user.length })}
+        <TaskGroup openTask={openTask} state="needs_user" title={t('{p1} · {p2}', { p1: t('需要你'), p2: groups.needs_user.length })}
           tasks={groups.needs_user} now={now} offlineDevices={offlineDevices} />
-        <TaskGroup state="running" title={t('{p1} · {p2}', { p1: t('运行中'), p2: groups.running.length })}
+        <TaskGroup openTask={openTask} state="running" title={t('{p1} · {p2}', { p1: t('运行中'), p2: groups.running.length })}
           tasks={groups.running} now={now} offlineDevices={offlineDevices} />
-        <TaskGroup state="ended" title={t('{p1} · {p2}', { p1: t('最近结束'), p2: ended.length })}
+        <TaskGroup openTask={openTask} state="ended" title={t('{p1} · {p2}', { p1: t('最近结束'), p2: ended.length })}
           tasks={showAllEnded ? ended : ended.slice(0, 5)} now={now} offlineDevices={offlineDevices}>
           {!showAllEnded && ended.length > 5 && <Button className="quiet-button ai-task-show-more" onClick={() => setShowAllEnded(true)}>
             {t('显示另外 {p1} 条', { p1: ended.length - 5 })}
           </Button>}
         </TaskGroup>
-      </> : <AiTasksEmpty resource={resource} filtered={Boolean(tool || selectedDevice)} hostSession={hostSession} onOpenSettings={onOpenSettings && ((category) => { onClose(); onOpenSettings(category); })} />}
+      </> : <AiTasksEmpty canStart={!!openTask} resource={resource} filtered={Boolean(tool || selectedDevice)} hostSession={hostSession} onOpenSettings={onOpenSettings && ((category) => { onClose(); onOpenSettings(category); })} />}
     </div>
   </Modal>;
 }

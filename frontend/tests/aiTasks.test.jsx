@@ -111,8 +111,8 @@ it('applies enable, tasks and disable frames from the metrics socket without pol
   expect(fetch).not.toHaveBeenCalled();
 });
 
-it('clears the open detail when automatic visibility is lost and does not reopen on re-enable', async () => {
-  const fetch = vi.fn(async () => Response.json({}));
+it('clears open detail on disable and restores the card with Codex alone', async () => {
+  const fetch = vi.fn(async () => Response.json({ enabled: true, available: true, allowed: true, projects: [] }));
   vi.stubGlobal('fetch', fetch);
   receiveAiTasks(off);
   function AutoOverview() {
@@ -128,8 +128,9 @@ it('clears the open detail when automatic visibility is lost and does not reopen
   act(() => receiveAiTasks(off));
   expect(open()).toBeNull();
   expect(screen.queryByRole('dialog')).toBeNull();
-  act(() => receiveAiTasks(snapshot()));
+  await act(async () => receiveAiTasks({ ...off, codex_tasks_enabled: true }));
   expect(open()).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'New Codex task' })).toBeTruthy();
   expect(screen.queryByRole('dialog')).toBeNull();
   expect(fetch.mock.calls.map(([url]) => url.pathname)).not.toContain(monitorPath);
 });
@@ -479,12 +480,152 @@ const config = { revision: 'rev-1', host: '::', port: 3993, effective_port: 3993
   ai_tasks: { enabled: false, codex: true, claude_code: true,
     retention_hours: 12, claude_hooks: { mac: true, other: true } } };
 
-function openSettings(hostSession, initialCategory = 'ai') {
-  return renderEnglish(<AppearanceDialog initialCategory={initialCategory} onClose={() => {}} telemetry={{}}
+function openSettings(hostSession, initialCategory = 'ai', onClose = () => {}) {
+  return renderEnglish(<AppearanceDialog initialCategory={initialCategory} onClose={onClose} telemetry={{}}
     systemInfo={{ direct_host: true, host_session: hostSession }}
     appearance={{ preferences: { widgets: readOverviewWidgets(null), cardOrder: defaultCardOrder, cardWidths: {} }, updates: {} }}
     deviceSettings={{ hub, devices: [{ device_id: 'mac', name: 'MacBook', online: false }], aliases: {}, defaultDevice: 'hub' }} />);
 }
+
+const phone = { node_id: 'p', name: 'Phone' };
+
+function taskSettingsApi() {
+  const writes = [];
+  const paths = [];
+  let saved = { ...config, codex_tasks: { enabled: true, devices: [], projects: [] } };
+  vi.stubGlobal('fetch', vi.fn(async (url, options) => {
+    if (url.pathname.endsWith('/devices')) return Response.json({ devices: [{ ...phone, online: true }] });
+    if (url.pathname.endsWith('/check-project')) {
+      const { path } = JSON.parse(options.body);
+      paths.push(path);
+      return path === 'bad' ? Response.json({ detail: 'Invalid folder' }, { status: 422 })
+        : Response.json({ path: path.toUpperCase(), name: 'Repo' });
+    }
+    if (url.pathname !== setupPath) return Response.json({ content: 'Fixture instructions' });
+    if (options.method === 'PATCH') {
+      const patch = JSON.parse(options.body);
+      writes.push(patch);
+      saved = { ...saved, revision: 'rev-2', ai_tasks: { ...saved.ai_tasks, ...patch.ai_tasks },
+        codex_tasks: { ...saved.codex_tasks, ...patch.codex_tasks } };
+    }
+    return Response.json(saved);
+  }));
+  return { writes, paths };
+}
+
+it('saves both sections in one revisioned PATCH and checks a typed folder before either is saved', async () => {
+  const { writes, paths } = taskSettingsApi();
+  openSettings(true);
+  const phoneSwitch = await screen.findByRole('switch', { name: 'Phone' });
+  const save = screen.getByRole('button', { name: 'Save' });
+  expect(save.disabled).toBe(true);
+  fireEvent.click(phoneSwitch);
+  expect(save.disabled).toBe(false);
+  fireEvent.click(screen.getByRole('button', { name: 'Install hooks on PC when saved' }));
+  const input = screen.getByRole('textbox', { name: 'Folder path' });
+  fireEvent.change(input, { target: { value: 'bad' } });
+  fireEvent.click(save);
+  await screen.findByText('Invalid folder');
+  expect(input.getAttribute('aria-invalid')).toBe('true');
+  expect(input.value).toBe('bad');
+  expect(writes).toEqual([]);
+  expect(screen.getByText('You have unsaved changes')).toBeTruthy();
+  fireEvent.change(input, { target: { value: 'd:\\repo ' } });
+  fireEvent.click(save);
+  await screen.findByText('Saved');
+  expect(input.value).toBe('');
+  expect(paths).toEqual(['bad', 'd:\\repo']);
+  expect(writes).toEqual([{ revision: 'rev-1', ai_tasks: { claude_hooks: { ...config.ai_tasks.claude_hooks, host: true } },
+    codex_tasks: { devices: [phone], projects: [{ id: expect.any(String), name: 'Repo', path: 'D:\\REPO' }] } }]);
+  expect(save.disabled).toBe(true);
+  expect(screen.queryByText('You have unsaved changes')).toBeNull();
+  fireEvent.change(input, { target: { value: 'D:\\Repo' } });
+  expect(screen.queryByText('Saved')).toBeNull();
+  fireEvent.click(save);
+  await screen.findByText(t('已添加此文件夹。'));
+  expect(writes).toHaveLength(1);
+  fireEvent.change(input, { target: { value: '' } });
+  fireEvent.click(phoneSwitch);
+  fireEvent.click(save);
+  await waitFor(() => expect(writes[1]).toEqual({ revision: 'rev-2', codex_tasks: { devices: [] } }));
+});
+
+it('protects a pending folder on tab, keyboard, notification shortcut, Escape and close', async () => {
+  const { writes } = taskSettingsApi();
+  const close = vi.fn();
+  openSettings(true, 'ai', close);
+  const input = await screen.findByRole('textbox', { name: 'Folder path' });
+  fireEvent.change(input, { target: { value: 'pending' } });
+  expect(screen.getByRole('button', { name: 'Save' }).disabled).toBe(false);
+  for (const attempt of [
+    () => fireEvent.click(screen.getByRole('tab', { name: t('关于') })),
+    () => fireEvent.keyDown(screen.getByRole('tablist'), { key: 'ArrowDown' }),
+    () => fireEvent.click(screen.getByText('Open notification settings')),
+    () => fireEvent.keyDown(document, { key: 'Escape' }),
+  ]) {
+    attempt();
+    expect(screen.getByText('Discard unsaved changes and leave?')).toBeTruthy();
+    fireEvent.click(screen.getByText('Keep editing'));
+    expect(input.value).toBe('pending');
+    expect(close).not.toHaveBeenCalled();
+  }
+  fireEvent.click(screen.getByRole('button', { name: t('关闭窗口') }));
+  fireEvent.click(screen.getByText('Discard and leave'));
+  expect(close).toHaveBeenCalledOnce();
+  expect(writes).toEqual([]);
+});
+
+it('can discard an upper section edit and go to another category', async () => {
+  const { writes } = taskSettingsApi();
+  openSettings(true);
+  fireEvent.click(await screen.findByRole('switch', { name: 'Enable AI Task Status' }));
+  fireEvent.click(screen.getByRole('tab', { name: t('壁纸') }));
+  fireEvent.click(screen.getByText('Discard and leave'));
+  expect(screen.getByRole('tab', { name: t('壁纸') }).getAttribute('aria-selected')).toBe('true');
+  expect(writes).toEqual([]);
+});
+
+it('saves phone notifications independently of collection and links to the existing channel settings', async () => {
+  const push = { enabled: false, needs_user: true, completed: true, error: true };
+  const saved = { ...config, ai_tasks: { ...config.ai_tasks, push }, webhook: { kind: 'disabled', timeout_seconds: 5 } };
+  const writes = [];
+  vi.stubGlobal('fetch', vi.fn(async (url, options) => {
+    if (url.pathname === '/api/alerts/settings') return Response.json({ enabled: {}, cooldown_seconds: 60 });
+    if (url.pathname === '/api/alerts/task') return Response.json({ source: 'auto', high_percent: 70,
+      low_percent: 20, high_seconds: 60, low_seconds: 30 });
+    if (url.pathname !== setupPath) return Response.json({ content: 'Fixture instructions' });
+    if (options.method === 'PATCH') {
+      const patch = JSON.parse(options.body);
+      writes.push(patch);
+      return Response.json({ ...saved, ai_tasks: { ...saved.ai_tasks, ...patch.ai_tasks } });
+    }
+    return Response.json(saved);
+  }));
+  openSettings(true);
+  const group = within(await screen.findByRole('group', { name: 'Phone notifications' }));
+  expect(group.getByText('No push channel configured')).toBeTruthy();
+  expect(group.getByText(/Bark server.*project name and device name.*Commands and conversations/)).toBeTruthy();
+  expect(group.getByText(/at least 2 minutes/)).toBeTruthy();
+  expect(group.getByText(/after 15 seconds/)).toBeTruthy();
+  const switches = group.getAllByRole('switch');
+  expect(switches.map(input => input.checked)).toEqual([false, true, true, true]);
+  expect(switches.map(input => input.disabled)).toEqual([false, true, true, true]);
+  fireEvent.click(switches[0]);
+  fireEvent.click(group.getByRole('switch', { name: 'Task completed' }));
+  fireEvent.click(within(screen.getByRole('form', { name: 'AI Task Status' })).getByRole('button', { name: 'Save' }));
+  await screen.findByText('Saved');
+  expect(writes).toEqual([{ revision: 'rev-1', ai_tasks: { push: { ...push, enabled: true, completed: false } } }]);
+  fireEvent.click(group.getByRole('button', { name: 'Open notification settings' }));
+  expect(await screen.findByRole('form', { name: 'Push notifications' })).toBeTruthy();
+});
+
+it('shows a configured push channel without the setup link', async () => {
+  vi.stubGlobal('fetch', vi.fn(async url => Response.json(url.pathname === setupPath
+    ? { ...config, webhook: { kind: 'bark' } } : { content: 'Fixture instructions' })));
+  openSettings(true);
+  expect(await screen.findByText('Push channel configured')).toBeTruthy();
+  expect(screen.queryByText('Open notification settings')).toBeNull();
+});
 
 it('saves partial updates with revision and replaces the hook map with all prior entries and edits', async () => {
   receiveAiTasks(snapshot());
@@ -517,8 +658,8 @@ it('saves partial updates with revision and replaces the hook map with all prior
   toggle('Enable AI Task Status');
   toggle('Codex');
   toggle('Claude Code');
-  fireEvent.click(form.getByRole('button', { name: t('安装{p1}的钩子', { p1: 'PC' }) }));
-  fireEvent.click(form.getByRole('button', { name: t('移除{p1}的钩子', { p1: 'MacBook' }) }));
+  fireEvent.click(form.getByRole('button', { name: t('保存时安装{p1}的钩子', { p1: 'PC' }) }));
+  fireEvent.click(form.getByRole('button', { name: t('保存时移除{p1}的钩子', { p1: 'MacBook' }) }));
   fireEvent.click(retentionGroup.getByRole('button', { name: t('{p1} 小时', { p1: 24 }) }));
   fireEvent.click(form.getByRole('button', { name: 'Save' }));
   expect(await form.findByText('Saved')).toBeTruthy();
@@ -542,12 +683,12 @@ it('reloads a 409, discards the conflicting replacement map and preserves the sc
   }));
   openSettings(true);
   const form = within(await screen.findByRole('form', { name: 'AI Task Status' }));
-  fireEvent.click(form.getByRole('button', { name: t('移除{p1}的钩子', { p1: 'MacBook' }) }));
+  fireEvent.click(form.getByRole('button', { name: t('保存时移除{p1}的钩子', { p1: 'MacBook' }) }));
   fireEvent.click(form.getByRole('switch', { name: 'Enable AI Task Status' }));
   fireEvent.click(form.getByRole('switch', { name: 'Codex' }));
   fireEvent.click(form.getByRole('button', { name: 'Save' }));
   expect(await form.findByText(/Settings changed on another device/)).toBeTruthy();
-  expect(form.getByRole('button', { name: t('移除{p1}的钩子', { p1: 'MacBook' }) })).toBeTruthy();
+  expect(form.getByRole('button', { name: t('保存时移除{p1}的钩子', { p1: 'MacBook' }) })).toBeTruthy();
   expect(form.getByRole('switch', { name: 'Codex' }).checked).toBe(false);
   fireEvent.click(form.getByRole('button', { name: 'Save' }));
   expect(await form.findByText('Saved')).toBeTruthy();

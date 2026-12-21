@@ -143,12 +143,51 @@ class AgentsConfig(ConfigModel):
     token: SecretStr | None = None
 
 
+class CodexDevice(ConfigModel):
+    node_id: str = Field(min_length=1, max_length=128)
+    name: str = Field(min_length=1, max_length=200)
+
+
+class CodexProject(ConfigModel):
+    id: str = Field(min_length=1, max_length=128)
+    name: str = Field(min_length=1, max_length=80)
+    path: str = Field(min_length=1, max_length=4096)
+
+    @field_validator("name")
+    @classmethod
+    def project_name(cls, value):
+        if not value.strip() or not value.isprintable() or "/" in value or "\\" in value:
+            raise ValueError("项目名称无效")
+        return value
+
+
+class CodexTasksConfig(ConfigModel):
+    enabled: StrictBool = False
+    devices: list[CodexDevice] = Field(default_factory=list, max_length=20)
+    projects: list[CodexProject] = Field(default_factory=list, max_length=20)
+
+    @model_validator(mode="after")
+    def unique_ids(self):
+        if (len({item.id for item in self.projects}) != len(self.projects)
+                or len({item.node_id for item in self.devices}) != len(self.devices)):
+            raise ValueError("设备或项目编号重复")
+        return self
+
+
+class AiTaskPushConfig(ConfigModel):
+    enabled: StrictBool = False
+    needs_user: StrictBool = True
+    completed: StrictBool = True
+    error: StrictBool = True
+
+
 class AiTasksConfig(ConfigModel):
     enabled: StrictBool = False
     codex: StrictBool = True
     claude_code: StrictBool = True
     retention_hours: int = Field(default=12, strict=True, ge=1, le=72)
     claude_hooks: dict[Annotated[str, Field(pattern=DEVICE_PATTERN)], StrictBool] = Field(default_factory=dict)
+    push: AiTaskPushConfig = Field(default_factory=AiTaskPushConfig)
 
 
 class CalendarSource(ConfigModel):
@@ -343,6 +382,7 @@ class Settings(ConfigModel):
     ai: AiConfig = Field(default_factory=AiConfig)
     ai_usage: AiUsageConfig = Field(default_factory=AiUsageConfig)
     ai_tasks: AiTasksConfig = Field(default_factory=AiTasksConfig)
+    codex_tasks: CodexTasksConfig = Field(default_factory=CodexTasksConfig)
     launchers: list[Launcher] = Field(default_factory=list, max_length=32)
     deck: DeckConfig = Field(default_factory=DeckConfig)
     fancontrol_mode_sensor: bool = False

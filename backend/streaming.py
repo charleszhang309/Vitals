@@ -41,6 +41,8 @@ class HubServer(uvicorn.Server):
     async def shutdown(self, sockets=None):
         # Lifespan shutdown runs after the connection drain.
         state = self.config.app.state
+        if stop_codex := getattr(state, "stop_codex", None):
+            stop_codex()
         if self.tailnet:
             await self.tailnet.stop()
         state.stream_shutdown.set()

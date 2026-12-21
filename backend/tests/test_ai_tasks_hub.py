@@ -24,7 +24,8 @@ SETUP = "/api/setup/config"
 STATUS = "/api/ai-tasks"
 NOW = 1_800_000_000_000
 HOUR = 3_600_000
-DEFAULT_CONFIG = {"enabled": False, "codex": True, "claude_code": True, "retention_hours": 12, "claude_hooks": {}}
+DEFAULT_CONFIG = {"enabled": False, "codex": True, "claude_code": True, "retention_hours": 12, "claude_hooks": {},
+                  "push": {"enabled": False, "needs_user": True, "completed": True, "error": True}}
 SHARED = {"Authorization": "Bearer agent-enrollment-secret"}
 
 
@@ -116,7 +117,8 @@ def beat(client, device, headers, *, rows=None, seq=1, when=NOW, epoch="1" * 32,
 @pytest.mark.parametrize("invalid", [
     {"enabled": 1}, {"codex": "true"}, {"claude_code": None}, {"retention_hours": 0}, {"retention_hours": 73},
     {"retention_hours": True}, {"retention_hours": "12"}, {"claude_hooks": {"host": "false"}},
-    {"claude_hooks": {"device/other": True}}, {"unexpected": False},
+    {"claude_hooks": {"device/other": True}}, {"unexpected": False}, {"push": {"enabled": 1}},
+    {"push": {"error": "true"}}, {"push": {"extra": False}},
 ])
 def test_strict_config_validation(invalid):
     assert Settings().ai_tasks.model_dump() == DEFAULT_CONFIG
@@ -147,7 +149,8 @@ def test_config_uses_host_proof_and_revisions(hub):
 def test_host_runner_lifecycle_and_live_updates(hub, worker_modules):
     app, client = hub.create()
     with client, metrics_socket(app, client) as websocket:
-        off = {"enabled": False, "retention_hours": 12, "tasks": [], "devices": [], "updated_at": NOW}
+        off = {"enabled": False, "codex_tasks_enabled": False, "retention_hours": 12,
+               "tasks": [], "devices": [], "updated_at": NOW}
         response = client.get(STATUS)
         assert response.json() == off and response.headers["cache-control"] == "no-store"
         assert worker_modules.runners == worker_modules.hook_calls == []
@@ -243,6 +246,7 @@ def test_heartbeat_validation_merge_and_expiry(hub, monkeypatch):
         assert report.status_code == 200
         assert report.json()["ai_tasks_ack"] == 1
         expected_config = {**DEFAULT_CONFIG, "enabled": True, "retention_hours": 1}
+        del expected_config["push"]  # Notification policy stays on the hub.
         assert report.json()["ai_tasks_config"] == {**expected_config, "claude_hooks": True}
         assert beat(client, "two", one, rows=[task("unauthorized")]).status_code == 401
         second = beat(client, "two", two, rows=[task("old", activity=NOW - 20), task("error", "error", NOW - 1)])

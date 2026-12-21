@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useLayoutEffect, useState } from 'react';
 import { RotateCcw, Save } from 'lucide-react';
 import { request, sendJson } from './api.js';
 import { t } from './i18n/messages.js';
@@ -7,7 +7,7 @@ import { Button } from './ui.jsx';
 const encoder = new TextEncoder();
 
 /** Edits the AI assistant's instructions (agent.md). The server keeps the bundled default for "restore". */
-export default function AiInstructionsSetting() {
+export default function AiInstructionsSetting({ onStateChange }) {
   const [saved, setSaved] = useState(null);
   const [draft, setDraft] = useState('');
   const [busy, setBusy] = useState(false);
@@ -30,6 +30,7 @@ export default function AiInstructionsSetting() {
   const bytes = encoder.encode(draft).length;
   const limit = saved?.max_bytes ?? 32768;
   const dirty = saved !== null && draft !== saved.content;
+  useLayoutEffect(() => { onStateChange?.({ dirty, busy }); }, [onStateChange, dirty, busy]);
   const invalid = !draft.trim() || bytes > limit;
 
   async function run(action, message) {
@@ -74,7 +75,7 @@ export default function AiInstructionsSetting() {
         {dirty && <Button className="quiet-button" disabled={busy} onClick={() => { setDraft(saved.content); setError(''); }}>
           {t('撤销修改')}</Button>}
         <Button className="primary-button" disabled={!dirty || invalid || busy} onClick={save}>
-          <Save size={15} aria-hidden="true" />{busy ? t('正在保存…') : t('保存')}</Button>
+          <Save size={15} aria-hidden="true" />{busy ? t('正在保存…') : t('保存指令')}</Button>
       </div>
     </div>
     {bytes > limit && <p className="feedback error" role="status">{t('内容超过 32 KB，请精简后再保存。')}</p>}

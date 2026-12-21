@@ -2,6 +2,7 @@
 
 import asyncio
 from dataclasses import dataclass
+import logging
 import re
 import time
 from typing import Annotated, Any, Literal
@@ -10,6 +11,7 @@ from pydantic import Field, ValidationError
 
 from mac_agent.ai_tasks import QUIET_SECONDS, STALE_SECONDS, sanitize_title
 
+from .ai_task_push import AiTaskPush
 from .config import AiTasksConfig, ConfigModel
 
 
@@ -31,7 +33,7 @@ class Task(ConfigModel, strict=True):
     state: Literal["running", "needs_user", "completed", "error"]
     detail: Literal["question", "approval", "quiet", "interrupted", "failed", "stale"] | None
     confidence: Literal["confirmed", "inferred"]
-    client: Literal["desktop", "cli", "exec", "ide", "unknown"]
+    client: Literal["desktop", "cli", "exec", "ide", "vitals", "unknown"]
     turn_started_at: Millis | None
     last_activity_at: Millis
     ended_at: Millis | None
@@ -72,7 +74,7 @@ def validate_tasks(rows, device_id, device_name):
             continue
         identifier = f"{tool}:{device_id}:{session_id}"
         tasks[identifier] = {**task.model_dump(), "id": identifier, "device_id": device_id,
-                             "device_name": device_name, "title": sanitize_title(task.title)}
+                             "device_name": device_name, "title": None if task.client == "vitals" else sanitize_title(task.title)}
     return list(tasks.values())
 
 
@@ -132,11 +134,18 @@ class AiTasksHub:
         self.started = False
         self.collector = self.runner = None
         self.host_tasks = []
+        self.host_generation = 0
+        self.host_ready = False
+        self.managed = {}
+        self.request_ids = {}
+        self.push = AiTaskPush(self.refresh, clock=retry_clock)
+        self.codex_tasks_enabled = False
+        self.codex_tasks_revision = None
         self.hook_policy = HookReconciler()
         self.hook_retry = None
         self.configure_lock = asyncio.Lock()
         self.host_hooks = {"installed": None, "error": None}
-        self.latest = {"enabled": config.enabled, "retention_hours": config.retention_hours,
+        self.latest = {"enabled": config.enabled, "codex_tasks_enabled": False, "retention_hours": config.retention_hours,
                        "tasks": [], "devices": [], "updated_at": int(clock() * 1000)}
 
     async def start(self):
@@ -145,6 +154,10 @@ class AiTasksHub:
 
     async def stop(self):
         self.started = False
+        worker = self.push.worker
+        self.push.reset()
+        if worker:
+            await asyncio.gather(worker, return_exceptions=True)
         if self.hook_retry is not None:
             await self.hook_retry
         async with self.configure_lock:
@@ -156,6 +169,7 @@ class AiTasksHub:
         runner, collector = self.runner, self.collector
         self.runner = self.collector = None
         self.host_tasks = []
+        self.host_ready = False
 
         def stop():
             try:
@@ -165,10 +179,18 @@ class AiTasksHub:
 
         await asyncio.to_thread(stop)
 
+    def set_webhook(self, webhook, client=None):
+        if client is not None:
+            self.push.client = client
+        self.push.configure(self.config.push, webhook)
+        if self.started:
+            self.refresh()
+
     async def configure(self, config: AiTasksConfig):
         async with self.configure_lock:
             previous = self.config
             self.config = config
+            self.push.configure(config.push, self.push.webhook)
             self.registry.set_ai_tasks_config(config)
             if self.started and self.windows_host:
                 if config.enabled:
@@ -204,6 +226,9 @@ class AiTasksHub:
 
     def update_host_tasks(self, collector, tasks):
         if collector is self.collector and self.config.enabled:
+            if not self.host_ready:
+                self.host_generation += 1
+                self.host_ready = True
             self.host_tasks = validate_tasks(tasks, HOST_DEVICE_ID, self.host_name)
             self.refresh()
 
@@ -231,18 +256,33 @@ class AiTasksHub:
         config = self.config
         now = int(self.clock() * 1000)
         tasks, devices = [], []
+        generations = {}
         if config.enabled:
             cutoff = now - config.retention_hours * 3_600_000
-            tasks, devices = self.registry.ai_tasks_snapshot(cutoff, now)
+            tasks, devices, generations = self.registry.ai_tasks_snapshot(cutoff, now)
             if self.windows_host:
                 self.host_tasks = retain_tasks(self.host_tasks, config, cutoff)
                 tasks.extend(self.host_tasks)
                 devices.insert(0, {"device_id": HOST_DEVICE_ID, "device_name": self.host_name, "online": True,
                                    "collecting": self.runner is not None,
                                    "hooks": {"desired": config.claude_hooks.get(HOST_DEVICE_ID, False), **self.host_hooks}})
-            tasks.sort(key=lambda task: (STATE_ORDER[task["state"]], -task["last_activity_at"], task["id"]))
-        snapshot = {"enabled": config.enabled, "retention_hours": config.retention_hours,
+        if self.managed:
+            tasks = [task for task in tasks if task["id"] not in self.managed]
+            tasks.extend(self.managed.values())
+        if self.started and self.push.enabled:
+            if self.host_ready:
+                generations[HOST_DEVICE_ID] = self.host_generation
+            try:
+                tools = tuple(tool for tool in ("codex", "claude_code") if getattr(config, tool))
+                self.push.observe(tasks, generations, self.request_ids, now, tools)
+            except Exception as error:
+                logging.getLogger(__name__).warning("AI 任务推送状态更新失败（%s）", type(error).__name__)
+        tasks.sort(key=lambda task: (STATE_ORDER[task["state"]], -task["last_activity_at"], task["id"]))
+        snapshot = {"enabled": config.enabled, "codex_tasks_enabled": self.codex_tasks_enabled,
+                    "retention_hours": config.retention_hours,
                     "tasks": tasks, "devices": devices, "updated_at": self.latest["updated_at"]}
+        if self.codex_tasks_enabled:
+            snapshot["codex_tasks_revision"] = self.codex_tasks_revision
         if snapshot != self.latest:
             snapshot["updated_at"] = now
             self.latest = snapshot
