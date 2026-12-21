@@ -179,14 +179,15 @@ class PrivateNetwork:
         peer = scope.get("client")
         if not peer or not local_address(peer[0]) or tailnet_address(peer[0]):
             return True  # Normal ingress rules still apply.
-        if not has_proxy_headers(headers) and scope.get("server"):
+        proxied = has_proxy_headers(headers)
+        if not proxied and scope.get("server"):
             # Host proof is bound to the HTTP origin, including on WS upgrades.
             scheme = {"ws": "http", "wss": "https"}.get(scope.get("scheme"), scope.get("scheme", "http"))
             if is_host(Request({**scope, "type": "http", "scheme": scheme})):
                 return True
         if self.loopback is None:
             self.loopback = LoopbackPeers()
-        verdict = await asyncio.to_thread(self.loopback.resolve, peer, scope.get("server"))
+        verdict = await asyncio.to_thread(self.loopback.resolve, peer, scope.get("server"), proxied)
         if verdict is not None:
             return verdict
         return (scope["type"] == "http" and scope["method"] in ("GET", "HEAD") and (

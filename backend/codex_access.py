@@ -1,7 +1,6 @@
 """Host-only project selection and per-request Tailscale identity."""
 import asyncio
 import ctypes
-from ctypes import wintypes
 from collections import Counter, OrderedDict
 from threading import Event
 import time
@@ -126,42 +125,55 @@ def connection_pid(peer, local):
     return owners[0]
 
 
-def serve_peer(peer, local):
-    """Authenticate the *client* end of this exact loopback stream. Never cache it."""
-    if os.name != "nt":
-        return False
-    kernel = ctypes.WinDLL("kernel32")
-    security = ctypes.WinDLL("advapi32")
-    kernel.OpenProcess.restype = wintypes.HANDLE
-    token = wintypes.HANDLE()
-    process = None
+def tailscale_peer(peer, local, pid):
+    """Prove the TCP owner belongs to the running service without requiring a process handle."""
     try:
-        pid = connection_pid(peer, local)
-        process = wintypes.HANDLE(kernel.OpenProcess(0x1000, False, pid))  # QUERY_LIMITED_INFORMATION
-        image = ctypes.create_unicode_buffer(32768)
-        size = wintypes.DWORD(len(image))
-        if not process or not kernel.QueryFullProcessImageNameW(process, 0, image, ctypes.byref(size)):
+        service = psutil.win_service_get("Tailscale")
+        if service.status() != "running" or service.username().casefold() != "localsystem":
+            return False
+        parent = service.pid()
+        if not parent:
             return False
         client = Path(setup_api.tailscale_candidates()[0]).resolve(strict=True)
-        roots = [Path(os.environ[k]).resolve(strict=True) for k in ("ProgramFiles", "ProgramFiles(x86)")
-                 if os.environ.get(k)]
-        if (client.name.lower() != "tailscale.exe" or not any(client.is_relative_to(r) for r in roots)
-                or Path(image.value) != client.with_name("tailscaled.exe")):
+        if client.name.lower() != "tailscale.exe" or not any(
+                client.is_relative_to(Path(root).resolve(strict=True))
+                for key in ("ProgramFiles", "ProgramFiles(x86)", "ProgramW6432") if (root := os.getenv(key))):
             return False
-        # TOKEN_QUERY, TokenUser. TOKEN_USER starts with a PSID.
-        user = ctypes.create_string_buffer(256)
-        if not (security.OpenProcessToken(process, 8, ctypes.byref(token))
-                and security.GetTokenInformation(token, 1, user, len(user), ctypes.byref(size))
-                and security.IsWellKnownSid(ctypes.c_void_p.from_buffer(user), 22)):  # WinLocalSystemSid
+        image = client.with_name("tailscaled.exe")
+        command = service.binpath().strip()
+        quoted = re.fullmatch(r'"([^"]+)"(?:\s+.*)?', command)
+        if Path(quoted[1] if quoted else command) != image:
             return False
-        return connection_pid(peer, local) == pid
+
+        daemon = psutil.Process(parent)
+        started = daemon.create_time()
+        if Path(daemon.exe()) != image:
+            return False
+        created = started
+        if pid != parent:
+            child = psutil.Process(pid)
+            created = child.create_time()
+            if child.ppid() != parent or Path(child.exe()) != image or created < started:
+                return False
+
+        # Process.create_time() is cached on each instance. Read fresh instances
+        # after checking the stream again to reject socket churn and PID reuse.
+        return (service.pid() == parent and service.status() == "running"
+                and connection_pid(peer, local) == pid
+                and psutil.Process(pid).create_time() == created
+                and (pid == parent or psutil.Process(parent).create_time() == started))
+    except (OSError, ValueError, TypeError, IndexError, AttributeError, RuntimeError, psutil.Error):
+        return False
+
+
+def serve_peer(peer, local):
+    """Authenticate the client end of this exact loopback stream. Never cache it."""
+    if os.name != "nt":
+        return False
+    try:
+        return tailscale_peer(peer, local, connection_pid(peer, local))
     except (OSError, ValueError, TypeError, IndexError, RuntimeError, psutil.Error):
         return False
-    finally:
-        if token:
-            kernel.CloseHandle(token)
-        if process:
-            kernel.CloseHandle(process)
 
 
 class Probes:

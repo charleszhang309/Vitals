@@ -5,7 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { Bot } from 'lucide-react';
 import AiTasksWidget from '../src/AiTasksWidget.jsx';
 import { SettingsSessionContext } from '../src/SettingsForm.jsx';
-import CodexSettings from '../src/CodexSettings.jsx';
+import TaskSettingsForm from '../src/TaskSettingsForm.jsx';
 import { codexSettingsSaved, receiveAiTasks } from '../src/aiTasks.js';
 import { setLocale, t } from '../src/i18n/messages.js';
 import english from '../src/i18n/en-US.js';
@@ -299,15 +299,16 @@ it.each(['403', 'off', 'offline', 'revoked'])('clears sensitive data on %s', asy
 });
 
 it('confirms enable, verifies paths and saves only explicitly selected devices through the settings draft', async () => {
-  const config = { revision: 'r', codex_tasks: { enabled: false, devices: [], projects: [] } };
+  const config = { revision: 'r', ai_tasks: { enabled: false, codex: true, claude_code: true,
+    retention_hours: 12, claude_hooks: {} }, codex_tasks: { enabled: false, devices: [], projects: [] } };
   const save = vi.fn(async patch => patch);
   vi.stubGlobal('fetch', vi.fn(async (url, options) => url.pathname.endsWith('/devices')
     ? json({ devices: [{ node_id: 'i', name: 'Phone', os: 'iOS', online: true }] })
     : json({ name: 'Repo', path: JSON.parse(options.body).path.toUpperCase() })));
-  render(<CodexSettings platform="windows" hostName="PC" config={config} saveConfig={save} />);
+  render(<TaskSettingsForm devices={[]} platform="windows" hostName="PC" config={config} saveConfig={save} />);
   const form = within(screen.getByRole('form'));
   expect(fetch).not.toHaveBeenCalled();
-  fireEvent.click(form.getByRole('switch'));
+  fireEvent.click(form.getByRole('switch', { name: t('允许启动和处理 Codex 任务') }));
   expect(screen.getByText(/run commands on this computer/)).toBeTruthy();
   expect(fetch).not.toHaveBeenCalled();
   await flush(() => click('Confirm and enable'));
@@ -322,8 +323,36 @@ it('confirms enable, verifies paths and saves only explicitly selected devices t
     projects: [{ name: 'Repo', path: 'D:\\REPO', id: expect.any(String) }] } });
 });
 
+it('pins the first list revision, routes field errors and preserves scalar edits across a shared conflict', async () => {
+  const config = { revision: 'r1', ai_tasks: { enabled: false, codex: true, claude_code: true,
+    retention_hours: 12, claude_hooks: {} }, codex_tasks: { enabled: true, devices: [], projects: [] } };
+  const fresh = { ...config, revision: 'r2' };
+  const reload = vi.fn(async () => fresh);
+  const save = vi.fn().mockRejectedValueOnce({ status: 422, detail: [
+    { loc: ['body', 'codex_tasks', 'devices', 0], type: 'value_error', msg: 'Bad device' },
+    { loc: ['body', 'ai_tasks', 'retention_hours'], type: 'value_error', msg: 'Bad retention' },
+  ] }).mockRejectedValueOnce({ status: 409, code: 'config_changed' }).mockResolvedValue(fresh);
+  vi.stubGlobal('fetch', vi.fn(async () => json({ devices: [{ node_id: 'a', name: 'Phone' }] })));
+  const page = data => <TaskSettingsForm config={data} saveConfig={save} reload={reload} platform="windows" devices={[]} />;
+  const view = render(page(config));
+  await flush();
+  fireEvent.click(screen.getByRole('switch', { name: 'Phone' }));
+  click(t('{p1} 小时', { p1: 24 }));
+  view.rerender(page(fresh));
+  await flush(() => click('Save'));
+  expect(save).toHaveBeenCalledWith({ revision: 'r1', ai_tasks: { retention_hours: 24 },
+    codex_tasks: { devices: [{ node_id: 'a', name: 'Phone' }] } });
+  expect(screen.getByText('Bad device').closest('.codex-settings')).toBeTruthy();
+  expect(screen.getByText('Bad retention').closest('.settings-switches')).toBeTruthy();
+  await flush(() => click('Save'));
+  expect(reload).toHaveBeenCalledOnce();
+  expect(screen.getByRole('switch', { name: 'Phone' }).checked).toBe(false);
+  await flush(() => click('Save'));
+  expect(save.mock.calls[2][0]).toEqual({ revision: 'r2', ai_tasks: { retention_hours: 24 } });
+});
+
 it('translates all Chinese task UI literals, including dynamic labels', () => {
-  for (const file of ['CodexSettings', 'CodexTask', 'CodexSheet', 'AiTasksWidget', 'AiTasksDetail']) {
+  for (const file of ['TaskSettingsForm', 'CodexSettings', 'CodexTask', 'CodexSheet', 'AiTasksWidget', 'AiTasksDetail']) {
     const source = readFileSync('src/' + file + '.jsx', 'utf8');
     for (const [, key] of source.matchAll(/'([^'\n]*[\u4e00-\u9fff][^'\n]*)'/g)) expect(english[key], key).toBeTruthy();
   }

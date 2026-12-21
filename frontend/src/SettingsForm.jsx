@@ -218,16 +218,16 @@ export function useSettingsDraft(saved, submit, {
     if (!keepDraft) accept(conflict.fields, conflict.revision);
     setConflict(null);
   }
-  return { values, saved, change, errors, notice, busy, dirty, save, conflict, resolveConflict };
+  return { values, saved, change, errors, setErrors, notice, busy, dirty, save, conflict, resolveConflict };
 }
 
 export function SettingsError({ children, id }) {
   return children && <p className="feedback error" role="alert" id={id}>{children}</p>;
 }
 
-export function SettingsForm({ title, form, children, actions }) {
+export function SettingsForm({ title, form, children, actions, className = '' }) {
   const titleId = useId();
-  return <form className="settings-subsection host-setup-section config-settings" aria-labelledby={titleId}
+  return <form className={`settings-subsection host-setup-section config-settings ${className}`} aria-labelledby={titleId}
     onSubmit={form.save} noValidate>
     <h3 id={titleId}>{title}</h3>
     <fieldset className="config-settings-fields" disabled={form.busy}>

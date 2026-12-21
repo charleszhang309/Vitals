@@ -9,7 +9,7 @@ from threading import Lock
 
 import psutil
 
-from .codex_access import connection_pid
+from . import codex_access
 from .codex_client import Job
 
 
@@ -115,10 +115,12 @@ class LoopbackPeers:
         self.cache = OrderedDict()
         self.lock = Lock()
 
-    def resolve(self, peer, local):
+    def resolve(self, peer, local, proxied=False):
         """True for ordinary clients, False for sandboxes, None for unknown owners."""
         try:
-            pid = connection_pid(peer, local)
+            pid = codex_access.connection_pid(peer, local)
+            if proxied and codex_access.tailscale_peer(peer, local, pid):
+                return True
             kernel = ctypes.WinDLL("kernel32", use_last_error=True)
             with process_handle(kernel, pid) as process:
                 key = (tuple(peer), tuple(local), pid, created(kernel, process))
@@ -126,7 +128,7 @@ class LoopbackPeers:
                     if key in self.cache:
                         return self.cache[key]
                 allowed = not Job.contains(process) and token_allowed(kernel, process)
-                if connection_pid(peer, local) != pid:
+                if codex_access.connection_pid(peer, local) != pid:
                     return None
                 with self.lock:
                     self.cache[key] = allowed

@@ -27,7 +27,7 @@ it.each([
   if (method === 'PUT') {
     await screen.findByDisplayValue('Instructions');
     fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Revised instructions' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save instructions' }));
   } else if (method === 'DELETE') {
     fireEvent.click(await screen.findByRole('button', { name: 'Restore built-in' }));
     fireEvent.click(screen.getByRole('button', { name: 'Restore now?' }));
