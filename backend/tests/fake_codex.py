@@ -78,6 +78,16 @@ for line in sys.stdin:
             assert t["cleaned"]
         t.update(previous=t.get("prompt"), prompt=prompt, base=base, cleaned=False)
         event("unknown/notification")
+        if prompt in ("async", "Blue", "edits", "edit-error", "edit-wait"):
+            for value in ("intermediate", "after" if t["n"] == 1 else "before"):
+                event("turn/diff/updated", diff="diff --git a/test.py b/test.py\n"
+                      "index " + "a" * 40 + ".." + "b" * 40 + "\n--- a/test.py\n+++ b/test.py\n"
+                      "@@ -1 +1 @@\n-" + ("before" if t["n"] == 1 else "after") + "\n+" + value + "\n")
+        if prompt in ("edits", "edit-error", "edit-wait"):
+            event("item/completed", item=dict(type="commandExecution", id="cmd", command="echo ok"))
+            if prompt != "edit-wait":
+                end("failed" if prompt == "edit-error" else "completed")
+            continue
         if prompt == "settings":
             event("thread/settings/updated", threadSettings={**p, "approvalPolicy": "never"})
         elif prompt == "hang":

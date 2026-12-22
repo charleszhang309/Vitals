@@ -228,7 +228,7 @@ function AllowedSheet({ taskId, tasks, access, hostName, onClose, revoke }) {
   if (removed) return <Modal id="codex-expired" className="detail-dialog" title={t('Codex 任务')} focusBodyOnOpen onClose={onClose}>
     <p role="alert">{t('找不到此任务，主机可能已重启。')}</p>
   </Modal>;
-  if (task) return <CodexTask task={task} submitting={busy} hostName={hostName} onClose={onClose} busy={busy || stale} error={error} conflict={conflict}
+  if (task) return <CodexTask task={task} onChangesFailure={fail} submitting={busy} hostName={hostName} onClose={onClose} busy={busy || stale} error={error} conflict={conflict}
     retry={stale && error ? () => setRetry(n => n + 1) : null}
     interrupt={() => submit(path + '/interrupt', {})}
     respond={body => submit(path + '/requests/' + encodeURIComponent(task.request.id), body)} />;
@@ -244,7 +244,7 @@ function AllowedSheet({ taskId, tasks, access, hostName, onClose, revoke }) {
 // Keep all sensitive state below this boundary. Losing access unmounts it immediately.
 export default function CodexSheet(props) {
   const allowed = props.access?.allowed && (props.taskId || props.access.available);
-  return allowed || props.access?.checking ? <AllowedSheet {...props} />
+  return allowed || props.access?.checking ? <AllowedSheet key={props.taskId} {...props} />
     : <Modal id="codex-denied" className="detail-dialog" focusBodyOnOpen title={t('Codex 任务')} onClose={props.onClose}>
       <p role="alert">{t(unavailable[props.access?.reason] ?? unavailable.device_not_allowed)}</p>
     </Modal>;

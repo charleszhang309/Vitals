@@ -92,7 +92,7 @@ export default function AiTasksWidget({ hostName, offline, onSheetChange, title,
       <DetailLink title={title} onClick={onOpen} />
     </section>
     <AnimatePresence>
-      {detailOpen && <AiTasksDetail openTask={openTask} key="ai-tasks-detail" title={title} Icon={Icon} resource={resource}
+      {detailOpen && <AiTasksDetail openTask={openTask} covered={!!sheet} key="ai-tasks-detail" title={title} Icon={Icon} resource={resource}
         offlineDevices={offlineDevices} hostSession={hostSession} onOpenSettings={onOpenSettings} onClose={onClose} />}
     </AnimatePresence>
     {sheet && <CodexSheet taskId={sheet.id} tasks={data?.tasks} access={access} revoke={revoke}

@@ -12,6 +12,7 @@ from typing import Annotated
 from fastapi import APIRouter, HTTPException, Path as RoutePath, Request, Response
 
 from .deck_plugin_archive import PluginArchiveError, PluginPackage, download_github_archive, extract_package
+from .deck_plugin_targets import playlist_uri, workspace_path
 from .deck_plugins import DeckPluginError, PLUGIN_ID_PATTERN, _read_manifest, _verified_path
 from .host_session import HostOnly
 
@@ -165,9 +166,19 @@ class DeckPluginManager:
             settings = previous[1].copy()
             if updates is not None:
                 secret = {field.id for field in plugin.manifest.config_schema if field.secret}
-                settings.update(settings_from(plugin, {
+                edits = settings_from(plugin, {
                     key: value for key, value in updates.items() if key not in secret or value != ""
-                }))
+                })
+                # Check changed targets only on save. Restoring stored settings must work offline.
+                changed = {key: value for key, value in edits.items() if value != settings.get(key)}
+                try:
+                    if plugin_id == "vscode-cursor" and changed.get("workspace_path"):
+                        workspace_path(changed["workspace_path"])
+                    if plugin_id == "music-plus" and changed.get("playlist_uri"):
+                        playlist_uri(changed["playlist_uri"])
+                except (ImportError, OSError, RuntimeError, ValueError):
+                    raise HTTPException(422, "插件配置值无效") from None
+                settings.update(edits)
             enabled = previous[0] if enabled is None else enabled
             try:
                 self.registry.update(plugin_id, enabled, settings)

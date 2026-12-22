@@ -13,6 +13,7 @@ import useResource from './useOverviewResource.js';
 import { useMedia } from './useMedia.js';
 import { getLocale, t } from './i18n/messages.js';
 import { freshTile, SceneEditor, TileEditor } from './DeckEditor.jsx';
+import { DeckTaskSheets } from './DeckAiTasks.jsx';
 import { KeyIcon, labelFor, LiveReadout, tileState } from './deckTiles.jsx';
 import { APP_ICON_RE, useApps } from './deckApps.jsx';
 import DeckProfiles from './DeckProfiles.jsx';
@@ -132,7 +133,7 @@ function SceneRail({ list, scene, trail, onSelect }) {
   </div>;
 }
 
-export default function DeckPage({ close, hub, devices, defaultDevice, sample, focus, refreshDevices, onTarget, calendar, ambientMinutes, onAmbientMinutes }) {
+export default function DeckPage({ close, hub, hubOffline, devices, defaultDevice, sample, focus, refreshDevices, onTarget, calendar, ambientMinutes, onAmbientMinutes }) {
   const [selection, setSelection] = useState(defaultDevice);
   const target = deckTarget(selection, hub, devices);
   // Tell the shell which host the Deck is driving so that agent keeps full-rate sampling.
@@ -159,9 +160,10 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
   const hold = useRef(null);
   const suppressTap = useRef(null);
   const [confirm, setConfirm] = useState(null);
+  const [tasksOpen, setTasksOpen] = useState(false);
   const [pluginsOpen, setPluginsOpen] = useState(false);
   const [message, setMessage] = useState(null);
-  const [restoreNotice, setRestoreNotice] = useState('');
+  const [sceneNotice, setSceneNotice] = useState('');
   const [syncConflict, setSyncConflict] = useState(false);
   const [zen, saveZen] = useDeckDisplaySwitch(zenKey);
   const [zenIdle, setZenIdle] = useState(false);
@@ -227,7 +229,7 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
   const activeSceneId = scene?.id;
   const previewTile = targetReady && deckActionTile(preview, audioTarget, Math.max(savedRevision ?? -1, announcedRevision), scene);
   const feedbackKey = scene?.tiles.flatMap((tile, index) => tile?.feedback ? [index] : []).join(',');
-  const ambient = useDeckAmbient(ambientMinutes, Boolean(scene) && !editing && !profilesOpen && !pluginsOpen && !preview && !confirm && !busy, region);
+  const ambient = useDeckAmbient(ambientMinutes, Boolean(scene) && !tasksOpen && !editing && !profilesOpen && !pluginsOpen && !preview && !confirm && !busy, region);
   const hubBatteries = localTarget && reports(target, 'peripherals');
   const pollsPeripherals = hubBatteries && scene?.tiles.some((tile) => tile?.live === 'peripherals');
   const { data: hubPeripherals } = useResource(ambient ? '/api/alerts/ambient' : '/api/peripherals?target=hub', !ambient && pollsPeripherals ? 60_000 : null,
@@ -447,10 +449,10 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
   }, [message]);
 
   useEffect(() => {
-    if (!restoreNotice) return undefined;
-    const timer = setTimeout(() => setRestoreNotice(''), 4500);
+    if (!sceneNotice) return undefined;
+    const timer = setTimeout(() => setSceneNotice(''), 4500);
     return () => clearTimeout(timer);
-  }, [restoreNotice]);
+  }, [sceneNotice]);
 
   function leave() {
     close();
@@ -473,7 +475,7 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
     if (!draftRef.current) void activate(id, true);
   }
   function handleKeys(event) {
-    if (pluginsOpen || profilesOpen || event.defaultPrevented || event.target.closest('input, select, textarea, dialog, [role="dialog"]')) return;
+    if (tasksOpen || pluginsOpen || profilesOpen || event.defaultPrevented || event.target.closest('input, select, textarea, dialog, [role="dialog"]')) return;
     if (event.key === 'Escape' && confirm === null) {
       if (editing && entry !== null) setEntry(null);
       else if (editing) return;
@@ -563,6 +565,7 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
       const value = await request(profileUrl(profileRef.current), { method: 'PUT', headers: { 'Content-Type': 'application/json' },
         body: '{"revision":' + saved.revision + ',"layout":' + layoutJson(draft) + '}' }, readDeckJson);
       install(value);
+      if (value.playlist_removed) setMessage({ text: t('已从场景进入动作中移除“打开歌单”') });
       setSyncConflict(false);
       setEditor(null);
       setEntry(null);
@@ -678,6 +681,10 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
       return;
     }
     if (!tile || busy || !canRun) return;
+    if (tile.live === 'ai_tasks') {
+      setTasksOpen(true);
+      return;
+    }
     const reason = tileBlockReason(tile, eligibility);
     if (reason) {
       reportError(t(reason));
@@ -819,9 +826,10 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
       const setting = app ? t('{p1} · {p2}', { p1: app, p2: label }) : label;
       return enterDetails[detail] ? t('{p1} · {p2}', { p1: setting, p2: t(enterDetails[detail]) }) : setting;
     });
-    if (failed?.length) {
-      setRestoreNotice(t('未能恢复：{p1}', { p1: new Intl.ListFormat(getLocale()).format([...new Set(failed)]) }));
-    }
+    const notices = new Set(result.results?.filter(entry => entry.status === 'skipped' && entry.detail)
+      .map(entry => t(entry.detail)));
+    if (failed?.length) notices.add(t('未能恢复：{p1}', { p1: new Intl.ListFormat(getLocale()).format([...new Set(failed)]) }));
+    setSceneNotice([...notices].join(' · '));
     refreshTarget();
   }
 
@@ -925,7 +933,8 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
                   const state = tileState(tile, { sample: localTarget ? sample : target.snapshot, audio,
                     media: targetTrack, focus, ai, feedback: feedback[index], peripherals, system });
                   const label = tile ? labelFor(tile, layout, catalog) : t('添加按键');
-                  const isButton = editing || tile?.kind === 'folder' || Boolean(tile?.steps.length);
+                  const taskKey = tile?.live === 'ai_tasks';
+                  const isButton = editing || taskKey || tile?.kind === 'folder' || Boolean(tile?.steps.length);
                   const classes = 'deck-key';
                   const rich = Boolean(state.readings) || undefined;
                   const hasLed = tile && (tile.kind === 'toggle' || Boolean(tile.feedback));
@@ -937,7 +946,7 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
                   const content = <>
                     {blocked ? <span className="deck-key-led" data-tone="warm" data-permission="blocked" aria-hidden="true" />
                       : hasLed && <span className="deck-key-led" data-active={Boolean(state.active)} aria-hidden="true" />}
-                    {state.readings ? <LiveReadout tile={tile} title={label} readings={state.readings} /> : state.value ? <>
+                    {state.readings ? <LiveReadout tile={tile} title={label} readings={state.readings} preview={editing} hidden={ambient || tasksOpen} /> : state.value ? <>
                       <div className="deck-key-metric-top"><KeyIcon tile={tile} state={state} deviceId={audioTarget} appIcons={appIcons} /></div>
                       <div className="deck-key-reading"><strong className="deck-key-value numeric">{state.value}</strong>
                         <span className="deck-key-name">{label}</span></div>
@@ -952,7 +961,7 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
                   const hasCover = CUSTOM_ICON_RE.test(tile?.icon || '') || undefined;
                   return <div key={index} data-deck-slot={index} className="deck-slot" data-span={tile?.span ?? 1}
                     data-selected={editing && entry === index}>
-                    {isButton ? <button type="button" className={classes} title={title}
+                    {isButton ? <button type="button" className={classes} title={title} aria-haspopup={!editing && taskKey ? 'dialog' : undefined}
                       data-deck-color={tile?.color || 'slate'} data-kind={tile?.kind} data-active={Boolean(state.active)} data-selected={editing && entry === index}
                       data-empty={!tile} data-has-cover={hasCover} data-rich={rich} data-warning={Boolean(warning) || undefined} disabled={!editing && ((reason && !blocked) || busy || !canRun)} aria-description={blocked ? message : undefined} aria-pressed={tile?.kind === 'toggle' ? Boolean(state.active) : undefined}
                       {...previewGesture(index, tile)} onClick={(event) => {
@@ -960,6 +969,7 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
                         suppressTap.current = null;
                         if (event.detail && held?.button === event.currentTarget &&
                             (event.nativeEvent.pointerId == null || held.id === event.nativeEvent.pointerId)) return;
+                        if (taskKey) event.currentTarget.focus({ preventScroll: true });
                         pressTile(index, tile);
                       }}>{content}</button>
                       : <div className={classes} title={warning ? title : undefined} data-empty={!tile} data-has-cover={hasCover} data-rich={rich}
@@ -1005,7 +1015,7 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
       </div> : !message && <p className="deck-loading" role="status">{t('正在加载 Deck…')}</p>}
       <DeckTouchStrip key={audioTarget} deviceId={audioTarget} target={target} track={targetTrack} faders={faders} reportError={reportError} disabled={!canRun} updating={audioUpdating}
         onMediaChange={localTarget ? media.reload : refreshDevices} visible={!ambient} />
-      {((message && linkCurrent) || restoreNotice) && <div className={`deck-toast ${message?.error ? 'is-error' : ''}`}>
+      {((message && linkCurrent) || sceneNotice) && <div className={`deck-toast ${message?.error ? 'is-error' : ''}`}>
         {message && linkCurrent && <div className="deck-toast-line" role={message.error ? 'alert' : 'status'}>
         {!message.error && <Check size={14} aria-hidden="true" />}
         {message.links ? <div className="deck-toast-links flex flex-wrap gap-2">{message.links.map((id, index) =>
@@ -1014,7 +1024,7 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
             {message.links.length > 1 && ` ${catalog?.launchers?.find((item) => item.id === id)?.name || index + 1}`}
           </a>)}</div> : <span>{message.text}</span>}
         </div>}
-        {restoreNotice && <span className="muted" role="status">{restoreNotice}</span>}
+        {sceneNotice && <span className="muted" role="status">{sceneNotice}</span>}
       </div>}
       <div className="deck-screenshot">
         <ScreenshotControl key={audioTarget} deviceId={localTarget ? null : audioTarget} deviceName={target.name} controlRef={screenshot} disabled={!canRun} />
@@ -1045,6 +1055,7 @@ export default function DeckPage({ close, hub, devices, defaultDevice, sample, f
         </Modal>}
       </AnimatePresence>
     </div>
+    {tasksOpen && <DeckTaskSheets hostName={hub.name} offline={hubOffline || hub.online === false} onClose={() => setTasksOpen(false)} />}
     {ambient && <DeckAmbient track={targetTrack} calendar={calendar}
       peripherals={ambientPeripherals} lowBatteries={lowBatteries}
       sample={ambientSample} alerts={ambientSample?.active_alerts} />}

@@ -143,7 +143,7 @@ class Job:
                     return True
         return False
 
-    def __init__(self):
+    def __init__(self, *, git=False):
         class Basic(ctypes.Structure):
             _fields_ = [("times", ctypes.c_int64 * 2), ("flags", wintypes.DWORD),
                         ("sizes", ctypes.c_size_t * 2), ("count", wintypes.DWORD),
@@ -157,6 +157,12 @@ class Job:
         self.handle = wintypes.HANDLE(self.kernel.CreateJobObjectW(None, None))
         limits = Extended()
         limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if git:
+            # JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_JOB_MEMORY.
+            # Git for Windows can launch a second executable through cmd/git.exe.
+            limits.basic.flags |= 0x8 | 0x200
+            limits.basic.count = 4
+            limits.memory[1] = 512 * 1024 * 1024
         if not self.handle or not self.kernel.SetInformationJobObject(
                 self.handle, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
             self.close()
@@ -315,7 +321,40 @@ class Server:
     def read_message(self):
         line = self.process.stdout.readline(4 * 1024 * 1024)
         if not line.endswith(b"\n"):
-            raise EOFError
+            # A turn diff is a replaceable notification. Drain a large JSON
+            # string without relaxing the framing limit for requests or replies.
+            match = re.search(rb'"diff"\s*:\s*"', line[:4096])
+            if not match or len(line) < 4 * 1024 * 1024:
+                raise EOFError
+            start = match.end()
+            prefix = line[:start]
+            end = line.rfind(b"\\n", start)
+            while end > start and line[end - 1] == 92:
+                end = line.rfind(b"\\n", start, end)
+            if end > start:
+                prefix += line[start:end + 2]
+            chunk = line[start:]
+            while True:
+                closing = re.search(rb'(?<!\\)(?:\\\\)*"', chunk)
+                if closing:
+                    tail = chunk[closing.end() - 1:]
+                    if not tail.endswith(b"\n"):
+                        tail += self.process.stdout.readline(4096)
+                    if len(tail) > 4096 or not tail.endswith(b"\n"):
+                        raise EOFError
+                    message = json.loads(prefix + tail)
+                    if message.get("method") != "turn/diff/updated" or "id" in message:
+                        raise EOFError
+                    message["params"]["_truncated"] = True
+                    return message
+                if chunk.endswith(b"\n"):
+                    raise EOFError
+                escaped = (len(chunk) - len(chunk.rstrip(b"\\"))) % 2
+                chunk = self.process.stdout.readline(65536)
+                if not chunk:
+                    raise EOFError
+                if escaped:
+                    chunk = b"\\" + chunk
         return json.loads(line)
 
     async def read(self):

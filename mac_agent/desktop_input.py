@@ -3,6 +3,7 @@
 import ctypes as c
 from ctypes import wintypes as w
 import logging
+import ntpath
 import plistlib
 import subprocess
 from threading import Lock
@@ -66,12 +67,43 @@ MAC_KEY_FLAGS = {
 }
 CG_EVENT_SOURCE_HID_SYSTEM_STATE = 1
 INPUT_LOCK = Lock()
+# Only available for app-specific shortcuts, outside the public hotkey vocabulary.
+APP_PUNCTUATION = {"\x60": (0xC0, 50), "\\": (0xDC, 42), "/": (0xBF, 44)}
 
 
-def parse_hotkey(value):
+class ForegroundMismatch(RuntimeError):
+    pass
+
+
+def _foreground_matches(platform, expected):
+    if platform == "macos":
+        from AppKit import NSWorkspace
+
+        workspace = NSWorkspace.sharedWorkspace()
+        app = workspace.frontmostApplication()
+        return bool(app and app.bundleIdentifier() == expected and workspace.frontmostApplication() == app)
+
+    import psutil
+
+    user32 = c.WinDLL("user32", use_last_error=True)
+    user32.GetForegroundWindow.restype = w.HWND
+    user32.GetWindowThreadProcessId.argtypes = [w.HWND, c.POINTER(w.DWORD)]
+    window = user32.GetForegroundWindow()
+    pid = w.DWORD()
+    if not window or not user32.GetWindowThreadProcessId(window, c.byref(pid)) or not pid.value:
+        return False
+    try:
+        image = ntpath.basename(psutil.Process(pid.value).exe())
+    except psutil.Error:
+        return False
+    return image.casefold() == expected.casefold() and user32.GetForegroundWindow() == window
+
+
+def parse_hotkey(value, *, app_shortcut=False):
     keys = [key.strip().lower() for key in value.split("+")]
     modifiers, key = keys[:-1], keys[-1]
-    if (key not in WIN_KEYS or key not in MAC_KEYS or len(modifiers) > 4
+    known = (key in WIN_KEYS and key in MAC_KEYS) or (app_shortcut and key in APP_PUNCTUATION)
+    if (not known or len(modifiers) > 4
             or any(item not in WIN_MOD for item in modifiers)
             or len({WIN_MOD[item] for item in modifiers}) != len(modifiers)):
         raise ValueError("无效的快捷键组合")
@@ -96,7 +128,7 @@ def mac_text_chunks(units):
         start = end
 
 
-def windows_input(modifiers, key, text):
+def windows_input(modifiers, key, text, *, check_fresh=None):
     class Keyboard(c.Structure):
         _fields_ = [("key", w.WORD), ("scan", w.WORD), ("flags", w.DWORD),
                     ("time", w.DWORD), ("extra", c.c_size_t)]
@@ -123,7 +155,8 @@ def windows_input(modifiers, key, text):
             add(0, scan=unit, unicode=True)
             add(0, up=True, scan=unit, unicode=True)
     else:
-        codes = [WIN_MOD[modifier] for modifier in modifiers] + [WIN_KEYS[key]]
+        code = APP_PUNCTUATION[key][0] if key in APP_PUNCTUATION else WIN_KEYS[key]
+        codes = [WIN_MOD[modifier] for modifier in modifiers] + [code]
         for code in codes:
             add(code)
         for code in reversed(codes):
@@ -131,12 +164,15 @@ def windows_input(modifiers, key, text):
 
     user32 = c.WinDLL("user32", use_last_error=True)
     user32.GetForegroundWindow.restype = w.HWND
-    if not user32.GetForegroundWindow():
+    if check_fresh is None and not user32.GetForegroundWindow():
         raise RuntimeError("需要已解锁的交互式桌面")
     send = user32.SendInput
     send.argtypes = [w.UINT, c.POINTER(Input), c.c_int]
     send.restype = w.UINT
-    if send(len(events), (Input * len(events))(*events), c.sizeof(Input)) != len(events):
+    batch = (Input * len(events))(*events)
+    if check_fresh is not None:
+        check_fresh()
+    if send(len(events), batch, c.sizeof(Input)) != len(events):
         raise RuntimeError("Windows 未接受桌面输入")
 
 
@@ -240,19 +276,31 @@ def mac_input(modifiers, key, text, *, symbolic_binding=None, check_fresh=None):
 
 
 def dispatch_input(platform, *, audit_device="hub", audit_hub="local", shortcut=None, preset=None, text=None,
-                   check_fresh=None):
+                   check_fresh=None, foreground=None):
     if sum(item is not None for item in (shortcut, preset, text)) != 1:
         raise ValueError("只能指定一种桌面输入")
     if preset is not None:
         shortcut = PRESETS.get(preset, {}).get(platform)
         if shortcut is None:
             raise ValueError("此平台不支持该桌面预设")
-    modifiers, key = parse_hotkey(shortcut) if shortcut is not None else ([], None)
+    modifiers, key = parse_hotkey(shortcut, app_shortcut=bool(foreground)) if shortcut is not None else ([], None)
     if text is not None:
         text_units(text)
     send = {"windows": windows_input, "macos": mac_input}.get(platform)
     if send is None:
         raise ValueError("此平台不支持桌面输入")
+
+    def before_send():
+        if check_fresh is not None:
+            check_fresh()
+        if foreground is not None:
+            try:
+                if _foreground_matches(platform, foreground):
+                    return
+            except (ImportError, OSError, RuntimeError):
+                pass
+            raise ForegroundMismatch()
+
     with INPUT_LOCK:
         options = {}
         if platform == "macos":
@@ -264,6 +312,9 @@ def dispatch_input(platform, *, audit_device="hub", audit_hub="local", shortcut=
             detail = ({"text_length": len(text)} if text is not None else
                       {"preset": preset} if preset is not None else {"hotkey": "+".join([*modifiers, key])})
             keyboard_policy.audit(audit_hub, audit_device, detail)
-            if check_fresh is not None:
-                options["check_fresh"] = check_fresh
+            if key in APP_PUNCTUATION:
+                options["symbolic_binding"] = APP_PUNCTUATION[key][1], sum(MAC_MOD[m] for m in modifiers)
+                modifiers, key = [], None
+        if foreground is not None or check_fresh is not None:
+            options["check_fresh"] = before_send
         send(modifiers, key, text, **options)

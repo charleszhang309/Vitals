@@ -739,6 +739,7 @@ def test_task_display_snapshots(tmp_path):
     managed.identity = (root, 1, 2)
     managed.data = dict(history=[], steps=[])
     managed.pending, managed.changes = [], {}
+    managed.edits = tasks.codex_changes.Edits()
     managed.change = lambda **kwargs: None
     command = "pwsh -Command '" + "a" * 400 + "'"
     managed.item_event("item/started", dict(item=dict(id="i", type="commandExecution", command=command)))
@@ -861,3 +862,159 @@ def test_valid_directory_junction_retarget_before_first_turn(live, tmp_path_fact
     _winapi.CreateJunction(str(tmp_path_factory.mktemp("also-valid")), str(live.project))
     assert live.host.post(API, json=payload("done")).status_code == 422
     assert not live.calls
+
+
+@pytest.mark.parametrize("prompt,state", [("edits", "completed"), ("edit-error", "error"), ("edit-wait", "interrupted")])
+def test_changes_survive_terminal_states(live, prompt, state):
+    client = live.host
+    url = start(client, prompt)
+    if prompt == "edit-wait":
+        wait(client, url, "running", lambda d: d["changes"]["commands"])
+        client.post(url + "/interrupt")
+    detail = wait(client, url, state)
+    changes = client.get(url + "/changes")
+    assert changes.headers["cache-control"] == "no-store"
+    data = changes.json()
+    assert detail["changes"] == dict(files=1, added=1, removed=1, commands=1, revision=data["revision"])
+    assert data["commands"] == 1 and not data["truncated"] and data["scope"] == "task"
+    assert data["files"][0]["rounds"] == [{"round": 1, "diff": "@@ -1 +1 @@\n-before\n+after\n"}]
+    client.portal.call(live.manager.forget, detail["id"])
+    assert client.get(url + "/changes").status_code == 404
+
+
+def test_changes_followup_reverts_and_only_one_baseline(live, monkeypatch):
+    calls = []
+
+    def capture(*args, **kwargs):
+        calls.append(kwargs)
+        raise tasks.codex_git.Unavailable("timeout")
+
+    monkeypatch.setattr(tasks.codex_git, "snapshot", capture)
+    client = live.host
+    url = start(client, "async")
+    req, question = pending(client, url)
+    client.post(req, json={"answers": [question["questions"][0]["options"][0]["id"]]})
+    summary = wait(client, url, "completed")["changes"]
+    assert summary["files"] == 1 and summary["added"] == summary["removed"] == 2
+    edits = client.get(url + "/changes").json()
+    assert [r["round"] for r in edits["files"][0]["rounds"]] == [1, 2]
+    assert edits["files"][0]["rounds"][1]["diff"].endswith("-after\n+before\n")
+    assert len(calls) == 1 and calls[0]["baseline"] and 0 < calls[0]["timeout"] <= 3
+
+
+def test_project_squatted_preview_base(live):
+    from backend.tests.test_codex_changes import git
+    git(live.project, "init", "-q")
+    base = live.manager.data_dir / "git-preview"
+    base.write_bytes(b"occupied")
+    url = start(live.host, "done")
+    wait(live.host, url, "completed")
+    response = live.host.get(url + "/changes/project")
+    assert response.status_code == 200
+    assert response.json() == tasks.codex_git.unavailable("failed")
+    assert base.read_bytes() == b"occupied"
+
+
+def test_project_routes_and_auth(live, monkeypatch, tmp_path_factory):
+    from backend.tests.test_codex_changes import git
+    home = tmp_path_factory.mktemp("git-home")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
+    client, remote = live.host, live.remote
+    git(live.project, "init", "-q")
+    (live.project / "old").write_bytes(b"dirty\n")
+    url = start(client, "done")
+    detail = wait(client, url, "completed")
+    assert detail["changes"] == dict(files=0, added=0, removed=0, commands=0, revision=0)
+    (live.project / ".env").write_bytes(b"secret-canary")
+    (live.project / "new").write_bytes(b"hello\n")
+    project = url + "/changes/project"
+    response = remote.get(project)
+    assert response.headers["cache-control"] == "no-store" and response.json()["available"]
+    files = {row["path"]: row for row in response.json()["files"]}
+    assert files["old"]["before_task"] and not files["new"]["before_task"]
+    assert remote.get(project + "/no-such-file").status_code == 404
+    assert remote.get(project + "/" + files[".env"]["id"]).status_code == 409
+    preview = project + "/" + files["new"]["id"]
+    assert "+hello" in remote.get(preview).json()["diff"]
+    assert client.patch(CONFIG, json={"codex_tasks": {"devices": []}}).status_code == 200
+    for path in (url + "/changes", project, preview):
+        response = remote.get(path)
+        assert response.status_code == 403 and response.headers["cache-control"] == "no-store"
+    live.project.rename(live.project.with_name("previous-project-dir"))
+    live.project.mkdir()
+    assert client.get(project).json()["reason"] == "unsafe_repo"
+    assert client.patch(CONFIG, json={"codex_tasks": {"enabled": False}}).status_code == 200
+    for path in (url + "/changes", project, preview):
+        assert client.get(path).status_code == 409
+
+
+def test_project_reauthorizes_and_throttles(live, monkeypatch):
+    client, remote = live.host, live.remote
+    urls = [start(client, "done") + "/changes/project" for _ in range(3)]
+    gates = [Event(), Event()]
+    release = Event()
+
+    def block(*args, **kwargs):
+        next(event for event in gates if not event.is_set()).set()
+        release.wait(4)
+        return {"private": True}
+
+    monkeypatch.setattr(tasks.codex_git, "snapshot", block)
+    with ThreadPoolExecutor() as pool:
+        first = pool.submit(remote.get, urls[0])
+        assert gates[0].wait(2)
+        assert client.get(urls[0]).status_code == 429
+        second = pool.submit(client.get, urls[1])
+        assert gates[1].wait(2)
+        assert client.get(urls[2]).status_code == 429
+        assert client.patch(CONFIG, json={"codex_tasks": {"devices": []}}).status_code == 200
+        release.set()
+        assert first.result().status_code == 403 and second.result().status_code == 200
+
+
+def test_baseline_parallel_timeout_and_slot_recovery(live, monkeypatch):
+    running = Event()
+    release = Event()
+    times = []
+    original = rpc.Server.call
+
+    def blocked(*args, **kwargs):
+        if kwargs["baseline"]:
+            running.set()
+            release.wait(5)
+            return {"too late"}
+        return {"available": True}
+
+    async def observe(server, method, *args, **kwargs):
+        if method == "thread/start":
+            assert await asyncio.to_thread(running.wait, 1)
+            times.append(time.monotonic())
+        elif method == "turn/start":
+            times.append(time.monotonic())
+        return await original(server, method, *args, **kwargs)
+
+    monkeypatch.setattr(tasks.codex_git, "snapshot", blocked)
+    monkeypatch.setattr(rpc.Server, "call", observe)
+    try:
+        url = start(live.host, "done")
+        assert times[1] - times[0] < 1.6
+        assert not live.manager.git_runs
+        assert live.host.get(url + "/changes/project").json()["available"]
+    finally:
+        release.set()
+    assert live.manager.tasks[url.split("/")[-1]].before is None
+
+
+def test_project_rechecks_identity_after_read(live, monkeypatch):
+    url = start(live.host, "done")
+    wait(live.host, url, "completed")
+
+    def swap(*args, **kwargs):
+        live.project.rename(live.project.with_name("replaced-" + live.project.name))
+        live.project.mkdir()
+        return {"private": True}
+
+    monkeypatch.setattr(tasks.codex_git, "snapshot", swap)
+    result = live.host.get(url + "/changes/project").json()
+    assert result["reason"] == "unsafe_repo" and "private" not in result

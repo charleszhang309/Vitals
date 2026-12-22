@@ -24,6 +24,7 @@ from . import deck_webhooks
 from . import control_models as controls
 from .inventory_models import AppID
 from .deck_plugins import DeckPluginError
+from .deck_plugin_manager import OFFICIAL
 from .deck_scenes import RESTORABLE
 from . import deck_windows
 from .launchers import launch_app
@@ -169,6 +170,8 @@ SCREENSHOT_PRESETS = {"region_screenshot", "screenshot_area", "snipping_tool"}
 
 
 def on_enter_allowed(action_id, args):
+    if action_id == "plugin":
+        return (args.get("plugin_id"), args.get("action_id")) != ("music-plus", "open-playlist")
     return action_id not in CLIENT_ACTIONS and not (
         action_id == "preset" and args.get("preset") in SCREENSHOT_PRESETS)
 
@@ -379,7 +382,8 @@ class DeckActions:
         for plugin in plugins:
             for action in plugin.get("actions", []):
                 action["restorable"] = False
-                action["on_enter_allowed"] = True
+                action["on_enter_allowed"] = on_enter_allowed("plugin", {
+                    "plugin_id": plugin["id"], "action_id": action["id"]})
         actions = []
         for id_, (name, _, fields) in BUILTINS.items():
             if id_ == "preset":
@@ -397,7 +401,7 @@ class DeckActions:
                           for entry in settings.launchers],
             "folders": [{"id": folder.id, "name": folder.name} for folder in settings.deck.folders],
             "power_modes": self.power.available_modes(settings.power_modes) if self.power else [],
-            "live_sources": ["cpu", "gpu", "system", "focus", "ai", "peripherals", "memory", "network"],
+            "live_sources": ["cpu", "gpu", "system", "focus", "ai", "ai_tasks", "peripherals", "memory", "network"],
         }
 
     async def audio(self, client, snapshot):
@@ -624,8 +628,15 @@ class DeckActions:
         elif action_id == "screenshot":
             return {"effect": "screenshot"}
         elif action_id == "plugin":
+            if (on_enter or scene is not None) and not on_enter_allowed(action_id, action.params):
+                return {"status": "skipped", "detail": "场景进入时已跳过打开歌单"}
             value = await self.plugin_call(self.plugins.execute_action, args.plugin_id, args.action_id, args.args)
-            if args.plugin_id in {"obs-studio", "davinci-resolve"} and isinstance(value, dict) and value.get("ok") is False:
-                raise PluginCallError("execution_failed")
+            if args.plugin_id in OFFICIAL and isinstance(value, dict) and value.get("ok") is False:
+                error = PluginCallError("execution_failed")
+                # Only expose fixed prompts, never arbitrary plugin errors or configuration.
+                if value.get("message") in ("请先切换到 VS Code", "请先切换到 VS Code Insiders",
+                                            "请先切换到 Cursor", "请先切换到 Spotify"):
+                    error.detail = value["message"]
+                raise error
             return {"value": value}
         return {}

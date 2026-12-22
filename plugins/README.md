@@ -6,14 +6,20 @@ Deck 插件可以提供按键动作、按键状态和按键显示变量。插件
 
 打开 Deck 顶栏的「插件」。安装后即可使用，启停和保存配置无需重启。通过商店安装的插件保存于主中心数据目录的 `plugins/`，可在「已安装」中卸载。
 
+### 更新商店安装的插件 / Updating a managed copy
+
+更新主中心后，已安装的副本仍保留原版本，重复安装同一 ID 会被拒绝。先在主机上比较已安装版本与商店版本，私下记好配置并确认能重新输入密码。卸载会删除该插件的已保存配置。卸载旧版后从商店重新安装，恢复兼容设置，再检查版本、启用状态和按键。
+
+Updating the Hub leaves installed copies in place. The store rejects duplicate IDs. Compare the installed and catalog versions on the host, record settings privately and make sure you have the original secrets. **Uninstalling removes saved settings.** Uninstall the old copy, reinstall from the updated store, re-enter compatible settings and check the version, enabled state and Deck buttons.
+
 ## 官方插件 / Official Plugins
 
 | 插件 / Plugin | 功能 / Features | 使用说明 / Guide |
 | --- | --- | --- |
-| OBS Studio | 录屏、推流、场景、音视频源控制与实时状态 | [OBS Studio](obs-studio/README.md) |
-| DaVinci Resolve | 14 个剪辑、播放及工作区快捷动作 | [DaVinci Resolve](davinci-resolve/README.md) |
-| VS Code / Cursor | 10 个编辑器快捷动作及工作区启动 | [VS Code / Cursor](vscode-cursor/README.md) |
-| Music Plus | 6 个音乐控制动作、播放状态和曲目信息 | [Music Plus](music-plus/README.md) |
+| OBS Studio | 录屏、推流、场景、音视频源控制与实时状态 / Recording, streaming, scenes, audio and video sources, and live status | [OBS Studio](obs-studio/README.md) |
+| DaVinci Resolve | 14 个剪辑、播放及工作区快捷动作 / 14 editing, playback and workspace shortcuts | [DaVinci Resolve](davinci-resolve/README.md) |
+| VS Code / Cursor | 9 个快捷键和 1 个打开工作区动作 / Nine shortcuts and one Open Workspace action | [VS Code / Cursor](vscode-cursor/README.md) |
+| Music Plus | 6 个音乐控制动作、播放状态和曲目信息 / Six music controls, playback status and track details | [Music Plus](music-plus/README.md) |
 
 ## 插件管理
 

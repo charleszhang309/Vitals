@@ -1,5 +1,13 @@
 # Changelog
 
+## 3.6.0-beta.4 (pre-release)
+
+- Preview changes from a Codex task started in Vitals or view changes across its whole project. Both views are read-only and available only on allowed devices.
+- Files that may contain secrets show their names only, with no diff content.
+- Added the AI Tasks Deck key.
+- Bundled Music Plus 1.0.2 and VS Code / Cursor 1.0.1. Shortcuts target the matching app, and failed plugin actions stop a macro.
+- Layouts containing the AI Tasks key cannot be imported into older Vitals versions.
+
 ## 3.6.0-beta.3 (pre-release)
 
 - Start Codex tasks on your Windows host from allowed devices.

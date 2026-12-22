@@ -92,7 +92,7 @@ def test_deck_webhook_blocks_a_public_address_of_the_hub_listener(monkeypatch):
     assert caught.value.status_code == 403
 
 
-@pytest.mark.parametrize("plugin", ["obs-studio", "davinci-resolve", "custom"])
+@pytest.mark.parametrize("plugin", ["obs-studio", "davinci-resolve", "vscode-cursor", "music-plus", "custom"])
 def test_official_failure_stops_macro_and_custom_json_is_preserved(plugin):
     from backend.deck import Step
     from backend.deck_actions import PluginCallError, execute_macro
@@ -107,6 +107,36 @@ def test_official_failure_stops_macro_and_custom_json_is_preserved(plugin):
         with pytest.raises(PluginCallError):
             asyncio.run(run)
         subject.plugins.execute_action.assert_called_once()
+
+
+def test_foreground_prompt_survives_official_failure_without_exposing_other_messages():
+    subject = engine()
+    action = Action(id="plugin", params={"plugin_id": "vscode-cursor", "action_id": "quick-open"})
+    for message, detail in [("请先切换到 Cursor", "请先切换到 Cursor"), ("private path", "Deck 插件执行失败")]:
+        subject.plugins.execute_action = Mock(return_value={"ok": False, "message": message})
+        with pytest.raises(HTTPException) as error:
+            asyncio.run(subject.invoke(action, "hub", None))
+        assert error.value.status_code == 409 and error.value.detail == detail
+
+
+def test_playlist_is_manual_only_and_stored_scene_loads():
+    from backend.deck import Scene
+
+    subject = engine()
+    subject.plugins.catalog = lambda: [{"id": "music-plus", "actions": [{"id": "open-playlist"}, {"id": "next-track"}]}]
+    actions = asyncio.run(subject.catalog())["plugins"][0]["actions"]
+    assert [item["on_enter_allowed"] for item in actions] == [False, True]
+    params = {"plugin_id": "music-plus", "action_id": "open-playlist"}
+    definition = {"id": "work", "title": "Work", "on_enter": [{"action": {"id": "plugin", "params": params}}]}
+    with pytest.raises(ValueError):
+        Scene.model_validate(definition)
+    stored = Scene.model_validate(definition, context={"stored": True})
+    action = stored.on_enter[0].action
+    subject.plugins.execute_action = Mock(return_value={"ok": True})
+    result = asyncio.run(subject.invoke(action, "hub", None, on_enter=True))
+    assert result == {"status": "skipped", "detail": "场景进入时已跳过打开歌单"}
+    subject.plugins.execute_action.assert_not_called()
+    assert asyncio.run(subject.invoke(action, "hub", None)) == {"value": {"ok": True}}
 
 
 @pytest.mark.parametrize("op,direction,initial,expected", [
@@ -143,7 +173,7 @@ def test_relative_mac_audio_reads_the_device_between_steps(op, direction, initia
 
 def test_catalog_advertises_platforms_live_sources_and_url_field():
     catalog = asyncio.run(engine().catalog())
-    assert catalog["live_sources"] == ["cpu", "gpu", "system", "focus", "ai", "peripherals", "memory", "network"]
+    assert catalog["live_sources"] == ["cpu", "gpu", "system", "focus", "ai", "ai_tasks", "peripherals", "memory", "network"]
     fields = {action["id"]: action["parameters"] for action in catalog["actions"]}
     flags = {action["id"]: action for action in catalog["actions"]}
     assert all(not flags[key]["on_enter_allowed"] for key in ("clipboard", "focus", "open_url", "screenshot"))

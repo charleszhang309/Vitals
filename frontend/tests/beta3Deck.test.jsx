@@ -534,6 +534,17 @@ it('drops a queued manual selection when the layout changes after the tap', asyn
   expect(screen.getByRole('button', { name: 'Work', pressed: true })).toBeTruthy();
 });
 
+it.each([['en-US', 'Skipped Open Playlist when entering the scene.'], ['zh-CN', '场景进入时已跳过打开歌单']])(
+  'shows a skipped playlist step alongside successful scene effects in %s', async (locale, message) => {
+    setLocale(locale);
+    activate = body => Response.json({ ...active, scene: body.scene, generation: 'done',
+      results: [{ status: 'skipped', detail: '场景进入时已跳过打开歌单' }, { effect: 'opened' }] });
+    renderDeck();
+    fireEvent.click(await screen.findByRole('button', { name: 'Work' }));
+    expect(await screen.findByText(message)).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Work', pressed: true })).toBeTruthy();
+  });
+
 it.each([['en-US', /did not match/], ['zh-CN', /设备状态与请求的设置不一致/]])(
   'localizes scene readback errors in %s', async (locale, expected) => {
     setLocale(locale);
@@ -673,6 +684,22 @@ it('keeps tracking a pending scene when another profile advances the layout revi
   await vi.waitFor(() => expect(actions('scene/activate').at(-1)).toEqual({
     scene: 'home', target: 'hub', revision: 2, expected_generation: 'finished',
   }));
+});
+
+it('shows the playlist migration notice only on the save that removed it', async () => {
+  const request = fetch.getMockImplementation();
+  fetch.mockImplementation(async (url, options) => {
+    const response = await request(url, options);
+    if (url.pathname !== '/api/deck' || options.method !== 'PUT' || layoutRevision !== 2) return response;
+    return Response.json({ ...await response.json(), playlist_removed: true });
+  });
+  renderDeck();
+  const notice = 'Removed Open Playlist from scene entry actions.';
+  for (const migrated of [true, false]) {
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit Deck' }));
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Save' })));
+    expect(screen.queryAllByText(notice)).toHaveLength(migrated ? 1 : 0);
+  }
 });
 
 it('keeps scene changes in the editor and saving read-only with respect to activation', async () => {

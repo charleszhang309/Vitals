@@ -1,6 +1,6 @@
 import { createElement } from 'react';
 import {
-  Activity, AppWindow, ArrowDownUp, AudioLines, BatteryCharging, BellOff, Gamepad2, Mouse, Pin, SunMoon, Bell, Bookmark, Camera, Circle, Clapperboard, ClipboardPaste, Code2, Coffee, Cpu,
+  Activity, AppWindow, ArrowDownUp, AudioLines, BatteryCharging, BellOff, Gamepad2, Mouse, Pin, SunMoon, Bell, Bookmark, Bot, Camera, Circle, Clapperboard, ClipboardPaste, Code2, Coffee, Cpu,
   ExternalLink, Film, Gpu, MemoryStick, Flame, FolderOpen, Gauge, Globe, Headphones, Home, Keyboard, Layers, Lock, Mic, MicOff,
   Monitor, MonitorOff, MonitorSpeaker, Moon, Music, Pause, Play, Plug, Power, Radio, Rocket, Scissors, Search,
   SkipBack, SkipForward, Sliders, Sparkles, Sun, Terminal, Thermometer, Timer, Tv, Video, Volume1, Volume2,
@@ -184,7 +184,7 @@ export const DECK_ICONS = {
   monitor: Monitor, 'monitor-off': MonitorOff, lock: Lock, power: Power, moon: Moon, sun: Sun,
   keyboard: Keyboard, terminal: Terminal, 'code-2': Code2, rocket: Rocket, globe: Globe,
   layers: Layers, sliders: Sliders, timer: Timer, thermometer: Thermometer, cpu: Cpu,
-  sparkles: Sparkles, 'folder-open': FolderOpen, plug: Plug, zap: Zap, flame: Flame,
+  sparkles: Sparkles, bot: Bot, 'folder-open': FolderOpen, plug: Plug, zap: Zap, flame: Flame,
   bell: Bell, bookmark: Bookmark, wifi: Wifi, home: Home, circle: Circle,
   search: Search, activity: Activity, pin: Pin, 'bell-off': BellOff, 'sun-moon': SunMoon, mouse: Mouse,
   gamepad: Gamepad2, battery: BatteryCharging, 'arrow-down-up': ArrowDownUp, 'audio-lines': AudioLines, coffee: Coffee, clipboard: ClipboardPaste, gauge: Gauge,

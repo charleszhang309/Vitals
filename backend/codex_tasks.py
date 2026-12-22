@@ -6,7 +6,7 @@ import json
 import os
 import secrets
 from pathlib import Path
-from threading import Lock
+from threading import BoundedSemaphore, Lock, Thread
 import time
 from typing import Literal
 from uuid import UUID
@@ -17,6 +17,7 @@ from pydantic import Field, ValidationError
 
 from mac_agent.ai_tasks import sanitize_title
 from .ai_tasks_hub import SESSION_ID
+from . import codex_changes, codex_git
 from .codex_access import Actor, Probes, identify, project_directory
 from .codex_client import Failure, Server, locate
 from .codex_requests import COMMAND, FILE, KINDS, QUESTION, Pending, deny, inner_command, now, path_info, visible
@@ -150,6 +151,9 @@ class Task:
         self.bound = asyncio.Event()
         self.pending = []
         self.changes = {}
+        self.edits = codex_changes.Edits()
+        self.before = None
+        self.salt = secrets.token_bytes(16)
         self.claim = asyncio.Lock()
         self.expiry = None
 
@@ -158,7 +162,7 @@ class Task:
         return self.data["ended_at"] is None
 
     def detail(self):
-        return {**self.data, "pending_count": len(self.pending),
+        return {**self.data, "changes": self.edits.detail(), "pending_count": len(self.pending),
                 "request": self.pending[0].view if self.pending else None}
 
     def status(self):
@@ -242,9 +246,11 @@ class Task:
 
     def check_bytes(self, extra=None):
         requests = self.pending + ([extra] if extra else [])
-        if (len(self.changes) > 256 or size(self.changes)
-                + sum(size(p.params) + size(p.view) for p in requests) > MAX_BYTES):
+        available = MAX_BYTES - size(self.changes) - sum(size(p.params) + size(p.view) for p in requests)
+        if len(self.changes) > 256 or available < 0:
             raise Failure()
+        self.edits.fit(available)
+        return available
 
     def item_event(self, method, params):
         item = params.get("item") or {}
@@ -279,6 +285,8 @@ class Task:
             self.step(key, "file", ", ".join(p["text"] for p in paths), status, paths=paths)
         elif kind == "commandExecution":
             command = item["command"]
+            if status in ("done", "failed"):
+                self.edits.command()
             self.step(key, "command", visible((inner_command(command) or command)[:300]), status)
         elif kind == "agentMessage":
             text = visible(item.get("text", "")[:20000])
@@ -329,6 +337,7 @@ class Task:
             if not isinstance(turn, str) or not turn or len(turn) > 256:
                 raise Failure()
             self.turn = turn
+            self.edits.begin()
             self.bound.set()
             if not self.stopping:
                 self.change()
@@ -459,6 +468,60 @@ class Task:
         return self.detail()
 
 
+# Keep blocked filesystem calls out of the shared executor. Two spare
+# workers allow recovery after a timeout without unbounded thread creation.
+_GIT_WORKERS = BoundedSemaphore(4)
+
+
+async def git_worker(read, timeout):
+    if not _GIT_WORKERS.acquire(blocking=False):
+        raise TimeoutError
+    loop = asyncio.get_running_loop()
+    future = loop.create_future()
+
+    def deliver(value, error):
+        if not future.done():
+            if error:
+                future.set_exception(error)
+            else:
+                future.set_result(value)
+
+    def work():
+        try:
+            try:
+                result = read()
+            except Exception as error:
+                loop.call_soon_threadsafe(deliver, None, error)
+            else:
+                loop.call_soon_threadsafe(deliver, result, None)
+        except RuntimeError:
+            pass  # loop closed during shutdown
+        finally:
+            _GIT_WORKERS.release()
+
+    thread = Thread(target=work, daemon=True, name="codex-project")
+    try:
+        thread.start()
+    except RuntimeError:
+        _GIT_WORKERS.release()
+        raise TimeoutError from None
+    try:
+        return await asyncio.wait_for(future, timeout)
+    finally:
+        if future.cancelled() and os.name == "nt" and thread.is_alive():
+            import ctypes
+            from ctypes import wintypes
+            kernel = ctypes.WinDLL("kernel32")
+            kernel.OpenThread.restype = wintypes.HANDLE
+            handle = kernel.OpenThread(1, False, thread.native_id)  # THREAD_TERMINATE
+            if handle:
+                try:
+                    if thread.is_alive():
+                        kernel.CancelSynchronousIo(wintypes.HANDLE(handle))
+                finally:
+                    kernel.CloseHandle(wintypes.HANDLE(handle))
+
+
 class CodexTasks:
     def __init__(self, config, hub, data_dir, config_path):
         self.config, self.hub = config, hub
@@ -472,6 +535,7 @@ class CodexTasks:
         self.ids = OrderedDict()
         self.probes = Probes()
         self.launching = set()
+        self.git_runs = set()
         self.drain = None
         self.done = OrderedDict()
         self.push = None
@@ -613,6 +677,14 @@ class CodexTasks:
                     task.record(pending, SYSTEM, "expired")
                     task.change(immediate=True)
                     break
+        elif (method == "turn/diff/updated" and task.turn and params.get("turnId") == task.turn
+              and not task.turn_ended.is_set()):
+            rows, cut = await asyncio.to_thread(codex_changes.parse, task.identity[0], params.get("diff"))
+            if task.active:
+                if params.get("_truncated") and rows:
+                    rows[-1]["truncated"] = True
+                task.edits.replace((rows, cut or bool(params.get("_truncated"))), task.check_bytes())
+                task.change()
         elif method == "turn/completed":
             turn = params["turn"]
             if task.turn and turn["id"] == task.turn and not task.turn_ended.is_set():
@@ -637,6 +709,64 @@ class CodexTasks:
         if tid not in self.tasks:
             raise HTTPException(404, "找不到这项任务。")
         return self.tasks[tid]
+
+    async def read_project(self, slot, project, identity, salt, before=None, file_id=None, *, baseline=False):
+        if slot in self.git_runs or len(self.git_runs) >= 2:
+            raise HTTPException(429, "正在读取项目变更，请稍后重试。")
+        self.git_runs.add(slot)
+        timeout = 3 if baseline else 5
+        deadline = time.monotonic() + timeout
+
+        def read():
+            try:
+                if directory_identity(project, self) != identity:
+                    raise codex_git.Unavailable()
+                result = codex_git.snapshot(identity[0], salt, before, file_id,
+                                            base=self.data_dir / "git-preview",
+                                            baseline=baseline, timeout=deadline - time.monotonic())
+                if directory_identity(project, self) != identity:
+                    raise codex_git.Unavailable()
+                return result
+            except HTTPException:
+                raise codex_git.Unavailable() from None
+            except codex_git.Unavailable:
+                raise
+            except (Failure, OSError, ValueError, RuntimeError):
+                raise codex_git.Unavailable("failed") from None
+
+        try:
+            return await git_worker(read, timeout)
+        finally:
+            self.git_runs.discard(slot)
+
+    async def baseline(self, server, project, identity):
+        try:
+            return await self.read_project(server, project, identity, b"", baseline=True)
+        except Exception:
+            # Optional context must never prevent starting a turn.
+            return None
+
+    async def project_changes(self, task, actor, file_id=None):
+        try:
+            if not task.configured():
+                raise codex_git.Unavailable()
+            result = await self.read_project(task, task.project, task.identity, task.salt, task.before, file_id)
+            if not task.configured():
+                raise codex_git.Unavailable()
+            return result
+        except (TimeoutError, codex_git.Unavailable) as error:
+            reason = "timeout" if isinstance(error, TimeoutError) else error.reason
+            if file_id is None:
+                return codex_git.unavailable(reason)
+            if reason == "secret":
+                raise HTTPException(409, "敏感文件不提供差异预览。") from None
+            if reason == "unknown":
+                raise HTTPException(404, "找不到这项变更。") from None
+            raise HTTPException(409, "无法读取项目变更。") from None
+        finally:
+            self.check(actor)
+            if self.get(task.id) is not task:
+                raise HTTPException(404, "找不到这项任务。")
 
     async def start(self, actor, start):
         self.check(actor)
@@ -672,7 +802,7 @@ class CodexTasks:
         config = self.config
         server = Server(self.event, self.lost)
         self.launching.add(server)
-        task = None
+        task = baseline = None
         try:
             self.check(actor)
             if project not in self.config.projects:
@@ -687,6 +817,7 @@ class CodexTasks:
             await server.start(exe)
             self.check(actor)
             thread_params, turn_params = overrides(folder, start.access)
+            baseline = asyncio.create_task(self.baseline(server, project, identity))
             result = await server.call("thread/start", thread_params)
             await asyncio.to_thread(verify, result, folder, start.access)
             tid = result["thread"]["id"]
@@ -702,6 +833,10 @@ class CodexTasks:
             self.ids[key] = fingerprint, tid, time.monotonic() + RETRY_WINDOW
             self.publish()
             try:
+                try:
+                    task.before = await asyncio.wait_for(baseline, 1)
+                except TimeoutError:
+                    task.before = None
                 await task.begin(start.prompt, actor)
             except Stale:
                 await task.interrupt()
@@ -714,6 +849,8 @@ class CodexTasks:
             await asyncio.to_thread(self.audit.append, actor, "start", start.access, code)
             raise HTTPException(409, "无法安全启动 Codex 任务。") from None
         finally:
+            if baseline and not baseline.done():
+                baseline.cancel()
             if server in self.launching:
                 self.launching.remove(server)
                 server.close()
@@ -772,6 +909,17 @@ def codex_router(manager):
     async def detail(task_id: str, request: Request):
         await authorized(request)
         return manager.get(task_id).detail()
+
+    @router.get("/{task_id}/changes")
+    async def changes(task_id: str, request: Request):
+        await authorized(request)
+        return manager.get(task_id).edits.view()
+
+    @router.get("/{task_id}/changes/project")
+    @router.get("/{task_id}/changes/project/{file_id}")
+    async def project(task_id: str, request: Request, file_id: str | None = None):
+        actor = await authorized(request)
+        return await manager.project_changes(manager.get(task_id), actor, file_id)
 
     @router.post("/{task_id}/requests/{request_id}")
     async def answer(task_id: str, request_id: str, request: Request):

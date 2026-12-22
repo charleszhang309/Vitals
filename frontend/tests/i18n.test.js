@@ -18,6 +18,12 @@ test('translations interpolate parameters and retain Chinese source text as a fa
   assert.equal(translate('en-US', 'A custom name'), 'A custom name');
 });
 
+test('Deck foreground prompts name the selected app in English', () => {
+  for (const app of ['VS Code', 'VS Code Insiders', 'Cursor', 'Spotify']) {
+    assert.equal(translate('en-US', `请先切换到 ${app}`), `Switch to ${app} first.`);
+  }
+});
+
 test('an existing formatter and message reader pick up a language change', () => {
   const date = localizedDate({ month: 'short', weekday: 'short', timeZone: 'UTC' });
   const time = Date.UTC(2026, 8, 7);
