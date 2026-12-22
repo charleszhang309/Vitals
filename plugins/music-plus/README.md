@@ -25,6 +25,10 @@ Spotify 的收藏快捷键会切换喜欢状态，需要 Spotify 桌面应用处
 
 Spotify's Like shortcut toggles the saved state and requires the foreground desktop app. macOS Music and Spotify use Automation permission. System media keys and Spotify shortcuts require Deck keyboard control. Other macOS players can accept system media keys in Auto mode. Their metadata is unavailable unless exposed by the supported Music/Spotify interfaces. Windows metadata comes from supported OS media sessions.
 
+在 macOS 上，Music Plus 只发送一次随机播放或 Apple Music 收藏指令，随后用约 2.5 秒确认结果。若未能确认，请先检查播放器状态再按键。
+
+On macOS, Music Plus sends shuffle and Apple Music Favorite commands once and waits up to about 2.5 seconds for confirmation. If unconfirmed, check the player before pressing the key again.
+
 自动模式下，Windows 优先使用当前媒体会话，其次是正在播放的会话，最后是首个会话。macOS 优先选择正在播放的应用，其次是暂停的应用，同状态优先选音乐。已停止的应用不参与控制。若两者均未播放或暂停，播放/暂停和上下曲使用系统媒体键。暂停的播放器优先于浏览器等系统媒体键目标。
 
 In Auto, Windows uses the current session, then a playing session, then the first session. macOS prefers playing over paused, with Music first on ties. A paused player takes priority over system media keys even if a browser is playing audio. Stopped apps are ignored for controls. When neither player is playing or paused, transport uses system media keys. Windows shuffle shortcuts also require foreground Spotify.

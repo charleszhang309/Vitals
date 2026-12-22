@@ -57,6 +57,21 @@ it('prioritizes confirmed requests, errors, running and recent completions, igno
   expect(deckTaskState({ ...frame(), enabled: false, codex_tasks_enabled: false }, now).state).toBe('off');
 });
 
+it('shows a possible interruption only when no higher-priority task is visible', () => {
+  const stale = { ...row, id: 'stale', state: 'error', detail: 'stale', project: 'Old' };
+  const state = (...tasks) => deckTaskState(frame(stale, ...tasks), now);
+  const done = { ...row, id: 'fresh', state: 'completed', detail: null, ended_at: now - 1000 };
+  const fallback = { state: 'error', value: '!', hint: 'May have been interrupted · Old' };
+  expect(state()).toEqual(fallback);
+  expect(state({ ...row, state: 'running' }).state).toBe('running');
+  expect(state(done)).toMatchObject({ state: 'completed', hint: 'Completed · Demo' });
+  expect(state({ ...done, ended_at: now - 1800000 })).toEqual(fallback);
+  expect(state({ ...row, state: 'error', detail: 'failed', ended_at: now - 2000 }).hint).toBe('Error · Demo');
+  expect(state(row).state).toBe('needs_user');
+  render(<AiTasksDetail resource={{ data: frame(done) }} title="AI Tasks" />);
+  expect(state(done)).toEqual(fallback);
+});
+
 it('uses the same automatic bot icon on both faces and keeps quota distinct', () => {
   const view = render(<><KeyIcon tile={tile} state={{}} /><LiveReadout tile={tile} readings={{}} preview />
     <KeyIcon tile={{ ...tile, live: 'ai' }} state={{}} /></>);

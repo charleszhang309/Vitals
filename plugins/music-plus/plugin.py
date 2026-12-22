@@ -25,10 +25,22 @@ _io_lock = Lock()
 
 UNAVAILABLE = "播放器暂不可用，请检查播放器或系统权限。 / Player unavailable. Check the player and system permissions."
 UNSUPPORTED = "当前播放器不支持该操作。 / This player does not support this action."
+UNCONFIRMED = "指令已发送，但无法确认是否生效。 / Command sent, but the change could not be confirmed."
 FOREGROUND = "请先切换到 Spotify"
 
 # Fixed script and positional arguments; no user-entered data becomes script source.
 MAC_EXTRA = """
+function setAndConfirm(target, property, wanted) {
+    target[property] = wanted;
+    const deadline = Date.now() + 2500;
+    do {
+        if (target[property]() === wanted) return "ok";
+        if (deadline - Date.now() < 100) break;
+        delay(0.1);
+    } while (Date.now() < deadline);
+    return "unconfirmed";
+}
+
 function run(args) {
     ObjC.import("AppKit");
     const bundle = args[0] === "music" ? "com.apple.Music" : "com.spotify.client";
@@ -38,16 +50,20 @@ function run(args) {
         const property = args[0] === "music" ? "shuffleEnabled" : "shuffling";
         const enabled = app[property]();
         if (typeof enabled !== "boolean") return "unsupported";
-        app[property] = !enabled;
-        return app[property]() === !enabled ? "ok" : "unsupported";
+        return setAndConfirm(app, property, !enabled);
     }
     if (args[1] === "like-track" && args[0] === "music") {
         const track = app.currentTrack;
         let property = "favorited";
-        try { track[property](); } catch (_) { property = "loved"; }
-        if (typeof track[property]() !== "boolean") return "unsupported";
-        track[property] = true;
-        return track[property]() === true ? "ok" : "unsupported";
+        let favorite;
+        try {
+            favorite = track[property]();
+        } catch (_) {
+            property = "loved";
+            favorite = track[property]();
+        }
+        if (typeof favorite !== "boolean") return "unsupported";
+        return setAndConfirm(track, property, true);
     }
     return "unsupported";
 }
@@ -182,9 +198,9 @@ def _windows(preferred, action_id=None):
         return asyncio.run(_windows_operation(preferred, action_id))
 
 
-def _jxa(script, *args):
+def _jxa(script, *args, timeout=3):
     result = subprocess.run(["/usr/bin/osascript", "-l", "JavaScript", "-e", script, *args],
-                            shell=False, timeout=3, check=True, capture_output=True, text=True, encoding="utf-8",
+                            shell=False, timeout=timeout, check=True, capture_output=True, text=True, encoding="utf-8",
                             stdin=subprocess.DEVNULL, env={**os.environ, "LC_ALL": "en_US.UTF-8"})
     return result.stdout.strip()
 
@@ -233,9 +249,11 @@ def _mac(preferred, action_id=None):
         return _result()
     if action_id == "like-track" and source == "spotify":
         return _spotify_shortcut(action_id)
-    status = _jxa(MAC_EXTRA, source, action_id)
+    status = _jxa(MAC_EXTRA, source, action_id, timeout=5)
     if status == "unavailable":
         return _result(UNAVAILABLE)
+    if status == "unconfirmed":
+        return _result(UNCONFIRMED)
     return _result(None if status == "ok" else UNSUPPORTED)
 
 

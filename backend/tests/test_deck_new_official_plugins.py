@@ -37,10 +37,10 @@ def registry():
 
 def test_manifests_and_store_install(registry, tmp_path):
     assert {EDITOR, MUSIC} <= set(OFFICIAL)
-    for plugin_id, actions in [(EDITOR, 10), (MUSIC, 6)]:
+    for plugin_id, actions, version in [(EDITOR, 10, "1.0.1"), (MUSIC, 6, "1.0.2")]:
         plugin = registry.find(plugin_id)
         assert plugin.enabled and plugin.module is not None
-        assert plugin.manifest.version == "1.0.1"
+        assert plugin.manifest.version == version
         assert len(plugin.manifest.actions) == actions
         for item in (plugin.manifest, *plugin.manifest.actions, *plugin.manifest.feedbacks,
                      *plugin.manifest.variables, *plugin.manifest.config_schema):
@@ -312,16 +312,79 @@ def test_mac_music_actions_and_spotify_fallback(registry, monkeypatch):
     for action in ("like-track", "toggle-shuffle"):
         assert registry.execute_action(MUSIC, action) == {"ok": True}
         assert run.call_args.args[0][-3:] == [module.MAC_EXTRA, "music", action]
+        assert run.call_args.kwargs["timeout"] == 5
     registry.update(MUSIC, True, {"default_player": "spotify"})
     assert registry.execute_action(MUSIC, "like-track") == {"ok": True}
     dispatch.assert_called_once_with("macos", foreground="com.spotify.client", shortcut="alt+shift+b")
     assert registry.execute_action(MUSIC, "toggle-shuffle") == {"ok": True}
     assert run.call_args.args[0][-2:] == ["spotify", "toggle-shuffle"]
+    assert run.call_args.kwargs["timeout"] == 5
     dispatch.side_effect = desktop_input.ForegroundMismatch
     assert registry.execute_action(MUSIC, "like-track")["ok"] is False
     assert dispatch.call_count == 2
-    run.side_effect = subprocess.TimeoutExpired("osascript", 3)
+    run.side_effect = subprocess.TimeoutExpired("osascript", 5)
     assert registry.execute_action(MUSIC, "toggle-shuffle")["ok"] is False
+
+
+def test_mac_extra_auto_probe_and_status(registry, monkeypatch):
+    module = registry.find(MUSIC).module
+    monkeypatch.setattr(module, "sys", SimpleNamespace(platform="darwin"))
+    run = Mock()
+    monkeypatch.setattr(module.subprocess, "run", run)
+    for status, message in [("unconfirmed", module.UNCONFIRMED), ("unsupported", module.UNSUPPORTED),
+                            ("unavailable", module.UNAVAILABLE)]:
+        run.reset_mock()
+        run.side_effect = [SimpleNamespace(stdout='{"source":"music","status":"playing"}'), SimpleNamespace(stdout=status)]
+        assert registry.execute_action(MUSIC, "toggle-shuffle") == {"ok": False, "message": message}
+        assert [(c.args[0][4], c.kwargs["timeout"]) for c in run.call_args_list] == [
+            (playback.MEDIA_SCRIPT, 3), (module.MAC_EXTRA, 5)]
+
+
+def test_mac_extra_confirms_one_write_with_a_wall_clock_deadline(registry):
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node required for JXA fixture")
+    fixture = """
+const vm = require("node:vm");
+const assert = require("node:assert/strict");
+const source = require("node:fs").readFileSync(0, "utf8");
+function check(player, property, initial, latency, readMs, expected) {
+    let now = 0;
+    const writes = [], reads = [];
+    const track = {};
+    const app = {currentTrack: track};
+    const like = property === "favorited" || property === "loved";
+    Object.defineProperty(like ? track : app, property, {
+        get: () => () => {
+            if (!writes.length) return initial;
+            reads.push(now);
+            now += readMs;
+            return now >= latency ? writes[0] : initial;
+        },
+        set: value => writes.push(value),
+    });
+    const args = [player, like ? "like-track" : "toggle-shuffle"];
+    const status = vm.runInNewContext(source + "run(args)", {
+        args, Application: () => app, ObjC: {import() {}},
+        $: {NSRunningApplication: {runningApplicationsWithBundleIdentifier: () => ({count: 1})}},
+        Date: {now: () => now}, delay(seconds) { now += seconds * 1000; },
+    }, {timeout: 1000});
+    assert.equal(status, expected);
+    assert.deepEqual(writes, expected === "unsupported" ? [] : [like || !initial]);
+    if (writes.length) assert.equal(reads[0], 0);
+    if (reads.length > 1) assert.equal(reads[1], readMs + 100);
+    if (expected === "unconfirmed") assert.ok(now >= 2400 && now <= 2500 + readMs);
+    if (expected === "ok") assert.ok(now >= latency && now < latency + 100 + readMs);
+}
+check("music", "shuffleEnabled", false, 1234, 0, "ok");
+check("spotify", "shuffling", true, 508, 0, "ok");
+check("music", "favorited", false, 1234, 0, "ok");
+check("music", "loved", true, 0, 0, "ok");
+check("music", "shuffleEnabled", false, Infinity, 150, "unconfirmed");
+check("music", "shuffleEnabled", false, 2600, 2700, "ok");
+check("music", "shuffleEnabled", null, Infinity, 0, "unsupported");
+"""
+    subprocess.run([node, "-e", fixture], input=registry.find(MUSIC).module.MAC_EXTRA, text=True, check=True, timeout=5)
 
 
 def test_mac_auto_metadata_and_local_media_key(registry, monkeypatch):

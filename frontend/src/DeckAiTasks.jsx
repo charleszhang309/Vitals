@@ -21,8 +21,9 @@ export function deckTaskState(data, now) {
     const hint = !questions ? t('等你批准') : questions === pending.length ? t('等你回答') : t('需要你');
     return { state: 'needs_user', value: pending.length, hint };
   }
-  const failed = tasks.filter(task => task.state === 'error' && task.detail !== 'interrupted')
-    .sort((a, b) => ended(b) - ended(a))[0];
+  const errors = tasks.filter(task => task.state === 'error' && task.detail !== 'interrupted')
+    .sort((a, b) => ended(b) - ended(a));
+  const failed = errors.find(task => task.detail !== 'stale');
   if (failed) return { state: 'error', value: '!', hint: [t('出错'), failed.project].filter(Boolean).join(' · ') };
   const running = tasks.filter(task => task.state === 'running' || (task.state === 'needs_user' && task.detail === 'quiet'));
   if (running.length) {
@@ -34,6 +35,8 @@ export function deckTaskState(data, now) {
   const latest = tasks.filter(task => task.state === 'completed' && now - ended(task) < 30 * 60_000 && !viewedCompletion(task))
     .sort((a, b) => ended(b) - ended(a))[0];
   if (latest) return { state: 'completed', value: '✓', hint: [t('完成'), latest.project].filter(Boolean).join(' · ') };
+  const stale = errors[0];
+  if (stale) return { state: 'error', value: '!', hint: [t('可能已中断'), stale.project].filter(Boolean).join(' · ') };
   return { state: 'idle', value: 0, hint: t('没有任务') };
 }
 
