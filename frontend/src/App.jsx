@@ -368,7 +368,7 @@ export default function App() {
         </SectionBoundary>}
         {deckOpen && <SectionBoundary fullViewport onBack={closeDeck}>
           <Suspense fallback={<p className="main-content" role="status">{t('正在加载 Deck…')}</p>}>
-            <DeckPage close={closeDeck} hub={hub} devices={devices} onTarget={setDeckDevice}
+            <DeckPage hubOffline={telemetry.socketUnavailable} close={closeDeck} hub={hub} devices={devices} onTarget={setDeckDevice}
               defaultDevice={defaultDevice} sample={telemetry.sample} history={telemetry.history} focus={focusTimer} refreshDevices={agents.retry}
               calendar={calendarData} ambientMinutes={ambientMinutes} onAmbientMinutes={setAmbientMinutes} />
           </Suspense>

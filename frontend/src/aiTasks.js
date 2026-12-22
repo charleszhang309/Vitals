@@ -200,9 +200,43 @@ export function useAiTasks(read = true, refreshOnReconnect = false) {
   return snapshot;
 }
 
-const CLOCK_INTERVAL = 1_000;
+// Device-local and bounded. A new turn can finish under the same task ID.
+const viewed = new Set();
+const completionKey = (id, task) => JSON.stringify([id, task.ended_at ?? task.last_activity_at]);
+export const viewedCompletion = task => viewed.has(completionKey(task.id, task));
 
-export function useVisibleAiTaskClock(ref, active) {
+export function useViewedCompletion(task, id, row) {
+  const key = id && task.state === 'completed' ? completionKey(id, task) : null;
+  useEffect(() => {
+    if (!key || viewed.has(key)) return;
+    let visible = !row || typeof IntersectionObserver !== 'function';
+    let observer, disposed = false;
+    function cleanup() {
+      disposed = true;
+      observer?.disconnect();
+      document.removeEventListener('visibilitychange', acknowledge);
+    }
+    function acknowledge() {
+      if (disposed || !visible || document.hidden) return;
+      viewed.add(key);
+      if (viewed.size > 512) viewed.delete(viewed.values().next().value);
+      cleanup();
+      // A mounted Deck key must update even if no more telemetry arrives.
+      publish({ ...resource });
+    }
+    document.addEventListener('visibilitychange', acknowledge);
+    if (!visible) {
+      observer = new IntersectionObserver(entries => {
+        visible = entries.at(-1).isIntersecting;
+        acknowledge();
+      });
+      observer.observe(row.current);
+    } else acknowledge();
+    return cleanup;
+  }, [key, row]);
+}
+
+export function useVisibleAiTaskClock(ref, active, interval = 1_000) {
   const [, setTick] = useState(0);
   useEffect(() => {
     const target = ref.current;
@@ -213,7 +247,7 @@ export function useVisibleAiTaskClock(ref, active) {
     let lastTick = Date.now();
     function tick() {
       const now = Date.now();
-      if (visible && !document.hidden && now - lastTick >= CLOCK_INTERVAL) {
+      if (visible && !document.hidden && now - lastTick >= interval) {
         lastTick = now;
         setTick(now);
       }
@@ -222,7 +256,7 @@ export function useVisibleAiTaskClock(ref, active) {
       if (disposed) return;
       if (visible && !document.hidden) {
         tick();
-        timer ??= window.setInterval(tick, CLOCK_INTERVAL);
+        timer ??= window.setInterval(tick, interval);
       } else {
         window.clearInterval(timer);
         timer = undefined;
@@ -240,6 +274,6 @@ export function useVisibleAiTaskClock(ref, active) {
       window.clearInterval(timer);
       document.removeEventListener('visibilitychange', sync);
     };
-  }, [ref, active]);
+  }, [ref, active, interval]);
   return Date.now();
 }

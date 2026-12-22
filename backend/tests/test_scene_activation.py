@@ -1,4 +1,5 @@
 import asyncio
+import json
 from datetime import datetime, timezone
 from threading import Event
 from types import SimpleNamespace
@@ -79,6 +80,66 @@ async def next_command(agents, snapshot):
 
 def acknowledge(agents, command, **result):
     agents.result("mac", UUID(command["id"]), CommandResult(**result))
+
+
+def test_stored_playlist_skips_only_that_step(tmp_path):
+    _, client, actions, volume, activate = setup(tmp_path, [])
+    layout = client.get("/api/deck").json()["layout"]
+    steps = [step("volume", step=10), step("plugin", plugin_id="music-plus", action_id="open-playlist"), step("mute")]
+    layout["scenes"][0]["on_enter"] = steps
+    assert client.post("/api/deck/validate", json=layout).status_code == 422
+
+    def store_legacy():
+        with Scratchpad(tmp_path).connect() as db:
+            db.execute("UPDATE deck_profiles SET document=? WHERE device_id='hub'", (json.dumps(layout),))
+
+    steps.append(step("screenshot"))
+    store_legacy()
+    assert "detail" in activate("work")
+    assert volume["percent"] == 35
+    steps.pop()
+    store_legacy()
+    result = activate("work")
+    assert result["enter_error"] is None and volume["percent"] == 45 and volume["muted"]
+    actions.invoke.assert_not_awaited()
+    notice = {"status": "skipped", "detail": "场景进入时已跳过打开歌单"}
+    assert result["results"][1] == notice
+    assert client.get("/api/deck/scene/active").json()["results"] == [notice]
+
+
+def test_save_migrates_only_existing_playlist_entries_once(tmp_path):
+    _, client, _, _, _ = setup(tmp_path, [])
+    layout = client.get("/api/deck").json()["layout"]
+    playlist = step("plugin", plugin_id="music-plus", action_id="open-playlist")
+    work, home = layout["scenes"]
+    work["on_enter"] = [step("mute"), playlist, step("volume", step=10)]
+    work["tiles"] = [{"title": "Playlist", "steps": [playlist]}]
+
+    def save(revision=1):
+        return client.put("/api/deck", json={"revision": revision, "layout": layout})
+
+    assert save().status_code == 422
+    with Scratchpad(tmp_path).connect() as db:
+        db.execute("UPDATE deck_profiles SET document=? WHERE device_id='hub'", (json.dumps(layout),))
+    for scene in (work, home):
+        scene["on_enter"].append(playlist)
+        assert save().status_code == 422
+        scene["on_enter"].pop()
+    assert save(0).status_code == 409
+    work["tiles"][0]["title"] = "Renamed"
+    result = save().json()
+    assert result["playlist_removed"] is True
+    layout = result["layout"]
+    edited = layout["scenes"][0]
+    assert [s["action"]["id"] for s in edited["on_enter"]] == ["mute", "volume"]
+    assert edited["tiles"][0]["title"] == "Renamed"
+    assert edited["tiles"][0]["steps"][0]["action"] == playlist["action"]
+    loaded = client.get("/api/deck").json()
+    assert loaded["layout"] == layout and "playlist_removed" not in loaded
+    saved = save(2)
+    assert saved.is_success and "playlist_removed" not in saved.json()
+    edited["on_enter"].append(playlist)
+    assert save(3).status_code == 422
 
 
 def test_enter_restore_and_user_changes(tmp_path):

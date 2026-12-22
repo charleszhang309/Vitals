@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 
 from backend.agents import AgentRegistry, CommandResult, Heartbeat
 from backend.config import ROOT, Settings
-from backend.deck import Action, DeckStore, Step, WriteLayout, deck_router
+from backend.deck import Action, DeckStore, Step, Tile, WriteLayout, deck_router
 from backend.deck_actions import DeckActions, execute_macro
 from backend.deck_plugins import DeckPluginRegistry
 from backend.scratchpad import Scratchpad
@@ -26,6 +26,14 @@ def deck(tmp_path):
     store = DeckStore(scratchpad.connect)
     store.initialize()
     return store
+
+
+def test_ai_tasks_live_tile():
+    assert Tile(kind="live", live="ai_tasks").model_dump()["live"] == "ai_tasks"
+    assert Tile(kind="live", live="ai", live_source="codex", span=2).live == "ai"
+    with pytest.raises(ValueError, match="AI 任务按键只能占一格"):
+        WriteLayout(revision=0, layout={"scenes": [{"id": "main", "title": "Main", "tiles": [
+            {"kind": "live", "live": "ai_tasks", "span": 2}]}]})
 
 
 def test_layout_revisions_and_change_stream(deck):

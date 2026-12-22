@@ -148,7 +148,8 @@ Open the full HTTPS address printed by Serve, such as `https://<host>.<tailnet>.
 Click the grid icon in the top bar (especially great in fullscreen on an iPad next to your monitor):
 - **Glass Keys & Custom Covers**. Mix standard `1×1` and wide `2×1` keys. Pick a vector icon or upload a PNG, JPG, WebP, or SVG cover that syncs across devices.
 - **Touch Strip**. Adjust speaker and microphone volume, mute either channel, and play, pause, or skip on the selected host. Swipe the board to change scenes.
-- **Four Key Types**: Trigger Actions, Two-State Toggles, Live Data Tiles (CPU/GPU temp, Focus countdown, AI quota), and Scenes / Nested Folders (`3×2` to `6×3` grids, drag-and-drop editing, JSON import/export).
+- **Four Key Types**: Trigger Actions, Two-State Toggles, Live Data Tiles (CPU/GPU temp, Focus countdown, AI Quota, AI Tasks), and Scenes / Nested Folders (`3×2` to `6×3` grids, drag-and-drop editing, JSON import/export).
+- **AI Tasks** shows Codex and Claude Code activity on a separate 1×1 key. Tap to see the task list. If exactly one task needs your input and it’s a managed Codex task you can access, the key opens that task directly. Tapping the key never approves a request.
 - **Temporary Target Switching**: Control Windows or your remote MacBook directly from Deck; exits cleanly back to your default host when leaving Deck.
 - **Built-in Universal Engine**:
   - Cross-platform **Hotkeys & Text Snippets** (Windows `SendInput`, macOS `CGEvent` with the local Deck keyboard opt-in and PostEvent grant).

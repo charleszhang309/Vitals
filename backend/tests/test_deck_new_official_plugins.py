@@ -1,5 +1,9 @@
 from contextlib import nullcontext
 import json
+import os
+import plistlib
+import shutil
+import sys
 from pathlib import Path
 import subprocess
 from threading import Event, Thread
@@ -9,12 +13,12 @@ from unittest.mock import AsyncMock, Mock, call
 import pytest
 from fastapi import HTTPException
 
-from backend import media_desktop
+from backend import deck_plugin_targets as targets, media_desktop
 from backend.media import MediaBridge
 from backend.deck_plugin_manager import OFFICIAL, DeckPluginManager
 from backend.deck_plugins import DeckPluginError, DeckPluginRegistry
 from backend.scratchpad import Scratchpad
-from mac_agent import desktop_input, keyboard_policy, playback
+from mac_agent import desktop_input, keyboard_policy, playback, scene_clock
 
 
 EDITOR = "vscode-cursor"
@@ -36,6 +40,7 @@ def test_manifests_and_store_install(registry, tmp_path):
     for plugin_id, actions in [(EDITOR, 10), (MUSIC, 6)]:
         plugin = registry.find(plugin_id)
         assert plugin.enabled and plugin.module is not None
+        assert plugin.manifest.version == "1.0.1"
         assert len(plugin.manifest.actions) == actions
         for item in (plugin.manifest, *plugin.manifest.actions, *plugin.manifest.feedbacks,
                      *plugin.manifest.variables, *plugin.manifest.config_schema):
@@ -61,7 +66,7 @@ def test_manifests_and_store_install(registry, tmp_path):
                 assert f"plugins/{plugin_id}/{filename}" in source
 
     managed.update(EDITOR, updates={"editor": "cursor", "workspace_path": str(tmp_path)})
-    managed.update(MUSIC, updates={"default_player": "spotify", "playlist_uri": "spotify:playlist:example"})
+    managed.update(MUSIC, updates={"default_player": "spotify", "playlist_uri": "spotify:playlist:37i9dQZF1DXcBWIGoYBM5M"})
     assert managed.registry.find(EDITOR).module._settings["editor"] == "cursor"
     assert managed.registry.find(MUSIC).module._settings["default_player"] == "spotify"
     for plugin_id, updates in [(EDITOR, {"editor": "cmd"}), (EDITOR, {"workspace_path": "x" * 501}),
@@ -69,6 +74,17 @@ def test_manifests_and_store_install(registry, tmp_path):
         with pytest.raises(HTTPException) as error:
             managed.update(plugin_id, updates=updates)
         assert error.value.status_code == 422
+    for plugin_id, field, invalid in [(EDITOR, "workspace_path", str(tmp_path / "missing")),
+                                      (MUSIC, "playlist_uri", "spotify:run:anything")]:
+        plugin = managed.registry.find(plugin_id)
+        previous = plugin.settings.copy()
+        for enabled in (True, False):
+            managed.update(plugin_id, enabled=enabled)
+            with pytest.raises(HTTPException) as error:
+                managed.update(plugin_id, updates={field: invalid})
+            assert error.value.status_code == 422 and plugin.settings == previous
+            assert (plugin.module is not None) == enabled
+        managed.update(plugin_id, updates={field: ""})
     for plugin_id, action, params in [(EDITOR, "open-workspace", {"path": 42}),
                                       (MUSIC, "open-playlist", {"uri": True}),
                                       (MUSIC, "play-pause", {"uri": "https://example.com"})]:
@@ -80,38 +96,38 @@ def test_manifests_and_store_install(registry, tmp_path):
 def test_editor_all_shortcuts(registry, monkeypatch, platform, native, primary):
     module = registry.find(EDITOR).module
     monkeypatch.setattr(module, "sys", SimpleNamespace(platform=platform))
-    dispatch, win, mac, require, audit = Mock(), Mock(), Mock(), Mock(), Mock()
-    monkeypatch.setattr(desktop_input, "dispatch_input", dispatch)
-    monkeypatch.setattr(module, "_windows_punctuation", win)
-    monkeypatch.setattr(desktop_input, "mac_input", mac)
+    send, require, audit = Mock(), Mock(), Mock()
+    monkeypatch.setattr(desktop_input, "mac_input" if native == "macos" else "windows_input", send)
     monkeypatch.setattr(keyboard_policy, "require_enabled", require)
     monkeypatch.setattr(keyboard_policy, "audit", audit)
-
+    checked = Mock(return_value=True)
+    monkeypatch.setattr(desktop_input, "_foreground_matches", checked)
+    send.side_effect = lambda *args, **kwargs: kwargs["check_fresh"]()
     for action in ("toggle-terminal", "toggle-sidebar", "command-palette", "quick-open", "split-editor", "run-task",
                    "format-document", "global-search", "toggle-comment"):
         assert registry.execute_action(EDITOR, action) == {"ok": True}
-    assert dispatch.call_args_list == [call(native, shortcut=value) for value in (
-        f"{primary}+b", f"{primary}+shift+p", f"{primary}+p", f"{primary}+shift+b", "shift+alt+f", f"{primary}+shift+f",
-    )]
-    if platform == "win32":
-        assert win.call_args_list == [call(["ctrl"], 0xC0), call(["ctrl"], 0xDC), call(["ctrl"], 0xBF)]
-        mac.assert_not_called()
-    else:
-        assert mac.call_args_list == [call([], None, None, symbolic_binding=(50, 1 << 18)),
-                                      call([], None, None, symbolic_binding=(42, 1 << 20)),
-                                      call([], None, None, symbolic_binding=(44, 1 << 20))]
-        assert require.call_count == 3
-        assert audit.call_args_list == [call("local", "hub", {"hotkey": name}) for name in ("ctrl+`", "cmd+\\", "cmd+/")]
-        win.assert_not_called()
+    expected = "Code.exe" if platform == "win32" else "com.microsoft.VSCode"
+    assert checked.call_args_list == [call(native, expected)] * 9
+    assert [c.args[:2] for c in send.call_args_list if c.args[1] in ("b", "p", "f")] == [
+        ([primary], "b"), ([primary, "shift"], "p"), ([primary], "p"), ([primary, "shift"], "b"),
+        (["shift", "alt"], "f"), ([primary, "shift"], "f")]
+    if platform == "darwin":
+        assert [c.kwargs["symbolic_binding"] for c in send.call_args_list if "symbolic_binding" in c.kwargs] == [
+            (50, 1 << 18), (42, 1 << 20), (44, 1 << 20)]
+        assert require.call_count == audit.call_count == 9
         require.side_effect = RuntimeError("permission denied")
         assert registry.execute_action(EDITOR, "toggle-terminal")["ok"] is False
-        assert mac.call_count == 3
+        assert send.call_count == 9
 
 
 def test_editor_workspace_launch_and_validation(registry, monkeypatch, tmp_path):
     module = registry.find(EDITOR).module
     monkeypatch.setattr(module, "sys", SimpleNamespace(platform="darwin"))
     run = Mock()
+    monkeypatch.setenv("VSCODE_IPC_HOOK_CLI", "other")
+    monkeypatch.setenv("VSCODE_DEV", "1")
+    monkeypatch.setenv("NODE_OPTIONS", "other")
+    monkeypatch.setenv("ELECTRON_RUN_AS_NODE", "1")
     monkeypatch.setattr(module.subprocess, "run", run)
     monkeypatch.setattr(module, "_mac_cli", Mock(return_value=["/mock/bin/cursor"]))
     folder = tmp_path / "project & notes"
@@ -125,6 +141,7 @@ def test_editor_workspace_launch_and_validation(registry, monkeypatch, tmp_path)
     assert [args.args[0] for args in run.call_args_list] == [["/mock/bin/cursor", str(folder.resolve())],
                                                            ["/mock/bin/cursor", str(other.resolve())]]
     assert all(args.kwargs["shell"] is False and args.kwargs["timeout"] == 10 for args in run.call_args_list)
+    assert not {"VSCODE_IPC_HOOK_CLI", "VSCODE_DEV", "NODE_OPTIONS", "ELECTRON_RUN_AS_NODE"} & run.call_args.kwargs["env"].keys()
     file = tmp_path / "file.txt"
     file.touch()
     for invalid in (str(file), str(tmp_path / "missing"), "--new-window", "relative", "a\0b", "a\nb", "x" * 501):
@@ -154,8 +171,23 @@ def test_windows_editor_uses_executable_and_cli_script_without_batch_shell(regis
     folder.mkdir()
     monkeypatch.setattr(module.shutil, "which", lambda name: str(wrapper) if name == "code.cmd" else None)
     run = Mock()
+    monkeypatch.setenv("VSCODE_IPC_HOOK_CLI", "other")
+    monkeypatch.setenv("VSCODE_DEV", "1")
+    monkeypatch.setenv("NODE_OPTIONS", "other")
+    monkeypatch.setenv("ELECTRON_RUN_AS_NODE", "1")
     monkeypatch.setattr(module.subprocess, "run", run)
+    monkeypatch.delenv("VITALS_DESKTOP_JOB", raising=False)
+    monkeypatch.setattr(subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
+    monkeypatch.setattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000, raising=False)
     assert registry.execute_action(EDITOR, "open-workspace", {"path": str(folder)}) == {"ok": True}
+    assert run.call_args.kwargs["creationflags"] == 0x08000000
+    assert not {"VSCODE_IPC_HOOK_CLI", "VSCODE_DEV", "NODE_OPTIONS"} & run.call_args.kwargs["env"].keys()
+    monkeypatch.setenv("VITALS_DESKTOP_JOB", "1")
+    run.reset_mock()
+    run.side_effect = PermissionError("breakaway denied")
+    assert not registry.execute_action(EDITOR, "open-workspace", {"path": str(folder)})["ok"]
+    run.assert_called_once()
+    assert run.call_args.kwargs["creationflags"] == 0x09000000
     assert run.call_args.args[0] == [str(binary), str(cli), str(folder.resolve())]
     assert run.call_args.kwargs["env"]["ELECTRON_RUN_AS_NODE"] == "1"
     assert run.call_args.kwargs["shell"] is False
@@ -169,12 +201,18 @@ def test_playlist_uri_validation_and_launch(registry, monkeypatch, platform):
     open_windows, run = Mock(), Mock()
     monkeypatch.setattr(module.os, "startfile", open_windows, raising=False)
     monkeypatch.setattr(module.subprocess, "run", run)
-    registry.update(MUSIC, True, {"default_player": "spotify", "playlist_uri": "spotify:playlist:example"})
-    valid = ["spotify:playlist:example", "music://playlist/example", "https://music.example/playlist", "http://music.example/list"]
+    registry.update(MUSIC, True, {"default_player": "spotify", "playlist_uri": "spotify:playlist:37i9dQZF1DXcBWIGoYBM5M"})
+    valid = ["spotify:playlist:37i9dQZF1DXcBWIGoYBM5M", "music://playlist/pl.u-Example",
+             "https://music.apple.com/us/playlist/a%20name/pl.abc", "http://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M?si=abc"]
     assert registry.execute_action(MUSIC, "open-playlist") == {"ok": True}
     for uri in valid[1:]:
         assert registry.execute_action(MUSIC, "open-playlist", {"uri": uri}) == {"ok": True}
-    for uri in ("file:///etc/passwd", "javascript:alert(1)", "ftp://example.com", "https://", "https:missing-host",
+    for uri in ("https://example.com/playlist/pl.abc", "https://music.apple.com/album/pl.example",
+                "https://open.spotify.com.evil.com/playlist/37i9dQZF1DXcBWIGoYBM5M", "spotify:playlist:x", "music:run",
+                "spotify:track:37i9dQZF1DXcBWIGoYBM5M", "music://playlist/../x", "music://anything/p.abc",
+                *("https://music.apple.com/us/playlist/x/pl.abc?q=" + escape for escape in
+                  ("%22", "%27", "%5C", "%2522", "%0D", "%2F", "%3f", "%zz", "%ef%bb%bf")),
+                "file:///etc/passwd", "javascript:alert(1)", "ftp://example.com", "https://", "https:missing-host",
                 "https://user:password@example.com", "https://example.com:abc", "https://example.com/with space",
                 "music:\nplaylist", "spotify:\0playlist", "spotify:", "https://example.com/%0a", "https://example.com/%zz",
                 "https://example.com\\x", "https://example.com/\u200b", "https://example.com/" + "x" * 500):
@@ -210,8 +248,6 @@ def test_windows_media_actions_and_preferred_player(registry, monkeypatch):
     manager.get_current_session.return_value = local
     manager.get_sessions.return_value = [local, spotify]
     monkeypatch.setattr(media_desktop.WindowsMedia, "manager_for_desktop", AsyncMock(return_value=manager))
-    foreground = Mock(return_value=True)
-    monkeypatch.setattr(module, "_spotify_is_foreground", foreground)
     dispatch = Mock()
     monkeypatch.setattr(desktop_input, "dispatch_input", dispatch)
 
@@ -224,17 +260,17 @@ def test_windows_media_actions_and_preferred_player(registry, monkeypatch):
     spotify.try_skip_next_async.assert_awaited_once()
     spotify.try_skip_previous_async.assert_awaited_once()
     spotify.try_change_shuffle_active_async.assert_awaited_once_with(True)
-    dispatch.assert_called_once_with("windows", shortcut="alt+shift+b")
+    dispatch.assert_called_once_with("windows", foreground="Spotify.exe", shortcut="alt+shift+b")
     assert module._windows("spotify") == {"player": "Spotify", "status": "playing", "title": "Track", "artist": "Artist"}
 
     controls.is_shuffle_enabled = False
     assert registry.execute_action(MUSIC, "toggle-shuffle") == {"ok": True}
-    dispatch.assert_called_with("windows", shortcut="ctrl+s")
-    foreground.return_value = False
+    dispatch.assert_called_with("windows", foreground="Spotify.exe", shortcut="ctrl+s")
+    dispatch.side_effect = desktop_input.ForegroundMismatch
     assert registry.execute_action(MUSIC, "like-track")["ok"] is False
     controls.is_next_enabled = False
     assert registry.execute_action(MUSIC, "next-track")["ok"] is False
-    assert dispatch.call_count == 2
+    assert dispatch.call_count == 3
     registry.update(MUSIC, True, {"default_player": "auto"})
     assert registry.execute_action(MUSIC, "like-track")["ok"] is False
 
@@ -264,8 +300,7 @@ def test_mac_music_actions_and_spotify_fallback(registry, monkeypatch):
     monkeypatch.setattr(module, "sys", SimpleNamespace(platform="darwin"))
     run = Mock(return_value=SimpleNamespace(stdout=""))
     monkeypatch.setattr(module.subprocess, "run", run)
-    dispatch, foreground = Mock(), Mock(return_value=True)
-    monkeypatch.setattr(module, "_spotify_is_foreground", foreground)
+    dispatch = Mock()
     monkeypatch.setattr(desktop_input, "dispatch_input", dispatch)
     registry.update(MUSIC, True, {"default_player": "apple-music"})
     for action in ("play-pause", "next-track", "previous-track"):
@@ -279,12 +314,12 @@ def test_mac_music_actions_and_spotify_fallback(registry, monkeypatch):
         assert run.call_args.args[0][-3:] == [module.MAC_EXTRA, "music", action]
     registry.update(MUSIC, True, {"default_player": "spotify"})
     assert registry.execute_action(MUSIC, "like-track") == {"ok": True}
-    dispatch.assert_called_once_with("macos", shortcut="alt+shift+b")
+    dispatch.assert_called_once_with("macos", foreground="com.spotify.client", shortcut="alt+shift+b")
     assert registry.execute_action(MUSIC, "toggle-shuffle") == {"ok": True}
     assert run.call_args.args[0][-2:] == ["spotify", "toggle-shuffle"]
-    foreground.return_value = False
+    dispatch.side_effect = desktop_input.ForegroundMismatch
     assert registry.execute_action(MUSIC, "like-track")["ok"] is False
-    dispatch.assert_called_once()
+    assert dispatch.call_count == 2
     run.side_effect = subprocess.TimeoutExpired("osascript", 3)
     assert registry.execute_action(MUSIC, "toggle-shuffle")["ok"] is False
 
@@ -312,7 +347,7 @@ def test_mac_auto_metadata_and_local_media_key(registry, monkeypatch):
 def test_music_cache_reads_nonblocking_and_discards_obsolete_refresh(registry, monkeypatch):
     module = registry.find(MUSIC).module
     clock = Mock(return_value=100.0)
-    monkeypatch.setattr(module, "monotonic", clock)
+    monkeypatch.setattr(module, "scene_now", clock)
     started, release = Event(), Event()
     state = {"status": "playing", "title": "Song", "artist": "Artist", "player": "Spotify"}
 
@@ -373,3 +408,316 @@ def test_music_cache_reads_nonblocking_and_discards_obsolete_refresh(registry, m
     clock.return_value += 100
     assert module.get_variables() == {}
     assert reader.call_count == 4
+
+
+@pytest.mark.parametrize("editor,expected,other,label", [
+    ("code", "Code.exe", "Code - Insiders.exe", "VS Code"),
+    ("code-insiders", "Code - Insiders.exe", "Code.exe", "VS Code Insiders"),
+    ("cursor", "Cursor.exe", "Code.exe", "Cursor"),
+    ("spotify", "Spotify.exe", "Cursor.exe", "Spotify"),
+])
+def test_windows_foreground_image_checked_inside_lock_through_send(registry, monkeypatch, editor, expected, other, label):
+    import psutil
+
+    user = Mock()
+    monkeypatch.setattr(desktop_input.c, "WinDLL", Mock(return_value=user), raising=False)
+    image = Mock()
+    monkeypatch.setattr(psutil, "Process", Mock(return_value=SimpleNamespace(exe=image)))
+    user.SendInput.side_effect = lambda count, *args: count
+
+    def identify(window, pid):
+        assert desktop_input.INPUT_LOCK.locked()
+        pid._obj.value = 42
+        return 1
+
+    user.GetWindowThreadProcessId.side_effect = identify
+    if editor == "spotify":
+        module = registry.find(MUSIC).module
+        monkeypatch.setattr(module, "sys", SimpleNamespace(platform="win32"))
+        invoke = lambda: module._spotify_shortcut("like-track")
+    else:
+        module = registry.find(EDITOR).module
+        monkeypatch.setattr(module, "sys", SimpleNamespace(platform="win32"))
+        registry.update(EDITOR, True, {"editor": editor})
+        invoke = lambda: registry.execute_action(EDITOR, "toggle-comment" if editor == "cursor" else "quick-open")
+
+    for windows, process in [([0], expected), ([7], other), ([7, 8], expected)]:
+        user.GetForegroundWindow.side_effect = windows
+        image.return_value = "C:\\apps\\" + process
+        assert invoke() == {"ok": False, "message": "请先切换到 " + label}
+        user.SendInput.assert_not_called()
+    user.GetForegroundWindow.side_effect = [7, 7]
+    image.return_value = "C:\\apps\\" + expected.swapcase()
+    assert invoke() == {"ok": True}
+    user.SendInput.assert_called_once()
+
+
+@pytest.mark.parametrize("action,bundle", [("toggle-terminal", "com.todesktop.230313mzl4w4u92"),
+                                            ("quick-open", "com.todesktop.230313mzl4w4u92"),
+                                            ("like-track", "com.spotify.client")])
+def test_mac_focus_change_before_first_event_posts_nothing(registry, monkeypatch, action, bundle):
+    workspace, app, quartz = Mock(), Mock(), Mock()
+    app.bundleIdentifier.return_value = bundle
+    monkeypatch.setitem(sys.modules, "AppKit", SimpleNamespace(NSWorkspace=Mock(sharedWorkspace=lambda: workspace)))
+    monkeypatch.setattr(desktop_input.c, "CDLL", Mock(return_value=quartz))
+    monkeypatch.setattr(keyboard_policy, "require_enabled", Mock())
+    monkeypatch.setattr(keyboard_policy, "audit", Mock())
+    spotify = action == "like-track"
+    module = registry.find(MUSIC if spotify else EDITOR).module
+    monkeypatch.setattr(module, "sys", SimpleNamespace(platform="darwin"))
+    registry.update(EDITOR, True, {"editor": "cursor"})
+
+    def invoke():
+        return module._spotify_shortcut(action) if spotify else registry.execute_action(EDITOR, action)
+
+    def focused():
+        assert desktop_input.INPUT_LOCK.locked()
+        assert quartz.CGEventSetFlags.called
+        return next(focus)
+
+    workspace.frontmostApplication.side_effect = focused
+    for focus in (iter([None]), iter([Mock(bundleIdentifier=lambda: "com.microsoft.VSCode")]), iter([app, Mock()])):
+        assert invoke() == {"ok": False, "message": "请先切换到 " + ("Spotify" if spotify else "Cursor")}
+        quartz.CGEventPost.assert_not_called()
+    focus = iter([app, app])
+    assert invoke() == {"ok": True}
+    assert quartz.CGEventPost.called
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows drive and junction semantics")
+def test_remote_drive_and_junction_rejected_before_resolution(tmp_path, monkeypatch):
+    remote = "Z:\\" if tmp_path.anchor.upper() != "Z:\\" else "Y:\\"
+    get_type = Mock(side_effect=lambda drive: 4 if drive == remote else 3)
+    monkeypatch.setattr(targets.ctypes.windll.kernel32, "GetDriveTypeW", get_type)
+    real_lstat = Path.lstat
+    visited = []
+
+    def inspect(path):
+        visited.append(path)
+        if path == tmp_path / "redirect":
+            return SimpleNamespace(st_mode=targets.stat.S_IFDIR, st_file_attributes=targets.stat.FILE_ATTRIBUTE_REPARSE_POINT,
+                                   st_reparse_tag=targets.stat.IO_REPARSE_TAG_MOUNT_POINT)
+        return real_lstat(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "lstat", inspect)
+        patch.setattr(Path, "resolve", Mock(side_effect=AssertionError("must not resolve remote target")))
+        for raw in (remote + "share", r"\\host\share\folder"):
+            with pytest.raises(ValueError):
+                targets.workspace_path(raw)
+        assert not visited
+        for target in ("\\\\?\\" + remote + "folder", r"\\?\UNC\host\share", r"\\host\share"):
+            patch.setattr(os, "readlink", Mock(return_value=target))
+            with pytest.raises(ValueError):
+                targets.workspace_path(str(tmp_path / "redirect" / "child"))
+            assert visited[-1] == tmp_path / "redirect"
+
+
+def test_mac_network_volume_checked_before_descending(tmp_path, monkeypatch):
+    mount = tmp_path / "network"
+    mount.mkdir()
+    checked = []
+
+    def url(path, directory):
+        checked.append(Path(path))
+        return Mock(resourceValuesForKeys_error_=lambda keys, error: ({"local": Path(path) != mount}, None))
+
+    monkeypatch.setitem(sys.modules, "Foundation", SimpleNamespace(
+        NSURL=SimpleNamespace(fileURLWithPath_isDirectory_=url), NSURLVolumeIsLocalKey="local"))
+    monkeypatch.setattr(targets, "sys", SimpleNamespace(platform="darwin"))
+    with pytest.raises(ValueError, match="local workspace volume"):
+        targets.workspace_path(str(mount / "unreachable"))
+    assert checked[-1] == mount
+
+
+@pytest.fixture
+def mac_editor(registry, monkeypatch, tmp_path):
+    resolve = Path.resolve
+
+    def isolated(path, **kwargs):
+        if path.parts[:2] == ("/", "Applications"):
+            raise FileNotFoundError()
+        return resolve(path, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", isolated)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    return registry.find(EDITOR).module
+
+
+@pytest.mark.parametrize("editor,identifier,filename", [
+    ("code-insiders", "com.microsoft.VSCodeInsiders", "code"),
+    ("cursor", "com.todesktop.230313mzl4w4u92", "cursor"),
+])
+def test_mac_cli_uses_bundle_id_and_checks_path_owner(mac_editor, tmp_path, monkeypatch, editor, identifier, filename):
+    module = mac_editor
+    app = tmp_path / "Renamed Editor.app"
+    cli = app / "Contents/Resources/app/bin" / filename
+    cli.parent.mkdir(parents=True)
+    cli.touch()
+    plist = app / "Contents/Info.plist"
+    plist.write_bytes(plistlib.dumps({"CFBundleIdentifier": identifier}))
+    lookup = Mock(return_value=str(app) + "\n")
+    which = Mock(return_value=None)
+    monkeypatch.setattr(module, "javascript", lookup)
+    monkeypatch.setattr(shutil, "which", which)
+    assert module._mac_cli(editor) == [str(cli.resolve())]
+    lookup.assert_called_once_with(module.MAC_APP, identifier, timeout=2)
+    assert "URLForApplicationWithBundleIdentifier" in module.MAC_APP
+
+    lookup.return_value = ""
+    which.return_value = str(cli)
+    assert module._mac_cli(editor) == [str(cli.resolve())]
+    which.assert_called_with(editor)
+    plist.write_bytes(plistlib.dumps({"CFBundleIdentifier": "com.microsoft.VSCode"}))
+    with pytest.raises(FileNotFoundError):
+        module._mac_cli(editor)
+
+
+def test_mac_cli_belongs_to_selected_bundle(mac_editor, tmp_path, monkeypatch):
+    module = mac_editor
+    monkeypatch.setattr(module, "javascript", Mock(side_effect=subprocess.TimeoutExpired("osascript", 2)))
+    bundle = tmp_path / "Applications/Cursor.app/Contents"
+    cli = bundle / "Resources/app/bin/cursor"
+    cli.parent.mkdir(parents=True)
+    cli.touch()
+    monkeypatch.setattr(shutil, "which", lambda _: str(tmp_path / "fake"))
+    (tmp_path / "fake").touch()
+    for identifier in ("com.microsoft.VSCode", "com.todesktop.230313mzl4w4u92"):
+        (bundle / "Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": identifier}))
+        if identifier == "com.microsoft.VSCode":
+            with pytest.raises(FileNotFoundError):
+                module._mac_cli("cursor")
+        else:
+            assert module._mac_cli("cursor") == [str(cli.resolve())]
+
+
+def test_stalled_shell_is_bounded_and_cannot_spawn_more_workers(monkeypatch):
+    started, release = Event(), Event()
+    shell = Mock(side_effect=lambda uri: (started.set(), release.wait(3)))
+    monkeypatch.setattr(os, "startfile", shell, raising=False)
+    try:
+        with pytest.raises(TimeoutError):
+            targets.open_windows_playlist("test", timeout=0.01)
+        assert started.wait(1)
+        with pytest.raises(RuntimeError, match="busy"):
+            targets.open_windows_playlist("test")
+        shell.assert_called_once()
+    finally:
+        release.set()
+    assert targets._shell_slot.acquire(timeout=1)
+    targets._shell_slot.release()
+
+
+def test_auto_ignores_stopped_but_uses_paused_before_media_keys(registry, monkeypatch):
+    module = registry.find(MUSIC).module
+    probe, key, send = Mock(), Mock(return_value={"ok": True}), Mock()
+    monkeypatch.setattr(module, "_mac_probe", probe)
+    monkeypatch.setattr(module, "_mac_media_key", key)
+    monkeypatch.setattr(module, "_jxa", send)
+    probe.return_value = {"source": "music", "status": "stopped"}
+    assert module._mac("auto", "next-track")["ok"]
+    key.assert_called_once_with("next-track")
+    send.assert_not_called()
+    probe.return_value["status"] = "paused"
+    assert module._mac("auto", "play-pause")["ok"]
+    send.assert_called_once_with(playback.MEDIA_SCRIPT, "playpause", "music")
+
+
+def test_explicit_transport_only_contacts_requested_player_and_scene_still_compares_both():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node required for JXA fixture")
+    fixture = """
+const ObjC = {import() {}};
+const queried = [];
+const $ = {NSRunningApplication: {runningApplicationsWithBundleIdentifier(id) {
+    queried.push(id);
+    return {count: 1};
+}}};
+function Application(id) {
+    return {playerState: () => id === "com.apple.Music" ? "playing" : "paused",
+            running: () => true, playpause: () => {}, nextTrack: () => {}};
+}
+"""
+    checks = """
+run(["playpause", "spotify"]);
+const spotify = queried.splice(0);
+run(["nextTrack", "music"]);
+const music = queried.splice(0);
+const scene = run(["scene", "spotify", "paused", "", "playing"]);
+process.stdout.write(JSON.stringify([spotify, music, queried, scene]));
+"""
+    out = subprocess.run([node, "-e", fixture + playback.MEDIA_SCRIPT + checks], capture_output=True, check=True, timeout=5)
+    assert json.loads(out.stdout) == [["com.spotify.client"], ["com.apple.Music"],
+                                      ["com.apple.Music", "com.spotify.client"], "skipped"]
+
+
+def test_music_long_idle_and_failed_actions_clear_metadata(registry, monkeypatch):
+    module = registry.find(MUSIC).module
+    monkeypatch.setattr(module, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(module, "Thread", Mock())
+    monkeypatch.setattr(module, "_read_media", lambda _: {"title": "Old", "status": "playing"})
+    clock = Mock(return_value=10)
+    assert module.scene_now is scene_clock.scene_now
+    monkeypatch.setattr(module, "scene_now", clock)
+    cache = module._cache
+    cache.refresh("auto", cache.generation)
+    clock.return_value += 3600  # The machine slept, without a poll or timer.
+    assert module.get_variables() == {} and not module.get_state("is-playing", {})
+    module.Thread.assert_called_once()
+    for failure in (Mock(return_value={"ok": False}), Mock(side_effect=OSError())):
+        cache.refresh("auto", cache.generation)
+        assert module.get_variables() == {"track": "Old"}
+        monkeypatch.setattr(module, "_mac", failure)
+        assert not registry.execute_action(MUSIC, "next-track")["ok"]
+        assert module.get_variables() == {}
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows Job Objects")
+def test_real_workspace_child_breaks_away_from_callers_job(tmp_path):
+    # Assign only an isolated test parent to a new job. The child opens the same job
+    # by name, so unrelated jobs (e.g. a CI sandbox) do not affect the assertion.
+    child = """
+import ctypes as c, os, sys
+from pathlib import Path
+k = c.WinDLL("kernel32", use_last_error=True)
+k.OpenJobObjectW.restype = c.c_void_p
+job = k.OpenJobObjectW(4, False, os.environ["TEST_JOB"])
+member = c.c_int()
+assert job and k.IsProcessInJob(c.c_void_p(-1), c.c_void_p(job), c.byref(member))
+Path(sys.argv[1], "member").write_text(str(member.value))
+"""
+    parent = """
+import ctypes as c, os, runpy, subprocess, sys, uuid
+from pathlib import Path
+plugin = runpy.run_path(sys.argv[1])
+k = c.WinDLL("kernel32", use_last_error=True)
+k.CreateJobObjectW.restype = c.c_void_p
+name = "vitals-test-" + uuid.uuid4().hex
+job = c.c_void_p(k.CreateJobObjectW(None, None, name))
+class Limits(c.Structure):
+    _fields_ = [("process_time", c.c_int64), ("job_time", c.c_int64), ("flags", c.c_ulong),
+                ("min_ws", c.c_size_t), ("max_ws", c.c_size_t), ("active", c.c_ulong),
+                ("affinity", c.c_size_t), ("priority", c.c_ulong), ("scheduling", c.c_ulong)]
+limits = Limits(flags=0x800)  # JOB_OBJECT_LIMIT_BREAKAWAY_OK
+if not (job and k.SetInformationJobObject(job, 2, c.byref(limits), c.sizeof(limits))
+        and k.AssignProcessToJobObject(job, c.c_void_p(-1))):
+    sys.exit(77)
+member = c.c_int()
+assert k.IsProcessInJob(c.c_void_p(-1), job, c.byref(member)) and member.value
+os.environ.update(TEST_JOB=name, VITALS_DESKTOP_JOB="1")
+try:
+    subprocess.run([sys.executable, "-c", "pass"], creationflags=subprocess.CREATE_BREAKAWAY_FROM_JOB,
+                   timeout=5, check=True)
+except PermissionError:
+    sys.exit(77)
+launch = plugin["_open_workspace"]
+launch.__globals__["_windows_cli"] = lambda editor: [sys.executable, "-c", sys.argv[3]]
+assert launch("windows", {"path": sys.argv[2]})["ok"]
+"""
+    result = subprocess.run([sys.executable, "-c", parent, str(PLUGINS / EDITOR / "plugin.py"), str(tmp_path), child],
+                            capture_output=True, timeout=25)
+    if result.returncode == 77:
+        pytest.skip("This runner disallows a nested job or breakaway")
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "member").read_text() == "0"

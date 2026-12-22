@@ -267,7 +267,7 @@ function FeedbackFields({ tile, catalog, set, audio, target, canExpand }) {
       const match = plugins.find((item) => item.id === source)?.feedbacks.find((item) => item.id === id);
       const live = kind ? null : source || null;
       // System Overview needs the width; widen it automatically when the slot to the right is free.
-      const span = live === 'system' && canExpand ? 2 : tile.span;
+      const span = live === 'ai_tasks' ? 1 : live === 'system' && canExpand ? 2 : tile.span;
       set({ ...tile, live, span, live_source: null,
         feedback: kind ? { plugin_id: source, [kind]: id, args: kind === 'feedback_id' ? defaults(match?.parameters) : {} } : null });
     }}>
@@ -286,6 +286,9 @@ function FeedbackFields({ tile, catalog, set, audio, target, canExpand }) {
     </select></label>
     <Params fields={field?.parameters} value={spec?.args ?? {}} set={(args) => set({ ...tile, feedback: { ...spec, args } })}
       catalog={catalog} audio={audio} />
+    {tile.live === 'ai_tasks' && <small className="deck-field-hint">
+      {t('显示 Codex 和 Claude Code 任务状态。轻点查看任务或待处理的请求，按键不会代你批准。')}
+    </small>}
     {tile.live === 'ai' && <label className="deck-field"><span>{t('额度来源')}</span>
       <select value={tile.live_source ?? 'auto'} onChange={(event) => set({ ...tile, live_source: event.target.value === 'auto' ? null : event.target.value })}>
         {aiProviders.map(([value, label]) => <option key={value} value={value}
@@ -357,7 +360,7 @@ export function TileEditor({ tile, set, onClose, onPreview, onRemove, scenes, sc
     <div className="deck-field">
       <span>{t('宽度')}</span>
       <Segmented label={t('宽度')} value={tile.span ?? 1} onChange={(span) => set({ ...tile, span })}
-        options={[{ value: 1, label: t('标准键 1×1') }, { value: 2, label: t('宽键 2×1'), disabled: !canExpand }]} />
+        options={[{ value: 1, label: t('标准键 1×1') }, { value: 2, label: t('宽键 2×1'), disabled: !canExpand || tile.live === 'ai_tasks' }]} />
       {!canExpand && <small>{t('宽键需要同一行右侧有空位')}</small>}
     </div>
     <div className="deck-field">

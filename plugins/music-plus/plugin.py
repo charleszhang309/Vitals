@@ -1,19 +1,15 @@
 """Local desktop media actions and an on-demand, non-blocking metadata cache."""
 
 import asyncio
-import ctypes
-from ctypes import wintypes
 import json
 import os
-import re
 import subprocess
 import sys
 from threading import Lock, Thread
-from time import monotonic
-import unicodedata
-from urllib.parse import unquote, urlsplit
 
+from backend.deck_plugin_targets import open_windows_playlist, playlist_uri as _valid_uri
 from mac_agent import desktop_input, keyboard_policy
+from mac_agent.scene_clock import scene_now
 
 
 TRANSPORT = {"play-pause": ("toggle", "playpause", 16), "next-track": ("next", "nextTrack", 17),
@@ -23,12 +19,13 @@ MAC_SOURCES = {"auto": "", "spotify": "spotify", "apple-music": "music"}
 MAC_BUNDLES = {"spotify": "com.spotify.client", "music": "com.apple.Music"}
 PLAYING_TTL = 5
 IDLE_TTL = 15
+MAX_AGE = 30
 _settings = {"default_player": "auto", "playlist_uri": ""}
 _io_lock = Lock()
 
 UNAVAILABLE = "播放器暂不可用，请检查播放器或系统权限。 / Player unavailable. Check the player and system permissions."
 UNSUPPORTED = "当前播放器不支持该操作。 / This player does not support this action."
-FOREGROUND = "请将 Spotify 切到前台后重试。 / Bring Spotify to the foreground and try again."
+FOREGROUND = "请先切换到 Spotify"
 
 # Fixed script and positional arguments; no user-entered data becomes script source.
 MAC_EXTRA = """
@@ -77,63 +74,27 @@ def _result(message=None):
     return {"ok": False, "message": message} if message else {"ok": True}
 
 
-def _valid_uri(uri):
-    if not isinstance(uri, str) or not uri or len(uri) > 500:
-        raise ValueError("Invalid playlist link")
-    if any(char.isspace() or unicodedata.category(char) in {"Cc", "Cf", "Cs"} or char in '<>"\\'
-           for char in uri) or re.search(r"%(?![0-9a-fA-F]{2})", uri):
-        raise ValueError("Invalid playlist link")
-    if any(unicodedata.category(char) in {"Cc", "Cf", "Cs"} for char in unquote(uri, errors="strict")):
-        raise ValueError("Invalid playlist link")
-    parsed = urlsplit(uri)
-    if parsed.scheme not in {"https", "http", "spotify", "music"} or parsed.username is not None or parsed.password is not None:
-        raise ValueError("Invalid playlist link")
-    if parsed.scheme in {"http", "https"}:
-        if not parsed.hostname or parsed.port == 0:
-            raise ValueError("Invalid web playlist link")
-    elif not (parsed.path or parsed.netloc):
-        raise ValueError("Empty playlist link")
-    return uri
-
-
 def _open_playlist(params):
     try:
         uri = _valid_uri(params.get("uri") or _settings["playlist_uri"])
     except ValueError:
         return _result("请填写有效的歌单链接。 / Enter a valid playlist link.")
     if sys.platform == "win32":
-        os.startfile(uri)
+        open_windows_playlist(uri)
     else:
         subprocess.run(["/usr/bin/open", uri], shell=False, timeout=5, check=True,
                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return _result()
 
 
-def _spotify_is_foreground():
-    if sys.platform == "darwin":
-        from AppKit import NSWorkspace
-
-        app = NSWorkspace.sharedWorkspace().frontmostApplication()
-        return app is not None and app.bundleIdentifier() == MAC_BUNDLES["spotify"]
-
-    import psutil
-
-    user32 = ctypes.WinDLL("user32", use_last_error=True)
-    user32.GetForegroundWindow.restype = wintypes.HWND
-    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
-    pid = wintypes.DWORD()
-    user32.GetWindowThreadProcessId(user32.GetForegroundWindow(), ctypes.byref(pid))
-    try:
-        return bool(pid.value) and psutil.Process(pid.value).name().casefold() == "spotify.exe"
-    except psutil.Error:
-        return False
-
-
 def _spotify_shortcut(action_id):
-    if not _spotify_is_foreground():
+    windows = sys.platform == "win32"
+    shortcut = "alt+shift+b" if action_id == "like-track" else ("ctrl+s" if windows else "alt+s")
+    try:
+        desktop_input.dispatch_input("windows" if windows else "macos", shortcut=shortcut,
+                                     foreground="Spotify.exe" if windows else MAC_BUNDLES["spotify"])
+    except desktop_input.ForegroundMismatch:
         return _result(FOREGROUND)
-    shortcut = "alt+shift+b" if action_id == "like-track" else ("ctrl+s" if sys.platform == "win32" else "alt+s")
-    desktop_input.dispatch_input("windows" if sys.platform == "win32" else "macos", shortcut=shortcut)
     return _result()
 
 
@@ -260,7 +221,11 @@ def _mac(preferred, action_id=None):
         except ImportError:
             pass
         return _mac_probe(preferred)
-    source = MAC_SOURCES[preferred] or _mac_probe(preferred).get("source")
+    source = MAC_SOURCES[preferred]
+    if not source:
+        active = _mac_probe(preferred)
+        if active.get("status") in {"playing", "paused"}:
+            source = active["source"]
     if not source:
         return _mac_media_key(action_id) if action_id in TRANSPORT else _result(UNSUPPORTED)
     if action_id in TRANSPORT:
@@ -288,6 +253,7 @@ class MediaCache:
         self.lock = Lock()
         self.snapshot = {}
         self.expires_at = 0.0
+        self.stale_at = 0.0
         self.generation = 0
         self.refreshing = False
         self.closed = False
@@ -302,13 +268,16 @@ class MediaCache:
 
     def read(self, preferred):
         with self.lock:
-            if not self.closed and not self.refreshing and monotonic() >= self.expires_at:
+            now = scene_now()
+            if now >= self.stale_at:
+                self.snapshot = {}
+            if not self.closed and not self.refreshing and now >= self.expires_at:
                 self.refreshing = True
                 try:
                     Thread(target=self.refresh, args=(preferred, self.generation), daemon=True).start()
                 except RuntimeError:
                     self.refreshing = False
-                    self.expires_at = monotonic() + IDLE_TTL
+                    self.expires_at = scene_now() + IDLE_TTL
             return self.snapshot.copy()
 
     def refresh(self, preferred, generation):
@@ -325,7 +294,9 @@ class MediaCache:
         with self.lock:
             if not self.closed and generation == self.generation:
                 self.snapshot = snapshot
-                self.expires_at = monotonic() + (PLAYING_TTL if snapshot.get("status") == "playing" else IDLE_TTL)
+                now = scene_now()
+                self.stale_at = now + MAX_AGE
+                self.expires_at = now + (PLAYING_TTL if snapshot.get("status") == "playing" else IDLE_TTL)
             self.refreshing = False
 
 
@@ -347,16 +318,16 @@ def execute_action(action_id, params):
         return _result("仅支持 Windows 和 macOS。 / Supported on Windows and macOS.")
     try:
         if action_id == "open-playlist":
-            return _open_playlist(params)
-        with _io_lock:
-            if sys.platform == "win32":
-                return _windows(_settings["default_player"], action_id)
-            return _mac(_settings["default_player"], action_id)
+            result = _open_playlist(params)
+        else:
+            with _io_lock:
+                operation = _windows if sys.platform == "win32" else _mac
+                result = operation(_settings["default_player"], action_id)
     except Exception:
         # OS/player APIs can fail for missing players, permissions, or expired sessions.
-        return _result(UNAVAILABLE)
-    finally:
-        _cache.invalidate()
+        result = _result(UNAVAILABLE)
+    _cache.invalidate(clear=not result["ok"])
+    return result
 
 
 def get_state(feedback_id, params):

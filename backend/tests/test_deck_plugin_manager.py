@@ -1,6 +1,7 @@
 from io import BytesIO
 import json
 from pathlib import Path
+from unittest.mock import Mock
 from zipfile import ZipFile
 
 import pytest
@@ -43,6 +44,31 @@ def clients(manager):
         host_client(app),
         TestClient(app, base_url="https://100.64.0.1", client=("100.64.1.2", 50002)),
     )
+
+
+@pytest.mark.parametrize("plugin_id,field,preference,action", [
+    ("vscode-cursor", "workspace_path", {"editor": "cursor"}, "open-workspace"),
+    ("music-plus", "playlist_uri", {"default_player": "spotify"}, "open-playlist"),
+])
+def test_unavailable_saved_target_allows_other_edits_and_rollback(store, monkeypatch, plugin_id, field, preference, action):
+    manager = make_manager(store)
+    manager.install(manager.official_package(plugin_id))
+    old = str(store.database.parent / "missing") if field == "workspace_path" else "spotify:invalid"
+    valid = str(store.database.parent) if field == "workspace_path" else "music://playlist/pl.example"
+    with store.connect() as db:
+        manager.write(plugin_id, True, {field: old}, db)
+    manager = make_manager(store)
+    plugin = manager.registry.find(plugin_id)
+    manager.update(plugin_id, updates=preference)
+    manager.update(plugin_id, enabled=False)
+    manager.update(plugin_id, updates={field: old, **preference})
+    manager.update(plugin_id, enabled=True)
+    monkeypatch.setattr(manager, "write", Mock(side_effect=OSError("disk full")))
+    with pytest.raises(OSError, match="disk full"):
+        manager.update(plugin_id, updates={field: valid})
+    manager.write.assert_called_once()
+    assert plugin.settings == plugin.module._settings == {field: old, **preference}
+    assert not manager.registry.execute_action(plugin_id, action)["ok"]
 
 
 def test_official_index_and_remote_admin_authorization(store):

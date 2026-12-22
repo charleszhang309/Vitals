@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { TaskReadout } from './DeckAiTasks.jsx';
 import { Plus } from 'lucide-react';
 import { CUSTOM_ICON_RE, DECK_ICONS, PRESET_ICONS } from './deckIcons.js';
 import { appIconUrl, APP_ICON_RE } from './deckApps.jsx';
@@ -8,9 +9,9 @@ import { focusClock } from './useFocusTimer.js';
 import { bytes, peripheralSleepLabel, rate } from './format.js';
 
 export const liveLabels = { cpu: 'CPU 负载与温度', gpu: 'GPU 负载与温度', memory: '内存', network: '网络', system: '系统概览',
-  peripherals: '外设电量', focus: '专注计时', ai: 'AI 余量' };
+  peripherals: '外设电量', focus: '专注计时', ai: 'AI 额度', ai_tasks: 'AI 任务' };
 const liveTitles = { cpu: 'CPU', gpu: 'GPU', memory: '内存', network: '网络', system: '系统概览', peripherals: '外设电量',
-  focus: '专注计时', ai: 'AI 余量' };
+  focus: '专注计时', ai: 'AI 额度', ai_tasks: 'AI 任务' };
 /** 「截图」 already means Screen Peek in the UI, so the keystroke screenshot preset gets its own name. */
 export const presetLabels = { region_screenshot: '区域截图' };
 const folderNames = { desktop: '桌面', downloads: '下载文件夹', documents: '文稿', pictures: '图片', music: '音乐', videos: '视频', home: '个人文件夹' };
@@ -78,7 +79,7 @@ function appName(app) {
 function autoIcon(tile, state) {
   if (tile.kind === 'folder') return 'folder-open';
   if (tile.kind === 'live') return ({ cpu: 'cpu', gpu: 'gpu', memory: 'memory', network: 'arrow-down-up', system: 'system',
-    focus: 'timer', ai: 'sparkles', peripherals: peripheralIcons[state.readings?.kind] ?? 'battery' })[tile.live] ?? 'gauge';
+    focus: 'timer', ai: 'sparkles', ai_tasks: 'bot', peripherals: peripheralIcons[state.readings?.kind] ?? 'battery' })[tile.live] ?? 'gauge';
   if (tile.steps?.length > 1) return 'layers';
   const action = tile.steps?.[0]?.action;
   const params = action?.params ?? {};
@@ -246,7 +247,7 @@ function SystemCell({ label, value, unit, bar }) {
 }
 
 /** Rich instrument face for CPU, GPU, AI quota and the System Overview key. */
-export function LiveReadout({ tile, title, readings }) {
+export function LiveReadout({ tile, title, readings, preview, hidden }) {
   const Icon = DECK_ICONS[autoIcon(tile, { readings })] ?? DECK_ICONS.gauge;
   const head = <span className="deck-live-head">
     <span className="deck-live-icon" aria-hidden="true"><Icon strokeWidth={2.2} /></span>
@@ -255,6 +256,7 @@ export function LiveReadout({ tile, title, readings }) {
     {readings.badge && <span className="deck-live-chip deck-live-badge">{readings.badge}</span>}
     {readings.charging && <span className="deck-live-chip" data-tone="cool" aria-label={t('充电中')}>⚡</span>}
   </span>;
+  if (tile.live === 'ai_tasks') return <TaskReadout head={head} preview={preview} hidden={hidden} />;
   if (tile.live === 'network') {
     const down = rate(readings.down);
     const up = rate(readings.up);
@@ -285,7 +287,7 @@ export function LiveReadout({ tile, title, readings }) {
 }
 
 /** Live keys that get the instrument face instead of a big value. */
-export const RICH_LIVE = new Set(['cpu', 'gpu', 'ai', 'system', 'memory', 'network', 'peripherals']);
+export const RICH_LIVE = new Set(['cpu', 'gpu', 'ai', 'ai_tasks', 'system', 'memory', 'network', 'peripherals']);
 
 export function tileState(tile, { sample, audio, media, focus, ai, feedback, peripherals, system }) {
   if (!tile) return {};

@@ -99,6 +99,12 @@ class Step(Model):
     action: Action
     delay_ms: int = Field(default=0, ge=0, le=3000)
 
+    @property
+    def skip_on_enter(self):
+        # Older layouts could save Open Playlist before it became manual-only.
+        return (self.action.id == "plugin" and self.action.params.get("plugin_id") == "music-plus"
+                and self.action.params.get("action_id") == "open-playlist")
+
 
 class Feedback(Model):
     plugin_id: Key
@@ -121,7 +127,7 @@ class Tile(Model):
     span: Literal[1, 2] = 1
     steps: list[Step] = Field(default_factory=list, max_length=8)
     page: Key | None = None
-    live: Literal["cpu", "gpu", "focus", "ai", "system", "peripherals", "memory", "network"] | None = None
+    live: Literal["cpu", "gpu", "focus", "ai", "ai_tasks", "system", "peripherals", "memory", "network"] | None = None
     live_source: str | None = Field(default=None, max_length=48)
     feedback: Feedback | None = None
 
@@ -139,6 +145,8 @@ class Tile(Model):
 
     @model_validator(mode="after")
     def check_kind(self):
+        if self.live == "ai_tasks" and self.span != 1:
+            raise ValueError("AI 任务按键只能占一格")
         if self.live_source is not None and self.live == "ai" and self.live_source not in {
             "auto", "codex", "claude", "deepseek", "openai", "anthropic", "vitals"
         }:
@@ -180,7 +188,8 @@ class Scene(Model):
     def capacity(self, info: ValidationInfo):
         if sum(step.delay_ms for step in self.on_enter) > 10_000:
             raise ValueError("场景进入动作总延时不能超过 10 秒")
-        if not (info.context or {}).get("stored") and not self.allows_on_enter():
+        context = info.context or {}
+        if not context.get("stored") and not self.allows_on_enter(stored=context.get("saving")):
             raise ValueError("场景进入动作不能包含客户端操作")
         if len(self.tiles) > GRIDS[self.grid] or not self.title.strip():
             raise ValueError("Deck 场景配置无效")
@@ -191,8 +200,9 @@ class Scene(Model):
                 raise ValueError("宽键需要同一行右侧有空位")
         return self
 
-    def allows_on_enter(self):
-        return all(on_enter_allowed(step.action.id, step.action.params) for step in self.on_enter)
+    def allows_on_enter(self, *, stored=False):
+        return all((stored and step.skip_on_enter) or on_enter_allowed(step.action.id, step.action.params)
+                   for step in self.on_enter)
 
 
 class Layout(Model):
@@ -252,6 +262,12 @@ def default_layout():
 class WriteLayout(Model):
     revision: int = Field(ge=0)
     layout: Layout
+
+    @field_validator("layout", mode="before")
+    @classmethod
+    def parse_for_save(cls, value):
+        # Only a revision-checked save can compare legacy steps with the stored profile.
+        return Layout.model_validate(value, context={"saving": True})
 
 
 class Selection(Model):
@@ -350,11 +366,26 @@ class DeckStore:
             raise HTTPException(409, REVISION_CONFLICT)
 
     def write(self, payload, device="hub"):
-        document = payload.layout.model_dump_json()
-        if len(document.encode()) > MAX_LAYOUT_BYTES:
-            raise HTTPException(413, "Deck 布局超过大小限制")
         with self.connect() as db:
             self.advance_revision(db, payload.revision)
+            layout = payload.layout
+            migrate = any(step.skip_on_enter for scene in layout.scenes for step in scene.on_enter)
+            if migrate:
+                stored = self.resolved(db, device)["layout"]
+                previous = {scene.id: scene.on_enter for scene in stored.scenes}
+                layout = layout.model_copy(deep=True)
+                for scene in layout.scenes:
+                    # Match each old step at most once, in its original scene.
+                    remaining = previous.get(scene.id, [])
+                    for step in scene.on_enter:
+                        if step.skip_on_enter:
+                            if step not in remaining:
+                                raise HTTPException(422, "场景进入动作不能包含客户端操作")
+                            remaining.remove(step)
+                    scene.on_enter = [step for step in scene.on_enter if not step.skip_on_enter]
+            document = layout.model_dump_json()
+            if len(document.encode()) > MAX_LAYOUT_BYTES:
+                raise HTTPException(413, "Deck 布局超过大小限制")
             other_profiles = db.execute("SELECT count(*) FROM deck_profiles WHERE device_id<>?", (device,)).fetchone()[0]
             if other_profiles >= MAX_PROFILES:
                 raise HTTPException(413, "Deck 布局超过大小限制")
@@ -362,7 +393,10 @@ class DeckStore:
                           ON CONFLICT(device_id) DO UPDATE SET document=excluded.document""", (device, document))
             if device == "hub":
                 db.execute("UPDATE deck_layout SET document=? WHERE id=1", (document,))
-            return self.resolved(db, device)
+            result = self.resolved(db, device)
+            if migrate:
+                result["playlist_removed"] = True
+            return result
 
     def delete(self, device, revision):
         with self.connect() as db:
@@ -544,6 +578,9 @@ def deck_router(store: DeckStore, actions: DeckActions):
         volume = await actions.set_faders(target, request.app.state.media_client, change.model_dump(exclude_none=True))
         return Response(status_code=204) if volume is None else volume
 
+    def skipped_playlist():
+        return {"status": "skipped", "detail": "场景进入时已跳过打开歌单"}
+
     @router.get("/scene/active")
     async def active_scene(response: Response, target: DeviceKey = "hub", device: DeviceKey | None = None):
         response.headers["Cache-Control"] = "no-store"
@@ -552,7 +589,15 @@ def deck_router(store: DeckStore, actions: DeckActions):
             key = loaded["source"], target
             previous = active.get(key)
             transition = entering.get(target)
+            # Pending activations finish through this route. Replay notices only, never effects.
+            notices = []
+            if previous:
+                steps = previous.definition.on_enter
+                if previous.enter_error:
+                    steps = steps[:previous.enter_error["step"]]
+                notices = [skipped_playlist() for step in steps if step.skip_on_enter]
             return {"device": key[0], "target": target, "revision": loaded["revision"],
+                    **({"results": notices} if notices else {}),
                     "generation": generation(target), "scene": previous.scene if previous else None,
                     "pending": pending_info(transition) if transition else None,
                     "restore": previous.restore if previous else [], "enter_error": previous.enter_error if previous else None}
@@ -584,6 +629,9 @@ def deck_router(store: DeckStore, actions: DeckActions):
                 if previous:
                     current.restore = await controls.restore(previous)
                 for index, step in enumerate(scene.on_enter):
+                    if step.skip_on_enter:
+                        results.append(skipped_playlist())
+                        continue
                     try:
                         if step.delay_ms:
                             await controls.delay(step.delay_ms / 1000)
@@ -623,7 +671,7 @@ def deck_router(store: DeckStore, actions: DeckActions):
             if not duplicate:
                 if target in executing or reservation_for(target):
                     raise HTTPException(409, "该设备正在执行 Deck 动作")
-                if not scene.allows_on_enter():
+                if not scene.allows_on_enter(stored=True):
                     raise HTTPException(422, "场景进入动作不能包含客户端操作")
                 await check_launchers([scene])
                 # Reading launcher settings can yield to a tile run.

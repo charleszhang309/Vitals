@@ -80,9 +80,26 @@ class Display:
         return text
 
 
+def displayed(value, limit, display, *, sensitive=False):
+    """Bound escaped UTF-8 output and intermediate expansion."""
+    parts = []
+    offset = 0
+    while offset < len(value) and limit > 0:
+        end = min(offset + 4096, len(value))
+        if value[end-1:end+1] == "\r\n":
+            end += 1
+        raw = display(value[offset:end], sensitive=sensitive).encode()
+        parts.append(raw[:limit].decode(errors="ignore"))
+        if len(raw) > limit:
+            return "".join(parts), True
+        limit -= len(raw)
+        offset = end
+    return "".join(parts), offset < len(value)
+
+
 def limited(value, limit, display, *, sensitive=False):
-    data = value.encode()
-    return display(data[:limit].decode("utf-8", errors="ignore"), sensitive=sensitive), len(data)
+    text, cut = displayed(value, limit, display, sensitive=sensitive)
+    return text, limit + 1 if cut else len(text.encode())
 
 
 def files(changes, display):

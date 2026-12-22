@@ -5,7 +5,7 @@ import { Button, Modal, Segmented } from './ui.jsx';
 import { DeviceDot } from './RemoteDevice.jsx';
 import { localizedDate, t } from './i18n/messages.js';
 import {
-  aiTaskClientLabel, aiTaskDetailLabel, aiTaskStateLabel, aiTaskTimelineTracks, aiTaskTitle, aiTaskToolLabel,
+  aiTaskClientLabel, aiTaskDetailLabel, aiTaskStateLabel, aiTaskTimelineTracks, aiTaskTitle, aiTaskToolLabel, useViewedCompletion,
   formatAiTaskActivity, formatAiTaskAge, formatAiTaskElapsed, groupAiTasks, isActiveAiTask, taskStates, useVisibleAiTaskClock, visibleAiTasks,
 } from './aiTasks.js';
 import { AiTaskCounts, AiTaskLiveStatus, AiTaskMetadata, AiTaskMonogram } from './AiTasksParts.jsx';
@@ -50,7 +50,9 @@ function InferredChip({ task, now }) {
   </span>;
 }
 
-function DetailRow({ openTask, task, now, offline }) {
+function DetailRow({ openTask, task, now, offline, covered }) {
+  const row = useRef(null);
+  useViewedCompletion(task, !covered && task.id, row);
   const needsUser = task.state === 'needs_user';
   const running = task.state === 'running';
   const ended = !needsUser && !running;
@@ -63,7 +65,7 @@ function DetailRow({ openTask, task, now, offline }) {
     running && formatAiTaskActivity(task.last_activity_at, now),
     needsUser && elapsed && t('已用 {p1}', { p1: elapsed })].filter(Boolean).join(' · ');
   const inferred = task.confidence === 'inferred';
-  return <li className="ai-task-detail-row" data-state={task.state}>
+  return <li ref={row} className="ai-task-detail-row" data-state={task.state}>
     {task.managed && openTask && <button type="button" className="detail-link" aria-haspopup="dialog"
       aria-label={t('查看{p1}详情', { p1: title })} onClick={event => openTask(event, task)} />}
     <AiTaskMonogram tool={task.tool} />
@@ -129,17 +131,17 @@ function Timeline({ tasks, devices, retention, now }) {
   </section>;
 }
 
-function TaskGroup({ openTask, state, title, tasks, now, offlineDevices, children }) {
+function TaskGroup({ openTask, state, title, tasks, now, offlineDevices, covered, children }) {
   if (!tasks.length) return null;
   return <section className="ai-task-group" data-group={state}>
     <h3>{title}</h3>
     <ul className="ai-task-list">{tasks.map(task => <DetailRow openTask={openTask} key={task.id} task={task} now={now}
-      offline={offlineDevices.has(task.device_id)} />)}</ul>
+      covered={covered} offline={offlineDevices.has(task.device_id)} />)}</ul>
     {children}
   </section>;
 }
 
-export default function AiTasksDetail({ openTask, title, Icon = Bot, resource, offlineDevices = new Set(), hostSession, onOpenSettings, onClose }) {
+export default function AiTasksDetail({ openTask, title, Icon = Bot, resource, offlineDevices = new Set(), hostSession, onOpenSettings, onClose, covered }) {
   const { data } = resource;
   const present = useIsPresent();
   const content = useRef(null);
@@ -191,7 +193,7 @@ export default function AiTasksDetail({ openTask, title, Icon = Bot, resource, o
         <TaskGroup openTask={openTask} state="running" title={t('{p1} · {p2}', { p1: t('运行中'), p2: groups.running.length })}
           tasks={groups.running} now={now} offlineDevices={offlineDevices} />
         <TaskGroup openTask={openTask} state="ended" title={t('{p1} · {p2}', { p1: t('最近结束'), p2: ended.length })}
-          tasks={showAllEnded ? ended : ended.slice(0, 5)} now={now} offlineDevices={offlineDevices}>
+          tasks={showAllEnded ? ended : ended.slice(0, 5)} now={now} offlineDevices={offlineDevices} covered={covered || !present}>
           {!showAllEnded && ended.length > 5 && <Button className="quiet-button ai-task-show-more" onClick={() => setShowAllEnded(true)}>
             {t('显示另外 {p1} 条', { p1: ended.length - 5 })}
           </Button>}

@@ -1,7 +1,7 @@
 {
   "id": "music-plus",
   "name": {"en": "Music Plus", "zh-CN": "音乐增强"},
-  "version": "1.0.0",
+  "version": "1.0.1",
   "config_schema": [
     {"id": "default_player", "name": {"en": "Preferred Player", "zh-CN": "首选播放器"}, "type": "string", "choices": ["auto", "spotify", "apple-music"], "default": "auto"},
     {"id": "playlist_uri", "name": {"en": "Default Playlist Link", "zh-CN": "默认歌单链接"}, "type": "string", "max_length": 500}

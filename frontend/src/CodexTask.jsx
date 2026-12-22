@@ -1,5 +1,6 @@
-import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { useVisibleAiTaskClock } from './aiTasks.js';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import CodexChanges, { Diff } from './CodexChanges.jsx';
+import { useViewedCompletion, useVisibleAiTaskClock } from './aiTasks.js';
 import { AiTaskMonogram } from './AiTasksParts.jsx';
 import { localizedDate, t } from './i18n/messages.js';
 import { Button, Modal } from './ui.jsx';
@@ -26,40 +27,28 @@ function summary(item, fallback) {
     <span key={index}>{index > 0 && ', '}<FilePath info={info} /></span>) : fallback;
 }
 
-function Progress({ task }) {
+function Progress({ task, finished }) {
+  const activity = <>
+    {task.steps.map(step => <div className="codex-step" key={step.id} data-status={step.status}>
+      <strong><span className="sr-only">{t(steps[step.status])}</span>
+        {step.status === 'done' ? '✓' : step.status === 'running' ? '●' : '×'}</strong>
+      <span>{step.code === 'unsupported_request' ? t('已拒绝不支持的请求') : summary(step, step.text)}</span><small className="numeric muted">{elapsed(task.started_at, step.at)}</small>
+    </div>)}
+    {task.request && <div className="codex-step" data-status="waiting"><strong>●</strong>
+      {task.request.kind === 'question' ? t('等待回答') : t('等待批准')}<small>{t('现在')}</small></div>}
+  </>;
   return <aside className="codex-stack codex-progress">
     <section><h3>{t('你的要求')}</h3><p>{task.prompt}</p></section>
-    <section><h3>{t('进度')}</h3>
-      {task.steps.map(step => <div className="codex-step" key={step.id} data-status={step.status}>
-        <strong><span className="sr-only">{t(steps[step.status])}</span>
-          {step.status === 'done' ? '✓' : step.status === 'running' ? '●' : '×'}</strong>
-        <span>{step.code === 'unsupported_request' ? t('已拒绝不支持的请求') : summary(step, step.text)}</span><small className="numeric muted">{elapsed(task.started_at, step.at)}</small>
-      </div>)}
-      {task.request && <div className="codex-step" data-status="waiting"><strong>●</strong>
-        {task.request.kind === 'question' ? t('等待回答') : t('等待批准')}<small>{t('现在')}</small></div>}
-    </section>
+    {finished ? <details open={!task.changes?.files}>
+      <summary>{t(task.steps.length === 1 ? '进度（1 步）' : '进度（{p1} 步）', { p1: task.steps.length })}</summary>
+      {activity}
+    </details> : <section><h3>{t('进度')}</h3>{activity}</section>}
     <section><h3>{t('处理记录')}</h3>
       {task.history.map((item, index) => <p key={index}>{time.format(item.at)} · <bdi>{item.device_name}</bdi> · {t(outcomes[item.outcome])} {summary(item, item.label)}</p>)}
       <small className="muted">{t('在任何一台设备上处理后，其他设备会马上更新，以最先的回答为准。')}</small>
     </section>
   </aside>;
 }
-
-const Diff = memo(function Diff({ diff }) {
-  const groups = [];
-  let start = 0;
-  let sign;
-  for (let i = 0; i < diff.length; i++) {
-    if (i && diff[i - 1] !== '\n') continue;
-    const next = '+-'.includes(diff[i]) ? diff[i] : '';
-    if (next === sign) continue;
-    if (i) groups.push(<span key={start} data-sign={sign}>{diff.slice(start, i)}</span>);
-    if (groups.length === 1024) return <pre>{diff}</pre>;
-    start = i;
-    sign = next;
-  }
-  return <pre>{groups}<span data-sign={sign}>{diff.slice(start)}</span></pre>;
-});
 
 function FileChange({ file, first }) {
   const [open, setOpen] = useState(first);
@@ -117,7 +106,7 @@ function requestTitle(req) {
 }
 
 // Keyed by the opaque request id. A replacement starts disabled on its very first render.
-function Review({ task, hostName, busy, submitting, respond, stop, active, conflict, error, retry }) {
+function Review({ task, hostName, busy, submitting, respond, stop, active, conflict, error, retry, onChangesFailure }) {
   const req = task.request;
   const [ready, setReady] = useState(false);
   const [answers, setAnswers] = useState({});
@@ -155,9 +144,10 @@ function Review({ task, hostName, busy, submitting, respond, stop, active, confl
     {decisions.includes('decline') && <small className="muted">{t('“拒绝”后 Codex 会继续，换别的做法。要停下整个任务，用“中断”。')}</small>}
     <Button className="codex-stop" disabled={submitting} onClick={stop}>{t('中断任务')}</Button>
   </footer>;
-  return <div className="codex-review">
+  const finished = !active && !req;
+  return <div className="codex-review" data-finished={finished || undefined}>
     <div className="codex-scroll" ref={scroll}>
-      <Progress task={task} />
+      {!finished && <Progress task={task} />}
       <div className="codex-stack codex-main">
         {conflict && <strong role="status">{t('已在其他设备处理')}</strong>}
         {error && <p role="alert">{error} {retry && <Button onClick={retry}>{t('重试')}</Button>}</p>}
@@ -167,12 +157,16 @@ function Review({ task, hostName, busy, submitting, respond, stop, active, confl
             {task.result && <p>{task.result}</p>}</section>}
         {!phone && req && footer}
       </div>
+      {(task.changes?.files > 0 || task.changes?.commands > 0) &&
+        <CodexChanges key={task.id} task={task} active={active} phone={phone} onFailure={onChangesFailure} />}
+      {finished && <Progress task={task} finished />}
     </div>
     {phone && footer}
   </div>;
 }
 
 export default function CodexTask({ task, hostName, busy, submitting, interrupt, onClose, ...props }) {
+  useViewedCompletion(task, task.status_id ?? 'codex:host:' + task.id);
   const [confirming, setConfirming] = useState(false);
   const active = ['starting', 'running', 'needs_user'].includes(task.state);
   const clock = useRef(null);

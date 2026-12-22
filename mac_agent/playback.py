@@ -39,6 +39,7 @@ function reason(err, fallback) {
 function run(args) {
     const sceneWrite = args[0] === "scene";
     const probe = args[0] === "probe";
+    const transport = ["play", "pause", "playpause", "nextTrack", "previousTrack"].includes(args[0]);
     const expired = expiry(args[0] === "seek" ? [] : args.slice(sceneWrite ? 5 : 3));
     if (expired()) return "expired";
     ObjC.import("AppKit");
@@ -48,7 +49,7 @@ function run(args) {
         ["com.apple.Music", "Apple Music", "music"],
         ["com.spotify.client", "Spotify", "spotify"]
     ].flatMap(([id, player, source]) => {
-        if (probe && args[1] && args[1] !== source) return [];
+        if ((probe || transport) && args[1] && args[1] !== source) return [];
         if (!$.NSRunningApplication.runningApplicationsWithBundleIdentifier(id).count) return [];
         try {
             // osascript writes console messages to stderr. Only mark the player, never its metadata.

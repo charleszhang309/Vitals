@@ -1424,6 +1424,22 @@ div.deck-key[data-empty="true"] .deck-key-empty-plus { display: none; }
 .deck-slot[data-span="2"] .deck-key-app img { width: calc(var(--unit) * 0.52); }
 .deck-live-badge { max-width: 50%; overflow: hidden; text-overflow: ellipsis; color: var(--cap-label); background: var(--cap-meter-track); box-shadow: none; }
 .deck-live[data-live="network"] .deck-live-value { font-size: calc(var(--unit) * 0.22); }
+.deck-key:has([data-task="off"]) { opacity: .55; }
+.deck-key:has([data-task="running"]) { --deck-accent: var(--blue); }
+.deck-key:has([data-task="completed"]) { --deck-accent: var(--green); }
+.deck-key:has([data-task="error"]) { --deck-accent: var(--red); }
+.deck-key:has([data-task="needs_user"]) {
+  --deck-accent: var(--orange);
+  --deck-key-foreground: var(--amber-text);
+  --cap-bottom: color-mix(in srgb, var(--orange) 24%, var(--surface));
+  border: 3px solid var(--orange);
+}
+.deck-live[data-task="needs_user"] .deck-live-hint { color: var(--amber-text); }
+.deck-live[data-live="ai_tasks"] .deck-live-value small { font-size: .32em; margin-inline-start: .35em; }
+@media (prefers-reduced-motion: no-preference) {
+  .deck-key:has([data-task="needs_user"]:not([data-preview])) { animation: deck-task-flash 380ms ease-out 1; }
+}
+@keyframes deck-task-flash { 40% { filter: brightness(1.24); } }
 .deck-slot:not([data-span="2"]) .deck-sys-value { font-size: calc(var(--unit) * 0.12); }
 .deck-slot:not([data-span="2"]) .deck-sys-label { font-size: clamp(8.5px, calc(var(--unit) * 0.075), 11px); }
 
